@@ -508,6 +508,7 @@ describe('tasklog import jooto: organisation export ZIP', () => {
     assert.equal(again.code, 0, again.err);
     assert.match(again.out, /追い取り込み/);
     assert.match(again.out, /取り込み済みで飛ばしたもの: 課題 12、コメント 5、添付 3/);
+    assert.match(again.out, /取り込み済みの課題の中身は変えていません/);
     const routes = server.routes();
     assert.ok(!routes.includes('POST /api/migration/imports/:id/issues'), routes.join('\n'));
     assert.ok(!routes.includes(ATTACHMENT_ROUTE), routes.join('\n'));

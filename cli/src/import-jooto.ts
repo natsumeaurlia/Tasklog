@@ -457,6 +457,10 @@ function resultLines(results: readonly ProjectResult[]): string[] {
     );
     lines.push(...result.warnings.map((warning) => `    - ${warning}`));
   }
+  if (results.some((result) => result.state === 'incremental'))
+    lines.push(
+      '追い取り込みでは、取り込み済みの課題の中身は変えていません。Jooto で後から変えた件名・状態・担当者・チェックリストは反映されません。'
+    );
   return lines;
 }
 
