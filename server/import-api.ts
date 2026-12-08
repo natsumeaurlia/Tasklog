@@ -142,6 +142,7 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
   const projects = list(body.projects).map((p) => ({
     sourceKey: sourceKeyOf(isObject(p) ? p.source_project_key : null),
     projectKey: isObject(p) ? p.project_key : null,
+    fingerprint: isObject(p) && typeof p.fingerprint === 'string' ? p.fingerprint.slice(0, 255) : null,
   }));
   if (projects.some((p) => !p.sourceKey)) return error('projects[].source_project_key を指定してください', 400, 'VALIDATION_ERROR');
   const planKeyTooLong = keyTooLong(...projects.map((p) => p.sourceKey));
@@ -151,7 +152,7 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
   const [existingRes, keysRes] = await db.batch([
     db
       .prepare(
-        `SELECT s.id, s.source_project_key, s.status, s.has_ids, s.started_by, p.project_key, pm.role AS member_role
+        `SELECT s.id, s.source_project_key, s.status, s.has_ids, s.fingerprint, s.started_by, p.project_key, pm.role AS member_role
            FROM import_sources s JOIN projects p ON p.id = s.project_id
            LEFT JOIN project_members pm ON pm.project_id = s.project_id AND pm.user_id = ?
           WHERE s.source = ? AND s.source_project_key IN (SELECT value FROM json_each(?))`
@@ -159,7 +160,10 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
       .bind(importer.id, source, JSON.stringify(projects.map((p) => p.sourceKey))),
     db.prepare('SELECT UPPER(project_key) AS k FROM projects'),
   ]);
-  type Existing = Pick<ImportRecord, 'id' | 'source_project_key' | 'status' | 'has_ids' | 'started_by' | 'project_key' | 'member_role'>;
+  type Existing = Pick<
+    ImportRecord,
+    'id' | 'source_project_key' | 'status' | 'has_ids' | 'fingerprint' | 'started_by' | 'project_key' | 'member_role'
+  >;
   const existing = new Map((existingRes.results as Existing[]).map((r) => [r.source_project_key, r]));
   // Projects planned here take their keys in turn, as creating them one after another would.
   const taken = new Set((keysRes.results as { k: string }[]).map((r) => r.k));
@@ -172,13 +176,15 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
       user_id: d.userId,
       matched_by: d.matchedBy,
     })),
-    projects: projects.map(({ sourceKey, projectKey }) => {
+    projects: projects.map(({ sourceKey, projectKey, fingerprint }) => {
       const found = existing.get(sourceKey);
       if (found && importAccess(importer, found)) {
+        const base = { import_id: found.id, project_key: found.project_key, status: found.status, has_ids: Boolean(found.has_ids) };
         return {
           source_project_key: sourceKey,
           project_key: found.project_key,
-          existing: { import_id: found.id, project_key: found.project_key, status: found.status, has_ids: Boolean(found.has_ids) },
+          // With the file's fingerprint, whether starting it would go on with this import rather than be refused.
+          existing: fingerprint === null ? base : { ...base, resumable: continuesWith(found, fingerprint) !== null },
         };
       }
       const key = freeProjectKey(projectKey, taken);
@@ -264,6 +270,15 @@ function resumes(record: Pick<ImportRecord, 'status' | 'fingerprint' | 'has_ids'
   return record.status === 'importing' && (record.fingerprint === fingerprint || Boolean(record.has_ids));
 }
 
+/** What starting an export again does with its import: resume it, add to a finished one with ids, or nothing (refused). */
+function continuesWith(
+  record: Pick<ImportRecord, 'status' | 'fingerprint' | 'has_ids'>,
+  fingerprint: string
+): 'resumed' | 'incremental' | null {
+  if (resumes(record, fingerprint)) return 'resumed';
+  return record.status === 'done' && record.has_ids ? 'incremental' : null;
+}
+
 /** The same source project again: carry on with the import it started, or refuse. */
 async function continueImport(
   db: D1Database,
@@ -273,9 +288,7 @@ async function continueImport(
   fingerprint: string,
   users: BundleUser[]
 ): Promise<Response> {
-  let state: 'resumed' | 'incremental' | null = null;
-  if (resumes(existing, fingerprint)) state = 'resumed';
-  else if (existing.status === 'done' && existing.has_ids) state = 'incremental';
+  const state = continuesWith(existing, fingerprint);
   const access = importAccess(importer, existing);
   const exists = { code: 'IMPORT_EXISTS', message: 'このプロジェクトは取り込み済みです' };
   // Only someone who may open the import learns which one it is.

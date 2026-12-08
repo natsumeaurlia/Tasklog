@@ -24,6 +24,21 @@ describe('reading Jooto CSV files the same way in the CLI and the browser', () =
     assert.match(read.notes[0], /旧エクスポート CSV に無いため/);
   });
 
+  it('takes the files of a new export in either order as the same input, named after the task file', async () => {
+    const tasks = file(
+      '合成ボード_tasks.csv',
+      'リスト名,タスク名,説明,ステータス,ラベル,タスク担当者,タスク開始日,タスク開始時間,タスク締切日,タスク締切時間,予定,実績\r\nToDo,準備,,未着手,,,,,,,,\r\n'
+    );
+    const comments = file(
+      '合成ボード_comments.csv',
+      'リスト名,タスク名,コメント投稿日,コメント投稿時間,コメント投稿者,コメント投稿内容\r\nToDo,準備,2026/3/2,9:05,担当A,確認します\r\n'
+    );
+    const inOrder = await readJootoCsv([tasks, comments], { timeZone: 'Asia/Tokyo' });
+    const reversed = await readJootoCsv([comments, tasks], { timeZone: 'Asia/Tokyo' });
+    assert.equal(reversed.snapshot.source.fingerprint, inOrder.snapshot.source.fingerprint);
+    assert.deepEqual([reversed.snapshot.boards[0].title, inOrder.snapshot.boards[0].title], ['合成ボード_tasks', '合成ボード_tasks']);
+  });
+
   it('refuses a file that is not a Jooto export', async () => {
     await assert.rejects(readJootoCsv([file('x.csv', 'a,b\r\n')], { timeZone: 'Asia/Tokyo' }), /Jooto の CSV として読めません/);
   });

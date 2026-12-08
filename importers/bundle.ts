@@ -139,7 +139,8 @@ export interface ImportPlanRequest {
   has_ids: boolean;
   users: Pick<BundleUser, 'ref' | 'name' | 'email' | 'role'>[];
   user_links: UserLinkChoices;
-  projects: { source_project_key: string; name: string; project_key: string }[];
+  /** `fingerprint`: the file's, so the plan says whether starting it would go on with the import under way. */
+  projects: { source_project_key: string; name: string; project_key: string; fingerprint?: string }[];
 }
 
 export type ImportStatus = 'importing' | 'done';
@@ -158,7 +159,8 @@ export interface ImportPlanResponse {
     /** The key the project gets: the one asked for, with `_2`, `_3` added when it is taken. */
     project_key: string;
     /** The import of the project that was started before, if any. */
-    existing?: { import_id: number; project_key: string; status: ImportStatus; has_ids: boolean } | null;
+    /** `resumable`, when the request sent a fingerprint: whether starting that file goes on rather than being refused. */
+    existing?: { import_id: number; project_key: string; status: ImportStatus; has_ids: boolean; resumable?: boolean } | null;
     /** Someone else imported the project, in an import this user may not open: going on needs `as_new`. */
     existing_hidden?: true;
   }[];

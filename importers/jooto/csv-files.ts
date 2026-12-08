@@ -43,23 +43,25 @@ export async function csvFingerprint(files: readonly CsvFile[]): Promise<string>
 }
 
 /**
- * Reads one old export file, or the files of a new export (the task file and optionally the comment file). The board
- * is named after `name`, or else after the first file's name, as the old export names its files.
+ * Reads one old export file, or the files of a new export (the task file and optionally the comment file). The files
+ * are taken task file first, however they were chosen, so the same files are the same input. The board is named after
+ * `name`, or else after the first file's name, as the old export names its files.
  */
 export async function readJootoCsv(files: readonly CsvFile[], options: { timeZone: string; name?: string }): Promise<CsvRead> {
   // A byte order mark is kept, as Node's Buffer keeps it; the readers drop it from the header.
   const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
-  const texts = files.map((file) => {
+  const read = files.map((file) => {
     const text = decoder.decode(file.bytes);
-    return { name: file.name, text, kind: detectJootoCsv(text) };
+    return { file, name: file.name, text, kind: detectJootoCsv(text) };
   });
-  const unknown = texts.find((text) => text.kind === null);
+  const unknown = read.find((text) => text.kind === null);
   if (unknown)
     throw new JootoCsvError(
       `Jooto の CSV として読めません（見出しの行が旧エクスポート・新エクスポートのどれでもありません）: ${unknown.name}`
     );
-  const boardName = options.name ?? boardNameFromFileName(files[0].name);
-  const fingerprint = await csvFingerprint(files);
+  const texts = read.toSorted((a, b) => Number(a.kind === 'new_comments') - Number(b.kind === 'new_comments'));
+  const boardName = options.name ?? boardNameFromFileName(texts[0].name);
+  const fingerprint = await csvFingerprint(texts.map((text) => text.file));
   if (texts.some((text) => text.kind === 'old')) {
     if (texts.length !== 1) throw new JootoCsvError('旧エクスポート CSV は 1 つずつ指定してください');
     return {

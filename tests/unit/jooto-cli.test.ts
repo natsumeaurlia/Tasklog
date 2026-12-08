@@ -288,7 +288,12 @@ describe('tasklog import jooto: plan', () => {
     const plan = server.requests[0].body as unknown as ImportPlanRequest;
     assert.equal(plan.source, 'jooto:csv');
     assert.equal(plan.has_ids, false);
-    assert.deepEqual(plan.projects, [{ source_project_key: 'サンプル', name: 'サンプル', project_key: 'SAMPLE' }]);
+    // The file's fingerprint goes too, so the plan says whether this file would go on with an import under way.
+    assert.match(plan.projects[0].fingerprint ?? '', /^[0-9a-f]{64}$/);
+    assert.deepEqual(
+      plan.projects.map((p) => [p.source_project_key, p.name, p.project_key]),
+      [['サンプル', 'サンプル', 'SAMPLE']]
+    );
     assert.deepEqual(
       plan.users.map((user: BundleUser) => user.ref),
       ['name:山田 太郎', 'name:佐藤 花子']

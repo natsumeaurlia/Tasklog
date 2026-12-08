@@ -70,7 +70,14 @@ function planFor(csv: CsvRead, project: ProjectImport): Promise<ImportPlanRespon
       has_ids: csv.snapshot.source.has_ids,
       users: project.bundle.users.map(({ ref, name, email, role }) => ({ ref, name, email, role })),
       user_links: {},
-      projects: [{ source_project_key: project.source_project_key, name: project.name, project_key: project.project_key }],
+      projects: [
+        {
+          source_project_key: project.source_project_key,
+          name: project.name,
+          project_key: project.project_key,
+          fingerprint: project.fingerprint,
+        },
+      ],
     },
   });
 }
@@ -85,8 +92,14 @@ function existingText(planned: ImportPlanResponse['projects'][number]): { text: 
   }
   const { existing } = planned;
   if (!existing) return null;
-  if (existing.status === 'importing')
+  if (existing.status === 'importing' && existing.resumable !== false)
     return { text: `このファイルの取り込みが途中で止まっています（${existing.project_key}）。続きから進めます。`, needsNew: false };
+  if (existing.status === 'importing') {
+    return {
+      text: `同じボードの別のファイルの取り込みが途中で止まっています（${existing.project_key}）。このファイルを取り込むには、別のプロジェクトとして取り込みます。`,
+      needsNew: true,
+    };
+  }
   return {
     text: `このファイルは取り込み済みです（${existing.project_key}）。もう一度取り込むには、別のプロジェクトとして取り込みます。`,
     needsNew: true,

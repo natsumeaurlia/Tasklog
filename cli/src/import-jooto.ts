@@ -238,6 +238,7 @@ const STATE_LABELS = {
   resume: '再開（続きから進む）',
   incremental: '追い取り込み（新しいものだけ足す）',
   done: '取り込み済み（飛ばす。別に作るなら --as-new）',
+  otherFile: '別のファイルの取り込みが途中（飛ばす。別に作るなら --as-new）',
   others: 'ほかの人が取り込み済み（飛ばす。別に作るなら --as-new）',
 } as const;
 
@@ -246,7 +247,7 @@ function stateOf(planned: ImportPlanResponse['projects'][number] | undefined, as
   const existing = planned?.existing;
   if (!existing) return STATE_LABELS.new;
   if (asNew) return STATE_LABELS.asNew;
-  if (existing.status === 'importing') return STATE_LABELS.resume;
+  if (existing.status === 'importing') return existing.resumable === false ? STATE_LABELS.otherFile : STATE_LABELS.resume;
   return existing.has_ids ? STATE_LABELS.incremental : STATE_LABELS.done;
 }
 
@@ -517,6 +518,7 @@ async function planOrRun(mode: 'plan' | 'run', argv: readonly string[], io: Io, 
         source_project_key: project.source_project_key,
         name: project.name,
         project_key: project.project_key,
+        fingerprint: project.fingerprint,
       })),
     });
     const view: PlanView = { source, options, projects: planned, users: mapped.users, plan, warnings };

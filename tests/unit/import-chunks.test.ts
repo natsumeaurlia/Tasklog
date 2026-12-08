@@ -164,6 +164,28 @@ describe('import API: plan and start', () => {
     assert.deepEqual(member.data.importer, { is_admin: false });
   });
 
+  it('tells in the plan whether the file sent would go on with the import under way', async () => {
+    const { app, admin, start } = await workspace();
+    await start({ has_ids: false, users: [] });
+    const plan = async (fingerprint?: string) => {
+      const project = { source_project_key: 'board-1', project_key: 'BOARD', ...(fingerprint ? { fingerprint } : {}) };
+      const res = await app.request('/api/migration/imports/plan', {
+        method: 'POST',
+        headers: admin,
+        body: { source: 'jooto', users: [], projects: [project] },
+      });
+      return res.data.projects[0].existing as Row;
+    };
+    assert.deepEqual([(await plan('fp-1')).resumable, (await plan('fp-2')).resumable], [true, false]);
+    assert.equal('resumable' in (await plan()), false);
+    const started = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: header({ has_ids: false, users: [], fingerprint: 'fp-2' }),
+    });
+    assert.equal(started.status, 409);
+  });
+
   it("links a person without an email to the one user of that name, for a space admin's import only", async () => {
     const { app, admin, as, sqlite, all, userId } = await workspace();
     const addUser = (handle: string, name: string, role: string, status: string) =>
