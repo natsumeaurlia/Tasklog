@@ -226,24 +226,30 @@ const SECTIONS = [
     }),
     get('cliAuth.get', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求の内容を取得する', {
       description: 'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。',
+      access: 'session',
       params: CLI_AUTH_CODE,
     }),
     post('cliAuth.decide', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求を許可または拒否する', {
       description:
         'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。許可すると、CLI が受け取るときに API キーを発行する。',
+      access: 'session',
       params: CLI_AUTH_CODE,
       body: {
         action: reqStr('approve（許可）または deny（拒否）', { enum: ['approve', 'deny'] }),
         user_id: reqStr('確認画面に表示したユーザーID。ログイン中のアカウントと違うときは 409 CLI_AUTH_ACCOUNT_CHANGED で、何も変更しない'),
-        expires_in_days: int('発行する API キーの有効日数（30 / 90 / 365。null で無期限）。省略時は 90'),
+        expires_in_days: int('発行する API キーの有効日数。null で無期限。省略時は 90', { enum: [30, 90, 365], nullable: true }),
       },
     }),
     get('users.loginHistory', `${ME}/login-history`, '自分のログイン履歴（過去30日）を取得する'),
-    get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する'),
+    get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する', { access: 'session' }),
     post('users.createApiKey', `${ME}/api-keys`, '新しい個人 API キーを発行する', {
+      access: 'session',
       body: { memo: str('メモ'), expires_at: str('有効期限（ISO 日時）') },
     }),
-    del('users.deleteApiKey', `${ME}/api-keys/{key}`, '自分の個人 API キーを削除する', { params: { key: id('API キー') } }),
+    del('users.deleteApiKey', `${ME}/api-keys/{key}`, '自分の個人 API キーを削除する', {
+      access: 'session',
+      params: { key: id('API キー') },
+    }),
     get('users.mfaStatus', `${ME}/mfa`, '自分の2段階認証の設定状態を取得する'),
     post('users.mfaSetup', `${ME}/mfa/setup`, '2段階認証のシークレットと QR コード URL を生成する'),
     post('users.mfaEnable', `${ME}/mfa/enable`, '確認コードを検証して2段階認証を有効化する', {
