@@ -1,4 +1,5 @@
 import { api, esc, formatDateTime, navigate, state } from '../api.ts';
+import type { ApiError } from '../api.ts';
 
 interface CliAuthRequest {
   client_name: string;
@@ -19,6 +20,8 @@ const LIFETIMES: readonly { value: string; label: string }[] = [
 ];
 const DEFAULT_LIFETIME = '90';
 const RESTART = 'ターミナルで <code>tasklog auth login</code> をやり直してください。';
+const ACCOUNT_CHANGED =
+  '別のタブでログインし直したため、表示中のアカウントが変わりました。まだ許可も拒否もしていません。このアカウントでよいか確かめて、もう一度選んでください。';
 
 function errorDetails(err: unknown): { status?: number; message: string } {
   const status = typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number' ? err.status : undefined;
@@ -83,7 +86,9 @@ function factRow(label: string, value: string): string {
   return `<dt>${esc(label)}</dt><dd>${value || '<span class="text-muted">不明</span>'}</dd>`;
 }
 
-function drawApproval(container: HTMLElement, code: string, request: CliAuthRequest, isCurrent: () => boolean): void {
+function drawApproval(container: HTMLElement, code: string, request: CliAuthRequest, isCurrent: () => boolean, notice = ''): void {
+  // The decision names the account drawn here, so that one signed in since in another tab is refused rather than used.
+  const shownUserId = state.user?.user_id ?? '';
   const client = [request.client_name, request.client_version ? `tasklog ${request.client_version}` : '']
     .filter(Boolean)
     .map((part) => esc(part))
@@ -92,8 +97,9 @@ function drawApproval(container: HTMLElement, code: string, request: CliAuthRequ
     container,
     `
       <h2 class="auth-heading">CLI のログインを許可しますか？</h2>
+      ${notice ? `<div class="auth-notice" role="alert">${esc(notice)}</div>` : ''}
       <p class="text-sm" style="margin:0 0 12px;">
-        許可すると、<strong>${esc(state.user?.name)}（${esc(state.user?.user_id)}）</strong>として Tasklog を操作できる API キーを、この CLI に発行します。
+        許可すると、<strong>${esc(state.user?.name)}（${esc(shownUserId)}）</strong>として Tasklog を操作できる API キーを、この CLI に発行します。
       </p>
       <div class="cli-auth-code" aria-label="確認コード">${esc(code)}</div>
       <div class="auth-notice" role="note">
@@ -127,12 +133,19 @@ function drawApproval(container: HTMLElement, code: string, request: CliAuthRequ
     if (submitting) return;
     submitting = true;
     const lifetime = lifetimeSelect.value;
-    const body = action === 'approve' ? { action, expires_in_days: lifetime === '' ? null : Number(lifetime) } : { action };
+    const body =
+      action === 'approve'
+        ? { action, user_id: shownUserId, expires_in_days: lifetime === '' ? null : Number(lifetime) }
+        : { action, user_id: shownUserId };
     for (const control of controls) control.disabled = true;
     try {
       await api(`/api/cli-auth/requests/${encodeURIComponent(code)}`, { method: 'POST', body });
     } catch (err) {
       if (!isCurrent()) return;
+      if ((err as Partial<ApiError>).code === 'CLI_AUTH_ACCOUNT_CHANGED') {
+        await redrawForSignedInAccount(container, code, request, isCurrent);
+        return;
+      }
       const { message } = errorDetails(err);
       drawMessage(container, '処理できませんでした', `${esc(message)}。${RESTART}`);
       return;
@@ -148,6 +161,31 @@ function drawApproval(container: HTMLElement, code: string, request: CliAuthRequ
   container.querySelector<HTMLButtonElement>('#cli-auth-deny')!.onclick = () => {
     void decide('deny');
   };
+}
+
+/** Draws the approval again for the account the browser is signed in as now, and asks for the decision again. */
+async function redrawForSignedInAccount(
+  container: HTMLElement,
+  code: string,
+  request: CliAuthRequest,
+  isCurrent: () => boolean
+): Promise<void> {
+  let me: { user: typeof state.user };
+  try {
+    me = await api('/api/auth/me');
+  } catch (err) {
+    if (!isCurrent()) return;
+    drawMessage(container, '読み込めませんでした', esc(errorDetails(err).message));
+    return;
+  }
+  if (!isCurrent()) return;
+  if (!me.user) {
+    // Signed out in the meantime: loading the page again leads through sign-in back to this screen.
+    location.reload();
+    return;
+  }
+  state.user = me.user;
+  drawApproval(container, code, request, isCurrent, ACCOUNT_CHANGED);
 }
 
 /** `/cli-auth?code=XXXX-XXXX`: shows a sign-in the tasklog CLI started, and lets the signed-in user approve or deny it. */

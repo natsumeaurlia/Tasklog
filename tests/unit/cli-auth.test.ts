@@ -59,7 +59,7 @@ describe('CLI sign-in through the browser', () => {
     assert.equal(shown.data.request.status, 'pending');
 
     const keysBefore = h.countKeys();
-    const approved = await h.decide(userCode, admin, { action: 'approve', expires_in_days: 30 });
+    const approved = await h.decide(userCode, admin, { action: 'approve', user_id: 'admin', expires_in_days: 30 });
     assert.deepEqual([approved.status, approved.data], [200, { ok: true, status: 'approved' }]);
     assert.equal(h.countKeys(), keysBefore, 'approving alone creates no key');
 
@@ -117,15 +117,15 @@ describe('CLI sign-in through the browser', () => {
     const h = await harness();
     const { user_code: userCode } = (await h.start()).data;
     const asKey = { 'X-API-Key': seededApiKey(h.sqlite, 'admin') };
-    for (const res of [await h.view(userCode, asKey), await h.decide(userCode, asKey, { action: 'approve' })]) {
+    for (const res of [await h.view(userCode, asKey), await h.decide(userCode, asKey, { action: 'approve', user_id: 'admin' })]) {
       assert.deepEqual([res.status, res.data.error.code], [403, 'SESSION_REQUIRED']);
     }
-    for (const res of [await h.view(userCode, {}), await h.decide(userCode, {}, { action: 'approve' })]) {
+    for (const res of [await h.view(userCode, {}), await h.decide(userCode, {}, { action: 'approve', user_id: 'admin' })]) {
       assert.deepEqual([res.status, res.data.error.code], [401, 'UNAUTHORIZED']);
     }
 
     h.sqlite.prepare('UPDATE org_settings SET require_mfa = 1 WHERE id = 1').run();
-    const held = await h.decide(userCode, await h.sessionOf('admin'), { action: 'approve' });
+    const held = await h.decide(userCode, await h.sessionOf('admin'), { action: 'approve', user_id: 'admin' });
     assert.deepEqual([held.status, held.data.error.code], [403, 'MFA_SETUP_REQUIRED']);
     assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
   });
@@ -148,13 +148,30 @@ describe('CLI sign-in through the browser', () => {
     assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
   });
 
+  it('makes no decision for an account other than the one the screen showed', async () => {
+    const h = await harness();
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    // The screen was drawn for admin; the browser has since signed in again as sato in another tab.
+    const sato = await h.sessionOf('sato');
+    for (const action of ['approve', 'deny']) {
+      const changed = await h.decide(userCode, sato, { action, user_id: 'admin' });
+      assert.deepEqual([changed.status, changed.data.error?.code], [409, 'CLI_AUTH_ACCOUNT_CHANGED'], action);
+      assert.equal((await h.decide(userCode, sato, { action })).status, 400, `${action} without user_id`);
+    }
+    assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'pending' });
+
+    assert.deepEqual((await h.decide(userCode, sato, { action: 'approve', user_id: 'sato' })).data, { ok: true, status: 'approved' });
+    assert.deepEqual((await h.poll(deviceCode)).data.user, { user_id: 'sato', name: '佐藤 美咲' });
+  });
+
   it('ends a denied request, and refuses a second decision', async () => {
     const h = await harness();
     const admin = await h.sessionOf('admin');
     const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
-    assert.deepEqual((await h.decide(userCode, admin, { action: 'deny' })).data, { ok: true, status: 'denied' });
+    assert.deepEqual((await h.decide(userCode, admin, { action: 'deny', user_id: 'admin' })).data, { ok: true, status: 'denied' });
     assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
-    const again = await h.decide(userCode, admin, { action: 'approve' });
+    const again = await h.decide(userCode, admin, { action: 'approve', user_id: 'admin' });
     assert.deepEqual([again.status, again.data.error.code], [409, 'CLI_AUTH_NOT_PENDING']);
     const denials = h.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'CLIのログインを拒否'").get() as { c: number };
     assert.equal(denials.c, 1);
@@ -164,9 +181,9 @@ describe('CLI sign-in through the browser', () => {
     const h = await harness();
     const admin = await h.sessionOf('admin');
     const { user_code: userCode } = (await h.start()).data;
-    assert.equal((await h.decide(userCode, admin, { action: 'approve', expires_in_days: 7 })).status, 400);
-    assert.equal((await h.decide(userCode, admin, { action: 'maybe' })).status, 400);
-    assert.deepEqual((await h.decide(userCode, admin, { action: 'approve', expires_in_days: null })).data, {
+    assert.equal((await h.decide(userCode, admin, { action: 'approve', user_id: 'admin', expires_in_days: 7 })).status, 400);
+    assert.equal((await h.decide(userCode, admin, { action: 'maybe', user_id: 'admin' })).status, 400);
+    assert.deepEqual((await h.decide(userCode, admin, { action: 'approve', user_id: 'admin', expires_in_days: null })).data, {
       ok: true,
       status: 'approved',
     });
@@ -178,11 +195,11 @@ describe('CLI sign-in through the browser', () => {
     const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
     h.sqlite.prepare('UPDATE cli_auth_requests SET expires_at = ?').run(sqlTime(Date.now() - 1000));
     assert.equal((await h.view(userCode, admin)).data.error.code, 'CLI_AUTH_NOT_FOUND');
-    assert.equal((await h.decide(userCode, admin, { action: 'approve' })).status, 409);
+    assert.equal((await h.decide(userCode, admin, { action: 'approve', user_id: 'admin' })).status, 409);
     assert.deepEqual((await h.poll(deviceCode)).data, { status: 'expired' });
 
     const second = (await h.start()).data;
-    await h.decide(second.user_code, admin, { action: 'approve' });
+    await h.decide(second.user_code, admin, { action: 'approve', user_id: 'admin' });
     h.sqlite.prepare('UPDATE cli_auth_requests SET expires_at = ?').run(sqlTime(Date.now() - 1000));
     const keys = h.countKeys();
     assert.deepEqual((await h.poll(second.device_code)).data, { status: 'expired' });
@@ -192,7 +209,7 @@ describe('CLI sign-in through the browser', () => {
   it('issues no key for a user suspended after approving', async () => {
     const h = await harness();
     const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
-    await h.decide(userCode, await h.sessionOf('sato'), { action: 'approve' });
+    await h.decide(userCode, await h.sessionOf('sato'), { action: 'approve', user_id: 'sato' });
     h.sqlite.prepare("UPDATE users SET status = 'suspended' WHERE user_id = 'sato'").run();
     const keys = h.countKeys();
     assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
@@ -288,7 +305,11 @@ describe('CLI sign-in through the browser', () => {
     assert.equal(trips, 1, 'viewing a valid user code takes 1 D1 round-trip');
 
     trips = 0;
-    const decided = await decideCliAuthRequest(countedDb, admin, req, started.user_code, { action: 'approve', expires_in_days: 30 });
+    const decided = await decideCliAuthRequest(countedDb, admin, req, started.user_code, {
+      action: 'approve',
+      user_id: 'admin',
+      expires_in_days: 30,
+    });
     assert.equal(decided.status, 200);
     assert.equal(trips, 3, 'approving takes 3 D1 round-trips');
 

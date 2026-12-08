@@ -246,7 +246,11 @@ export async function showCliAuthRequest(db: D1Database, user: AuthUser, code: s
   return json({ request: view });
 }
 
-/** POST /api/cli-auth/requests/{code}: approves with `{ action: 'approve', expires_in_days? }` or denies with `{ action: 'deny' }`. */
+/**
+ * POST /api/cli-auth/requests/{code}: approves with `{ action: 'approve', user_id, expires_in_days? }` or denies with
+ * `{ action: 'deny', user_id }`. `user_id` is the account the screen showed: the browser may have signed in as
+ * someone else since, and the key must not go to an account the user did not see.
+ */
 export async function decideCliAuthRequest(
   db: D1Database,
   user: AuthUser,
@@ -256,6 +260,14 @@ export async function decideCliAuthRequest(
 ): Promise<Response> {
   const action: unknown = body.action;
   if (action !== 'approve' && action !== 'deny') return error('action には approve か deny を指定してください', 400);
+  if (typeof body.user_id !== 'string' || body.user_id === '') return error('user_id には画面に表示したユーザーIDを指定してください', 400);
+  if (body.user_id !== user.user_id) {
+    return error(
+      'ログイン中のアカウントが、確認画面を開いたときと変わっています。表示されたアカウントを確かめて、もう一度操作してください',
+      409,
+      'CLI_AUTH_ACCOUNT_CHANGED'
+    );
+  }
   const days: unknown = body.expires_in_days === undefined ? DEFAULT_CLI_KEY_LIFETIME : body.expires_in_days;
   const lifetime = CLI_KEY_LIFETIMES.find((choice) => choice === days);
   if (lifetime === undefined) return error('expires_in_days には 30 / 90 / 365 / null のいずれかを指定してください', 400);

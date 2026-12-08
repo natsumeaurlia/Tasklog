@@ -234,6 +234,7 @@ const SECTIONS = [
       params: CLI_AUTH_CODE,
       body: {
         action: reqStr('approve（許可）または deny（拒否）', { enum: ['approve', 'deny'] }),
+        user_id: reqStr('確認画面に表示したユーザーID。ログイン中のアカウントと違うときは 409 CLI_AUTH_ACCOUNT_CHANGED で、何も変更しない'),
         expires_in_days: int('発行する API キーの有効日数（30 / 90 / 365。null で無期限）。省略時は 90'),
       },
     }),
