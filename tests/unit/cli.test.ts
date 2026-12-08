@@ -1,7 +1,6 @@
 import { afterAll, describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
@@ -419,9 +418,6 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual(login.connections, [{ url: 'https://tasklog.test', apiKey: 'pk_saved' }]);
     assert.ok(login.out.includes('https://tasklog.test に 管理者 太郎（admin）としてログインしました'));
     assert.deepEqual(JSON.parse(fs.readFileSync(env.TASKLOG_CONFIG, 'utf8')), {
-      version: 2,
-      current: 'tasklog.test',
-      profiles: { 'tasklog.test': { url: 'https://tasklog.test', apiKey: 'pk_saved', project: 'TASK' } },
       url: 'https://tasklog.test',
       apiKey: 'pk_saved',
       project: 'TASK',
@@ -501,7 +497,7 @@ describe('tasklog CLI: login', () => {
   };
 
   it('signs in by approving in the browser, and saves the key it receives', async () => {
-    const login = await run(['auth', 'login', 'https://tasklog.test'], {
+    const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('approved'),
       interactive: true,
       respond: browserServer([{ status: 'pending' }, APPROVED]),
@@ -519,13 +515,16 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual(login.requests[1].body, { device_code: DEVICE_CODE });
     assert.ok(login.out.includes('API キーの有効期限: 2027-03-08'));
     assert.ok(!login.out.includes(DEVICE_CODE) && !login.err.includes(DEVICE_CODE));
-    const saved = JSON.parse(fs.readFileSync(fresh('approved').TASKLOG_CONFIG, 'utf8'));
-    assert.equal(saved.profiles['tasklog.test'].apiKey, 'pk_browser');
+    // The same file as tasklog 2.2 saves after a login with a typed key.
+    assert.deepEqual(JSON.parse(fs.readFileSync(fresh('approved').TASKLOG_CONFIG, 'utf8')), {
+      url: 'https://tasklog.test',
+      apiKey: 'pk_browser',
+    });
   });
 
   it('stops when the browser denies, or when the request lapses, and saves nothing', async () => {
     const lapsed = (respond: (request: ApiRequest) => ApiResponse | undefined) =>
-      run(['auth', 'login', 'https://tasklog.test'], { env: fresh('ended'), interactive: true, respond });
+      run(['auth', 'login', '--url', 'https://tasklog.test'], { env: fresh('ended'), interactive: true, respond });
     const denied = await lapsed(browserServer([{ status: 'denied' }]));
     assert.deepEqual([denied.code, denied.err.split('\n').at(-1)], [1, 'エラー: ブラウザで拒否されました']);
 
@@ -579,7 +578,7 @@ describe('tasklog CLI: login', () => {
     let clock = 0;
     const sentAt: number[] = [];
     const server = browserServer([], { expires_in: 2, interval: 1 });
-    const login = await run(['auth', 'login', 'https://tasklog.test'], {
+    const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: (request) => {
@@ -603,7 +602,7 @@ describe('tasklog CLI: login', () => {
     // A wait that oversleeps the end, as when the computer sleeps meanwhile, sends no poll after it.
     clock = 0;
     const oversleptAt: number[] = [];
-    const overslept = await run(['auth', 'login', 'https://tasklog.test'], {
+    const overslept = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: (request) => {
@@ -623,7 +622,7 @@ describe('tasklog CLI: login', () => {
     // The time starts when the server answers, not once the browser has opened.
     clock = 0;
     const slowBrowserAt: number[] = [];
-    const slowBrowser = await run(['auth', 'login', 'https://tasklog.test'], {
+    const slowBrowser = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: (request) => {
@@ -644,7 +643,7 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual(slowBrowserAt, [], 'a poll at 2.5 seconds would be past the end at 2');
 
     // An interval longer than the whole lifetime ends at once.
-    const long = await run(['auth', 'login', 'https://tasklog.test'], {
+    const long = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: browserServer([], { expires_in: 2, interval: 5 }),
@@ -652,12 +651,37 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual([long.code, long.slept], [1, []]);
   });
 
-  it('shows the URL without opening a browser under --no-browser or over SSH', async () => {
-    for (const [argv, extra] of [
-      [['--no-browser'], {}],
-      [[], { SSH_CONNECTION: '192.0.2.1 50000 192.0.2.2 22' }],
+  it('reads the settings again just before saving, as the browser may take minutes to approve', async () => {
+    for (const [name, meanwhile, project] of [
+      ['changed', { url: 'https://tasklog.test', apiKey: 'pk_other', project: 'NEW' }, 'NEW'],
+      ['removed', null, undefined],
     ] as const) {
-      const login = await run(['auth', 'login', 'https://tasklog.test', ...argv], {
+      const file = fresh(`reread-${name}`);
+      fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
+      fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'OLD' }));
+      const server = browserServer([APPROVED]);
+      const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
+        env: file,
+        interactive: true,
+        respond: (request) => {
+          // Another terminal saves or forgets a login while this one waits for the browser.
+          if (request.path === '/api/cli-auth/token') {
+            if (meanwhile) fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify(meanwhile));
+            else fs.rmSync(file.TASKLOG_CONFIG, { force: true });
+          }
+          return server(request);
+        },
+      });
+      assert.equal(login.code, 0, login.err);
+      const expected = { url: 'https://tasklog.test', apiKey: 'pk_browser', ...(project && { project }) };
+      assert.deepEqual(JSON.parse(fs.readFileSync(file.TASKLOG_CONFIG, 'utf8')), expected, name);
+    }
+  });
+
+  it('shows the URL without opening a browser over SSH', async () => {
+    const sessions: Record<string, string>[] = [{ SSH_CONNECTION: '192.0.2.1 50000 192.0.2.2 22' }, { SSH_TTY: '/dev/pts/0' }];
+    for (const extra of sessions) {
+      const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
         env: { ...fresh('quiet'), ...extra },
         interactive: true,
         respond: browserServer([APPROVED]),
@@ -670,7 +694,7 @@ describe('tasklog CLI: login', () => {
 
   it('refuses to send the browser anywhere but the approval page of the same server', async () => {
     for (const targetPath of ['https://evil.example/cli-auth?code=WDJB-MJHT', '/other', '/cli-auth-evil?code=WDJB-MJHT']) {
-      const login = await run(['auth', 'login', 'https://tasklog.test'], {
+      const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
         env: fresh('elsewhere'),
         interactive: true,
         respond: browserServer([APPROVED], { verification_path: targetPath }),
@@ -680,350 +704,13 @@ describe('tasklog CLI: login', () => {
       assert.ok(!login.requests.some((request) => request.path === '/api/cli-auth/token'), targetPath);
     }
 
-    const htmlReply = await run(['auth', 'login', 'https://tasklog.test'], {
+    const htmlReply = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
       env: fresh('elsewhere'),
       interactive: true,
       respond: (request) => (request.path === '/api/cli-auth/requests' ? { status: 200, data: '<html>login</html>' } : undefined),
     });
     assert.equal(htmlReply.code, 1);
     assert.deepEqual(htmlReply.opened, []);
-  });
-
-  it('keeps a profile per server, and switches between them', async () => {
-    const profiles = fresh('profiles');
-    const loginTo = (url: string, key: string, ...extra: string[]) =>
-      run(['auth', 'login', url, '--with-token', ...extra], { env: profiles, input: key });
-    assert.equal((await loginTo('https://tasklog.test', 'pk_main', '-p', 'TASK')).code, 0);
-    const staging = await loginTo('http://staging.tasklog.test:8080', 'pk_staging');
-    assert.equal(staging.code, 0);
-    assert.match(staging.err, /暗号化されません/);
-    const saved = JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8'));
-    assert.deepEqual(Object.keys(saved.profiles).sort(), ['staging.tasklog.test:8080', 'tasklog.test']);
-    assert.equal(saved.current, 'staging.tasklog.test:8080');
-
-    const listWith = (extra: Record<string, string> = {}) =>
-      run(['issue', 'list', '-p', 'TASK'], { env: { ...profiles, ...extra }, respond: listIssues });
-    assert.deepEqual((await listWith()).connections, [{ url: 'http://staging.tasklog.test:8080', apiKey: 'pk_staging' }]);
-
-    assert.equal((await run(['auth', 'switch', 'tasklog.test'], { env: profiles })).code, 0);
-    assert.deepEqual((await listWith()).connections, [{ url: 'https://tasklog.test', apiKey: 'pk_main' }]);
-    assert.deepEqual((await listWith({ TASKLOG_PROFILE: 'staging.tasklog.test:8080' })).connections, [
-      { url: 'http://staging.tasklog.test:8080', apiKey: 'pk_staging' },
-    ]);
-
-    const status = await run(['auth', 'status'], { env: profiles });
-    assert.ok(status.out.includes('* tasklog.test               https://tasklog.test'), status.out);
-    assert.ok(status.out.includes('  staging.tasklog.test:8080  http://staging.tasklog.test:8080'), status.out);
-
-    const unknown = await listWith({ TASKLOG_PROFILE: 'nope' });
-    assert.equal(unknown.code, 2);
-    assert.match(unknown.err, /profile「nope」はありません。保存されている profile: staging.tasklog.test:8080, tasklog.test/);
-    assert.equal((await run(['auth', 'switch', 'nope'], { env: profiles })).code, 2);
-    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token', '--profile', 'a b'], { env: profiles })).code, 2);
-
-    assert.equal((await run(['auth', 'logout', '--profile', 'staging.tasklog.test:8080'], { env: profiles })).code, 0);
-    const left = JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8'));
-    assert.deepEqual(Object.keys(left.profiles), ['tasklog.test']);
-    assert.equal(left.current, 'tasklog.test');
-
-    // A named profile keeps its project when it logs in again without one.
-    assert.equal((await loginTo('https://tasklog.test', 'pk_again')).code, 0);
-    assert.deepEqual(JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'], {
-      url: 'https://tasklog.test',
-      apiKey: 'pk_again',
-      project: 'TASK',
-    });
-    assert.equal((await run(['auth', 'logout', '--all'], { env: profiles })).code, 0);
-    assert.equal(fs.existsSync(profiles.TASKLOG_CONFIG), false);
-  });
-
-  it('keeps what other commands saved while a login waited for the browser', async () => {
-    const shared = fresh('concurrent');
-    assert.equal((await run(['auth', 'login', 'https://old.test', '--with-token'], { env: shared, input: 'pk_old' })).code, 0);
-
-    let polled!: () => void;
-    const waiting = new Promise<void>((resolve) => (polled = resolve));
-    let release!: () => void;
-    const approved = new Promise<void>((resolve) => (release = resolve));
-    const slow = run(['auth', 'login', 'https://slow.test'], {
-      env: shared,
-      interactive: true,
-      respond: browserServer([{ ...APPROVED, api_key: 'pk_slow' }]),
-      sleep: () => {
-        polled();
-        return approved;
-      },
-    });
-    await waiting;
-    // While the browser is still open, another terminal adds one server and forgets another.
-    assert.equal((await run(['auth', 'login', 'https://fast.test', '--with-token'], { env: shared, input: 'pk_fast' })).code, 0);
-    assert.equal((await run(['auth', 'logout', '--profile', 'old.test'], { env: shared })).code, 0);
-    release();
-    assert.equal((await slow).code, 0);
-
-    const saved = JSON.parse(fs.readFileSync(shared.TASKLOG_CONFIG, 'utf8'));
-    assert.deepEqual(Object.keys(saved.profiles).sort(), ['fast.test', 'slow.test']);
-    assert.equal(saved.current, 'slow.test');
-    assert.deepEqual(
-      fs.readdirSync(path.dirname(shared.TASKLOG_CONFIG)).filter((name) => name.startsWith('concurrent')),
-      ['concurrent.json'],
-      'no lock or temporary file is left behind'
-    );
-  });
-
-  /**
-   * Starts another process that saves the settings file through `updateConfig`, with `body` as the change it makes,
-   * and answers once it has exited.
-   */
-  function otherProcess(file: string, body: string, args: string[] = []): Promise<number | null> {
-    const script = path.join(scratch, `other-${path.basename(file)}-${Math.random().toString(36).slice(2)}.ts`);
-    fs.writeFileSync(
-      script,
-      `import fs from 'node:fs';
-import { updateConfig } from ${JSON.stringify(path.resolve('cli/src/config.ts'))};
-const args = process.argv.slice(2);
-updateConfig(process.env, (config) => { ${body} });
-`
-    );
-    const child = spawn(process.execPath, [script, ...args], { env: { ...process.env, TASKLOG_CONFIG: file }, stdio: 'inherit' });
-    return new Promise((resolve) => child.on('exit', resolve));
-  }
-
-  async function waitForFile(file: string): Promise<void> {
-    for (let waited = 0; !fs.existsSync(file); waited += 20) {
-      if (waited > 10_000) throw new Error(`${file} never appeared`);
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-
-  const profileNamesIn = (file: string) => Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).profiles).sort();
-
-  it('leaves the lock to a command still saving, however long it takes', async () => {
-    const shared = fresh('live-lock');
-    assert.equal((await run(['auth', 'login', 'https://old.test', '--with-token'], { env: shared, input: 'pk_old' })).code, 0);
-    const holding = `${shared.TASKLOG_CONFIG}.holding`;
-    const go = `${shared.TASKLOG_CONFIG}.go`;
-    // The other command has read the file and holds the lock, but stops before it writes, as a paused process would.
-    const other = otherProcess(
-      shared.TASKLOG_CONFIG,
-      `fs.writeFileSync(args[0], '');
-         while (!fs.existsSync(args[1])) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-         config.profiles['slow.test'] = { url: 'https://slow.test', apiKey: 'pk_slow' };
-         config.current = 'slow.test';`,
-      [holding, go]
-    );
-    const lock = `${shared.TASKLOG_CONFIG}.lock`;
-    let waiting: Run;
-    let meanwhile: string[];
-    try {
-      await waitForFile(holding);
-      const longAgo = new Date(Date.now() - 10 * 60 * 1000);
-      fs.utimesSync(lock, longAgo, longAgo);
-      waiting = await run(['auth', 'login', 'https://fast.test', '--with-token'], { env: shared, input: 'pk_fast' });
-      meanwhile = profileNamesIn(shared.TASKLOG_CONFIG);
-    } finally {
-      fs.writeFileSync(go, '');
-    }
-    assert.equal(await other, 0);
-
-    assert.equal(waiting.code, 2, waiting.err);
-    assert.match(waiting.err, /保存中/);
-    assert.deepEqual(meanwhile, ['old.test'], 'the waiting command changed nothing');
-    assert.deepEqual(profileNamesIn(shared.TASKLOG_CONFIG), ['old.test', 'slow.test']);
-    assert.equal(fs.existsSync(lock), false);
-  }, 20_000);
-
-  it('saves past a lock left by a command that died while saving', async () => {
-    const crashed = fresh('dead-lock');
-    assert.equal(await otherProcess(crashed.TASKLOG_CONFIG, 'process.exit(0);'), 0);
-    const lock = `${crashed.TASKLOG_CONFIG}.lock`;
-    assert.ok(fs.existsSync(lock), 'the command that died left its lock');
-    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: crashed, input: 'pk_after' })).code, 0);
-    assert.equal(JSON.parse(fs.readFileSync(crashed.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'].apiKey, 'pk_after');
-    assert.equal(fs.existsSync(lock), false);
-  }, 20_000);
-
-  it('removes no file it did not make next to the settings file', async () => {
-    const beside = fresh('neighbours');
-    fs.mkdirSync(path.dirname(beside.TASKLOG_CONFIG), { recursive: true });
-    const temporary = `${beside.TASKLOG_CONFIG}.tmp`;
-    fs.writeFileSync(temporary, '{"version":2,"profiles":{"other":{"url":"https://other.test"}}}');
-    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: beside, input: 'pk_a' })).code, 0);
-    assert.equal(fs.readFileSync(temporary, 'utf8'), '{"version":2,"profiles":{"other":{"url":"https://other.test"}}}');
-
-    // A file in the place of the lock that some other program made, however old, is not a lock to take over.
-    const lock = `${beside.TASKLOG_CONFIG}.lock`;
-    fs.writeFileSync(lock, 'not a tasklog lock');
-    const longAgo = new Date(Date.now() - 10 * 60 * 1000);
-    fs.utimesSync(lock, longAgo, longAgo);
-    const blocked = await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: beside, input: 'pk_b' });
-    assert.equal(blocked.code, 2);
-    assert.ok(blocked.err.includes(lock), blocked.err);
-    assert.equal(fs.readFileSync(lock, 'utf8'), 'not a tasklog lock');
-    assert.equal(JSON.parse(fs.readFileSync(beside.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'].apiKey, 'pk_a');
-  }, 20_000);
-
-  it('refuses, before contacting the server, a profile it could not find again', async () => {
-    const names = fresh('names');
-    const unknown = await run(['auth', 'login', 'https://tasklog.test', '--with-token'], {
-      env: { ...names, TASKLOG_PROFILE: 'nope' },
-      input: 'pk_unknown',
-    });
-    assert.equal(unknown.code, 2);
-    assert.match(unknown.err, /TASKLOG_PROFILE の profile「nope」はありません/);
-    assert.deepEqual(unknown.requests, []);
-    assert.equal(fs.existsSync(names.TASKLOG_CONFIG), false);
-
-    // Without its brackets, the host of an IPv6 URL cannot tell the address from the port: [::1]:1234 and [::1:1234]
-    // would share one name, and the second login would take the place of the first. Such a URL needs --profile.
-    const ported = await run(['auth', 'login', 'http://[::1]:1234', '--with-token'], { env: names, input: 'pk_ported' });
-    const bare = await run(['auth', 'login', 'http://[::1:1234]', '--with-token'], { env: names, input: 'pk_bare' });
-    assert.deepEqual([ported.code, bare.code], [2, 2]);
-    assert.match(ported.err, /--profile/);
-    assert.deepEqual([...ported.requests, ...bare.requests], []);
-    for (const [url, name] of [
-      ['http://[::1]:1234', 'v6-ported'],
-      ['http://[::1:1234]', 'v6-bare'],
-    ]) {
-      const named = await run(['auth', 'login', url, '--with-token', '--profile', name], { env: names, input: `pk_${name}` });
-      assert.equal(named.code, 0, named.err);
-    }
-    const saved = JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8'));
-    assert.deepEqual(saved.profiles['v6-ported'].url, 'http://[::1]:1234');
-    assert.deepEqual(saved.profiles['v6-bare'].url, 'http://[::1:1234]');
-
-    const longHost = await run(['auth', 'login', `https://${'a'.repeat(60)}.example.com`, '--with-token'], {
-      env: names,
-      input: 'pk_long',
-    });
-    assert.equal(longHost.code, 2);
-    assert.match(longHost.err, /--profile/);
-    assert.deepEqual(longHost.requests, []);
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8')).profiles).sort(), ['v6-bare', 'v6-ported']);
-  });
-
-  it('saves a file that tasklog 2.2 and earlier still read as the profile in use', async () => {
-    const shared = fresh('older-cli');
-    // tasklog 2.2 reads the url, apiKey and project at the top level of the file, and nothing else.
-    const asOlderCliReads = () => {
-      const saved = JSON.parse(fs.readFileSync(shared.TASKLOG_CONFIG, 'utf8'));
-      return { url: saved.url, apiKey: saved.apiKey, project: saved.project };
-    };
-    assert.equal((await run(['auth', 'login', 'https://one.test', '--with-token', '-p', 'ONE'], { env: shared, input: 'pk_one' })).code, 0);
-    assert.equal((await run(['auth', 'login', 'https://two.test', '--with-token'], { env: shared, input: 'pk_two' })).code, 0);
-    assert.deepEqual(asOlderCliReads(), { url: 'https://two.test', apiKey: 'pk_two', project: undefined });
-    assert.equal((await run(['auth', 'switch', 'one.test'], { env: shared })).code, 0);
-    assert.deepEqual(asOlderCliReads(), { url: 'https://one.test', apiKey: 'pk_one', project: 'ONE' });
-    assert.equal((await run(['auth', 'logout'], { env: shared })).code, 0);
-    assert.deepEqual(asOlderCliReads(), { url: 'https://two.test', apiKey: 'pk_two', project: undefined });
-  });
-
-  it('keeps a settings file that is a symbolic link a link, and saves through it', async () => {
-    if (process.platform === 'win32') return;
-    const dir = path.join(scratch, 'browser', 'linked');
-    fs.mkdirSync(dir, { recursive: true });
-    const real = path.join(dir, 'dotfiles-config.json');
-    const link = path.join(dir, 'config.json');
-    fs.writeFileSync(real, JSON.stringify({ url: 'https://old.test', apiKey: 'pk_old' }), { mode: 0o600 });
-    fs.symlinkSync(real, link);
-    const linked = { ...env, TASKLOG_CONFIG: link };
-    assert.equal((await run(['auth', 'login', 'https://new.test', '--with-token'], { env: linked, input: 'pk_new' })).code, 0);
-    assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the link is still a link');
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(real, 'utf8')).profiles).sort(), ['new.test', 'old.test']);
-  });
-
-  it('removes the settings file on logout --all whatever it holds', async () => {
-    for (const [name, text] of [
-      ['broken', '{ not json'],
-      ['empty-v2', '{"version":2,"profiles":{}}'],
-    ]) {
-      const file = fresh(`all-${name}`);
-      fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
-      fs.writeFileSync(file.TASKLOG_CONFIG, text, { mode: 0o600 });
-      const logout = await run(['auth', 'logout', '--all'], { env: file });
-      assert.equal(logout.code, 0, `${name}: ${logout.err}`);
-      assert.equal(fs.existsSync(file.TASKLOG_CONFIG), false, name);
-    }
-    assert.equal((await run(['auth', 'logout', '--all'], { env: fresh('all-none') })).code, 0);
-  });
-
-  it('removes a settings file without profiles on logout, whatever it holds, as tasklog 2.2 did', async () => {
-    for (const [name, text] of [
-      ['broken', '{ not json'],
-      ['not-an-object', '[]'],
-      ['no-login', '{}'],
-      ['legacy', JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'TASK' })],
-    ]) {
-      const file = fresh(`plain-${name}`);
-      fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
-      fs.writeFileSync(file.TASKLOG_CONFIG, text, { mode: 0o600 });
-      const logout = await run(['auth', 'logout'], { env: { ...file, TASKLOG_PROFILE: 'elsewhere' } });
-      assert.deepEqual(
-        [logout.code, logout.out, fs.existsSync(file.TASKLOG_CONFIG)],
-        [0, '保存した接続先と API キーを削除しました', false],
-        name
-      );
-    }
-    const none = await run(['auth', 'logout'], { env: fresh('plain-none') });
-    assert.deepEqual([none.code, none.out], [0, '保存した接続先と API キーを削除しました']);
-  });
-
-  it('reads a settings file written before profiles, and leaves it as it is', async () => {
-    const legacy = fresh('legacy');
-    fs.mkdirSync(path.dirname(legacy.TASKLOG_CONFIG), { recursive: true });
-    const text = `${JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'TASK' }, null, 2)}\n`;
-    fs.writeFileSync(legacy.TASKLOG_CONFIG, text, { mode: 0o600 });
-
-    const list = await run(['issue', 'list'], { env: legacy, respond: listIssues });
-    assert.equal(list.code, 0, list.err);
-    assert.deepEqual(list.connections, [{ url: 'https://tasklog.test', apiKey: 'pk_old' }]);
-    assert.equal(list.requests.at(-1)!.path, '/api/projects/TASK/issues');
-
-    const status = await run(['auth', 'status'], { env: legacy });
-    assert.equal(status.code, 0);
-    assert.ok(status.out.includes('URL: https://tasklog.test'));
-    assert.ok(status.out.includes('既定のプロジェクト: TASK'));
-    assert.equal(fs.readFileSync(legacy.TASKLOG_CONFIG, 'utf8'), text);
-
-    // One for an IPv6 server, whose host makes no name, reads the same way under the name default.
-    fs.writeFileSync(legacy.TASKLOG_CONFIG, JSON.stringify({ url: 'http://[::1]:8787', apiKey: 'pk_v6' }), { mode: 0o600 });
-    const v6 = await run(['issue', 'list', '-p', 'TASK'], { env: { ...legacy, TASKLOG_PROFILE: 'default' }, respond: listIssues });
-    assert.equal(v6.code, 0, v6.err);
-    assert.deepEqual(v6.connections, [{ url: 'http://[::1]:8787', apiKey: 'pk_v6' }]);
-  });
-
-  it('handles auth help, rejects extra logout arguments, and validates malformed config files', async () => {
-    const statusHelp = await run(['auth', 'status', '--help'], { env: fresh('help') });
-    assert.equal(statusHelp.code, 0);
-    assert.deepEqual(statusHelp.requests, []);
-    assert.ok(statusHelp.out.includes('tasklog auth status'));
-
-    const safe = fresh('logout-guard');
-    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: safe, input: 'pk_keep' })).code, 0);
-    const badLogout = await run(['auth', 'logout', 'tasklog.test'], { env: safe });
-    assert.equal(badLogout.code, 2);
-    assert.equal(fs.existsSync(safe.TASKLOG_CONFIG), true, 'an invalid logout call keeps the saved login');
-
-    const badConfig = fresh('bad-profiles');
-    fs.mkdirSync(path.dirname(badConfig.TASKLOG_CONFIG), { recursive: true });
-    fs.writeFileSync(badConfig.TASKLOG_CONFIG, JSON.stringify({ version: 2, profiles: [] }), { mode: 0o600 });
-    assert.equal((await run(['auth', 'status'], { env: badConfig })).code, 2);
-
-    fs.writeFileSync(
-      badConfig.TASKLOG_CONFIG,
-      JSON.stringify({ version: 2, current: 'ok', profiles: { broken: null, ok: { url: 'https://tasklog.test', apiKey: 'pk_ok' } } }),
-      { mode: 0o600 }
-    );
-    assert.equal((await run(['auth', 'status'], { env: badConfig })).code, 0);
-
-    const protoEnv = fresh('proto');
-    const protoLogin = await run(['auth', 'login', 'https://tasklog.test', '--with-token', '--profile', '__proto__'], {
-      env: protoEnv,
-      input: 'pk_proto',
-    });
-    assert.equal(protoLogin.code, 0, protoLogin.err);
-    assert.equal(fs.existsSync(protoEnv.TASKLOG_CONFIG), true);
-    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(protoEnv.TASKLOG_CONFIG, 'utf8')).profiles, '__proto__'), true);
   });
 });
 
@@ -1095,7 +782,7 @@ describe('tasklog CLI: HTTP', () => {
         now: () => performance.now(),
       };
       const errors: string[] = [];
-      const login = await main(['auth', 'login', front.url, '--with-token'], { ...io, err: (text) => void errors.push(text) });
+      const login = await main(['auth', 'login', '--url', front.url, '--with-token'], { ...io, err: (text) => void errors.push(text) });
       assert.equal(login, 1);
       assert.match(errors.join('\n'), new RegExp(`${elsewhere.url}/api/auth/me`));
 
@@ -1148,7 +835,7 @@ describe('tasklog CLI: HTTP', () => {
         now: () => performance.now(),
       };
       const started = performance.now();
-      assert.equal(await main(['auth', 'login', server.url, '--no-browser'], io), 1);
+      assert.equal(await main(['auth', 'login', '--url', server.url], io), 1);
       const took = performance.now() - started;
       assert.match(errors.join('\n'), /時間切れです/);
       assert.ok(took >= 1400 && took < 3000, `ended after ${Math.round(took)} ms`);

@@ -11,7 +11,7 @@ description: Tasklog（プロジェクト管理ツール）の課題・Wiki・�
 
 1. `tasklog auth status` を実行する。終了コード 0 なら接続先・ユーザー・既定のプロジェクトが表示される。
 2. 失敗した場合は、ユーザーに次のどちらかを依頼する。API キーの値をチャットに貼らせたり、自分で推測したりしない。
-   - `tasklog auth login <Tasklog の URL>` を実行し、ブラウザで許可してもらう
+   - `tasklog auth login --url <Tasklog の URL>` を実行してもらう
    - 環境変数 `TASKLOG_URL` と `TASKLOG_API_KEY` を設定してもらう（必要なら `TASKLOG_PROJECT` も）
 3. コマンドの引数が分からないときは、推測せずに `tasklog <コマンド> --help` を読む。一覧は `tasklog --help`。
 
