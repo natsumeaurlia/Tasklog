@@ -77,9 +77,8 @@ async function serverHash(target: Target, id: number): Promise<string> {
 }
 
 /**
- * Pairs the files waiting for one issue with the files already on it of the same name and size. A name and size that
- * one file waits for and one file holds is a match. When either side has more, the contents are compared, so a file
- * with other bytes under the same name is sent rather than taken as sent.
+ * Pairs the files waiting for one issue with the files already on it of the same name and size and the same bytes, so a
+ * file with other bytes under the same name is sent rather than taken as sent. Only these files are downloaded.
  */
 async function matchOnIssue(
   target: Target,
@@ -98,11 +97,6 @@ async function matchOnIssue(
   for (const [key, group] of groups) {
     const ids = (onServer.get(key) ?? []).filter((id) => !taken.has(id));
     if (ids.length === 0) continue;
-    if (group.length === 1 && ids.length === 1) {
-      matched.set(group[0], ids[0]);
-      taken.add(ids[0]);
-      continue;
-    }
     const hashes = new Map<number, string>();
     for (const id of ids) hashes.set(id, await serverHash(target, id));
     for (const attachment of group) {

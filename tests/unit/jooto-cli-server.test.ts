@@ -704,6 +704,37 @@ describe('tasklog import jooto: attachments', () => {
     assert.deepEqual(new Set(contents.map(hex)), new Set([FIXTURE_FILES[301].data, other].map(hex)));
   });
 
+  it('compares the bytes of the one file left to send with the one file of its name and size on the issue', async () => {
+    const { run, sqlite, seen, recordFiles, download, STORAGE } = await tasklog();
+    const other = Uint8Array.from(FIXTURE_FILES[301].data, (byte) => byte ^ 0xff);
+    const zip = writeZip('one-left.zip', { copies: [{ id: 305, of: 301, data: other }] });
+    assert.equal((await run([zip, '-p', '開発 Alpha', '--target-key', 'ONELEFT'])).code, 0);
+    const screens = () => filesOf(sqlite, 'ONELEFT').filter((file) => file.filename === 'screen.png');
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    const [a, b] = screens();
+    const bytesOf = async (id: number) => hex(await download(id));
+    const original = (await bytesOf(a.id)) === hex(FIXTURE_FILES[301].data) ? a : b;
+    const copy = original === a ? b : a;
+
+    // The record keeps only the original. Under the copy's name and size, the issue now holds a third file's bytes.
+    const file = recordFiles().find((name) => name.endsWith('.json'))!;
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { imports: Record<string, { attachments: Record<string, { id: number }> }> };
+    for (const entry of Object.values(raw.imports)) {
+      Object.assign(entry, { status: 'imported' });
+      entry.attachments = Object.fromEntries(Object.entries(entry.attachments).filter(([, { id }]) => id !== copy.id));
+    }
+    fs.writeFileSync(file, JSON.stringify(raw));
+    const third = Uint8Array.from(FIXTURE_FILES[301].data, (byte) => byte ^ 0x0f);
+    const { r2_key: key } = sqlite.prepare('SELECT r2_key FROM attachments WHERE id = ?').get(copy.id) as { r2_key: string };
+    await STORAGE.put(key, third);
+
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'ONELEFT']);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(uploads(seen).length, 1);
+    const contents = new Set(await Promise.all(screens().map((f) => bytesOf(f.id))));
+    assert.deepEqual(contents, new Set([FIXTURE_FILES[301].data, other, third].map(hex)));
+  });
+
   it('lets one run of an input to a server send at a time, and takes over a lock left by a run that stopped', async () => {
     const server = await tasklog();
     const { run, count } = server;
@@ -733,12 +764,41 @@ describe('tasklog import jooto: attachments', () => {
 
     const ended = Bun.spawn(['true']);
     await ended.exited;
-    fs.writeFileSync(path.join(dir, lock), `${ended.pid}\n`);
+    fs.writeFileSync(path.join(dir, lock), `${ended.pid} ${'0'.repeat(24)}\n`);
     server.setTap((_request, forward) => forward());
     const again = await run([csv, '--target-key', 'BOTH']);
     assert.equal(again.code, 0, again.err);
     assert.match(again.err, /取り込み済みのため飛ばしました（BOTH。/);
     assert.deepEqual(locks(), []);
+  });
+
+  it('takes a lock that cannot be read as held, and lets go only of the lock it took', async () => {
+    const home = fs.mkdtempSync(path.join(scratch, 'lock-'));
+    const env = { TASKLOG_CONFIG: path.join(home, 'config.json') };
+    const open = () => ImportRecord.open(env, 'http://example.test', { kind: 'jooto:old_csv', fingerprint: 'lock' }, { lock: true });
+    const first = open();
+    const lock = `${first.file}.lock`;
+    assert.ok(fs.existsSync(lock));
+    assert.throws(open, /別の実行が動いています（プロセス \d+）/);
+    first.release();
+    assert.equal(fs.existsSync(lock), false);
+
+    for (const text of ['', '12', `${process.pid}`]) {
+      fs.writeFileSync(lock, text);
+      assert.throws(open, /別の実行が動いています（ロックの持ち主を読めません）/);
+      assert.equal(fs.readFileSync(lock, 'utf8'), text);
+    }
+    fs.rmSync(lock);
+
+    const held = open();
+    const other = `${process.pid} ${'f'.repeat(24)}\n`;
+    fs.writeFileSync(lock, other);
+    held.release();
+    assert.equal(fs.readFileSync(lock, 'utf8'), other);
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(lock)).filter((name) => name !== path.basename(lock)),
+      []
+    );
   });
 
   it('imports multiple projects in one run without holding every bundle at once, and skips already-imported ones on re-run', async () => {

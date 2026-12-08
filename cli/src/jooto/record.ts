@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../../spec/client.ts';
 import { configPath } from '../config.ts';
@@ -41,46 +41,58 @@ function running(pid: number): boolean {
   }
 }
 
+/** A lock of a record file as its holder wrote it: the process id and a token of that one run. */
+const LOCK_OWNER = /^(\d+) [0-9a-f]{24}\n$/;
+
+interface Lock {
+  file: string;
+  owner: string;
+}
+
 /**
- * Takes the lock of a record file: a file next to it, made only if it is not there, holding the process id. A lock
- * whose process is no longer running was left by a run that stopped, and is taken over.
+ * Takes the lock of a record file: a file next to it that names the run holding it. The file is written whole under
+ * another name and linked into place, which fails when a lock is there, so a lock is never seen half written. A lock
+ * that does not read as a holder is taken to be held; one whose process is no longer running was left by a run that
+ * stopped, and is taken over.
  */
-function takeLock(file: string): string {
-  const lock = `${file}.lock`;
+function takeLock(file: string): Lock {
+  const lock = { file: `${file}.lock`, owner: `${process.pid} ${randomBytes(12).toString('hex')}\n` };
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const fd = openSync(lock, 'wx', 0o600);
+  const temporary = `${lock.file}.${process.pid}-${randomBytes(6).toString('hex')}`;
+  writeFileSync(temporary, lock.owner, { mode: 0o600 });
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
+        linkSync(temporary, lock.file);
+        return lock;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       }
-      return lock;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      let text: string;
+      try {
+        text = readFileSync(lock.file, 'utf8');
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw err;
+      }
+      const pid = Number(LOCK_OWNER.exec(text)?.[1] ?? Number.NaN);
+      if (!Number.isSafeInteger(pid) || running(pid))
+        throw new UsageError(
+          `同じ入力を同じ Tasklog へ取り込む別の実行が動いています（${Number.isSafeInteger(pid) ? `プロセス ${pid}` : 'ロックの持ち主を読めません'}）。終わってからもう一度実行してください。動いていない場合は ${lock.file} を消してください`
+        );
+      rmSync(lock.file, { force: true });
     }
-    let pid = Number.NaN;
-    try {
-      pid = Number.parseInt(readFileSync(lock, 'utf8'), 10);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw err;
-    }
-    if (Number.isSafeInteger(pid) && pid > 0 && running(pid))
-      throw new UsageError(
-        `同じ入力を同じ Tasklog へ取り込む別の実行が動いています（プロセス ${pid}）。終わってからもう一度実行してください。動いていない場合は ${lock} を消してください`
-      );
-    rmSync(lock, { force: true });
+  } finally {
+    rmSync(temporary, { force: true });
   }
-  throw new UsageError(`取り込みの記録をロックできません: ${lock}`);
+  throw new UsageError(`取り込みの記録をロックできません: ${lock.file}`);
 }
 
 /** The record of one input sent to one server. Every change is written to disk at once. */
 export class ImportRecord {
   readonly file: string;
   private readonly data: RecordFile;
-  private lock: string | null = null;
+  private lock: Lock | null = null;
 
   private constructor(file: string, data: RecordFile) {
     this.file = file;
@@ -105,7 +117,7 @@ export class ImportRecord {
       record.lock = lock;
       return record;
     } catch (err) {
-      if (lock) rmSync(lock, { force: true });
+      if (lock) rmSync(lock.file, { force: true });
       throw err;
     }
   }
@@ -159,10 +171,16 @@ export class ImportRecord {
     this.save();
   }
 
-  /** Lets other runs take the record again. */
+  /** Lets other runs take the record again. A lock another run has taken over since is left to it. */
   release(): void {
-    if (this.lock) rmSync(this.lock, { force: true });
+    const lock = this.lock;
     this.lock = null;
+    if (!lock) return;
+    try {
+      if (readFileSync(lock.file, 'utf8') === lock.owner) rmSync(lock.file, { force: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
   }
 
   delete(entry: string): void {
