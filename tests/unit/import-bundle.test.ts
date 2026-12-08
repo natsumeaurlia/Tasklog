@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as exportJsonRoute from '../../routes/api/projects/[key]/export/json.ts';
+import { utf8Length } from '../../server/import-chunks.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -376,5 +377,174 @@ describe('importing a Tasklog JSON bundle', () => {
       category: cats[0].name,
       categories: [cats[0].name],
     });
+  });
+
+  it('matches ref-less comments by unique display name only for an administrator, and ignores author name when author_ref is set', async () => {
+    const { app, sqlite, as, userId } = await workspace();
+    // Duplicate display name must never match unambiguously.
+    sqlite
+      .prepare(
+        "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES ('dup1', 'dup1@example.com', '同名 ユーザー', '', 'member', 'active', '#4655C4'), ('dup2', 'dup2@example.com', '同名 ユーザー', '', 'member', 'active', '#4655C4')"
+      )
+      .run();
+    const satoName = (sqlite.prepare("SELECT name FROM users WHERE user_id = 'sato'").get() as { name: string }).name;
+    const payload = bundle(1, {
+      project: { project_key: 'NAMEFALLBACK', name: '名前照合の確認' },
+      users: [],
+      issues: [
+        {
+          key_id: 1,
+          summary: 'コメント著者確認',
+          description: '',
+          issue_type_name: 'タスク',
+          status_name: '未対応',
+          priority_id: 3,
+          comments: [
+            { content: '一意の名前', author_ref: null, author: satoName, created_at: '2026-01-03 00:00:01' },
+            { content: '同名ユーザー', author_ref: null, author: '同名 ユーザー', created_at: '2026-01-03 00:00:02' },
+            // When author_ref is set but unlinked, author name must not be used as fallback.
+            { content: 'refあり未紐付け', author_ref: 'unknown-ref', author: satoName, created_at: '2026-01-03 00:00:03' },
+          ],
+        },
+      ],
+    });
+
+    const asAdmin = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: payload });
+    assert.equal(asAdmin.status, 201, JSON.stringify(asAdmin.data));
+    const adminComments = sqlite
+      .prepare(
+        `SELECT c.content, c.created_by FROM issue_comments c JOIN issues i ON i.id = c.issue_id WHERE i.project_id = ? ORDER BY c.id`
+      )
+      .all(asAdmin.data.project.id) as { content: string; created_by: number }[];
+    assert.deepEqual(
+      adminComments.map((r) => [r.content, r.created_by]),
+      [
+        ['一意の名前', userId('sato')],
+        ['同名ユーザー', userId('admin')],
+        ['refあり未紐付け', userId('admin')],
+      ]
+    );
+
+    const asMember = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('tanaka'),
+      body: { ...payload, project: { project_key: 'NAMEFALLBACK2', name: '一般メンバー確認' } },
+    });
+    assert.equal(asMember.status, 201, JSON.stringify(asMember.data));
+    const memberComments = sqlite
+      .prepare(
+        `SELECT c.content, c.created_by FROM issue_comments c JOIN issues i ON i.id = c.issue_id WHERE i.project_id = ? ORDER BY c.id`
+      )
+      .all(asMember.data.project.id) as { content: string; created_by: number }[];
+    assert.deepEqual(
+      memberComments.map((r) => r.created_by),
+      [userId('tanaka'), userId('tanaka'), userId('tanaka')]
+    );
+  });
+
+  it('preserves insertion order of issues, assignees, checklists, items and comments without explicit sort drift', async () => {
+    const { app, sqlite, as, userId } = await workspace();
+    const satoId = userId('sato');
+    const tanakaId = userId('tanaka');
+    const suzukiId = userId('suzuki');
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: {
+        format: 'tasklog-export-v1',
+        project: { project_key: 'ORD', name: '順序確認' },
+        issueTypes: [{ name: 'タスク' }],
+        statuses: [{ name: '未対応', is_closed: 0 }],
+        categories: [],
+        users: [
+          { ref: 'u1', name: '佐藤', email: 'sato@tasklog.example', role: 'member' },
+          { ref: 'u2', name: '田中', email: 'tanaka@tasklog.example', role: 'member' },
+          { ref: 'u3', name: '鈴木', email: 'suzuki@tasklog.example', role: 'member' },
+        ],
+        user_links: { u1: satoId, u2: tanakaId, u3: suzukiId },
+        issues: [
+          {
+            key_id: 1,
+            summary: '1番目',
+            issue_type_name: 'タスク',
+            status_name: '未対応',
+            assignee_ref: 'u3',
+            assignee_refs: ['u3', 'u1', 'u2'],
+            checklists: [
+              {
+                title: '前半',
+                items: [
+                  { content: 'A1', checked: 0, assignee_ref: null, start_date: '', due_date: '' },
+                  { content: 'A2', checked: 1, assignee_ref: null, start_date: '', due_date: '' },
+                ],
+              },
+              {
+                title: '後半',
+                items: [{ content: 'B1', checked: 0, assignee_ref: null, start_date: '', due_date: '' }],
+              },
+            ],
+            comments: [
+              { content: 'c1', author_ref: 'u1', created_at: '2026-01-01 00:00:01' },
+              { content: 'c2', author_ref: 'u2', created_at: '2026-01-01 00:00:02' },
+              { content: 'c3', author_ref: 'u3', created_at: '2026-01-01 00:00:03' },
+            ],
+          },
+          {
+            key_id: 2,
+            summary: '2番目',
+            issue_type_name: 'タスク',
+            status_name: '未対応',
+            comments: [],
+          },
+        ],
+      },
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    const pid = res.data.project.id as number;
+    const issues = sqlite.prepare('SELECT id, key_id FROM issues WHERE project_id = ? ORDER BY id').all(pid) as {
+      id: number;
+      key_id: number;
+    }[];
+    assert.deepEqual(
+      issues.map((i) => i.key_id),
+      [1, 2]
+    );
+    const assignees = sqlite.prepare('SELECT user_id FROM issue_assignees WHERE issue_id = ? ORDER BY rowid').all(issues[0].id) as {
+      user_id: number;
+    }[];
+    assert.deepEqual(
+      assignees.map((a) => a.user_id),
+      [suzukiId, satoId, tanakaId]
+    );
+    const checklists = sqlite.prepare('SELECT id, title FROM issue_checklists WHERE issue_id = ? ORDER BY id').all(issues[0].id) as {
+      id: number;
+      title: string;
+    }[];
+    assert.deepEqual(
+      checklists.map((c) => c.title),
+      ['前半', '後半']
+    );
+    const items = sqlite.prepare('SELECT content FROM issue_checklist_items WHERE checklist_id = ? ORDER BY id').all(checklists[0].id) as {
+      content: string;
+    }[];
+    assert.deepEqual(
+      items.map((it) => it.content),
+      ['A1', 'A2']
+    );
+    const comments = sqlite.prepare('SELECT content FROM issue_comments WHERE issue_id = ? ORDER BY id').all(issues[0].id) as {
+      content: string;
+    }[];
+    assert.deepEqual(
+      comments.map((c) => c.content),
+      ['c1', 'c2', 'c3']
+    );
+  });
+
+  it('computes UTF-8 byte lengths identically to TextEncoder across ASCII, CJK, surrogate pairs, and lone surrogates', () => {
+    const encoder = new TextEncoder();
+    const samples = ['', 'ascii 123', '日本語のテスト', 'café naïve', 'emoji \u{1F680}\u{1F44D}', 'lone \uD800 high \uDC00 low \uD800'];
+    for (const sample of samples) {
+      assert.equal(utf8Length(sample), encoder.encode(sample).byteLength, JSON.stringify(sample));
+    }
   });
 });

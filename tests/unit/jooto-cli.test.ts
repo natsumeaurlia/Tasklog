@@ -163,4 +163,31 @@ describe('tasklog import jooto: without a connection', () => {
     assert.match(result.out, /合うプロファイル: /);
     assert.doesNotMatch(result.out, /admin@example\.com|開発 Alpha/);
   });
+
+  it('writes single-project -o identically to JSON.stringify(bundle, null, 2) across many issues and matches dry-run bytes', async () => {
+    const manyRows = [
+      HEADER,
+      ...Array.from(
+        { length: 135 },
+        (_, i) =>
+          `未着手,${i + 1},課題 ${i + 1} 日本語,"説明\n改行",設計,山田 太郎,2026-03-01,2026-03-02,手順,項目 ${i + 1},山田 太郎: コメント ${i + 1}`
+      ),
+    ].join('\r\n');
+    const manyCsv = path.join(scratch, '2026-12-08_120000_大量確認.csv');
+    fs.writeFileSync(manyCsv, `\uFEFF${manyRows}\r\n`);
+
+    const out = path.join(scratch, 'many.json');
+    assert.equal((await run([manyCsv, '--target-key', 'MANY', '-o', out])).code, 0);
+    const written = fs.readFileSync(out, 'utf8');
+    const parsed = JSON.parse(written);
+    assert.equal(written, `${JSON.stringify(parsed, null, 2)}\n`);
+
+    const stdout = await run([manyCsv, '--target-key', 'MANY', '-o', '-']);
+    assert.equal(stdout.code, 0);
+    assert.equal(stdout.out, JSON.stringify(parsed, null, 2));
+
+    const dry = await run([manyCsv, '--target-key', 'MANY', '--dry-run', '--json']);
+    const report = JSON.parse(dry.out) as { exported: { bytes: number }[] };
+    assert.equal(report.exported[0].bytes, Buffer.byteLength(JSON.stringify(parsed), 'utf8'));
+  });
 });

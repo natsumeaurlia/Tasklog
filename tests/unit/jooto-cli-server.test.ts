@@ -492,4 +492,24 @@ describe('tasklog import jooto: attachments', () => {
     assert.equal(screens().length, 2);
     assert.equal(filesOf(sqlite, 'TWICE').length, 4);
   });
+
+  it('imports multiple projects in one run without holding every bundle at once, and skips already-imported ones on re-run', async () => {
+    const { run, count, seen } = await tasklog();
+    const zip = writeZip('multi.zip');
+    const first = await run([zip, '--all-projects', '--project-key', '開発 Alpha=MONE', '--project-key', '営業チーム=MTWO']);
+    assert.equal(first.code, 0, first.err);
+    assert.equal(issuesOf(count, 'MONE'), 12);
+    assert.equal(issuesOf(count, 'MTWO'), 2);
+    assert.deepEqual(
+      seen.filter((r) => r.method === 'POST' && r.path === '/api/migration/json/import').map((r) => r.status),
+      [201, 201]
+    );
+    assert.equal(uploads(seen).length, 3);
+
+    const second = await run([zip, '--all-projects', '--project-key', '開発 Alpha=MONE', '--project-key', '営業チーム=MTWO']);
+    assert.equal(second.code, 0, second.err);
+    assert.ok(seen.every((r) => r.method === 'GET'));
+    assert.match(second.err, /開発 Alpha: 取り込み済みのため飛ばしました（MONE/);
+    assert.match(second.err, /営業チーム: 取り込み済みのため飛ばしました（MTWO/);
+  });
 });
