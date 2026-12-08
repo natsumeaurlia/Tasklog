@@ -164,6 +164,64 @@ describe('import API: plan and start', () => {
     assert.deepEqual(member.data.importer, { is_admin: false });
   });
 
+  it("links a person without an email to the one user of that name, for a space admin's import only", async () => {
+    const { app, admin, as, sqlite, all, userId } = await workspace();
+    const addUser = (handle: string, name: string, role: string, status: string) =>
+      sqlite
+        .prepare("INSERT INTO users (user_id, email, name, password_hash, role, status) VALUES (?, ?, ?, '', ?, ?)")
+        .run(handle, `${handle}@example.com`, name, role, status);
+    addUser('suzuki-2', '鈴木 健太', 'member', 'active');
+    addUser('gone', 'もういない人', 'member', 'suspended');
+    addUser('partner', '外部 協力者', 'guest', 'active');
+    const users = [
+      { ref: 'u-1', name: '鈴木 健太', email: '', role: 'member' },
+      { ref: 'u-2', name: '佐藤 美咲', email: '', role: 'member' },
+      { ref: 'u-3', name: '佐藤 美咲', email: '', role: 'member' },
+      { ref: 'u-4', name: 'もういない人', email: '', role: 'member' },
+      { ref: 'u-5', name: '外部 協力者', email: '', role: 'member', project_role: 'admin' },
+    ];
+    const body = {
+      source: 'jooto',
+      users,
+      user_links: { 'u-3': null },
+      projects: [{ source_project_key: 'board-1', project_key: 'BOARD' }],
+    };
+    const plan = await app.request('/api/migration/imports/plan', { method: 'POST', headers: admin, body });
+    assert.deepEqual(
+      plan.data.users.map((u: Row) => [u.ref, u.result, u.user_id, u.matched_by]),
+      [
+        ['u-1', 'none', null, null],
+        ['u-2', 'linked', userId('sato'), 'name'],
+        ['u-3', 'none', null, null],
+        ['u-4', 'none', null, null],
+        ['u-5', 'linked', userId('partner'), 'name'],
+      ]
+    );
+    const member = await app.request('/api/migration/imports/plan', { method: 'POST', headers: as('sato'), body });
+    assert.deepEqual(
+      member.data.users.map((u: Row) => u.result),
+      ['none', 'none', 'none', 'none', 'none']
+    );
+
+    const created = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: header({ users, user_links: { 'u-3': null } }),
+    });
+    assert.deepEqual([created.status, created.data.users], [201, { linked: 2, invited: 0 }]);
+    assert.deepEqual(
+      all(
+        'SELECT u.user_id, m.role FROM project_members m JOIN users u ON u.id = m.user_id WHERE m.project_id = ? ORDER BY u.user_id',
+        created.data.project.id as number
+      ).map((r) => [r.user_id, r.role]),
+      [
+        ['admin', 'admin'],
+        ['partner', 'member'],
+        ['sato', 'member'],
+      ]
+    );
+  });
+
   it('creates the project with its lists, then resumes, refuses or starts anew', async () => {
     const { app, admin, all, count, start } = await workspace();
     const res = await app.request('/api/migration/imports', { method: 'POST', headers: admin, body: header() });

@@ -147,7 +147,7 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
   const planKeyTooLong = keyTooLong(...projects.map((p) => p.sourceKey));
   if (planKeyTooLong) return planKeyTooLong;
 
-  const decisions = await resolveBundleUsers(db, importer, parseBundleUsers(body.users), userChoices(body));
+  const decisions = await resolveBundleUsers(db, importer, parseBundleUsers(body.users), userChoices(body), { byName: true });
   const [existingRes, keysRes] = await db.batch([
     db
       .prepare(
@@ -232,7 +232,7 @@ export async function startImport(db: D1Database, importer: AuthUser, body: Requ
     return continueImport(db, importer, existing, body, fingerprint, users);
   }
 
-  const links = await linkBundleUsers(db, importer, users, userChoices(body));
+  const links = await linkBundleUsers(db, importer, users, userChoices(body), { byName: true });
   const { project, finalizeResults } = await createImportedProject(db, importer, body, links, users, (projectId) => [
     db
       .prepare(
@@ -287,7 +287,7 @@ async function continueImport(
   const known = userLinksOf(existing);
   const fresh = users.filter((u) => !known.has(u.ref));
   const links: UserLinks =
-    fresh.length > 0 ? await linkBundleUsers(db, importer, fresh, userChoices(body)) : { byRef: new Map(), invited: 0 };
+    fresh.length > 0 ? await linkBundleUsers(db, importer, fresh, userChoices(body), { byName: true }) : { byRef: new Map(), invited: 0 };
   const extraLists = await missingListStatements(db, existing.project_id, body);
   if (access !== 'admin' && (links.byRef.size > 0 || extraLists.length > 0)) {
     return error('取り込みにメンバーやリストを足すには、プロジェクト管理者の権限が必要です', 403, 'FORBIDDEN');
