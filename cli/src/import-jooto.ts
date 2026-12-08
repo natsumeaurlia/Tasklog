@@ -221,7 +221,7 @@ function openSource(inputs: readonly string[], options: Options, deps: ImportDep
   if (isExportInput(inputs)) return openExportSource(inputs[0], { timeZone: options.timeZone, loadSqlite: deps.loadSqlite });
   if (inputs.some(isDirectory))
     throw new UsageError('フォルダを指定できるのは、組織情報のエクスポートを展開したものを 1 つだけ指定するときです');
-  return Promise.resolve(openCsv(inputs, { timeZone: options.timeZone, name: options.name }));
+  return openCsv(inputs, { timeZone: options.timeZone, name: options.name });
 }
 
 /** One project of the plan, without its issues, so that a large export is not held whole. */

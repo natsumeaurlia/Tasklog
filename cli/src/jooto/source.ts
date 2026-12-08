@@ -1,11 +1,9 @@
-import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../../spec/client.ts';
-import { detectJootoCsv } from '../../../importers/jooto/detect.ts';
+import { JootoCsvError, readJootoCsv } from '../../../importers/jooto/csv-files.ts';
+import type { CsvRead } from '../../../importers/jooto/csv-files.ts';
 import type { JBoard, JootoSnapshot } from '../../../importers/jooto/model.ts';
-import { readNewCsv } from '../../../importers/jooto/new-csv.ts';
-import { boardNameFromFileName, readOldCsv } from '../../../importers/jooto/old-csv.ts';
 
 /** Reads the files of the attachments an export holds. */
 export interface AttachmentFiles {
@@ -29,8 +27,6 @@ export interface JootoSource {
   close(): Promise<void>;
 }
 
-export const sha256Hex = (bytes: Uint8Array | string): string => createHash('sha256').update(bytes).digest('hex');
-
 function readInput(file: string): Buffer {
   try {
     return readFileSync(file);
@@ -39,46 +35,24 @@ function readInput(file: string): Buffer {
   }
 }
 
-const OLD_CSV_NOTES = [
-  '旧エクスポート CSV に無いため移していないもの: ステータス、添付ファイル、チェックリストのアイテムの完了・担当者・日付、コメントの日時、アーカイブ済みのタスクとリスト、予定・実績、作成日・作成者、フォロー',
-];
-const NEW_CSV_NOTES = ['新エクスポート CSV に無いため移していないもの: 添付ファイル、作成日・作成者、フォロー'];
-
 /** Opens one or two CSV files: an old export, or a new export's task file with its comment file. */
-export function openCsv(files: readonly string[], options: { timeZone: string; name: string | undefined }): JootoSource {
-  const read = files.map((file) => ({ file, bytes: readInput(file) }));
-  const texts = read.map(({ file, bytes }) => ({
-    name: path.basename(file),
-    text: bytes.toString('utf8'),
-    kind: detectJootoCsv(bytes.toString('utf8')),
-  }));
-  const unknown = texts.find((text) => text.kind === null);
-  if (unknown)
-    throw new UsageError(
-      `Jooto の CSV として読めません（見出しの行が旧エクスポート・新エクスポートのどれでもありません）: ${unknown.name}`
-    );
-  const boardName = options.name ?? boardNameFromFileName(files[0]);
-  const fingerprint = read.length === 1 ? sha256Hex(read[0].bytes) : sha256Hex(read.map(({ bytes }) => sha256Hex(bytes)).join(''));
-
-  let snapshot: JootoSnapshot;
-  if (texts.some((text) => text.kind === 'old')) {
-    if (texts.length !== 1) throw new UsageError('旧エクスポート CSV は 1 つずつ指定してください');
-    snapshot = readOldCsv({ boardName, text: texts[0].text, fingerprint, timeZone: options.timeZone });
-  } else {
-    try {
-      snapshot = readNewCsv({ boardName, files: texts, fingerprint, timeZone: options.timeZone });
-    } catch (err) {
-      throw new UsageError((err as Error).message);
-    }
+export async function openCsv(files: readonly string[], options: { timeZone: string; name: string | undefined }): Promise<JootoSource> {
+  const read = files.map((file) => ({ name: path.basename(file), bytes: new Uint8Array(readInput(file)) }));
+  let csv: CsvRead;
+  try {
+    csv = await readJootoCsv(read, { timeZone: options.timeZone, name: options.name });
+  } catch (err) {
+    if (err instanceof JootoCsvError) throw new UsageError(err.message);
+    throw err;
   }
-  const [board] = snapshot.boards;
+  const [board] = csv.snapshot.boards;
   return {
-    label: snapshot.source.kind === 'old_csv' ? '旧エクスポート CSV' : '新エクスポート CSV',
-    meta: snapshot,
+    label: csv.label,
+    meta: csv.snapshot,
     boards: [{ key: board.key, title: board.title, archived: board.archived }],
     readBoard: () => Promise.resolve(board),
     files: null,
-    notes: snapshot.source.kind === 'old_csv' ? OLD_CSV_NOTES : NEW_CSV_NOTES,
+    notes: [...csv.notes],
     close: () => Promise.resolve(),
   };
 }

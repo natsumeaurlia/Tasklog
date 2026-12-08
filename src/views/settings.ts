@@ -466,6 +466,18 @@ export async function renderProjectSettings(
               <p class="text-xs text-muted" style="margin:0;flex-basis:100%;">JSONには課題・コメント（変更履歴を含む）・Wiki・種別・状態・カテゴリー・マイルストーン・カスタム属性・関連課題・メンバーが入ります。ファイル・ドキュメント・テンプレート・Webhook・Git連携は含みません。</p>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-header"><span>4. Jooto から移行</span></div>
+            <div class="card-body">
+              <p class="text-sm text-muted" style="margin-top:0;">Jooto は 2027年7月31日に終了します。添付ファイル・アーカイブ済みのデータ・ステータスまで移すには、Jooto の「組織情報のエクスポート」で受け取る ZIP を <code>tasklog</code> CLI で取り込みます（Node.js 22.13 以降）: <code>tasklog import jooto run jooto_export.zip</code></p>
+              <label class="btn btn-sm" style="cursor:pointer;">
+                ${ICONS.file} Jooto の CSV を取り込む（新しいプロジェクトを作成）
+                <input type="file" id="mig-jooto-csv" accept=".csv" multiple style="display:none;" />
+              </label>
+              <p class="text-xs text-muted" style="margin:8px 0 0;">旧エクスポートの CSV は 1 ファイル、新エクスポートの CSV はタスクのファイルとコメントのファイルを一緒に選びます。CSV には添付ファイルとアーカイブ済みのデータが入りません（旧エクスポートの CSV はステータスも入りません）。</p>
+            </div>
+          </div>
         </div>
       `;
     }
@@ -749,6 +761,22 @@ export async function renderProjectSettings(
         }
       };
     }
+
+    const jootoInput = container.querySelector<HTMLInputElement>('#mig-jooto-csv');
+    if (jootoInput) {
+      jootoInput.onchange = async () => {
+        const files = jootoInput.files;
+        if (!files || files.length === 0) return;
+        try {
+          const { importJootoCsv } = await import('./jooto-import.ts');
+          await importJootoCsv(files, chooseUserLinks);
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        } finally {
+          jootoInput.value = '';
+        }
+      };
+    }
   }
 
   await load();
@@ -775,11 +803,14 @@ function exportedUsersOf(parsed: ApiData): ExportedUser[] {
 }
 
 /**
- * Asks which Tasklog user each exported user stands for, preselecting the user with the same email address.
- * Resolves to the import's `user_links` (a user id, or null for no link; a ref left out gets an invite-pending
- * account), or to null when the dialog is closed without importing.
+ * Asks which Tasklog user each exported user stands for, preselecting the user `preselected` names for them, else the
+ * user with the same email address. Resolves to the import's `user_links` (a user id, or null for no link; a ref left
+ * out gets an invite-pending account), or to null when the dialog is closed without importing.
  */
-async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string, number | null> | null> {
+async function chooseUserLinks(
+  exported: ExportedUser[],
+  preselected: ReadonlyMap<string, number> = new Map()
+): Promise<Record<string, number | null> | null> {
   const admin = isSpaceAdmin();
   const [active, invited] = await Promise.all([
     api('/api/users'),
@@ -791,7 +822,9 @@ async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string,
   ];
   const rows = exported
     .map((u) => {
-      const match = candidates.find((cand) => u.email && cand.email.toLowerCase() === u.email);
+      const match =
+        candidates.find((cand) => cand.id === preselected.get(u.ref)) ??
+        candidates.find((cand) => u.email && cand.email.toLowerCase() === u.email);
       const canInvite = admin && !!u.email && !match;
       const options = [
         canInvite ? '<option value="invite" selected>招待待ちとして追加</option>' : '',
