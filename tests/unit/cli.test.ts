@@ -53,6 +53,8 @@ interface RunOptions {
   sleep?: (ms: number) => Promise<void>;
   /** The clock the command reads; by default one that only the sleeps move forward. */
   now?: () => number;
+  /** Stands in for opening the browser, after the page is recorded as opened. */
+  openBrowser?: (url: string) => Promise<boolean>;
 }
 
 /** Runs the CLI against a stand-in server, with the terminal and the config file under the control of the test. */
@@ -97,7 +99,7 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
     fetch: () => Promise.reject(new Error('This test downloads nothing')),
     openBrowser(url) {
       opened.push(url);
-      return Promise.resolve(true);
+      return options.openBrowser ? options.openBrowser(url) : Promise.resolve(true);
     },
     sleep(ms) {
       slept.push(ms);
@@ -597,6 +599,48 @@ describe('tasklog CLI: login', () => {
     assert.match(login.err, /時間切れです/);
     // The first poll is answered at 2.2 seconds, past the end at 2: there is no second one.
     assert.deepEqual(sentAt, [1000]);
+
+    // A wait that oversleeps the end, as when the computer sleeps meanwhile, sends no poll after it.
+    clock = 0;
+    sentAt.length = 0;
+    const overslept = await run(['auth', 'login', 'https://tasklog.test'], {
+      env: fresh('deadline'),
+      interactive: true,
+      respond: (request) => {
+        if (request.path === '/api/cli-auth/token') sentAt.push(clock);
+        return server(request);
+      },
+      sleep: (ms) => {
+        clock += ms + 2000;
+        return Promise.resolve();
+      },
+      now: () => clock,
+    });
+    assert.equal(overslept.code, 1);
+    assert.match(overslept.err, /時間切れです/);
+    assert.deepEqual(sentAt, []);
+
+    // The time starts when the server answers, not once the browser has opened.
+    clock = 0;
+    const slowBrowser = await run(['auth', 'login', 'https://tasklog.test'], {
+      env: fresh('deadline'),
+      interactive: true,
+      respond: (request) => {
+        if (request.path === '/api/cli-auth/token') sentAt.push(clock);
+        return server(request);
+      },
+      openBrowser: () => {
+        clock += 1500;
+        return Promise.resolve(true);
+      },
+      sleep: (ms) => {
+        clock += ms;
+        return Promise.resolve();
+      },
+      now: () => clock,
+    });
+    assert.equal(slowBrowser.code, 1);
+    assert.deepEqual(sentAt, [], 'a poll at 2.5 seconds would be past the end at 2');
 
     // An interval longer than the whole lifetime ends at once.
     const long = await run(['auth', 'login', 'https://tasklog.test'], {

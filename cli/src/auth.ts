@@ -148,6 +148,8 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
   }
   const started = parseStarted(rawStarted);
   if (!started) return { failed: 'サーバーから正しいログイン開始応答を受け取れませんでした' };
+  // The request lapses `expires_in` after the server answered: every wait and every poll ends by then.
+  const deadline = io.now() + started.expires_in * 1000;
 
   let target: URL;
   try {
@@ -163,13 +165,13 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
   io.err(`確認コード: ${started.user_code}`);
   if (open && !io.env.SSH_CONNECTION && !io.env.SSH_TTY) await io.openBrowser(target.href);
 
-  // The request lapses `expires_in` after the server answered: every wait and every poll ends by then.
-  const deadline = io.now() + started.expires_in * 1000;
   const intervalSec = Math.max(1, started.interval);
   let waitMs = intervalSec * 1000;
   for (;;) {
     if (deadline - io.now() <= waitMs) return { failed: EXPIRED };
     await io.sleep(waitMs);
+    // A sleep can outlast what it asked for, as when the computer sleeps meanwhile.
+    if (io.now() >= deadline) return { failed: EXPIRED };
     waitMs = intervalSec * 1000;
     let rawAnswer: unknown;
     try {
