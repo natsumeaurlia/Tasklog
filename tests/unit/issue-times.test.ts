@@ -202,6 +202,26 @@ describe('issue times', () => {
     assert.deepEqual([last.data.item.start_date, last.data.item.start_time], ['', '']);
   });
 
+  it('takes the time off with the date when a time-only edit lands after the date was read', async () => {
+    const { DB, create, patch, stored, changes } = await workspace();
+    for (const [date, time] of [
+      ['due_date', 'due_time'],
+      ['start_date', 'start_time'],
+    ]) {
+      const { issue_key: key } = (await create({ [date]: '2026-12-12' })).data.issue;
+      const hold = holdNextWrite(DB, /UPDATE issues SET/);
+      const clearing = patch(key, { [date]: '' });
+      await hold.parked;
+      assert.equal((await patch(key, { [time]: '09:00' })).status, 200);
+      hold.release();
+      const cleared = await clearing;
+      assert.equal(cleared.status, 200);
+      assert.deepEqual([stored(key)[date], stored(key)[time]], ['', '']);
+      // The change log tells what this edit saw: the date went, and there was no time to take off.
+      assert.deepEqual(changes(cleared), [[date === 'due_date' ? '期限日' : '開始日', '2026-12-12', '未設定']]);
+    }
+  });
+
   it('checks the time of a checklist item against the date as it is stored, blanks taken as no date', async () => {
     const { app, admin, create } = await workspace();
     const { issue_key: key } = (await create({})).data.issue;

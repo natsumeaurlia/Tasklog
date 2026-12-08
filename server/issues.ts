@@ -28,7 +28,7 @@ import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
-import { resolveTimes, timeSetSql } from './time-of-day.ts';
+import { DATE_TIME_PAIRS, resolveTimes, timeSetSql } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type {
@@ -467,6 +467,14 @@ export async function applyIssueUpdate(
         : undefined;
     stageChange(field, label, textBody[field], String(textBody[field] || ''), undefined, setSql);
   }
+  // Emptying a date takes its time off even when the time read empty: another request may have set one since. Only a
+  // time that changed from what was read goes into the change log.
+  for (const { date, time } of DATE_TIME_PAIRS) {
+    const emptied = textBody[date] !== undefined && String(textBody[date] ?? '') === '';
+    if (emptied && pendingChanges.some((ch) => ch.field === date) && !pendingChanges.some((ch) => ch.field === time)) {
+      updates.push(`${time} = ''`);
+    }
+  }
   for (const { field, label, table } of FK_FIELD_SPECS) {
     if (body[field] !== undefined) {
       const n = body[field] ? Number(body[field]) : null;
@@ -496,7 +504,9 @@ export async function applyIssueUpdate(
     vals.push(nextPrimaryAssigneeId);
   }
   const categoriesChanged = nextCategoryIds !== undefined && !sameCategories(currentCategoryIds, nextCategoryIds);
-  if (categoriesChanged && (nextCategoryIds[0] ?? null) !== issue.category_id) {
+  // The column is written with the list, even when it already holds that category: another request may have changed it
+  // since it was read, and the column must lead the list this request writes.
+  if (categoriesChanged) {
     updates.push('category_id = ?');
     vals.push(nextCategoryIds[0] ?? null);
   }

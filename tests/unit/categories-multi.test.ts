@@ -8,7 +8,7 @@ import * as bulkRoute from '../../routes/api/projects/[key]/issues/bulk.ts';
 import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as searchIssuesRoute from '../../routes/api/search/issues.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryDb, holdNextWrite, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 type Row = Record<string, unknown>;
@@ -36,7 +36,7 @@ async function workspace() {
     assert.equal(res.status, 201, JSON.stringify(res.data));
     return res.data.category.id as number;
   };
-  return { sqlite, app, admin, addCategory };
+  return { DB, sqlite, app, admin, addCategory };
 }
 
 describe('multiple categories per issue', () => {
@@ -325,5 +325,33 @@ describe('multiple categories per issue', () => {
     });
     assert.equal(saved.status, 200, JSON.stringify(saved.data));
     assert.deepEqual([state().issue.category_id, state().categories, state().assignees], [b, [b], [userId('tanaka')]]);
+  });
+  it('leads the stored list with the primary column when another edit of the categories lands between read and write', async () => {
+    const { DB, sqlite, app, admin, addCategory } = await workspace();
+    const [a, b, c] = [await addCategory('分類A'), await addCategory('分類B'), await addCategory('分類C')];
+    const created = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: admin,
+      body: { summary: '同時に分類を変える課題', category_ids: [a] },
+    });
+    const key = created.data.issue.issue_key as string;
+    const hold = holdNextWrite(DB, /UPDATE issues SET/);
+    const slow = app.request(`/api/issues/${key}`, { method: 'PATCH', headers: admin, body: { category_ids: [a, b] } });
+    await hold.parked;
+    const fast = await app.request(`/api/issues/${key}`, { method: 'PATCH', headers: admin, body: { category_ids: [c] } });
+    assert.equal(fast.status, 200);
+    hold.release();
+    const last = await slow;
+    assert.equal(last.status, 200);
+
+    const stored = sqlite.prepare('SELECT id, category_id FROM issues WHERE issue_key = ?').get(key) as { id: number; category_id: number };
+    const listed = sqlite.prepare('SELECT category_id FROM issue_categories WHERE issue_id = ? ORDER BY category_id').all(stored.id);
+    assert.equal(stored.category_id, a);
+    assert.deepEqual(
+      listed.map((r) => (r as { category_id: number }).category_id),
+      [a, b]
+    );
+    const detail = await app.request(`/api/issues/${key}`, { headers: admin });
+    assert.deepEqual(detail.data.issue.category_ids, [a, b]);
   });
 });
