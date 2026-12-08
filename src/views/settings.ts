@@ -466,6 +466,18 @@ export async function renderProjectSettings(
               <p class="text-xs text-muted" style="margin:0;">Backlog は株式会社ヌーラボの登録商標です。Tasklog は株式会社ヌーラボと提携・関係するものではありません。</p>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-header"><span>4. Jooto からの移行（ローカル CLI）</span></div>
+            <div class="card-body">
+              <p class="text-sm text-muted" style="margin-top:0;">Jooto の組織情報のエクスポート（ZIP）または CSV エクスポートから、リスト・タスク・日付と時刻・担当者・ラベル・チェックリスト・コメント・添付ファイル・メンバーを移します。1 つのプロジェクトが Tasklog の 1 つのプロジェクトになります。</p>
+              <p class="text-sm text-muted">手元の端末で <code>tasklog</code> CLI を実行してエクスポートを読みます。Tasklog には、変換したポータブル JSON と添付ファイルだけが送られます。</p>
+              <div class="text-xs text-muted" style="margin:8px 0 4px;">ローカルに JSON を書き出して上の「JSONからインポート（単体 / 複数プロジェクト対応）」で取り込む場合（添付ファイルは含みません）:</div>
+              <pre style="margin:0 0 10px;padding:10px;background:#f7f7f7;border:1px solid #e5e5e5;border-radius:4px;font-size:12px;overflow:auto;"><code>tasklog import jooto jooto_export.zip -p "サイト改修" -o site-export.json</code></pre>
+              <div class="text-xs text-muted" style="margin:0 0 4px;"><code>tasklog auth login</code> 済みの環境から直接取り込む場合（添付ファイルも送ります）:</div>
+              <pre style="margin:0;padding:10px;background:#f7f7f7;border:1px solid #e5e5e5;border-radius:4px;font-size:12px;overflow:auto;"><code>tasklog import jooto jooto_export.zip -p "サイト改修" --target-key SITE</code></pre>
+            </div>
+          </div>
         </div>
       `;
     }
