@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { checklistsStatement, groupChecklists } from '#server/checklists.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
@@ -147,6 +148,7 @@ export const GET = defineHandler(async (c) => {
        WHERE r.related_issue_id = ? AND r.issue_id != r.related_issue_id AND ${visible.sql}`
     ).bind(issue.id, ...visible.params, issue.id, ...visible.params),
   ];
+  const checklistIdx = stmts.push(checklistsStatement(env.DB, issue.id)) - 1;
   const muteIdx =
     stmts.push(
       env.DB.prepare('SELECT 1 AS muted FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id)
@@ -177,6 +179,7 @@ export const GET = defineHandler(async (c) => {
   const ghEvents = batchRes[6].results as GithubEventRow[];
   const relations = batchRes[7].results as RelationItem[];
   const isMuted = batchRes[muteIdx].results.length > 0;
+  const checklists = groupChecklists(batchRes[checklistIdx].results as Parameters<typeof groupChecklists>[0]);
   const parent =
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
 
@@ -195,6 +198,7 @@ export const GET = defineHandler(async (c) => {
       change_log: safeJsonParse(cm.change_log_json, []),
     })),
     children: hydratedChildren,
+    checklists,
     parent,
     attachments,
     watchers: watcherList,

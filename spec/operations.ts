@@ -81,6 +81,14 @@ const P_WIKI: Fields = { project, wiki };
 const P_DOC: Fields = { project, document: id('ドキュメント') };
 const AT: Fields = { attachment: id('ファイル') };
 const P_COMMENT: Fields = { issue, comment: id('コメント') };
+const P_CHECKLIST: Fields = { issue, checklist: id('チェックリスト（課題詳細の checklists[].id）') };
+const P_CHECKLIST_ITEM: Fields = { issue, item: id('チェックリストの項目（課題詳細の checklists[].items[].id）') };
+const checklistItemFields: Fields = {
+  checked: bool('完了にする'),
+  assignee_id: lk('integer', '担当者（null で未設定）', 'user', 'assignee'),
+  start_date: str('開始日（YYYY-MM-DD。空文字で未設定）'),
+  due_date: str('期限日（YYYY-MM-DD。空文字で未設定）'),
+};
 const TEAM_P: Fields = { team: id('チーム') };
 
 const AUTH = '/api/auth';
@@ -697,6 +705,37 @@ const SECTIONS = [
     }),
     del('relations.delete', `${ISS}/relations/{relation}`, '関連課題を外す', {
       params: { issue, relation: id('関連（課題詳細の relations[].relation_id）') },
+    }),
+    post('issues.checklists.create', `${ISS}/checklists`, 'チェックリストを追加する', {
+      description: '課題の最後にチェックリストを追加する。返り値の checklists は課題のチェックリスト全体。',
+      params: IS,
+      body: { title: reqStr('チェックリスト名', { arg: 'title' }) },
+      cli: 'issue checklist add',
+    }),
+    patch('issues.checklists.update', `${ISS}/checklists/{checklist}`, 'チェックリストを編集する', {
+      params: P_CHECKLIST,
+      body: { title: str('チェックリスト名'), position: int('並び順（0 から）') },
+      cli: 'issue checklist edit',
+    }),
+    del('issues.checklists.delete', `${ISS}/checklists/{checklist}`, 'チェックリストを項目ごと削除する', {
+      params: P_CHECKLIST,
+      cli: 'issue checklist delete',
+    }),
+    post('issues.checklists.items.create', `${ISS}/checklists/{checklist}/items`, 'チェックリストに項目を追加する', {
+      description: 'チェックリストの最後に項目を追加する。課題の更新日時・変更履歴・通知は変わらない。',
+      params: P_CHECKLIST,
+      body: { content: reqStr('項目の内容', { arg: 'content' }), ...checklistItemFields },
+      cli: 'issue checklist add-item',
+    }),
+    patch('issues.checklists.items.update', `${ISS}/checklist-items/{item}`, 'チェックリストの項目を編集する', {
+      description: '送った項目だけを変える。完了の切り替えでは課題の更新日時・変更履歴・通知は変わらない。',
+      params: P_CHECKLIST_ITEM,
+      body: { content: str('項目の内容'), ...checklistItemFields, position: int('並び順（0 から）') },
+      cli: 'issue checklist edit-item',
+    }),
+    del('issues.checklists.items.delete', `${ISS}/checklist-items/{item}`, 'チェックリストの項目を削除する', {
+      params: P_CHECKLIST_ITEM,
+      cli: 'issue checklist delete-item',
     }),
     post('issues.watch', `${ISS}/watch`, '課題のウォッチを切り替える', {
       params: IS,

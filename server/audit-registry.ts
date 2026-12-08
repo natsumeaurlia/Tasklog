@@ -125,6 +125,30 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'DELETE /api/issues/:key/comments/:id': issueEntry('コメントを削除', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
   'POST /api/issues/:key/relations': issueEntry('関連課題を追加', (s) => `${issueOf(s)} / 関連 ${text(s.result?.related?.issue_key)}`),
   'DELETE /api/issues/:key/relations/:id': issueEntry('関連課題を削除', (s) => `${issueOf(s)} / ${numbered('関連', s.params.id)}`),
+  'POST /api/issues/:key/checklists': issueEntry(
+    'チェックリストを追加',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.result?.checklist?.id)}`
+  ),
+  'PATCH /api/issues/:key/checklists/:id': issueEntry(
+    'チェックリストを編集',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.params.id)}`
+  ),
+  'DELETE /api/issues/:key/checklists/:id': issueEntry(
+    'チェックリストを削除',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.params.id)}`
+  ),
+  'POST /api/issues/:key/checklists/:id/items': issueEntry(
+    'チェックリストの項目を追加',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.result?.item?.id)}`
+  ),
+  'PATCH /api/issues/:key/checklist-items/:id': issueEntry(
+    'チェックリストの項目を更新',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.params.id)}`
+  ),
+  'DELETE /api/issues/:key/checklist-items/:id': issueEntry(
+    'チェックリストの項目を削除',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.params.id)}`
+  ),
   'POST /api/issues/:key/share': issueEntry('外部共有リンクを設定'),
   'DELETE /api/issues/:key/share': issueEntry('外部共有リンクを削除'),
   'POST /api/projects/:key/issues/batch': issueEntry('課題を一括登録', (s) => inProject(s, `${text(s.result?.created)}件`)),

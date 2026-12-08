@@ -46,6 +46,7 @@ import {
   resolveIssueReviewers,
 } from './assignee-ui.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
+import { mountIssueChecklists } from './issue-checklists.ts';
 
 function shareApprovalBadgeHtml(share: ApiData | null): string {
   if (!share) return '';
@@ -543,6 +544,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             </button>
           </div>
         </div>
+
+        <div id="issue-checklists-host"></div>
 
         <!-- Parent/Child Subtasks Pill & Expandable Panel -->
         <div class="mb-3">
@@ -1055,6 +1058,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         load();
       };
     });
+    mountIssueChecklists(
+      container.querySelector<HTMLElement>('#issue-checklists-host')!,
+      i.issue_key,
+      data.checklists || [],
+      meta?.members || []
+    );
     container.querySelectorAll<HTMLElement>('[data-del-rel]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/relations/${b.dataset.delRel}`, { method: 'DELETE' });
