@@ -86,10 +86,10 @@ export interface BundleIssue {
   status_name: string;
   priority_id: number;
   category_name: string | null;
-  /** Every category; the first is the main one. Wins over `category_name`. */
+  /** Every category. `category_name` leads it when set, so a list without it still keeps the main one. */
   category_names?: string[];
   assignee_ref: string | null;
-  /** Every assignee; the first is the main one. Wins over `assignee_ref`. */
+  /** Every assignee. `assignee_ref` leads it when set, so a list without it still keeps the main one. */
   assignee_refs?: string[];
   watcher_refs?: string[];
   start_date: string;

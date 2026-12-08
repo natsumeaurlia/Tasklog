@@ -398,9 +398,10 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
       )
     );
   for (const { item, keyId: k, issueKey } of keyed) {
-    const categoryNames = Array.isArray(item.category_names) ? item.category_names : [item.category_name];
+    // The single field leads: a bundle exported before the lists carried it can hold it with an empty list.
+    const categoryNames = [item.category_name, ...list(item.category_names)];
     const categoryIds = unique(categoryNames.flatMap((n) => (n ? (lists.categories.get(String(n)) ?? []) : [])));
-    const assigneeRefs = Array.isArray(item.assignee_refs) ? item.assignee_refs : [item.assignee_ref];
+    const assigneeRefs = [item.assignee_ref, ...list(item.assignee_refs)];
     const assigneeIds = unique(assigneeRefs.flatMap((ref) => people.linked(ref) ?? []));
     const creator = people.author(item.created_by_ref) ?? people.importerId;
     const startDate = String(item.start_date || '');

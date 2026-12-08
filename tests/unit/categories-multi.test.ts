@@ -4,6 +4,7 @@ import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
 import * as categoryRoute from '../../routes/api/projects/[key]/categories/[id].ts';
 import * as categoriesRoute from '../../routes/api/projects/[key]/categories/index.ts';
+import * as bulkRoute from '../../routes/api/projects/[key]/issues/bulk.ts';
 import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as searchIssuesRoute from '../../routes/api/search/issues.ts';
 import type { Env } from '../../server/types.ts';
@@ -19,6 +20,7 @@ async function workspace() {
     { DB, APP_URL: ORIGIN } as unknown as Env,
     {
       '/api/projects/:key/issues': issuesRoute,
+      '/api/projects/:key/issues/bulk': bulkRoute,
       '/api/projects/:key/categories': categoriesRoute,
       '/api/projects/:key/categories/:id': categoryRoute,
       '/api/issues/:key': issueRoute,
@@ -212,5 +214,67 @@ describe('multiple categories per issue', () => {
     assert.equal(deletedLast.status, 200);
     const cleared = sqlite.prepare('SELECT category_id FROM issues WHERE id = ?').get(id) as { category_id: number | null };
     assert.equal(cleared.category_id, null);
+  });
+
+  it('takes the no-category values older callers send as no category, on create, edit and bulk edit', async () => {
+    const { sqlite, app, admin, addCategory } = await workspace();
+    const a = await addCategory('外す分類');
+    const categories = (id: number) => {
+      const issue = sqlite.prepare('SELECT category_id FROM issues WHERE id = ?').get(id) as { category_id: number | null };
+      const rows = sqlite.prepare('SELECT category_id FROM issue_categories WHERE issue_id = ?').all(id) as { category_id: number }[];
+      return [issue.category_id, rows.map((r) => r.category_id)];
+    };
+    for (const none of [0, '0', '', null, false, 'abc']) {
+      const label = JSON.stringify(none);
+      const created = await app.request('/api/projects/TASK/issues', {
+        method: 'POST',
+        headers: admin,
+        body: { summary: `カテゴリーなし ${label}`, category_id: none },
+      });
+      assert.equal(created.status, 201, `${label}: ${JSON.stringify(created.data)}`);
+      const { id, issue_key } = created.data.issue as { id: number; issue_key: string };
+      assert.deepEqual(categories(id), [null, []], label);
+
+      const set = await app.request(`/api/issues/${issue_key}`, { method: 'PATCH', headers: admin, body: { category_id: a } });
+      assert.equal(set.status, 200, JSON.stringify(set.data));
+      const cleared = await app.request(`/api/issues/${issue_key}`, { method: 'PATCH', headers: admin, body: { category_id: none } });
+      assert.equal(cleared.status, 200, `${label}: ${JSON.stringify(cleared.data)}`);
+      assert.deepEqual(categories(id), [null, []], label);
+
+      await app.request(`/api/issues/${issue_key}`, { method: 'PATCH', headers: admin, body: { category_id: a } });
+      const bulk = await app.request('/api/projects/TASK/issues/bulk', {
+        method: 'POST',
+        headers: admin,
+        body: { issueIds: [id], category_id: none },
+      });
+      assert.equal(bulk.status, 200, `${label}: ${JSON.stringify(bulk.data)}`);
+      assert.deepEqual(categories(id), [null, []], label);
+    }
+
+    for (const bad of [-1, 1.5]) {
+      const res = await app.request('/api/projects/TASK/issues', {
+        method: 'POST',
+        headers: admin,
+        body: { summary: 'x', category_id: bad },
+      });
+      assert.equal(res.status, 400, JSON.stringify(bad));
+    }
+    const other = sqlite
+      .prepare("SELECT c.id FROM categories c JOIN projects p ON p.id = c.project_id WHERE p.project_key <> 'TASK'")
+      .get() as { id: number } | undefined;
+    if (other) {
+      const res = await app.request('/api/projects/TASK/issues', {
+        method: 'POST',
+        headers: admin,
+        body: { summary: 'x', category_id: other.id },
+      });
+      assert.equal(res.status, 400);
+    }
+    const strict = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: admin,
+      body: { summary: 'x', category_ids: [0] },
+    });
+    assert.equal(strict.status, 400);
   });
 });

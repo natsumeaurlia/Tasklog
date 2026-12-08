@@ -17,7 +17,8 @@ export type CategoryHydrationRow = IssueCategory & { issue_id: number };
 
 /**
  * The category ids a request body sets, or undefined when it names none. `category_ids` wins over `category_id`;
- * an older caller that sends only `category_id` sets a list of that one category, or of none.
+ * an older caller that sends only `category_id` sets a list of that one category, or of none for any value that is
+ * not a number other than 0 (null, '', 0, '0'), as `category_id` has always read them.
  */
 export function parseCategoryIds(body: RequestBody): { ids: number[] | undefined; error: null } | { ids: null; error: string } {
   const raw: unknown =
@@ -25,9 +26,9 @@ export function parseCategoryIds(body: RequestBody): { ids: number[] | undefined
       ? body.category_ids
       : body.category_id === undefined
         ? undefined
-        : body.category_id === null || body.category_id === ''
-          ? []
-          : [body.category_id];
+        : Number(body.category_id)
+          ? [body.category_id]
+          : [];
   if (raw === undefined) return { ids: undefined, error: null };
   if (!Array.isArray(raw)) return { ids: null, error: 'カテゴリーはカテゴリーIDの配列で指定してください' };
   const ids: number[] = [];

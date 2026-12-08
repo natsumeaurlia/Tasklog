@@ -51,6 +51,11 @@ function byIssue<R extends { issue_key: string }, T>(rows: R[], value: (row: R) 
   return out;
 }
 
+/** A list led by the issue's own column, which an issue saved before the lists existed holds without a list row. */
+function primaryFirst(primary: string | null, rest: string[] = []): string[] {
+  return primary === null ? rest : [primary, ...rest.filter((v) => v !== primary)];
+}
+
 // Export full Tasklog project as JSON
 export const GET = defineHandler(async (c) => {
   const { env } = apiContext(c);
@@ -259,8 +264,8 @@ export const GET = defineHandler(async (c) => {
         assignee_ref: ref(assignee_id),
         created_by_ref: ref(created_by),
         comments: commentsByIssue[i.issue_key] || [],
-        category_names: categoryNames.get(i.issue_key) ?? [],
-        assignee_refs: assigneeRefs.get(i.issue_key) ?? [],
+        category_names: primaryFirst(i.category_name, categoryNames.get(i.issue_key)),
+        assignee_refs: primaryFirst(ref(assignee_id), assigneeRefs.get(i.issue_key)),
         watcher_refs: watcherRefs.get(i.issue_key) ?? [],
         updated_at,
         checklists: checklistsByIssue.get(i.issue_key) ?? [],

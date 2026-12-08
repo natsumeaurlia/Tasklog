@@ -4,6 +4,7 @@ import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as categoryRoute from '../../routes/api/projects/[key]/categories/[id].ts';
 import * as categoriesRoute from '../../routes/api/projects/[key]/categories/index.ts';
+import * as issueTypesRoute from '../../routes/api/projects/[key]/issue-types/index.ts';
 import * as statusRoute from '../../routes/api/projects/[key]/statuses/[id].ts';
 import * as statusesRoute from '../../routes/api/projects/[key]/statuses/index.ts';
 import type { Env } from '../../server/types.ts';
@@ -23,6 +24,7 @@ async function workspace() {
       '/api/projects/:key/statuses/:id': statusRoute,
       '/api/projects/:key/categories': categoriesRoute,
       '/api/projects/:key/categories/:id': categoryRoute,
+      '/api/projects/:key/issue-types': issueTypesRoute,
     },
     { origin: ORIGIN }
   );
@@ -104,6 +106,30 @@ describe('editing statuses and categories', () => {
     });
     assert.equal(res.status, 201);
     assert.equal(res.data.status.hidden_on_board, 1);
+  });
+
+  it('leaves only categories without a colour: a status or type takes its default or a #RRGGBB one', async () => {
+    const { app, as } = await workspace();
+    const create = async (path: string, color: unknown) => {
+      const body = color === undefined ? { name: `色 ${String(color)}` } : { name: `色 ${JSON.stringify(color)}`, color };
+      const res = await app.request(`/api/projects/TASK/${path}`, { method: 'POST', headers: as('admin'), body });
+      const item = res.data.status ?? res.data.issueType ?? res.data.category;
+      return [res.status, item?.color];
+    };
+    for (const [path, fallback] of [
+      ['statuses', '#3E63DD'],
+      ['issue-types', '#1C7ED6'],
+    ]) {
+      assert.deepEqual(await create(path, undefined), [201, fallback], path);
+      assert.deepEqual(await create(path, ''), [201, fallback], path);
+      assert.deepEqual(await create(path, '#00836B'), [201, '#00836B'], path);
+      assert.deepEqual(await create(path, ' '), [400, undefined], path);
+      assert.deepEqual(await create(path, 'red'), [400, undefined], path);
+    }
+    assert.deepEqual(await create('categories', undefined), [201, '']);
+    assert.deepEqual(await create('categories', ''), [201, '']);
+    assert.deepEqual(await create('categories', ' '), [201, '']);
+    assert.deepEqual(await create('categories', '#00836B'), [201, '#00836B']);
   });
 
   it('keeps listing categories by name until someone orders them by hand', async () => {

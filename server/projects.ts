@@ -144,7 +144,7 @@ export async function createColorOrderedResource(
   return withProjectBody(c, guard, async ({ env, project, body }) => {
     if (!body.name) return error(emptyNameError, 400);
     const color = body.color === undefined || body.color === '' ? defaultColor : String(body.color).trim();
-    if (color !== '' && !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
+    if (color === '' ? table !== 'categories' : !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
     // Categories list by name until someone orders them by hand, so a new one joins the end only of a hand-made order.
     const orderSubquery =
       table === 'categories'

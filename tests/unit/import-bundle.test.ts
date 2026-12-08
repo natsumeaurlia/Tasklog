@@ -273,4 +273,98 @@ describe('importing a Tasklog JSON bundle', () => {
     );
     assert.equal(copy.updated_at, first.updated_at);
   });
+
+  it('brings back the primary assignee and category of issues saved before the lists existed', async () => {
+    const { app, sqlite, as, userId } = await workspace();
+    const run = (sql: string, ...params: (string | number)[]) => sqlite.prepare(sql).run(...params);
+    const task = sqlite.prepare("SELECT id FROM projects WHERE project_key = 'TASK'").get() as { id: number };
+    const [older, mixed] = sqlite.prepare('SELECT id, key_id FROM issues WHERE project_id = ? ORDER BY key_id LIMIT 2').all(task.id) as {
+      id: number;
+      key_id: number;
+    }[];
+    const cats = sqlite.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY id LIMIT 2').all(task.id) as {
+      id: number;
+      name: string;
+    }[];
+    for (const id of [older.id, mixed.id]) {
+      run('DELETE FROM issue_assignees WHERE issue_id = ?', id);
+      run('DELETE FROM issue_categories WHERE issue_id = ?', id);
+    }
+    run('UPDATE issues SET assignee_id = ?, category_id = ? WHERE id = ?', userId('sato'), cats[0].id, older.id);
+    run('UPDATE issues SET assignee_id = ?, category_id = ? WHERE id = ?', userId('sato'), cats[1].id, mixed.id);
+    run("INSERT INTO issue_assignees (issue_id, user_id, role) VALUES (?, ?, 'assignee')", mixed.id, userId('tanaka'));
+    run('INSERT INTO issue_categories (issue_id, category_id) VALUES (?, ?)', mixed.id, cats[0].id);
+
+    const exported = await app.request('/api/projects/TASK/export/json', { headers: as('admin') });
+    assert.equal(exported.status, 200);
+    const bundle = exported.data as Row & { issues: Row[]; project: Row };
+    const byKey = (keyId: number) => bundle.issues.find((i) => i.key_id === keyId)!;
+    assert.deepEqual([byKey(older.key_id).assignee_refs, byKey(older.key_id).category_names], [[String(userId('sato'))], [cats[0].name]]);
+    assert.deepEqual(
+      [byKey(mixed.key_id).assignee_refs, byKey(mixed.key_id).category_names],
+      [
+        [String(userId('sato')), String(userId('tanaka'))],
+        [cats[1].name, cats[0].name],
+      ]
+    );
+
+    const copyOf = async (projectKey: string, issues: Row[]) => {
+      const imported = await app.request('/api/migration/json/import', {
+        method: 'POST',
+        headers: as('admin'),
+        body: { ...bundle, project: { ...bundle.project, project_key: projectKey }, issues },
+      });
+      assert.equal(imported.status, 201, JSON.stringify(imported.data));
+      return (keyId: number) => {
+        const copy = sqlite
+          .prepare('SELECT id, assignee_id, category_id FROM issues WHERE issue_key = ?')
+          .get(`${projectKey}-${keyId}`) as {
+          id: number;
+          assignee_id: number | null;
+          category_id: number | null;
+        };
+        const assignees = sqlite.prepare('SELECT user_id FROM issue_assignees WHERE issue_id = ? ORDER BY user_id').all(copy.id) as {
+          user_id: number;
+        }[];
+        const categories = sqlite
+          .prepare(
+            'SELECT c.name FROM issue_categories ic JOIN categories c ON c.id = ic.category_id WHERE ic.issue_id = ? ORDER BY c.name'
+          )
+          .all(copy.id) as { name: string }[];
+        const primary = sqlite.prepare('SELECT name FROM categories WHERE id = ?').get(copy.category_id) as { name: string };
+        return {
+          assignee: copy.assignee_id,
+          assignees: assignees.map((a) => a.user_id),
+          category: primary.name,
+          categories: categories.map((c) => c.name),
+        };
+      };
+    };
+
+    const copy = await copyOf('COPY', bundle.issues);
+    assert.deepEqual(copy(older.key_id), {
+      assignee: userId('sato'),
+      assignees: [userId('sato')],
+      category: cats[0].name,
+      categories: [cats[0].name],
+    });
+    assert.deepEqual(copy(mixed.key_id), {
+      assignee: userId('sato'),
+      assignees: [userId('sato'), userId('tanaka')].sort((a, b) => a - b),
+      category: cats[1].name,
+      categories: [cats[0].name, cats[1].name].sort(),
+    });
+
+    // A bundle written before the export put the primary into the lists, with both lists empty.
+    const earlier = await copyOf(
+      'EARLY',
+      bundle.issues.map((i) => (i.key_id === older.key_id ? { ...i, assignee_refs: [], category_names: [] } : i))
+    );
+    assert.deepEqual(earlier(older.key_id), {
+      assignee: userId('sato'),
+      assignees: [userId('sato')],
+      category: cats[0].name,
+      categories: [cats[0].name],
+    });
+  });
 });
