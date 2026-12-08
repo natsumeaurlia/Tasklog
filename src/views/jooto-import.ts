@@ -215,11 +215,18 @@ async function importedKeys(importId: number, kind: ImportRefKind): Promise<Set<
 }
 
 /** A dialog that says how far the import has got. */
-function progressDialog(): (text: string) => void {
-  openModal('Jooto から取り込み中', '<p class="text-sm" id="jooto-progress" style="margin:0;" role="status">準備しています...</p>');
-  return (text) => {
-    const line = document.getElementById('jooto-progress');
-    if (line) line.textContent = text;
+/** The dialog that shows how far the import is, with what to say next and how to close it once the import ends. */
+function progressDialog(): { show: (text: string) => void; close: () => void } {
+  const close = openModal(
+    'Jooto から取り込み中',
+    '<p class="text-sm" id="jooto-progress" style="margin:0;" role="status">準備しています...</p>'
+  );
+  return {
+    show: (text) => {
+      const line = document.getElementById('jooto-progress');
+      if (line) line.textContent = text;
+    },
+    close,
   };
 }
 
@@ -320,11 +327,12 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
         ...(choices.asNew ? { as_new: true } : {}),
       },
     });
-    const { totals, warnings } = await sendIssues(created, project, progress);
+    const { totals, warnings } = await sendIssues(created, project, progress.show);
     const notes = [...csv.notes];
     if (project.excluded_viewers.length > 0) notes.push(`閲覧者 ${project.excluded_viewers.length} 人は招待していない`);
-    progress('仕上げています...');
+    progress.show('仕上げています...');
     await api(`/api/migration/imports/${created.import_id}/finish`, { method: 'POST', body: { notes } });
+    progress.close();
     const key = created.project.project_key;
     toast(
       `Jooto から取り込みました: ${key}（課題 ${totals.issues}件 / コメント ${totals.comments}件 / チェックリスト ${totals.checklists}件）`
@@ -337,7 +345,7 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
       );
     }
   } catch (err) {
-    document.getElementById('jooto-progress')?.closest('dialog')?.close();
+    progress.close();
     toast(`${(err as Error).message}（同じファイルをもう一度選ぶと、続きから進みます）`, 'error');
   }
 }
