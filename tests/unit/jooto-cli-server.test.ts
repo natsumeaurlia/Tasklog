@@ -403,12 +403,18 @@ describe('tasklog import jooto: attachments', () => {
     const report = JSON.parse(result.out) as {
       partial: boolean;
       exported: { attachments: { skipped: { filename: string; reason: string }[] } }[];
+      imported: { projects: { warnings: string[] }[] };
     };
     assert.equal(report.partial, true);
     assert.deepEqual(report.exported[0].attachments.skipped.map((skip) => `${skip.filename}:${skip.reason}`).sort(), [
       'デザイン仕様.pdf:too_large',
       '手順.txt:too_large',
     ]);
+    assert.equal(report.imported.projects[0].warnings.length, 1);
+    assert.match(
+      report.imported.projects[0].warnings[0],
+      /^BIG: 25MB を超えるため送らなかった添付 2 個（.*手順\.txt.*）。Home の Wiki にも書きました$/
+    );
   });
 
   it('takes an attachment whose file the export lacks as lost, and notes it on the Home page', async () => {
@@ -462,5 +468,28 @@ describe('tasklog import jooto: attachments', () => {
     );
     assert.equal(read().status, 'done');
     assert.equal(Object.keys(read().attachments).length, 3);
+  });
+
+  it('counts files of the same name and size one by one when it carries on', async () => {
+    const { run, sqlite, seen, recordFiles } = await tasklog();
+    const zip = writeZip('copies.zip', { copies: [{ id: 305, of: 301 }] });
+    assert.equal((await run([zip, '-p', '開発 Alpha', '--target-key', 'TWICE'])).code, 0);
+    const screens = () => filesOf(sqlite, 'TWICE').filter((file) => file.filename === 'screen.png');
+    assert.equal(screens().length, 2);
+    assert.equal(screens()[0].issue, screens()[1].issue);
+
+    // As if the run had stopped with no answer recorded, and one of the two files had not arrived.
+    const file = recordFiles()[0];
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { imports: Record<string, object> };
+    for (const entry of Object.values(raw.imports)) Object.assign(entry, { status: 'imported', attachments: {} });
+    fs.writeFileSync(file, JSON.stringify(raw));
+    sqlite.prepare('DELETE FROM attachments WHERE id = ?').run(screens()[1].id);
+
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'TWICE']);
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /TWICE: 前回送り終えていた添付ファイル 3 件は送り直しませんでした/);
+    assert.equal(uploads(seen).length, 1);
+    assert.equal(screens().length, 2);
+    assert.equal(filesOf(sqlite, 'TWICE').length, 4);
   });
 });

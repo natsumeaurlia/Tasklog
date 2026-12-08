@@ -180,6 +180,8 @@ export interface ExportFixtureOptions {
   dropTable?: string;
   /** Attachments whose file the ZIP leaves out, by id. */
   omitFiles?: number[];
+  /** More attachments, each the same file as attachment `of` on the same task, under the new id. */
+  copies?: { id: number; of: number }[];
 }
 
 /** The bytes of a made-up `export.sqlite`. */
@@ -197,6 +199,10 @@ export function buildExportSqlite(options: ExportFixtureOptions = {}): Uint8Arra
       const insert = db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
       for (const row of rows) insert.run(...row);
     }
+    const copy = db.prepare(
+      'INSERT INTO attachments SELECT ?, board_id, task_id, comment_id, owner_id, name, content_type, size, uploaded_at FROM attachments WHERE id = ?'
+    );
+    for (const { id, of } of options.copies ?? []) copy.run(id, of);
     if (options.dropColumn) db.exec(`ALTER TABLE ${options.dropColumn.table} DROP COLUMN ${options.dropColumn.column}`);
     if (options.dropTable) db.exec(`DROP TABLE ${options.dropTable}`);
     db.close();
@@ -216,6 +222,7 @@ export function exportFiles(options: ExportFixtureOptions = {}): ZipFile[] {
     ...Object.entries(FIXTURE_FILES)
       .filter(([id]) => !options.omitFiles?.includes(Number(id)))
       .map(([id, file]) => ({ name: `${folder}/${id}/${file.name}`, data: file.data })),
+    ...(options.copies ?? []).map(({ id, of }) => ({ name: `${folder}/${id}/${FIXTURE_FILES[of].name}`, data: FIXTURE_FILES[of].data })),
   ];
 }
 
