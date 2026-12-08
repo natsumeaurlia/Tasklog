@@ -2,12 +2,27 @@ import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
 
-/** The server could not be reached at all. */
+/** The server could not be reached, or sent the request on to somewhere else. */
 export class ConnectionError extends Error {
-  constructor(url: string, cause: unknown) {
-    const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
-    super(`サーバーに接続できません: ${url}（${reason}）`);
+  constructor(message: string) {
+    super(message);
     this.name = 'ConnectionError';
+  }
+}
+
+function unreachable(url: string, cause: unknown): ConnectionError {
+  const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
+  return new ConnectionError(`サーバーに接続できません: ${url}（${reason}）`);
+}
+
+/** Where a redirect points, as a URL safe to print, or null when it names nothing a URL can be made of. */
+function redirectTarget(response: Response, from: URL): string | null {
+  const location = response.headers.get('Location');
+  if (location === null) return null;
+  try {
+    return new URL(location, from).href;
+  } catch {
+    return '（URL として読めない転送先）';
   }
 }
 
@@ -25,17 +40,28 @@ function retryAfterOf(response: Response): number | undefined {
   return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
 }
 
-/** Sends a request to the server as it is and returns the response as it is. */
+/**
+ * Sends a request to the server as it is and returns the response as it is. A redirect is not followed: fetch would
+ * send the API key header and a device code in the body on to wherever it points, which may be another server.
+ */
 export async function fetchFrom(connection: Connection, path: string, init: RequestInit = {}): Promise<Response> {
   const target = new URL(path, connection.url);
+  let response: Response;
   try {
-    return await fetch(target, {
+    response = await fetch(target, {
       ...init,
+      redirect: 'manual',
       headers: { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) },
     });
   } catch (err) {
-    throw new ConnectionError(target.origin, err);
+    throw unreachable(target.origin, err);
   }
+  const redirect = redirectTarget(response, target);
+  if (redirect === null) return response;
+  await response.body?.cancel();
+  throw new ConnectionError(
+    `${target.origin} から ${redirect} へ転送されました。API キーや認証コードを別の場所へ送らないよう、転送には従いません。転送先が正しい Tasklog なら、その URL で tasklog auth login をやり直してください`
+  );
 }
 
 /** Calls the API of a Tasklog server over HTTP with an API key. */

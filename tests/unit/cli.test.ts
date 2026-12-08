@@ -1,9 +1,12 @@
 import { afterAll, describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from '../../cli/src/args.ts';
+import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
 import type { Connection, Io } from '../../cli/src/io.ts';
 import { main } from '../../cli/src/main.ts';
 import { describe as describeValue, displayWidth, renderTable } from '../../cli/src/output.ts';
@@ -11,6 +14,7 @@ import type { ApiRequest, ApiResponse } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
 import { VERSION } from '../../spec/version.ts';
 
+const DEVICE_CODE_FOR_REDIRECT = 'e'.repeat(64);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-cli-test-'));
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
@@ -692,6 +696,74 @@ describe('tasklog CLI: login', () => {
     assert.equal(protoLogin.code, 0, protoLogin.err);
     assert.equal(fs.existsSync(protoEnv.TASKLOG_CONFIG), true);
     assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(protoEnv.TASKLOG_CONFIG, 'utf8')).profiles, '__proto__'), true);
+  });
+});
+
+describe('tasklog CLI: HTTP', () => {
+  interface Seen {
+    method: string;
+    url: string;
+    headers: IncomingHttpHeaders;
+    body: string;
+  }
+
+  /** A local server that records what reaches it and answers with `handle`. */
+  async function listen(handle: (seen: Seen) => { status: number; headers?: Record<string, string>; body?: string }) {
+    const seen: Seen[] = [];
+    const server: Server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+      req.on('end', () => {
+        const entry = { method: req.method ?? '', url: req.url ?? '', headers: req.headers, body };
+        seen.push(entry);
+        const answer = handle(entry);
+        res.writeHead(answer.status, { 'Content-Type': 'application/json', ...answer.headers });
+        res.end(answer.body ?? '{}');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    return { url: `http://127.0.0.1:${port}`, seen, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+  }
+
+  it('does not follow a redirect, so neither the key nor the device code reaches another server', async () => {
+    const elsewhere = await listen(() => ({ status: 200, body: JSON.stringify({ user: { user_id: 'x', name: 'x', role: 'admin' } }) }));
+    // Another port is another origin, as a proxy that sends the client to another host would be.
+    const front = await listen((seen) => ({ status: 307, headers: { Location: `${elsewhere.url}${seen.url}` } }));
+    try {
+      const io: Io = {
+        env: { TASKLOG_CONFIG: path.join(scratch, 'redirect', 'config.json'), TASKLOG_URL: '', TASKLOG_API_KEY: '' },
+        out: () => {},
+        err: () => {},
+        interactive: false,
+        readInput: () => Promise.resolve('pk_secret\n'),
+        inputLines: async function* () {},
+        ask: () => Promise.resolve(''),
+        connect: httpTransport,
+        fetch: fetchFrom,
+        openBrowser: () => Promise.resolve(false),
+        sleep: () => Promise.resolve(),
+      };
+      const errors: string[] = [];
+      const login = await main(['auth', 'login', front.url, '--with-token'], { ...io, err: (text) => void errors.push(text) });
+      assert.equal(login, 1);
+      assert.match(errors.join('\n'), new RegExp(`${elsewhere.url}/api/auth/me`));
+
+      const poll = httpTransport({ url: front.url })({
+        method: 'POST',
+        path: '/api/cli-auth/token',
+        query: {},
+        body: { device_code: DEVICE_CODE_FOR_REDIRECT },
+      });
+      await assert.rejects(poll);
+      await assert.rejects(io.fetch({ url: front.url, apiKey: 'pk_secret' }, '/api/attachments/1/download'));
+
+      assert.equal(front.seen.length, 3);
+      assert.equal(front.seen[0].headers['x-api-key'], 'pk_secret');
+      assert.deepEqual(elsewhere.seen, []);
+    } finally {
+      await Promise.all([front.close(), elsewhere.close()]);
+    }
   });
 });
 
