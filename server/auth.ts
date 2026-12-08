@@ -214,8 +214,8 @@ function presentedToken(request: Request): string {
 }
 
 /**
- * The session token in the cookie a browser sends, or '' when the request has none. Only that cookie is read: another
- * app on the domain may set cookies that are not encoded as URIs, and they must not fail a request. A token is hex.
+ * The session cookie as the browser sent it, or '' when the request has none. Only that cookie is read: another app on
+ * the domain may set cookies that are not encoded as URIs, and they must not fail a request.
  */
 export function sessionCookieOf(request: Request): string {
   let token = '';
@@ -227,10 +227,20 @@ export function sessionCookieOf(request: Request): string {
   return token;
 }
 
+/** The session cookie decoded as a URI component, as parseCookies does, or '' when its encoding is broken. */
+function decodedSessionCookie(request: Request): string {
+  const raw = sessionCookieOf(request);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+}
+
 /** The session token a request presents: the session cookie, or a bearer / `apiKey` value that is not an API key. */
 function sessionTokenFrom(request: Request): string {
   const presented = presentedToken(request);
-  return sessionCookieOf(request) || (presented && !presented.startsWith('pk_') ? presented : '');
+  return decodedSessionCookie(request) || (presented && !presented.startsWith('pk_') ? presented : '');
 }
 
 /**

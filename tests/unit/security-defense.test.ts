@@ -225,6 +225,24 @@ describe('Layer 1 security headers and edge defense', () => {
     assert.equal(strayCookie.status, 201);
   });
 
+  it('reads the session cookie as main did: percent-encoded it signs in, and broken it signs no one in', async () => {
+    const { app } = await createSecurityHarness('https://tasklog.example.com');
+    const loginRes = await app.request('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'admin@tasklog.example', password: PASSWORD },
+    });
+    const token = loginRes.headers
+      .getSetCookie()
+      .find((v) => v.startsWith('tasklog_session='))!
+      .split(';')[0]
+      .slice('tasklog_session='.length);
+    const encoded = `%${token.charCodeAt(0).toString(16).toUpperCase()}${token.slice(1)}`;
+    const projects = await app.request('/api/projects/TASK/issues', { headers: { Cookie: `tasklog_session=${encoded}` } });
+    assert.equal(projects.status, 200);
+    const broken = await app.request('/api/projects/TASK/issues', { headers: { Cookie: `tasklog_session=%E0%A4%A${token}` } });
+    assert.equal(broken.status, 401);
+  });
+
   it('enforces the 2MB body limit on standard API routes', async () => {
     const { app, sqlite } = await createSecurityHarness('https://tasklog.example.com');
     const apiKey = seededApiKey(sqlite, 'admin');
