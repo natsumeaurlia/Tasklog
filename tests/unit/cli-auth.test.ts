@@ -14,6 +14,42 @@ import { createRouteApp } from '../helpers/route-app.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** A database that answers every round trip `ms` late, as D1 across the network does, so that requests overlap. */
+function withLatency(db: D1Database, ms: number): D1Database {
+  const later = <T>(value: T) => new Promise<T>((resolve) => setTimeout(() => resolve(value), ms));
+  const raw = new WeakMap<object, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const wrapped = {
+      bind: (...args: unknown[]) => wrap(statement.bind(...args)),
+      first: async (column?: string) => later(await (column === undefined ? statement.first() : statement.first(column))),
+      all: async () => later(await statement.all()),
+      run: async () => later(await statement.run()),
+    } as unknown as D1PreparedStatement;
+    raw.set(wrapped, statement);
+    return wrapped;
+  };
+  return {
+    prepare: (sql: string) => wrap(db.prepare(sql)),
+    batch: async (statements: D1PreparedStatement[]) => later(await db.batch(statements.map((s) => raw.get(s) ?? s))),
+  } as unknown as D1Database;
+}
+
+/** A database whose first batch answers `delayMs` late, as a slow round trip to D1 would. */
+function slowFirstBatch(db: D1Database, delayMs: number): D1Database {
+  let first = true;
+  return {
+    prepare: (sql: string) => db.prepare(sql),
+    async batch<T = unknown>(statements: D1PreparedStatement[]) {
+      const results = await db.batch<T>(statements);
+      if (first) {
+        first = false;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+      return results;
+    },
+  } as unknown as D1Database;
+}
+
 async function harness() {
   const { DB, sqlite } = createMemoryDb();
   await seedDemoDataIfEmpty({ DB });
@@ -233,6 +269,90 @@ describe('CLI sign-in through the browser', () => {
     assert.equal((await h.view('BBBB-BBBB', admin)).status, 429);
   });
 
+  it('leaves an approved request to collect again when creating its key fails', async () => {
+    const h = await harness();
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    await h.decide(userCode, await h.sessionOf('admin'), { action: 'approve', user_id: 'admin' });
+    h.sqlite.exec("CREATE TRIGGER refuse_key BEFORE INSERT ON api_keys BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+    assert.equal((await h.poll(deviceCode)).status, 500);
+    h.sqlite.exec('DROP TRIGGER refuse_key');
+
+    const keys = h.countKeys();
+    const taken = await h.poll(deviceCode);
+    assert.equal(taken.data.status, 'approved');
+    assert.equal(h.countKeys(), keys + 1);
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'expired' });
+  });
+
+  it('decides by the time of the database, not the time the lookup started', async () => {
+    const h = await harness();
+    const admin = h.sqlite
+      .prepare("SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE user_id = 'admin'")
+      .get() as unknown as AuthUser;
+    const req = new Request('https://tasklog.test/api/cli-auth/token', { method: 'POST' });
+    // Expires in under a second, while the lookup takes two.
+    const lapseSoon = () => h.sqlite.prepare('UPDATE cli_auth_requests SET expires_at = ?').run(sqlTime(Date.now() + 1000));
+
+    const asked = (await h.start()).data;
+    lapseSoon();
+    const decided = await decideCliAuthRequest(slowFirstBatch(h.DB, 2200), admin, req, asked.user_code, {
+      action: 'approve',
+      user_id: 'admin',
+    });
+    assert.equal(decided.status, 409);
+    h.sqlite.prepare('DELETE FROM cli_auth_requests').run();
+
+    const approved = (await h.start()).data;
+    assert.equal((await h.decide(approved.user_code, await h.sessionOf('admin'), { action: 'approve', user_id: 'admin' })).status, 200);
+    lapseSoon();
+    const keys = h.countKeys();
+    const collected = await pollCliAuth(slowFirstBatch(h.DB, 2200), req, { device_code: approved.device_code });
+    assert.deepEqual(await collected.json(), { status: 'expired' });
+    assert.equal(h.countKeys(), keys);
+  }, 15_000);
+
+  it('counts misses that arrive together against the limit', async () => {
+    const h = await harness();
+    const db = withLatency(h.DB, 20);
+    const req = new Request('https://tasklog.test/api/cli-auth/token', { method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.30' } });
+    for (let i = 0; i < 29; i++) assert.equal((await pollCliAuth(db, req, { device_code: '0'.repeat(64) })).status, 404);
+    const polls = await Promise.all([1, 2, 3, 4, 5].map((digit) => pollCliAuth(db, req, { device_code: String(digit).repeat(64) })));
+    assert.deepEqual(
+      polls.map((res) => res.status).sort((a, b) => a - b),
+      [404, 429, 429, 429, 429]
+    );
+
+    const admin = h.sqlite
+      .prepare("SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE user_id = 'admin'")
+      .get() as unknown as AuthUser;
+    for (let i = 0; i < 29; i++) assert.equal((await showCliAuthRequest(db, admin, 'BBBB-BBBB')).status, 404);
+    const guesses = await Promise.all(
+      ['CCCC-CCCC', 'DDDD-DDDD', 'FFFF-FFFF', 'GGGG-GGGG'].map((code) => showCliAuthRequest(db, admin, code))
+    );
+    assert.deepEqual(
+      guesses.map((res) => res.status).sort((a, b) => a - b),
+      [404, 429, 429, 429]
+    );
+  });
+
+  it('answers 400 to a body that is not a JSON object', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const { user_code: userCode } = (await h.start()).data;
+    for (const body of [null, [], 'approve', 1]) {
+      for (const [path, headers] of [
+        ['/api/cli-auth/requests', {}],
+        ['/api/cli-auth/token', {}],
+        [`/api/cli-auth/requests/${userCode}`, admin],
+      ] as const) {
+        const res = await h.app.request(path, { method: 'POST', headers, body });
+        assert.equal(res.status, 400, `${path} ${JSON.stringify(body)}`);
+      }
+    }
+    assert.equal((await h.app.request('/api/cli-auth/requests', { method: 'POST', body: {} })).status, 201);
+    assert.equal((await h.app.request('/api/cli-auth/requests', { method: 'POST' })).status, 201);
+  });
+
   it('prunes requests an hour after they lapse', async () => {
     const h = await harness();
     const now = Date.now();
@@ -316,7 +436,7 @@ describe('CLI sign-in through the browser', () => {
     trips = 0;
     const approved = await pollCliAuth(countedDb, req, { device_code: started.device_code });
     assert.equal((await approved.json<{ status: string }>()).status, 'approved');
-    assert.equal(trips, 4, 'collecting an approved key takes 4 D1 round-trips');
+    assert.equal(trips, 3, 'collecting an approved key takes 3 D1 round-trips');
 
     const empty = await pollCliAuth(countedDb, req, { device_code: '' });
     assert.equal(empty.status, 400);

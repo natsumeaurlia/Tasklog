@@ -5,20 +5,19 @@
  * is created when the CLI collects it, so an approval that is never collected leaves no key behind.
  */
 import { recordAuditLog, requestLocation } from './audit.ts';
-import { issueApiKey, randomHex, sha256Hex, sqlTime } from './auth.ts';
-import { error, json } from './http.ts';
+import { newApiKey, randomHex, sha256Hex, sqlTime } from './auth.ts';
+import { error, json, nowSql } from './http.ts';
 import {
   clientRateKey,
   consumeRateLimit,
-  isRateLimited,
   rateLimitConsumeUnlessBlockedStmt,
   rateLimitConsumeVerdict,
   rateLimitError,
   rateLimitReadStmt,
   rateLimitReadVerdict,
 } from './rate-limit.ts';
-import type { RateLimitRow } from './rate-limit.ts';
-import type { AuthUser, CliAuthRequestRow, RequestBody, UserRow } from './types.ts';
+import type { RateLimitRow, RateLimitRule } from './rate-limit.ts';
+import type { AuthUser, CliAuthRequestRow, UserRow } from './types.ts';
 
 export const CLI_AUTH_TTL_SEC = 600;
 export const CLI_AUTH_POLL_INTERVAL_SEC = 3;
@@ -29,7 +28,6 @@ export const DEFAULT_CLI_KEY_LIFETIME = 90;
 // Consonants only, so that a code never spells a word and no two letters are easily confused.
 const USER_CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
 const USER_CODE_LENGTH = 8;
-const DEVICE_CODE_PATTERN = /^[0-9a-f]{64}$/;
 const CREATE_ATTEMPTS = 3;
 const CLIENT_NAME_MAX_LENGTH = 60;
 const CLIENT_VERSION_MAX_LENGTH = 32;
@@ -41,7 +39,9 @@ const MISS_LIMIT = { limit: 30, windowSec: 900 };
 const CODE_MISS_LIMIT = { limit: 30, windowSec: 600 };
 
 type ApproverRow = Pick<UserRow, 'id' | 'user_id' | 'name' | 'email' | 'status'>;
-type PollRequestRow = Pick<CliAuthRequestRow, 'id' | 'client_name' | 'status' | 'approved_by' | 'key_expires_at' | 'expires_at'>;
+/** `lapsed` is 1 once the request's time is up by the clock of the database, which every state change goes by. */
+type PollRequestRow = Pick<CliAuthRequestRow, 'id' | 'client_name' | 'status' | 'approved_by' | 'key_expires_at'> & { lapsed: number };
+type Body = Record<string, unknown>;
 
 /** What the approval screen shows about a request. */
 export type CliAuthRequestView = Pick<
@@ -49,7 +49,7 @@ export type CliAuthRequestView = Pick<
   'client_name' | 'client_version' | 'requester_ip' | 'requester_location' | 'created_at' | 'expires_at' | 'status'
 >;
 
-type UserCodeRequestRow = CliAuthRequestView & Pick<CliAuthRequestRow, 'id'>;
+type UserCodeRequestRow = CliAuthRequestView & Pick<CliAuthRequestRow, 'id'> & { lapsed: number };
 
 /** Eight letters drawn uniformly from the alphabet: bytes past the largest multiple of its size are drawn again. */
 function newUserCode(): string {
@@ -85,8 +85,46 @@ function cleanClientText(value: unknown, max: number): string {
 
 const notFound = (): Response => error('この確認コードは無効か、期限が切れています', 404, 'CLI_AUTH_NOT_FOUND');
 
+/** A request body as JSON gives it, narrowed to the object every endpoint here takes. */
+function isBody(body: unknown): body is Body {
+  return typeof body === 'object' && body !== null && !Array.isArray(body);
+}
+const notAnObject = (): Response => error('リクエストの本文は JSON のオブジェクトにしてください', 400);
+
+/**
+ * Counts a miss in `rule` unless a request has `hash` in `column`, and returns the count when it does. Batched with
+ * the lookup it answers for, so lookups that arrive together are counted one after another and the count decides.
+ */
+function countMissUnlessFound(
+  db: D1Database,
+  rule: RateLimitRule,
+  column: 'device_code_hash' | 'user_code_hash',
+  hash: string,
+  nowMs: number
+): D1PreparedStatement {
+  const now = sqlTime(nowMs);
+  const nextReset = sqlTime(nowMs + rule.windowSec * 1000);
+  return db
+    .prepare(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       SELECT ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM cli_auth_requests WHERE ${column} = ?)
+       ON CONFLICT(bucket_key) DO UPDATE SET
+         count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
+         reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
+       RETURNING count, reset_at`
+    )
+    .bind(rule.key, nextReset, hash, now, now, nextReset);
+}
+
+/** The answer to a lookup that found nothing: a 404 while the misses counted are within `rule`, else a 429. */
+function missed(row: RateLimitRow, rule: RateLimitRule, nowMs: number): Response {
+  const verdict = rateLimitConsumeVerdict(row, rule, nowMs);
+  return verdict.allowed ? notFound() : rateLimitError(verdict.retryAfterSec);
+}
+
 /** POST /api/cli-auth/requests: starts a sign-in and answers the codes and where the browser approves it. */
-export async function startCliAuth(db: D1Database, request: Request, body: RequestBody): Promise<Response> {
+export async function startCliAuth(db: D1Database, request: Request, body: unknown): Promise<Response> {
+  if (!isBody(body)) return notAnObject();
   const ip = clientRateKey(request);
   const allowed = await consumeRateLimit(db, { key: `cliauth:start:${ip}`, ...START_LIMIT });
   if (!allowed.allowed) return rateLimitError(allowed.retryAfterSec);
@@ -127,57 +165,67 @@ export async function startCliAuth(db: D1Database, request: Request, body: Reque
  * POST /api/cli-auth/token: what the CLI polling with its device code gets. Every state of a request it holds
  * answers 200 with a `status`; only a device code that matches nothing is an error.
  */
-export async function pollCliAuth(db: D1Database, request: Request, body: RequestBody): Promise<Response> {
+export async function pollCliAuth(db: D1Database, request: Request, body: unknown): Promise<Response> {
+  if (!isBody(body)) return notAnObject();
+  const deviceCode = typeof body.device_code === 'string' ? body.device_code : '';
+  if (deviceCode === '') return error('device_code を指定してください', 400);
   const ip = clientRateKey(request);
   const nowMs = Date.now();
-  const now = sqlTime(nowMs);
-  const missKey = `cliauth:miss:${ip}`;
+  const missRule = { key: `cliauth:miss:${ip}`, ...MISS_LIMIT };
   const pollRule = { key: `cliauth:poll:${ip}`, ...POLL_LIMIT };
-  const deviceCode = typeof body.device_code === 'string' ? body.device_code : '';
-  const hasWellFormedCode = DEVICE_CODE_PATTERN.test(deviceCode);
+  const hash = await sha256Hex(deviceCode);
 
-  // Batch the miss-limit check, conditional poll-limit increment, and request lookup into 1 D1 round-trip.
-  const stmts: D1PreparedStatement[] = [
-    rateLimitReadStmt(db, missKey, nowMs),
-    rateLimitConsumeUnlessBlockedStmt(db, pollRule, { key: missKey, limit: MISS_LIMIT.limit }, nowMs),
-  ];
-  if (hasWellFormedCode) {
-    stmts.push(
-      db
-        .prepare(
-          'SELECT id, client_name, status, approved_by, key_expires_at, expires_at FROM cli_auth_requests WHERE device_code_hash = ?'
-        )
-        .bind(await sha256Hex(deviceCode))
-    );
-  }
-  const [missRes, pollRes, reqRes] = await db.batch(stmts);
-  const missCheck = rateLimitReadVerdict(missRes.results[0] as RateLimitRow | undefined, MISS_LIMIT.limit, nowMs);
+  // One round trip: the miss limit as it stood, a poll counted unless that limit is spent, the lookup, and a miss counted when it finds nothing.
+  const [missLimitRes, pollRes, reqRes, missCountRes] = await db.batch([
+    rateLimitReadStmt(db, missRule.key, nowMs),
+    rateLimitConsumeUnlessBlockedStmt(db, pollRule, missRule, nowMs),
+    db
+      .prepare(
+        `SELECT id, client_name, status, approved_by, key_expires_at, expires_at <= datetime('now') AS lapsed
+           FROM cli_auth_requests WHERE device_code_hash = ?`
+      )
+      .bind(hash),
+    countMissUnlessFound(db, missRule, 'device_code_hash', hash, nowMs),
+  ]);
+  const missCheck = rateLimitReadVerdict(missLimitRes.results[0] as RateLimitRow | undefined, MISS_LIMIT.limit, nowMs);
   if (!missCheck.allowed) return rateLimitError(missCheck.retryAfterSec);
   const pollCheck = rateLimitConsumeVerdict(pollRes.results[0] as RateLimitRow | undefined, pollRule, nowMs);
   if (!pollCheck.allowed) return rateLimitError(pollCheck.retryAfterSec);
-  if (deviceCode === '') return error('device_code を指定してください', 400);
+  const miss = missCountRes.results[0] as RateLimitRow | undefined;
+  if (miss) return missed(miss, missRule, nowMs);
 
-  const row = hasWellFormedCode ? ((reqRes.results[0] as PollRequestRow | undefined) ?? null) : null;
-  if (!row) {
-    await consumeRateLimit(db, { key: missKey, ...MISS_LIMIT }, nowMs);
-    return notFound();
-  }
+  const row = reqRes.results[0] as PollRequestRow;
   // A request is collected once: after that, and after it lapses, it is as good as gone.
-  if (row.expires_at <= now || row.status === 'consumed') return json({ status: 'expired' });
+  if (row.lapsed || row.status === 'consumed') return json({ status: 'expired' });
   if (row.status !== 'approved') return json({ status: row.status });
+  return collectKey(db, request, row);
+}
 
-  const [taken, approverRes] = await db.batch([
+/**
+ * Creates the key of an approved request and marks the request collected, in one transaction: the key exists exactly
+ * when the request is consumed. A failed insert leaves the request approved to collect again, and of two polls at
+ * once only the first still finds it approved.
+ */
+async function collectKey(db: D1Database, request: Request, row: PollRequestRow): Promise<Response> {
+  const memo = row.client_name ? `tasklog CLI（${row.client_name}）` : 'tasklog CLI';
+  const apiKey = newApiKey();
+  const [created, , approverRes] = await db.batch([
     db
-      .prepare("UPDATE cli_auth_requests SET status = 'consumed' WHERE id = ? AND status = 'approved' AND expires_at > ?")
-      .bind(row.id, now),
+      .prepare(
+        `INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at)
+         SELECT u.id, ?, ?, r.key_expires_at, ?
+           FROM cli_auth_requests r JOIN users u ON u.id = r.approved_by
+          WHERE r.id = ? AND r.status = 'approved' AND r.expires_at > datetime('now') AND u.status = 'active'`
+      )
+      .bind(apiKey, memo, nowSql(), row.id),
+    db
+      .prepare("UPDATE cli_auth_requests SET status = 'consumed' WHERE id = ? AND EXISTS (SELECT 1 FROM api_keys WHERE api_key = ?)")
+      .bind(row.id, apiKey),
     db.prepare('SELECT id, user_id, name, email, status FROM users WHERE id = ?').bind(row.approved_by),
   ]);
-  if (taken.meta.changes !== 1) return json({ status: 'expired' });
-  const approver = (approverRes.results[0] as ApproverRow | undefined) ?? null;
-  if (approver?.status !== 'active') return json({ status: 'denied' });
+  const approver = approverRes.results[0] as ApproverRow | undefined;
+  if (created.meta.changes !== 1 || !approver) return json({ status: approver?.status === 'active' ? 'expired' : 'denied' });
 
-  const memo = row.client_name ? `tasklog CLI（${row.client_name}）` : 'tasklog CLI';
-  const { apiKey } = await issueApiKey(db, { userId: approver.id, memo, expiresAt: row.key_expires_at });
   await recordAuditLog(db, {
     user: approver,
     action: 'APIキーを発行',
@@ -196,7 +244,7 @@ export async function pollCliAuth(db: D1Database, request: Request, body: Reques
 
 /**
  * The request a user code names, for a signed-in user. A code that names nothing counts against the user,
- * so that a session cannot be used to guess codes; the answer is null when the count is spent too.
+ * so that a session cannot be used to guess codes; the answer is a 429 when the count is spent too.
  */
 async function findByUserCode(
   db: D1Database,
@@ -204,28 +252,27 @@ async function findByUserCode(
   code: string,
   nowMs: number
 ): Promise<{ row: UserCodeRequestRow | null; limited: Response | null }> {
-  const bucket = `cliauth:code:${user.id}`;
-  const normalized = normalizeUserCode(code);
-  if (normalized.length !== USER_CODE_LENGTH) {
-    const check = await isRateLimited(db, bucket, CODE_MISS_LIMIT.limit, nowMs);
-    if (!check.allowed) return { row: null, limited: rateLimitError(check.retryAfterSec) };
-    await consumeRateLimit(db, { key: bucket, ...CODE_MISS_LIMIT }, nowMs);
-    return { row: null, limited: null };
-  }
-  const [limitRes, reqRes] = await db.batch([
-    rateLimitReadStmt(db, bucket, nowMs),
+  const rule = { key: `cliauth:code:${user.id}`, ...CODE_MISS_LIMIT };
+  const hash = await sha256Hex(normalizeUserCode(code));
+  const [limitRes, reqRes, missCountRes] = await db.batch([
+    rateLimitReadStmt(db, rule.key, nowMs),
     db
       .prepare(
-        `SELECT id, client_name, client_version, requester_ip, requester_location, created_at, expires_at, status
+        `SELECT id, client_name, client_version, requester_ip, requester_location, created_at, expires_at, status,
+                expires_at <= datetime('now') AS lapsed
            FROM cli_auth_requests WHERE user_code_hash = ?`
       )
-      .bind(await sha256Hex(normalized)),
+      .bind(hash),
+    countMissUnlessFound(db, rule, 'user_code_hash', hash, nowMs),
   ]);
-  const check = rateLimitReadVerdict(limitRes.results[0] as RateLimitRow | undefined, CODE_MISS_LIMIT.limit, nowMs);
+  const check = rateLimitReadVerdict(limitRes.results[0] as RateLimitRow | undefined, rule.limit, nowMs);
   if (!check.allowed) return { row: null, limited: rateLimitError(check.retryAfterSec) };
-  const row = (reqRes.results[0] as UserCodeRequestRow | undefined) ?? null;
-  if (!row) await consumeRateLimit(db, { key: bucket, ...CODE_MISS_LIMIT }, nowMs);
-  return { row, limited: null };
+  const miss = missCountRes.results[0] as RateLimitRow | undefined;
+  if (miss) {
+    const answer = missed(miss, rule, nowMs);
+    return { row: null, limited: answer.status === 429 ? answer : null };
+  }
+  return { row: reqRes.results[0] as UserCodeRequestRow, limited: null };
 }
 
 /** GET /api/cli-auth/requests/{code}: what the approval screen shows. A lapsed request is not shown. */
@@ -233,7 +280,7 @@ export async function showCliAuthRequest(db: D1Database, user: AuthUser, code: s
   const nowMs = Date.now();
   const { row, limited } = await findByUserCode(db, user, code, nowMs);
   if (limited) return limited;
-  if (!row || row.expires_at <= sqlTime(nowMs)) return notFound();
+  if (!row || row.lapsed) return notFound();
   const view: CliAuthRequestView = {
     client_name: row.client_name,
     client_version: row.client_version,
@@ -256,8 +303,9 @@ export async function decideCliAuthRequest(
   user: AuthUser,
   request: Request,
   code: string,
-  body: RequestBody
+  body: unknown
 ): Promise<Response> {
+  if (!isBody(body)) return notAnObject();
   const action: unknown = body.action;
   if (action !== 'approve' && action !== 'deny') return error('action には approve か deny を指定してください', 400);
   if (typeof body.user_id !== 'string' || body.user_id === '') return error('user_id には画面に表示したユーザーIDを指定してください', 400);
@@ -277,15 +325,14 @@ export async function decideCliAuthRequest(
   if (limited) return limited;
   if (!row) return notFound();
 
-  const now = sqlTime(nowMs);
   const status = action === 'approve' ? 'approved' : 'denied';
   const keyExpiresAt = action === 'approve' && lifetime !== null ? sqlTime(nowMs + lifetime * 24 * 60 * 60 * 1000) : null;
   const res = await db
     .prepare(
       `UPDATE cli_auth_requests SET status = ?, approved_by = ?, key_expires_at = ?
-        WHERE id = ? AND status = 'pending' AND expires_at > ?`
+        WHERE id = ? AND status = 'pending' AND expires_at > datetime('now')`
     )
-    .bind(status, action === 'approve' ? user.id : null, keyExpiresAt, row.id, now)
+    .bind(status, action === 'approve' ? user.id : null, keyExpiresAt, row.id)
     .run();
   if (res.meta.changes !== 1) {
     return error('このログイン要求は既に処理されたか、期限が切れています', 409, 'CLI_AUTH_NOT_PENDING');

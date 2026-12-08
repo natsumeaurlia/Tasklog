@@ -34,13 +34,16 @@ export interface IssuedApiKey {
   createdAt: string;
 }
 
+/** A new personal API key: `pk_` and 40 hex digits. */
+export const newApiKey = (): string => `pk_${randomHex(20)}`;
+
 /** Adds a personal API key for a user. `expiresAt` is a database time, or null for a key that never expires. */
 export async function issueApiKey(
   db: D1Database,
   { userId, memo, expiresAt }: { userId: number; memo: string; expiresAt: string | null }
 ): Promise<IssuedApiKey> {
   const createdAt = nowSql();
-  const apiKey = `pk_${randomHex(20)}`;
+  const apiKey = newApiKey();
   const res = await db
     .prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
     .bind(userId, apiKey, memo, expiresAt, createdAt)
