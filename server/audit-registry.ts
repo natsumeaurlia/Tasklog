@@ -269,8 +269,6 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   },
   'POST /api/migration/backlog-api/import': { category: 'import', action: 'Backlogからプロジェクトを移行', target: importedProjects },
   'POST /api/migration/json/import': { category: 'import', action: 'JSONからプロジェクトをインポート', target: importedProjects },
-  'POST /api/migration/imports': { category: 'import', action: 'Jooto などからプロジェクトの取り込みを開始', target: importedProjects },
-  'POST /api/migration/imports/:id/finish': { category: 'import', action: '取り込みを完了', target: importedProjects },
 
   'POST /api/teams': { category: 'team', action: 'チームを作成', target: (s) => text(s.result?.team?.name) },
   'DELETE /api/teams/:id': { category: 'team', action: 'チームを削除', target: (s) => numbered('チーム', s.params.id) },
@@ -297,8 +295,6 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
 
 const RECORDS_ITS_OWN = 'the handler records its own audit log row';
 const NOT_FOUND_ONLY = 'only ever answers 404';
-// An import sends its issues and files in many small requests; starting and finishing it are what the log records.
-const IMPORT_STEP = 'a step of an import, whose start and finish are recorded';
 
 /** State-changing routes the middleware does not log, each with the reason. */
 export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
@@ -321,12 +317,6 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'POST /api/ai/prompts': 'personal bookkeeping: a saved prompt only its owner sees',
   'DELETE /api/ai/prompts/:id': 'personal bookkeeping: a saved prompt only its owner sees',
   'POST /api/migration/backlog-api/test': 'connection test: reads from Backlog and changes nothing',
-  'POST /api/migration/imports/plan': 'reads only: what an import would link and create',
-  'POST /api/migration/imports/:id/issues': IMPORT_STEP,
-  'PUT /api/migration/imports/:id/attachments': IMPORT_STEP,
-  'POST /api/migration/imports/:id/attachments/multipart': IMPORT_STEP,
-  'PUT /api/migration/imports/:id/attachments/multipart/:upload/parts/:n': IMPORT_STEP,
-  'POST /api/migration/imports/:id/attachments/multipart/:upload/complete': IMPORT_STEP,
   'POST /api/projects/:key/webhooks/:id/test': 'connection test: sends a sample delivery',
   'POST /api/org/email-test': 'connection test: sends a test mail',
   'POST /api/mcp': 'in-process MCP router; each mutating tool invokes the underlying route handler which records its own audit log',

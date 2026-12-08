@@ -6,7 +6,6 @@ import type {
   BundleIssue,
   BundleStatus,
   BundleUser,
-  ImportAttachmentMeta,
   TasklogBundle,
 } from '../bundle.ts';
 import { emptyCounts } from './estimate.ts';
@@ -47,7 +46,16 @@ export interface ListDecision {
 }
 
 /** An attachment to send after the issues, with where to read it from. */
-export interface AttachmentToSend extends ImportAttachmentMeta {
+export interface AttachmentToSend {
+  source_key: string;
+  /** The source key of the issue. */
+  issue: string;
+  /** The source key of the comment the file was attached to. */
+  comment?: string;
+  filename: string;
+  content_type: string;
+  uploaded_at?: string;
+  owner_ref?: string;
   size: number | null;
   locator: string;
 }

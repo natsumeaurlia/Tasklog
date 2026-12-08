@@ -67,143 +67,75 @@ export function parseBundleUsers(raw: unknown): BundleUser[] {
   });
 }
 
-/** What the import does with one bundle user: link an existing account, invite a new one, or leave them out. */
-export interface UserDecision {
-  user: BundleUser;
-  result: 'linked' | 'invite' | 'none';
-  userId: number | null;
-  matchedBy: 'choice' | 'email' | 'name' | null;
-}
-
-export interface ResolveOptions {
-  /** The user IDs in use, collected for inviting when the importer could invite. */
-  takenUserIds?: Set<string>;
-  /**
-   * A space admin's import also links a ref with no email address and no choice to the one user with its display name,
-   * unless that user is suspended or waits for approval. The import API asks for it; JSON bundles keep linking by email.
-   */
-  byName?: boolean;
-}
-
 /**
- * Decides the Tasklog user behind each bundle user, without writing. `choices` holds what the importer picked for a ref:
- * a user id, or null for no link. A ref without a choice links to the user with the same email address, and is to be
- * invited when there is none, but only a space admin's import adds accounts. A ref the bundle repeats is decided once.
- * See `ResolveOptions` for the rest.
- */
-export async function resolveBundleUsers(
-  db: D1Database,
-  importer: AuthUser,
-  users: BundleUser[],
-  choices: Record<string, unknown> = {},
-  { takenUserIds, byName = false }: ResolveOptions = {}
-): Promise<UserDecision[]> {
-  const choiceIds = new Set<number>();
-  const lookupEmails = new Set<string>();
-  const lookupNames = new Set<string>();
-  for (const u of users) {
-    const choice = choices[u.ref];
-    if (choice === null) continue;
-    if (typeof choice === 'number') choiceIds.add(choice);
-    else if (validEmail(u.email)) lookupEmails.add(u.email);
-    else if (byName && importer.role === 'admin' && u.name.trim()) lookupNames.add(u.name.trim());
-  }
-
-  const existingById = new Set<number>();
-  const existingByEmail = new Map<string, number>();
-  const loadStmts: D1PreparedStatement[] = [];
-  // Keep PK and LOWER(email) lookups separate so SQLite uses the PK and covering email index directly.
-  if (choiceIds.size > 0) {
-    loadStmts.push(
-      db
-        .prepare('SELECT id, LOWER(email) AS email FROM users WHERE id IN (SELECT value FROM json_each(?))')
-        .bind(JSON.stringify([...choiceIds]))
-    );
-  }
-  if (lookupEmails.size > 0) {
-    loadStmts.push(
-      db
-        .prepare('SELECT id, LOWER(email) AS email FROM users WHERE LOWER(email) IN (SELECT value FROM json_each(?))')
-        .bind(JSON.stringify([...lookupEmails]))
-    );
-  }
-  const userLookupCount = loadStmts.length;
-  const existingByName = new Map<string, number>();
-  if (lookupNames.size > 0) {
-    loadStmts.push(
-      db
-        .prepare(
-          `SELECT name, MIN(id) AS id FROM users WHERE name IN (SELECT value FROM json_each(?))
-            GROUP BY name HAVING COUNT(*) = 1 AND MIN(status) IN ('active', 'invited')`
-        )
-        .bind(JSON.stringify([...lookupNames]))
-    );
-  }
-  const takenAt = loadStmts.length;
-  if (takenUserIds && importer.role === 'admin' && lookupEmails.size > 0) {
-    loadStmts.push(db.prepare('SELECT user_id FROM users'));
-  }
-  if (loadStmts.length > 0) {
-    const res = await db.batch(loadStmts);
-    for (let i = 0; i < userLookupCount; i++) {
-      for (const r of res[i].results as { id: number; email: string }[]) {
-        existingById.add(r.id);
-        existingByEmail.set(r.email, r.id);
-      }
-    }
-    if (lookupNames.size > 0) {
-      for (const r of res[userLookupCount].results as { name: string; id: number }[]) existingByName.set(r.name, r.id);
-    }
-    if (res.length > takenAt) {
-      for (const r of res[takenAt].results as { user_id: string }[]) takenUserIds!.add(r.user_id);
-    }
-  }
-
-  const seenRefs = new Set<string>();
-  const decisions: UserDecision[] = [];
-  for (const u of users) {
-    if (seenRefs.has(u.ref)) continue;
-    seenRefs.add(u.ref);
-    const choice = choices[u.ref];
-    const none: UserDecision = { user: u, result: 'none', userId: null, matchedBy: null };
-    if (choice === null) {
-      decisions.push(none);
-    } else if (typeof choice === 'number') {
-      decisions.push(existingById.has(choice) ? { user: u, result: 'linked', userId: choice, matchedBy: 'choice' } : none);
-    } else if (!validEmail(u.email)) {
-      // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
-      const named = lookupNames.size > 0 ? existingByName.get(u.name.trim()) : undefined;
-      decisions.push(named === undefined ? none : { user: u, result: 'linked', userId: named, matchedBy: 'name' });
-    } else {
-      const existing = existingByEmail.get(u.email);
-      if (existing !== undefined) decisions.push({ user: u, result: 'linked', userId: existing, matchedBy: 'email' });
-      else decisions.push(importer.role === 'admin' ? { user: u, result: 'invite', userId: null, matchedBy: null } : none);
-    }
-  }
-  return decisions;
-}
-
-/**
- * Links each bundle user as `resolveBundleUsers` decides, creating the invite-pending accounts it calls for.
- * Two refs with one email address share the account.
+ * Decides the Tasklog user behind each bundle user. `choices` holds what the importer picked for a ref:
+ * a user id, or null for no link. A ref without a choice links to the user with the same email address,
+ * and gets an invite-pending account when there is none, but only a space admin's import adds accounts.
  */
 export async function linkBundleUsers(
   db: D1Database,
   importer: AuthUser,
   users: BundleUser[],
-  choices: Record<string, unknown> = {},
-  { byName = false }: Pick<ResolveOptions, 'byName'> = {}
+  choices: Record<string, unknown> = {}
 ): Promise<UserLinks> {
-  const takenUserIds = new Set<string>();
-  const decisions = await resolveBundleUsers(db, importer, users, choices, { takenUserIds, byName });
   const byRef = new Map<string, number>();
+  let invited = 0;
+
+  const choiceIds = new Set<number>();
+  const lookupEmails = new Set<string>();
+  for (const u of users) {
+    const choice = choices[u.ref];
+    if (choice === null) continue;
+    if (typeof choice === 'number') choiceIds.add(choice);
+    else if (validEmail(u.email)) lookupEmails.add(u.email);
+  }
+
+  const existingById = new Set<number>();
+  const existingByEmail = new Map<string, number>();
+  const existingUserIds = new Set<string>();
+  const loadStmts: D1PreparedStatement[] = [];
+  if (choiceIds.size > 0 || lookupEmails.size > 0) {
+    loadStmts.push(
+      db
+        .prepare(
+          'SELECT id, LOWER(email) AS email FROM users WHERE id IN (SELECT value FROM json_each(?)) OR LOWER(email) IN (SELECT value FROM json_each(?))'
+        )
+        .bind(JSON.stringify([...choiceIds]), JSON.stringify([...lookupEmails]))
+    );
+  }
+  if (importer.role === 'admin' && lookupEmails.size > 0) {
+    loadStmts.push(db.prepare('SELECT user_id FROM users'));
+  }
+  if (loadStmts.length > 0) {
+    const res = await db.batch(loadStmts);
+    for (const r of res[0].results as { id: number; email: string }[]) {
+      existingById.add(r.id);
+      existingByEmail.set(r.email, r.id);
+    }
+    if (loadStmts.length > 1) {
+      for (const r of res[1].results as { user_id: string }[]) existingUserIds.add(r.user_id);
+    }
+  }
+
+  const seenRefs = new Set<string>();
   const toInvite: { userId: string; email: string; name: string; role: Exclude<UserRole, 'admin'>; color: string }[] = [];
   const pendingByEmail = new Map<string, number>();
   const pendingRefLinks: [string, number][] = [];
-  for (const { user: u, result, userId } of decisions) {
-    if (result === 'linked' && userId !== null) {
-      byRef.set(u.ref, userId);
-    } else if (result === 'invite') {
+  for (const u of users) {
+    if (seenRefs.has(u.ref)) continue;
+    seenRefs.add(u.ref);
+    const choice = choices[u.ref];
+    if (choice === null) continue;
+    if (typeof choice === 'number') {
+      if (existingById.has(choice)) byRef.set(u.ref, choice);
+      continue;
+    }
+    // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
+    if (!validEmail(u.email)) continue;
+    const existing = existingByEmail.get(u.email);
+    if (existing !== undefined) {
+      byRef.set(u.ref, existing);
+    } else if (importer.role === 'admin') {
       let inviteIdx = pendingByEmail.get(u.email);
       if (inviteIdx === undefined) {
         const base =
@@ -211,18 +143,17 @@ export async function linkBundleUsers(
             .toLowerCase()
             .replace(/[^a-z0-9_.-]/g, '')
             .slice(0, 28) || 'user';
-        let handle = base;
-        for (let n = 2; takenUserIds.has(handle); n++) handle = `${base}${n}`;
-        takenUserIds.add(handle);
+        let userId = base;
+        for (let n = 2; existingUserIds.has(userId); n++) userId = `${base}${n}`;
+        existingUserIds.add(userId);
         const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-        inviteIdx = toInvite.push({ userId: handle, email: u.email, name: u.name, role: u.role, color }) - 1;
+        inviteIdx = toInvite.push({ userId, email: u.email, name: u.name, role: u.role, color }) - 1;
         pendingByEmail.set(u.email, inviteIdx);
       }
       pendingRefLinks.push([u.ref, inviteIdx]);
     }
   }
 
-  let invited = 0;
   if (toInvite.length > 0) {
     const insRes = await db.batch(
       toInvite.map((u) =>

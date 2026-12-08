@@ -140,15 +140,12 @@ describe('importing a Tasklog JSON bundle', () => {
     assert.equal(projects(), before);
   });
 
-  it('takes the next free key on a second import and leaves the import tables alone', async () => {
-    const { app, sqlite, as } = await workspace();
+  it('takes the next free key on a second import', async () => {
+    const { app, as } = await workspace();
     await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(3) });
     const again = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(3) });
     assert.equal(again.status, 201);
     assert.equal(again.data.project.project_key, 'PIN_2');
-    const count = (table: string) => (sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
-    assert.equal(count('import_sources'), 0);
-    assert.equal(count('import_refs'), 0);
   });
 
   it('records the importer as the author when the importer is not a space admin', async () => {

@@ -23,7 +23,7 @@ interface TextRun {
   text: string;
 }
 
-export const MAX_INDEX_TEXT_CHARS = 16_000;
+const MAX_INDEX_TEXT_CHARS = 16_000;
 const MAX_SNIPPET_CHARS = 220;
 const MAX_QUERY_CHARS = 200;
 const MAX_QUERY_CLAUSES = 16;

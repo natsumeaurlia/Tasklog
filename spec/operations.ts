@@ -155,19 +155,6 @@ const section = (id: string, title: string, description: string, ops: SectionOp[
   ops: ops.map((item): Operation => ({ group: id, ...item })),
 });
 
-const IMP = '/api/migration/imports/{import}';
-const P_IMPORT: Fields = { import: id('取り込み') };
-const P_UPLOAD: Fields = { import: id('取り込み'), upload: id('アップロード') };
-const importAttachmentFields: Fields = {
-  source_key: reqStr('入手元での添付ファイルのキー。取り込み済みなら何もしない'),
-  issue: reqStr('添付先の課題の source_key'),
-  comment: str('ファイルへのリンクを末尾に足すコメントの source_key'),
-  filename: str('ファイル名'),
-  content_type: str('MIME タイプ'),
-  uploaded_at: str('アップロード日時（UTC の YYYY-MM-DD HH:MM:SS）'),
-  owner_ref: str('アップロードした人の ref'),
-};
-
 const SECTIONS = [
   section('auth', '認証・アカウント', 'ログイン、ユーザー登録、自分のアカウントと API キー。', [
     post('auth.login', `${AUTH}/login`, 'メールアドレス（またはユーザーID）とパスワードでログインする', {
@@ -1127,86 +1114,6 @@ const SECTIONS = [
     pj('POST', 'migration.importCsv', '/import/csv', 'Backlog の課題一覧 CSV から課題を追加する', {
       description: '「件名」列が必須。詳細・種別・状態・優先度・開始日・期限日の列があれば取り込む。',
       body: { csv: reqStr('CSV のテキスト') },
-    }),
-    post('migration.imports.plan', '/api/migration/imports/plan', '取り込みでユーザーとプロジェクトがどうなるかを、書き込まずに確かめる', {
-      description:
-        'ユーザーごとの結び付け（linked / invite / none）、取り込み済みかどうか、作るときのプロジェクトキーを返す。開けない取り込みは existing を null にし、existing_hidden: true を付ける。',
-      body: {
-        source: reqStr('入手元の種類（例: jooto）'),
-        has_ids: bool('入手元のデータに変わらない ID があるか'),
-        users: f('object[]', 'エクスポートのユーザー（ref、name、email、role）'),
-        user_links: obj('ref ごとに選んだユーザー ID。null は結び付けない'),
-        projects: f('object[]', '取り込むプロジェクト（source_project_key、name、project_key）'),
-      },
-    }),
-    post('migration.imports.create', '/api/migration/imports', 'エクスポートの見出しからプロジェクトを作り、取り込みを始める', {
-      description:
-        '同じ入手元のプロジェクトが取り込み中なら続きから再開し、ID のある入手元で完了済みなら追い取り込みにする。それ以外は 409 IMPORT_EXISTS。as_new を付けると別の取り込みとして作る（その別の取り込みが途中なら、同じ要求でそれを再開する）。使えるのは開始した人かスペース管理者で、その時点でプロジェクトのメンバーである人。メンバーやリストが増える再開はプロジェクト管理者だけ（403）。開けない取り込みの 409 には import_id と project_key を付けない。',
-      body: {
-        source: reqStr('入手元の種類（例: jooto）'),
-        source_project_key: reqStr('入手元でのプロジェクトのキー'),
-        fingerprint: str('エクスポートの内容を表す値。再開のときに同じファイルかどうかを見る'),
-        has_ids: bool('入手元のデータに変わらない ID があるか'),
-        user_links: obj('ref ごとに選んだユーザー ID。null は結び付けない'),
-        project: obj('プロジェクト（project_key、name、description、archived など）', { required: true }),
-        users: f('object[]', 'ユーザー（ref、name、email、role、project_role）'),
-        issueTypes: f('object[]', '種別（name、color）'),
-        statuses: f('object[]', '状態（name、color、is_closed、hidden_on_board）'),
-        categories: f('object[]', 'カテゴリー（name、color、display_order）'),
-        customFields: f('object[]', 'カスタム属性（name、field_type、options、required）'),
-        milestones: f('object[]', 'マイルストーン（name、description、start_date、release_due_date）'),
-        as_new: bool('取り込み済みでも別の取り込みとして新しく作る'),
-      },
-    }),
-    get('migration.imports.get', IMP, '取り込みの状態と、取り込み済みの件数を返す', { params: P_IMPORT }),
-    get('migration.imports.refs', `${IMP}/refs`, '取り込み済みのキーを source_key の順に返す', {
-      params: P_IMPORT,
-      query: {
-        kind: str('issue / comment / attachment。省略時は issue'),
-        after: str('このキーより後から返す。前の応答の next を渡す'),
-        limit: int('件数（既定 1000、最大 5000）'),
-      },
-    }),
-    post('migration.imports.issues', `${IMP}/issues`, '課題のまとまりを取り込む（課題 50 件、コメント 200 件、900KB まで）', {
-      description:
-        '取り込み済みの課題は変えず、取り込んでいないコメントだけを足す。番号が使われている課題は次の空き番号で入れ、renumbered と warnings に出す。source_key は 2000 文字まで、key_id は 999999999 まで。完了した取り込み（ID つきの取り込みを除く）には書かず 409 IMPORT_FINISHED。',
-      params: P_IMPORT,
-      body: { issues: f('object[]', 'エクスポートの課題。source_key と key_id が必須', { required: true }) },
-    }),
-    put('migration.imports.attachment', `${IMP}/attachments`, '添付ファイルを 1 個取り込む（32MiB まで）', {
-      description: '本文はファイルの中身。Content-Length が必須。',
-      params: P_IMPORT,
-      query: importAttachmentFields,
-    }),
-    post(
-      'migration.imports.multipartStart',
-      `${IMP}/attachments/multipart`,
-      '32MiB を超える添付ファイルのアップロードを始める、または再開する',
-      {
-        params: P_IMPORT,
-        body: { ...importAttachmentFields, size: reqInt('ファイルのバイト数（5GiB まで）') },
-      }
-    ),
-    put('migration.imports.multipartPart', `${IMP}/attachments/multipart/{upload}/parts/{n}`, '大きい添付ファイルのパートを 1 個送る', {
-      description:
-        '本文はパートの中身。最後のパートより前は 32MiB ちょうど、最後のパートは残りのバイト数で、違う大きさは 400。R2 がアップロードを持っていなければ 404 IMPORT_UPLOAD_NOT_FOUND を返し、開始からやり直せる。',
-      params: { ...P_UPLOAD, n: reqInt('パート番号（1 から）') },
-    }),
-    post(
-      'migration.imports.multipartComplete',
-      `${IMP}/attachments/multipart/{upload}/complete`,
-      '大きい添付ファイルのパートをつないで取り込む',
-      {
-        description:
-          'つないだファイルが size と違えば登録せず 400 IMPORT_UPLOAD_SIZE_MISMATCH。R2 がアップロードを持っていなければ 404 IMPORT_UPLOAD_NOT_FOUND を返し、開始からやり直せる。',
-        params: P_UPLOAD,
-      }
-    ),
-    post('migration.imports.finish', `${IMP}/finish`, '取り込みを完了にする', {
-      description:
-        '課題の番号を最大の番号の続きにし、Home の Wiki が無ければ入手元と件数を書いて作る。未完了のアップロードは中断し、中断できなかったものはもう一度呼ぶと中断し直す。何度呼んでもよい。',
-      params: P_IMPORT,
-      body: { notes: list('取り込まなかったものの説明。Home の Wiki に書く') },
     }),
   ]),
 ];

@@ -6,8 +6,8 @@ import { importedTime } from './time-of-day.ts';
 import type { AuthUser, RequestBody } from './types.ts';
 
 /**
- * The parts of an import both import paths share: creating the project from a bundle's header, and turning bundle
- * issues into rows that a handful of `INSERT ... SELECT ... FROM json_each(?)` statements write, one per table.
+ * What the JSON import writes: the project from a bundle's header, and the bundle's issues turned into rows that a
+ * handful of `INSERT ... SELECT ... FROM json_each(?)` statements write, one per table.
  * The bundle is untrusted input; every field is read defensively.
  */
 
@@ -37,12 +37,6 @@ export function jsonChunks(rows: readonly unknown[]): string[] {
   return out;
 }
 
-/**
- * The rows bound as `?2`, as a table. With `open`, a SQL condition, the table is empty unless it holds when the
- * statement runs, so a write that comes after its import closed writes nothing.
- */
-export const rowsOf = (open?: string) => (open ? `json_each(CASE WHEN ${open} THEN ?2 ELSE '[]' END)` : 'json_each(?2)');
-
 /** One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. */
 function rowStatements(
   db: D1Database,
@@ -56,10 +50,6 @@ function rowStatements(
 
 export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
 
-/** The longest source key an import keeps. Keys are kept whole, so two keys that differ only at the end stay apart. */
-export const MAX_SOURCE_KEY_CHARS = 2000;
-/** A source key as an import looks it up and stores it: the text of a string or number, trimmed. */
-export const sourceKeyOf = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '');
 export const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const truthy = (value: unknown) => value === true || value === 1 || value === '1' || value === 'true';
 const unique = <T>(items: T[]): T[] => [...new Set(items)];
@@ -82,7 +72,7 @@ export interface ImportedProjectRef {
 }
 
 /** The key a new project from `requested` gets: sanitised, at least two characters, and `_2`, `_3`... while in `taken`. */
-export function freeProjectKey(requested: unknown, taken: ReadonlySet<string>): string {
+function freeProjectKey(requested: unknown, taken: ReadonlySet<string>): string {
   let projectKey = sanitizeProjectKey(requested || 'IMPORT');
   if (projectKey.length < 2) projectKey = 'IMPORT';
   let candidate = projectKey;
@@ -105,42 +95,14 @@ export async function uniqueProjectKey(db: D1Database, requested: unknown): Prom
 
 const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
 
-const LIST_KEYS = ['issueTypes', 'statuses', 'categories', 'milestones', 'customFields'] as const;
 type ListGroup = 'types' | 'statuses' | 'categories' | 'milestones' | 'customFields';
 
-/**
- * Why a bundle header's lists cannot be imported, or null: each list that is there is an array of objects, and an
- * issue type or status has a name. Checked before anything is written.
- */
-export function headerListsError(header: RequestBody): string | null {
-  for (const key of LIST_KEYS) {
-    const items: unknown = header[key];
-    if (items === undefined || items === null) continue;
-    if (!Array.isArray(items)) return `${key} は配列で指定してください`;
-    for (const item of items as unknown[]) {
-      if (typeof item !== 'object' || item === null || Array.isArray(item)) return `${key} の要素はオブジェクトで指定してください`;
-      const name: unknown = (item as RequestBody).name;
-      if (
-        (key === 'issueTypes' || key === 'statuses') &&
-        ((typeof name !== 'string' && typeof name !== 'number') || String(name).trim() === '')
-      ) {
-        return `${key} の要素には name を指定してください`;
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * The statements that add a bundle header's issue types, statuses, categories, milestones and custom fields. With
- * `onlyMissing`, each adds its row only while the project has none of that name, so two requests adding the same
- * list at once add it once.
- */
+/** The statements that add a bundle header's issue types, statuses, categories, milestones and custom fields. */
 function listStatements(
   db: D1Database,
   projectId: number,
   header: RequestBody,
-  { defaults, orderFrom, onlyMissing = false }: { defaults: boolean; orderFrom: { types: number; statuses: number }; onlyMissing?: boolean }
+  { defaults, orderFrom }: { defaults: boolean; orderFrom: { types: number; statuses: number } }
 ) {
   const typesIn = list(header.issueTypes);
   const statusesIn = list(header.statuses);
@@ -157,10 +119,9 @@ function listStatements(
 
   const insert = (table: string, row: Record<string, unknown>) => {
     const cols = Object.keys(row);
-    const missing = onlyMissing ? ` WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE project_id = ? AND name = ?)` : '';
     return db
-      .prepare(`INSERT INTO ${table} (${cols.join(', ')}) SELECT ${cols.map(() => '?').join(', ')}${missing}`)
-      .bind(...cols.map((col) => row[col]), ...(onlyMissing ? [projectId, row.name] : []));
+      .prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+      .bind(...cols.map((col) => row[col]));
   };
   const groups = {
     types: types.map((t, i) =>
@@ -222,17 +183,15 @@ function listStatements(
 
 /**
  * Creates the project a bundle header describes, with its members, lists and settings, and returns their ids by name.
- * `finalize` adds statements to the same batch, which the import API uses to record the import. When that batch fails,
- * the bare project row is removed again so a retry does not take the next key.
+ * When that batch fails, the bare project row is removed again so a retry does not take the next key.
  */
 export async function createImportedProject(
   db: D1Database,
   importer: AuthUser,
   header: RequestBody,
   links: UserLinks,
-  users: BundleUser[],
-  finalize: (projectId: number) => D1PreparedStatement[] = () => []
-): Promise<{ project: ImportedProjectRef; lists: ProjectLists; finalizeResults: D1Result[] }> {
+  users: BundleUser[]
+): Promise<{ project: ImportedProjectRef; lists: ProjectLists }> {
   const projectKey = await uniqueProjectKey(db, header.project?.project_key);
   const p: RequestBody = header.project || {};
   const name = String(p.name || projectKey);
@@ -259,7 +218,7 @@ export async function createImportedProject(
   const projectId = res.meta.last_row_id;
 
   // Everything after the project row is undone with it, building the statements included.
-  let setup: { groups: ReturnType<typeof listStatements>; offsets: Record<ListGroup, number>; finalizeStart: number; results: D1Result[] };
+  let setup: { groups: ReturnType<typeof listStatements>; offsets: Record<ListGroup, number>; results: D1Result[] };
   try {
     const lists = listStatements(db, projectId, header, { defaults: true, orderFrom: { types: 0, statuses: 0 } });
     const statements = [
@@ -273,9 +232,7 @@ export async function createImportedProject(
       offsets[key] = statements.length;
       statements.push(...lists.groups[key]);
     }
-    const finalizeStart = statements.length;
-    statements.push(...finalize(projectId));
-    setup = { groups: lists, offsets, finalizeStart, results: await db.batch(statements) };
+    setup = { groups: lists, offsets, results: await db.batch(statements) };
   } catch (err) {
     await db.prepare('DELETE FROM projects WHERE id = ?').bind(projectId).run();
     throw err;
@@ -296,12 +253,11 @@ export async function createImportedProject(
       defaultTypeId: [...types.values()][0] ?? null,
       defaultStatusId: [...statuses.values()][0] ?? null,
     },
-    finalizeResults: setup.results.slice(setup.finalizeStart),
   };
 }
 
 /** Makes each linked bundle user a member of the project, an admin when the bundle says so, a guest account a member. */
-export function memberStatements(
+function memberStatements(
   db: D1Database,
   projectId: number,
   importer: AuthUser,
@@ -320,66 +276,6 @@ export function memberStatements(
         .bind(projectId, u.project_role === 'admin' ? 'admin' : 'member', memberId),
     ];
   });
-}
-
-/** Reads the ids of a project's lists by name; the first type and status are the defaults, as on creation. */
-export async function readProjectLists(db: D1Database, projectId: number): Promise<ProjectLists> {
-  const [types, statuses, categories, milestones, customFields] = await db.batch(projectListStatements(db, projectId));
-  return projectListsFrom([types, statuses, categories, milestones, customFields]);
-}
-
-export function projectListStatements(db: D1Database, projectId: number): D1PreparedStatement[] {
-  return [
-    db.prepare('SELECT id, name FROM issue_types WHERE project_id = ? ORDER BY display_order, id').bind(projectId),
-    db.prepare('SELECT id, name FROM statuses WHERE project_id = ? ORDER BY display_order, id').bind(projectId),
-    db.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY id').bind(projectId),
-    db.prepare('SELECT id, name FROM milestones WHERE project_id = ? ORDER BY id').bind(projectId),
-    db.prepare('SELECT id, name FROM custom_fields WHERE project_id = ? ORDER BY id').bind(projectId),
-  ];
-}
-
-export function projectListsFrom(results: D1Result[]): ProjectLists {
-  const byName = (r: D1Result) => new Map((r.results as { id: number; name: string }[]).map((row): [string, number] => [row.name, row.id]));
-  const [types, statuses, categories, milestones, customFields] = results;
-  const firstId = (r: D1Result) => (r.results[0] as { id: number } | undefined)?.id ?? null;
-  return {
-    types: byName(types),
-    statuses: byName(statuses),
-    categories: byName(categories),
-    milestones: byName(milestones),
-    customFields: byName(customFields),
-    defaultTypeId: firstId(types),
-    defaultStatusId: firstId(statuses),
-  };
-}
-
-/**
- * Statements that add the lists of a bundle header that the project lacks by name, after the ones it has.
- * Returning the statements lets the caller write them in one batch alongside member and source updates.
- */
-export async function missingListStatements(db: D1Database, projectId: number, header: RequestBody): Promise<D1PreparedStatement[]> {
-  const [types, statuses, categories, milestones, customFields, order] = await db.batch([
-    ...projectListStatements(db, projectId),
-    db
-      .prepare(
-        `SELECT (SELECT COALESCE(MAX(display_order), 0) FROM issue_types WHERE project_id = ?1) AS types,
-                (SELECT COALESCE(MAX(display_order), 0) FROM statuses WHERE project_id = ?1) AS statuses`
-      )
-      .bind(projectId),
-  ]);
-  const have = (r: D1Result) => new Set((r.results as { name: string }[]).map((row) => row.name));
-  const missing = (items: unknown, names: Set<string>) =>
-    (list(items) as (RequestBody | null)[]).filter((x): x is RequestBody => Boolean(x?.name) && !names.has(String(x!.name)));
-  const partial: RequestBody = {
-    issueTypes: missing(header.issueTypes, have(types)),
-    statuses: missing(header.statuses, have(statuses)),
-    categories: missing(header.categories, have(categories)),
-    milestones: missing(header.milestones, have(milestones)),
-    customFields: missing(header.customFields, have(customFields)),
-  };
-  const from = order.results[0] as { types: number; statuses: number };
-  const { groups } = listStatements(db, projectId, partial, { defaults: false, orderFrom: from, onlyMissing: true });
-  return Object.values(groups).flat();
 }
 
 /** Who the people a bundle names are in Tasklog. */
@@ -420,8 +316,6 @@ export interface CommentRow {
   l: string;
   a: number;
   at: string;
-  /** The comment's key at its source, when it has one. */
-  sk: string | null;
 }
 
 export interface IssueRows {
@@ -516,7 +410,6 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
         l: JSON.stringify(changeLog),
         a: people.author(cm.author_ref) ?? (cm.author ? people.byName.get(String(cm.author)) : undefined) ?? people.importerId,
         at,
-        sk: sourceKeyOf(cm.source_key) || null,
       },
     ];
   });
@@ -525,39 +418,35 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
 const VALUE = (field: string) => `json_extract(j.value, '$.${field}')`;
 const ISSUE_OF_ROW = `JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
 
-const insertIssues = (rows: string) => `INSERT INTO issues (
+const INSERT_ISSUES = `INSERT INTO issues (
     project_id, key_id, issue_key, issue_type_id, summary, description,
     status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
     estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at, start_time, due_time
   )
   SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(VALUE).join(', ')}
-  FROM ${rows} j ORDER BY j.key`;
+  FROM json_each(?2) j ORDER BY j.key`;
 
-/**
- * The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. With
- * `open`, they write only while it holds (see `rowsOf`).
- */
-export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string, open?: string): D1PreparedStatement[] {
-  const from = rowsOf(open);
+/** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
+export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string): D1PreparedStatement[] {
   return [
-    ...rowStatements(db, insertIssues(from), projectId, rows.issues),
+    ...rowStatements(db, INSERT_ISSUES, projectId, rows.issues),
     ...rowStatements(
       db,
       `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
-       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM ${from} j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
       projectId,
       rows.assignees,
       now
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${VALUE('c')} FROM ${from} j ${ISSUE_OF_ROW}`,
+      `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${VALUE('c')} FROM json_each(?2) j ${ISSUE_OF_ROW}`,
       projectId,
       rows.categories
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${VALUE('u')}, ?3 FROM ${from} j ${ISSUE_OF_ROW}`,
+      `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${VALUE('u')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
       projectId,
       rows.watchers,
       now
@@ -565,7 +454,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ...rowStatements(
       db,
       `INSERT INTO issue_checklists (issue_id, title, position, created_at)
-       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM ${from} j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
       projectId,
       rows.checklists,
       now
@@ -574,7 +463,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
       db,
       `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
        SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(VALUE).join(', ')}, ?3, ?3
-       FROM ${from} j ${ISSUE_OF_ROW}
+       FROM json_each(?2) j ${ISSUE_OF_ROW}
        JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}
        ORDER BY j.key`,
       projectId,
@@ -582,22 +471,6 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
       now
     ),
   ];
-}
-
-/** Records the source key of each issue written by key id, so a later request knows it is imported. */
-export function issueRefStatements(
-  db: D1Database,
-  projectId: number,
-  refs: readonly { k: number; sk: string }[],
-  open?: string
-): D1PreparedStatement[] {
-  return rowStatements(
-    db,
-    `INSERT INTO import_refs (project_id, kind, source_key, target_id)
-     SELECT ?1, 'issue', ${VALUE('sk')}, i.id FROM ${rowsOf(open)} j ${ISSUE_OF_ROW}`,
-    projectId,
-    refs
-  );
 }
 
 /** Writes comments of issues found by key id in a few statements, for imports that keep no record of each comment. */

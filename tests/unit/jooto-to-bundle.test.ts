@@ -1,7 +1,5 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
-import { issuePieces, issuesToSend, nextIssueRequest, oversizedIssues } from '../../importers/bundle.ts';
-import type { BundleIssue } from '../../importers/bundle.ts';
 import { estimateRows, freePlanNote } from '../../importers/jooto/estimate.ts';
 import type { JBoard, JList, JTask, JootoSnapshot } from '../../importers/jooto/model.ts';
 import {
@@ -348,109 +346,5 @@ describe('Jooto to Tasklog: people and keys', () => {
     assert.equal(estimateRows(project.counts), 5 * 22 + 3 * 4 + 2 + 2 * 2 + 3 * 2 + 2 * 3 + 3 + 7);
     assert.equal(freePlanNote(100_000), null);
     assert.match(freePlanNote(100_001) ?? '', /Free/);
-  });
-});
-
-describe('Import requests: chunks', () => {
-  const comment = (n: number, content = 'c') => ({
-    content,
-    author_ref: null,
-    author: null,
-    created_at: '2026-01-01 00:00:00',
-    source_key: `cm${n}`,
-  });
-  const issue = (key: string, comments: number, description = ''): BundleIssue => ({
-    key_id: 1,
-    summary: key,
-    description,
-    issue_type_name: 'タスク',
-    status_name: 'A',
-    priority_id: 3,
-    category_name: null,
-    assignee_ref: null,
-    start_date: '',
-    due_date: '',
-    estimated_hours: null,
-    actual_hours: null,
-    custom_fields: {},
-    created_by_ref: null,
-    source_key: key,
-    comments: Array.from({ length: comments }, (_, i) => comment(i)),
-  });
-
-  it('splits an issue with too many comments or too many bytes into pieces', () => {
-    assert.deepEqual(
-      issuePieces(issue('t1', 450)).map((piece) => piece.comments.length),
-      [200, 200, 50]
-    );
-    const big = { ...issue('t2', 0), comments: [comment(1, 'x'.repeat(500_000)), comment(2, 'y'.repeat(500_000))] };
-    assert.deepEqual(
-      issuePieces(big).map((piece) => piece.comments.map((c) => c.source_key)),
-      [['cm1'], ['cm2']]
-    );
-    assert.equal(issuePieces(issue('t3', 3)).length, 1);
-  });
-
-  it('fits every request of a split issue in the byte limit, counting the request around it', () => {
-    const body = (pieces: readonly unknown[]) => new TextEncoder().encode(JSON.stringify({ issues: pieces })).length;
-    const base = new TextEncoder().encode(JSON.stringify(issue('t4', 0))).length;
-    // Two comments that bring the issue to 899,999 bytes: alone it fits, in a request it does not.
-    const half = Math.floor((899_999 - base - 1) / 2);
-    const comments = [comment(1), comment(2)].map((c) => ({ ...c, content: '' }));
-    const pad = half - new TextEncoder().encode(JSON.stringify(comments[0])).length;
-    const nearly = { ...issue('t4', 0), comments: comments.map((c) => ({ ...c, content: 'x'.repeat(pad) })) };
-    const total = new TextEncoder().encode(JSON.stringify(nearly)).length;
-    assert.ok(total <= 899_999 && total > 900_000 - body([]), String(total));
-    const pieces = issuePieces(nearly);
-    assert.equal(pieces.length, 2);
-    for (let at = 0; at < pieces.length;) {
-      const request = nextIssueRequest(pieces, at, 50);
-      assert.ok(body(request) <= 900_000, String(body(request)));
-      at += request.length;
-    }
-
-    // A later piece carries only what finds the issue imported, so a long description is not sent again with it.
-    const described = { ...issue('t5', 0, 'd'.repeat(600_000)), comments: [1, 2, 3].map((n) => comment(n, 'c'.repeat(150_000))) };
-    const split = issuePieces(described);
-    assert.deepEqual(
-      split.map((piece) => [Object.keys(piece).length > 3 ? 'whole' : Object.keys(piece).sort().join(','), piece.comments.length]),
-      [
-        ['whole', 1],
-        ['comments,key_id,source_key', 2],
-      ]
-    );
-  });
-
-  it('names the issues no request can carry, before anything is sent', () => {
-    const huge = { ...issue('t6', 0), key_id: 6, comments: [comment(1, 'z'.repeat(950_000))] };
-    const long = { ...issue('t7', 0, 'd'.repeat(950_000)), key_id: 7 };
-    assert.deepEqual(
-      oversizedIssues([issue('t1', 3), huge, issue('t8', 450), long]).map((i) => i.key_id),
-      [6, 7]
-    );
-  });
-
-  it('fills a request up to the count, the comments and never two pieces of one issue', () => {
-    const pieces = [issue('a', 150), issue('b', 40), issue('c', 20), ...issuePieces(issue('d', 250)), issue('e', 0)];
-    const requests: string[][] = [];
-    for (let at = 0; at < pieces.length;) {
-      const request = nextIssueRequest(pieces, at, 3);
-      requests.push(request.map((piece) => `${piece.source_key}:${piece.comments.length}`));
-      at += request.length;
-    }
-    assert.deepEqual(requests, [['a:150', 'b:40'], ['c:20'], ['d:200'], ['d:50', 'e:0']]);
-  });
-
-  it('leaves out imported issues and keeps their comments not imported yet', () => {
-    const left = issuesToSend([issue('a', 2), issue('b', 2), issue('c', 1)], new Set(['a', 'b']), new Set(['cm0', 'cm1']));
-    assert.deepEqual(
-      left.map((piece) => [piece.source_key, piece.comments.length]),
-      [['c', 1]]
-    );
-    const partly = issuesToSend([issue('a', 3)], new Set(['a']), new Set(['cm0']));
-    assert.deepEqual(
-      partly[0].comments.map((c) => c.source_key),
-      ['cm1', 'cm2']
-    );
   });
 });
