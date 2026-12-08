@@ -9,6 +9,7 @@ import type { Io } from '../../cli/src/io.ts';
 import { ImportClient } from '../../cli/src/jooto/client.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import { sendAttachments } from '../../cli/src/jooto/upload.ts';
+import { ConnectionError } from '../../cli/src/http.ts';
 import { main } from '../../cli/src/main.ts';
 import type { BundleIssue, BundleUser, ImportCreateRequest, ImportPlanRequest } from '../../importers/bundle.ts';
 import type { AttachmentToSend } from '../../importers/jooto/to-bundle.ts';
@@ -56,6 +57,8 @@ class FakeServer {
   tooLarge: (issues: BundleIssue[]) => boolean = () => false;
   isAdmin = true;
   partSize = 33_554_432;
+  /** Drops the connection on this many file requests before answering. */
+  dropUploads = 0;
   private issueCalls = 0;
   private uploadIds = 0;
 
@@ -245,6 +248,10 @@ function ioFor(server: FakeServer, out: string[], err: string[], options: { inte
     ask: () => Promise.resolve(answers.shift() ?? ''),
     connect: () => (request) => Promise.resolve(server.handle(structuredClone(request))),
     fetch: async (_connection, target, init) => {
+      if (server.dropUploads > 0) {
+        server.dropUploads--;
+        throw new ConnectionError('https://tasklog.test', new Error('connection reset'));
+      }
       const bytes = new Uint8Array(init?.body as Uint8Array);
       const answer = server.handleBytes(init?.method ?? 'GET', target, bytes);
       return new Response(JSON.stringify(answer.data), { status: answer.status });
@@ -592,7 +599,11 @@ describe('sending attachments', () => {
     const result = await run(server, ['jooto', 'run', zipFile, '--yes', '--only', '開発 Alpha', '--skip-attachments']);
     assert.equal(result.code, 0, result.err);
     const stored = server.imports.get('b1')!;
-    const client = new ImportClient(ioFor(server, [], []), { url: 'https://tasklog.test', apiKey: 'pk_test' }, () => Promise.resolve());
+    const sleeps: number[] = [];
+    const client = new ImportClient(ioFor(server, [], []), { url: 'https://tasklog.test', apiKey: 'pk_test' }, (ms) => {
+      sleeps.push(ms);
+      return Promise.resolve();
+    });
     const files = {
       read: (locator: string) => Promise.resolve(FIXTURE_FILES[Number(locator.split('/')[1])].data),
       async *pieces(locator: string, size: number) {
@@ -608,7 +619,7 @@ describe('sending attachments', () => {
       size: FIXTURE_FILES[id].data.length,
       locator: `attachment/${id}/${FIXTURE_FILES[id].name}`,
     });
-    return { server, stored, client, files, attachment };
+    return { server, stored, client, files, attachment, sleeps };
   };
 
   it('sends a large file in parts and leaves out the parts the server holds', async () => {
@@ -642,6 +653,15 @@ describe('sending attachments', () => {
 
     const again = await sendAttachments(client, stored.id, [attachment(301, 't106')], files, () => {}, { limit: 5 });
     assert.deepEqual(again, { sent: 0, skipped: 1, orphaned: [] });
+  });
+
+  it('sends a file again after the connection drops', async () => {
+    const { server, stored, client, files, attachment, sleeps } = await setup();
+    server.dropUploads = 2;
+    const result = await sendAttachments(client, stored.id, [attachment(303, 't102')], files, () => {});
+    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: [] });
+    assert.deepEqual(sleeps, [1000, 4000]);
+    assert.deepEqual(stored.attachments.get('a303')!.bytes, FIXTURE_FILES[303].data);
   });
 
   it('passes over a file whose issue the import does not hold', async () => {
