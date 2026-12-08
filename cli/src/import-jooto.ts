@@ -21,6 +21,8 @@ import type { InspectReport } from './jooto/inspect.ts';
 import { activeUsers, decideProject, sendProject, whoImports } from './jooto/push.ts';
 import type { ImportResult, ProjectAction } from './jooto/push.ts';
 import { ImportRecord } from './jooto/record.ts';
+import { sendAttachments } from './jooto/upload.ts';
+import type { AttachmentsSent } from './jooto/upload.ts';
 import { openCsv } from './jooto/source.ts';
 import type { JootoSource } from './jooto/source.ts';
 import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
@@ -606,12 +608,13 @@ interface ProjectOutcome {
   project: { id: number; project_key: string };
   counts: ImportResult['counts'] | null;
   users: ImportResult['users'] | null;
-  attachments: { sent: number; left: number };
+  attachments: { sent: number; found: number };
   warnings: string[];
 }
 
 interface Push {
   run: Run;
+  connection: Connection;
   transport: Transport;
   record: ImportRecord;
   prepared: Prepared[];
@@ -635,7 +638,7 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
       project: action.project,
       counts: null,
       users: null,
-      attachments: { sent: 0, left: 0 },
+      attachments: { sent: 0, found: 0 },
       warnings,
     };
   }
@@ -669,15 +672,43 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
     io.err(`${prepared.key}: 前回の送信で作られていたプロジェクトを使います`);
     record.set(entry, { ...record.get(entry)!, status: 'imported', project: action.project });
   }
-  const left = prepared.send.length;
-  if (left === 0) record.set(entry, { ...record.get(entry)!, status: 'done' });
+  const target = project!;
+  let sent: AttachmentsSent = { sent: 0, found: 0, tooLarge: [] };
+  if (prepared.send.length > 0 && run.source.files) {
+    try {
+      sent = await sendAttachments(
+        {
+          io,
+          connection: push.connection,
+          transport,
+          project: target,
+          files: run.source.files,
+          record,
+          entry,
+          maxBytes: run.options.limits.attachment,
+        },
+        prepared.send,
+        (text) => io.err(`${target.project_key}: ${text}`)
+      );
+    } catch (err) {
+      io.err(`${target.project_key}: 添付ファイルの送信が途中で止まりました。同じコマンドをもう一度実行すると、続きから送ります`);
+      throw err;
+    }
+    if (sent.found > 0) io.err(`${target.project_key}: 前回送り終えていた添付ファイル ${sent.found} 件は送り直しませんでした`);
+    for (const filename of sent.tooLarge) {
+      const warning = `${filename} は読み込むと 25MB を超えていたため送りませんでした`;
+      io.err(`警告: ${warning}`);
+      warnings.push(warning);
+    }
+  }
+  record.set(entry, { ...record.get(entry)!, status: 'done' });
   return {
     name: prepared.project.name,
     state: action.action === 'new' ? 'imported' : 'resumed',
-    project: project!,
+    project: target,
     counts: result?.counts ?? null,
     users: result?.users ?? null,
-    attachments: { sent: 0, left },
+    attachments: { sent: sent.sent, found: sent.found },
     warnings,
   };
 }
@@ -685,7 +716,7 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
 function outcomeLine(outcome: ProjectOutcome): string | null {
   const { project, counts, users, attachments } = outcome;
   if (outcome.state === 'skipped') return null;
-  const files = `添付 ${attachments.sent} 件${attachments.left > 0 ? `（未送信 ${attachments.left} 件。同じコマンドで続きを送れます）` : ''}`;
+  const files = `添付 ${attachments.sent} 件${attachments.found > 0 ? `（送信済みだった ${attachments.found} 件を除く）` : ''}`;
   if (outcome.state === 'resumed') return `続きを送りました: ${project.project_key} (${outcome.name}) [${files}]`;
   return `取り込みました: ${project.project_key} (${outcome.name}) [課題 ${counts?.issues ?? 0}件 / コメント ${counts?.comments ?? 0}件 / 紐付け ${users?.linked ?? 0}名 / 招待 ${users?.invited ?? 0}名 / ${files}]`;
 }
@@ -798,7 +829,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
       for (const warning of warnings) io.err(`警告: ${warning}`);
       const all = prepared.flatMap((p) => shown(p));
       userSummary([...new Map(all.map((d) => [d.ref, d])).values()], importer).forEach((line) => io.err(line));
-      const push: Push = { run, transport, record, prepared, keepBundles };
+      const push: Push = { run, connection: connection!, transport, record, prepared, keepBundles };
       imported = [];
       for (const [index, action] of actions.entries())
         imported.push(await pushProject(push, index, action as Exclude<ProjectAction, { action: 'stop' }>));

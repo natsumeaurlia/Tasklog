@@ -20,6 +20,8 @@ import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
 import { UsageError } from '../../spec/client.ts';
+import { buildJootoExportZip, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
+import type { ExportFixtureOptions } from '../helpers/jooto-export-fixture.ts';
 import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -101,7 +103,15 @@ export async function tasklog(deps: Partial<JootoImportDeps> = {}) {
     const dir = path.join(home, 'imports');
     return fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => path.join(dir, name)) : [];
   };
-  return { sqlite, STORAGE, seen, run, count, home, recordFiles, setTap: (next: Tap) => void (tap = next) };
+  /** A file as `handle` downloads it. */
+  const download = async (id: number, handle = 'admin') => {
+    const res = await fetch(new URL(`/api/attachments/${id}/download`, server.url), {
+      headers: { 'X-API-Key': seededApiKey(sqlite, handle) },
+    });
+    assert.equal(res.status, 200);
+    return new Uint8Array(await res.arrayBuffer());
+  };
+  return { sqlite, STORAGE, seen, run, count, home, recordFiles, download, setTap: (next: Tap) => void (tap = next) };
 }
 
 const HEADER = 'リスト,タスク番号,タスク名,説明,ラベル,担当者,開始日,締切日,チェックリスト,チェックリスト項目,コメント';
@@ -310,5 +320,145 @@ describe('tasklog import jooto: when a send was cut off', () => {
     const { run, csv, sqlite } = await cutOff('OTHER');
     sqlite.prepare("UPDATE projects SET created_by = (SELECT id FROM users WHERE user_id = 'sato') WHERE project_key = 'OTHER'").run();
     await assert.rejects(run([csv, '--target-key', 'OTHER']), /プロジェクトキー OTHER は別の人が作ったプロジェクトに使われています/);
+  });
+});
+
+describe('tasklog import jooto: attachments', () => {
+  const writeZip = (name: string, options: ExportFixtureOptions = {}) => {
+    const file = path.join(scratch, name);
+    fs.writeFileSync(file, buildJootoExportZip(options));
+    return file;
+  };
+  const filesOf = (sqlite: { prepare(sql: string): { all(...params: string[]): unknown[] } }, key: string) =>
+    sqlite
+      .prepare(
+        `SELECT a.id, a.filename, a.size_bytes AS size, i.key_id AS issue FROM attachments a JOIN issues i ON i.id = a.issue_id
+           JOIN projects p ON p.id = a.project_id WHERE p.project_key = ? ORDER BY a.filename`
+      )
+      .all(key) as { id: number; filename: string; size: number; issue: number }[];
+  const homeOf = (sqlite: { prepare(sql: string): { get(...params: string[]): unknown } }, key: string) =>
+    (
+      sqlite
+        .prepare("SELECT w.content FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.project_key = ? AND w.name = 'Home'")
+        .get(key) as { content: string }
+    ).content;
+  const uploads = (seen: { method: string; path: string; status: number }[]) =>
+    seen.filter((request) => request.method === 'POST' && request.path.endsWith('/files/upload')).map((request) => request.status);
+
+  it('sends each file to its issue, and the downloads are the bytes of the export', async () => {
+    const { run, seen, sqlite, download, recordFiles } = await tasklog();
+    const zip = writeZip('files.zip');
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'FILES']);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(uploads(seen), [201, 201, 201]);
+    assert.match(result.out, /取り込みました: FILES \(開発 Alpha\) \[.*添付 3 件\]/);
+
+    const files = filesOf(sqlite, 'FILES');
+    assert.deepEqual(
+      files.map(({ filename, size }) => ({ filename, size })),
+      [
+        { filename: 'screen.png', size: 12 },
+        { filename: 'デザイン仕様.pdf', size: 17 },
+        { filename: '手順.txt', size: 23 },
+      ]
+    );
+    const byName = new Map(Object.values(FIXTURE_FILES).map((file) => [file.name, file.data]));
+    for (const file of files) assert.deepEqual(await download(file.id), byName.get(file.filename));
+
+    const record = JSON.parse(fs.readFileSync(recordFiles()[0], 'utf8')) as {
+      imports: Record<string, { status: string; attachments: Record<string, { id: number }> }>;
+    };
+    const entry = Object.values(record.imports)[0];
+    assert.equal(entry.status, 'done');
+    assert.deepEqual(new Set(Object.values(entry.attachments).map((a) => a.id)), new Set(files.map((file) => file.id)));
+    assert.doesNotMatch(JSON.stringify(record), /screen|手順|仕様/);
+
+    const again = await run([zip, '-p', '開発 Alpha', '--target-key', 'FILES']);
+    assert.equal(again.code, 0, again.err);
+    assert.deepEqual(uploads(seen), []);
+    assert.equal(filesOf(sqlite, 'FILES').length, 3);
+  });
+
+  it('stops before sending a file over the limit unless --allow-partial, and then lists it on the Home page', async () => {
+    const { run, seen, sqlite } = await tasklog({ limits: { body: 48 * 1024 * 1024, attachment: 16 } });
+    const zip = writeZip('large.zip');
+    await assert.rejects(
+      run([zip, '-p', '開発 Alpha', '--target-key', 'BIG']),
+      /移せない添付ファイルが 2 個あります（開発 Alpha）。添付を除いて取り込むには --allow-partial/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'BIG', '--allow-partial', '--json']);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(uploads(seen), [201]);
+    assert.deepEqual(
+      filesOf(sqlite, 'BIG').map((file) => file.filename),
+      ['screen.png']
+    );
+    assert.match(
+      homeOf(sqlite, 'BIG'),
+      /25MB を超えるため送らなかった添付 2 個: (手順\.txt、デザイン仕様\.pdf|デザイン仕様\.pdf、手順\.txt)/
+    );
+    const report = JSON.parse(result.out) as {
+      partial: boolean;
+      exported: { attachments: { skipped: { filename: string; reason: string }[] } }[];
+    };
+    assert.equal(report.partial, true);
+    assert.deepEqual(report.exported[0].attachments.skipped.map((skip) => `${skip.filename}:${skip.reason}`).sort(), [
+      'デザイン仕様.pdf:too_large',
+      '手順.txt:too_large',
+    ]);
+  });
+
+  it('takes an attachment whose file the export lacks as lost, and notes it on the Home page', async () => {
+    const { run, seen, sqlite } = await tasklog();
+    const zip = writeZip('missing.zip', { omitFiles: [303] });
+    await assert.rejects(run([zip, '-p', '開発 Alpha', '--target-key', 'LACK']), /移せない添付ファイルが 1 個あります/);
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'LACK', '--allow-partial']);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(uploads(seen), [201, 201]);
+    assert.match(homeOf(sqlite, 'LACK'), /エクスポートにファイルが無い添付 1 個: デザイン仕様\.pdf/);
+  });
+
+  it('carries on after an upload whose answer was lost, and finds the files already on the issue instead of sending them again', async () => {
+    const server = await tasklog();
+    const { run, sqlite, seen, recordFiles } = server;
+    const zip = writeZip('resume.zip');
+    let uploaded = 0;
+    server.setTap(async (request, forward) => {
+      const response = await forward();
+      if (request.method === 'POST' && new URL(request.url).pathname.endsWith('/files/upload') && ++uploaded === 2)
+        return new Response('upstream went away', { status: 502 });
+      return response;
+    });
+    await assert.rejects(run([zip, '-p', '開発 Alpha', '--target-key', 'RESUME']), /HTTP 502/);
+    const file = recordFiles()[0];
+    const read = () =>
+      Object.values(
+        (JSON.parse(fs.readFileSync(file, 'utf8')) as { imports: Record<string, { status: string; attachments: Record<string, unknown> }> })
+          .imports
+      )[0];
+    assert.equal(read().status, 'imported');
+    const arrived = filesOf(sqlite, 'RESUME');
+    assert.ok(arrived.length >= 2 && arrived.length > Object.keys(read().attachments).length);
+
+    // The record also loses the files that did get an answer, and the server keeps a name in decomposed form.
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { imports: Record<string, { attachments: object }> };
+    for (const entry of Object.values(raw.imports)) entry.attachments = {};
+    fs.writeFileSync(file, JSON.stringify(raw));
+    for (const { id, filename } of arrived)
+      sqlite.prepare('UPDATE attachments SET filename = ? WHERE id = ?').run(filename.normalize('NFD'), id);
+
+    server.setTap((_request, forward) => forward());
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'RESUME']);
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, new RegExp(`RESUME: 前回送り終えていた添付ファイル ${arrived.length} 件は送り直しませんでした`));
+    assert.equal(uploads(seen).length, 3 - arrived.length);
+    assert.deepEqual(
+      filesOf(sqlite, 'RESUME').map((f) => f.filename.normalize('NFC')),
+      ['screen.png', 'デザイン仕様.pdf', '手順.txt']
+    );
+    assert.equal(read().status, 'done');
+    assert.equal(Object.keys(read().attachments).length, 3);
   });
 });

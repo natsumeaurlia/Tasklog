@@ -36,7 +36,7 @@ type Rows = Record<string, SQLInputValue[][]>;
 export const FIXTURE_FILES: Readonly<Record<number, { name: string; data: Uint8Array }>> = {
   301: { name: 'screen.png', data: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]) },
   302: { name: '手順.txt', data: new TextEncoder().encode('1. 開く\n2. 閉じる\n') },
-  303: { name: '仕様.pdf', data: new TextEncoder().encode('%PDF-1.4 made-up\n') },
+  303: { name: 'デザイン仕様.pdf', data: new TextEncoder().encode('%PDF-1.4 made-up\n') },
 };
 
 const ROWS: Rows = {
@@ -178,6 +178,8 @@ export interface ExportFixtureOptions {
   dropColumn?: { table: string; column: string };
   /** Removes a table. */
   dropTable?: string;
+  /** Attachments whose file the ZIP leaves out, by id. */
+  omitFiles?: number[];
 }
 
 /** The bytes of a made-up `export.sqlite`. */
@@ -211,7 +213,9 @@ export function exportFiles(options: ExportFixtureOptions = {}): ZipFile[] {
     { name: 'README.txt', data: 'このファイルは組織情報のエクスポートです。\n添付ファイルは attachment フォルダにあります。\n' },
     { name: 'export.sqlite', data: buildExportSqlite(options) },
     { name: `${folder}/` },
-    ...Object.entries(FIXTURE_FILES).map(([id, file]) => ({ name: `${folder}/${id}/${file.name}`, data: file.data })),
+    ...Object.entries(FIXTURE_FILES)
+      .filter(([id]) => !options.omitFiles?.includes(Number(id)))
+      .map(([id, file]) => ({ name: `${folder}/${id}/${file.name}`, data: file.data })),
   ];
 }
 

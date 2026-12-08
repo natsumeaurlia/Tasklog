@@ -27,5 +27,5 @@ export interface Io {
   ask(question: string, hidden?: boolean): Promise<string>;
   connect(connection: Connection, options?: { sameOriginOnly?: boolean }): Transport;
   /** Fetches a response as it is, for the downloads and uploads the JSON transport cannot carry. */
-  fetch(connection: Connection, path: string, init?: RequestInit): Promise<Response>;
+  fetch(connection: Connection, path: string, init?: RequestInit, options?: { sameOriginOnly?: boolean }): Promise<Response>;
 }

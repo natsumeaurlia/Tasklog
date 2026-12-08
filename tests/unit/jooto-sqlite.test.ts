@@ -147,7 +147,7 @@ describe('openExportSource', () => {
     ]);
     assert.deepEqual(
       task('t102').attachments.map((attachment) => [attachment.key, attachment.comment_key, attachment.locator]),
-      [['a303', null, 'attachment/303/仕様.pdf']]
+      [['a303', null, 'attachment/303/デザイン仕様.pdf']]
     );
 
     assert.equal(task('t108').creator_key, 'u3');
