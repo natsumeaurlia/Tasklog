@@ -7,6 +7,7 @@ import { csvEscape, error, json } from '#server/http.ts';
 import { PRIORITY_MAP, RESOLUTION_MAP } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
 import { visibleInternalSql, visibleProjects } from '#server/projects.ts';
+import { DUE_TIME_ORDER } from '#server/time-of-day.ts';
 import type { AuthUser, IssueRow } from '#server/types.ts';
 
 type SqlValue = string | number;
@@ -29,6 +30,8 @@ type SearchHit = Pick<
   | 'milestone_id'
   | 'start_date'
   | 'due_date'
+  | 'start_time'
+  | 'due_time'
   | 'estimated_hours'
   | 'actual_hours'
   | 'created_by'
@@ -112,8 +115,15 @@ const SORTS: Record<string, { expr: string; nullable: boolean }[]> = {
   priority: [{ expr: '-i.priority_id', nullable: false }],
   milestone: [{ expr: 'm.name', nullable: true }],
   created: [{ expr: 'i.created_at', nullable: false }],
-  startDate: [{ expr: "NULLIF(i.start_date, '')", nullable: true }],
-  dueDate: [{ expr: "NULLIF(i.due_date, '')", nullable: true }],
+  // Within one day, a start without a time comes first and a due date without a time comes last.
+  startDate: [
+    { expr: "NULLIF(i.start_date, '')", nullable: true },
+    { expr: 'i.start_time', nullable: false },
+  ],
+  dueDate: [
+    { expr: "NULLIF(i.due_date, '')", nullable: true },
+    { expr: DUE_TIME_ORDER, nullable: false },
+  ],
   estimatedHours: [{ expr: 'i.estimated_hours', nullable: true }],
   actualHours: [{ expr: 'i.actual_hours', nullable: true }],
   updated: [{ expr: 'i.updated_at', nullable: false }],
@@ -446,6 +456,9 @@ async function csvResponse(
     '更新日',
     '親課題',
     ...Array.from({ length: commentColumns }, (_, n) => `コメント${n + 1}`),
+    // Last, so a reader that takes the columns by position finds the others where they were.
+    '開始時刻',
+    '期限時刻',
   ];
   const rows = issues.map((r) => {
     const comments = commentsByIssue.get(r.id) ?? [];
@@ -470,6 +483,8 @@ async function csvResponse(
       csvDate(r.updated_at),
       r.parent_issue_key ?? '',
       ...Array.from({ length: commentColumns }, (_, n) => comments[n] ?? ''),
+      r.start_time,
+      r.due_time,
     ];
   });
   const body = [header, ...rows].map((cells) => cells.map(csvEscape).join(',')).join('\r\n');

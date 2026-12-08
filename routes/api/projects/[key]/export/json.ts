@@ -14,6 +14,8 @@ type ExportedIssue = Pick<
   | 'priority_id'
   | 'start_date'
   | 'due_date'
+  | 'start_time'
+  | 'due_time'
   | 'estimated_hours'
   | 'actual_hours'
   | 'assignee_id'
@@ -75,7 +77,7 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare('SELECT name, color, display_order FROM categories WHERE project_id = ?').bind(project.id),
     env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
     env.DB.prepare(
-      `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date,
+      `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date, i.start_time, i.due_time,
                 i.estimated_hours, i.actual_hours, i.assignee_id, i.created_by, i.created_at, i.updated_at, i.resolution_id, i.custom_fields_json,
                 it.name as issue_type_name, st.name as status_name, c.name as category_name, m.name as milestone_name,
                 pi.issue_key as parent_issue_key
@@ -122,7 +124,8 @@ export const GET = defineHandler(async (c) => {
          WHERE i.project_id = ? ORDER BY i.key_id, cl.position, cl.id`
     ).bind(project.id),
     env.DB.prepare(
-      `SELECT it.checklist_id, it.content, it.checked, it.assignee_id, it.start_date, it.due_date FROM issue_checklist_items it
+      `SELECT it.checklist_id, it.content, it.checked, it.assignee_id, it.start_date, it.due_date, it.start_time, it.due_time
+         FROM issue_checklist_items it
          JOIN issue_checklists cl ON cl.id = it.checklist_id JOIN issues i ON i.id = cl.issue_id
          WHERE i.project_id = ? ORDER BY it.position, it.id`
     ).bind(project.id),
@@ -145,6 +148,8 @@ export const GET = defineHandler(async (c) => {
     assignee_id: number | null;
     start_date: string;
     due_date: string;
+    start_time: string;
+    due_time: string;
   };
   for (const row of [...issueAssignees.results, ...issueWatchers.results] as ExportedPerson[]) userIdSet.add(row.user_id);
   for (const item of checklistItems.results as ExportedItem[]) if (item.assignee_id !== null) userIdSet.add(item.assignee_id);
@@ -189,6 +194,8 @@ export const GET = defineHandler(async (c) => {
       assignee_ref: ref(it.assignee_id),
       start_date: it.start_date,
       due_date: it.due_date,
+      start_time: it.start_time,
+      due_time: it.due_time,
     })),
   }));
   const bundleUsers: BundleUser[] = users.results.map((u) => ({
@@ -227,23 +234,28 @@ export const GET = defineHandler(async (c) => {
     categories: categories.results,
     milestones: milestones.results,
     users: bundleUsers,
-    issues: (issues.results as ExportedIssue[]).map(({ assignee_id, created_by, custom_fields_json, updated_at, ...i }) => ({
-      ...i,
-      // Keyed by field name, since the field ids of the importing space differ.
-      custom_fields: Object.fromEntries(
-        Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
-          .filter(([id]) => fieldNames.has(id))
-          .map(([id, value]) => [fieldNames.get(id), value])
-      ),
-      assignee_ref: ref(assignee_id),
-      created_by_ref: ref(created_by),
-      comments: commentsByIssue[i.issue_key] || [],
-      category_names: categoryNames.get(i.issue_key) ?? [],
-      assignee_refs: assigneeRefs.get(i.issue_key) ?? [],
-      watcher_refs: watcherRefs.get(i.issue_key) ?? [],
-      updated_at,
-      checklists: checklistsByIssue.get(i.issue_key) ?? [],
-    })),
+    issues: (issues.results as ExportedIssue[]).map(
+      ({ assignee_id, created_by, custom_fields_json, updated_at, start_time, due_time, ...i }) => ({
+        ...i,
+        // Keyed by field name, since the field ids of the importing space differ.
+        custom_fields: Object.fromEntries(
+          Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
+            .filter(([id]) => fieldNames.has(id))
+            .map(([id, value]) => [fieldNames.get(id), value])
+        ),
+        assignee_ref: ref(assignee_id),
+        created_by_ref: ref(created_by),
+        comments: commentsByIssue[i.issue_key] || [],
+        category_names: categoryNames.get(i.issue_key) ?? [],
+        assignee_refs: assigneeRefs.get(i.issue_key) ?? [],
+        watcher_refs: watcherRefs.get(i.issue_key) ?? [],
+        updated_at,
+        checklists: checklistsByIssue.get(i.issue_key) ?? [],
+        // After the fields a bundle had before, like every field added since.
+        start_time,
+        due_time,
+      })
+    ),
     wikis: (wikis.results as Pick<WikiRow, 'name' | 'content' | 'tags_json' | 'created_at' | 'updated_at'>[]).map((w) => ({
       name: w.name,
       content: w.content,

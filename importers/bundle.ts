@@ -56,6 +56,10 @@ export interface BundleChecklistItem {
   start_date: string;
   /** `YYYY-MM-DD`, or empty. */
   due_date: string;
+  /** `HH:MM` on the start date, or empty. Absent in bundles from before times. */
+  start_time?: string;
+  /** `HH:MM` on the due date, or empty. Absent in bundles from before times. */
+  due_time?: string;
 }
 
 export interface BundleChecklist {
@@ -90,6 +94,10 @@ export interface BundleIssue {
   watcher_refs?: string[];
   start_date: string;
   due_date: string;
+  /** `HH:MM` on the start date, or empty. Absent in bundles from before times. */
+  start_time?: string;
+  /** `HH:MM` on the due date, or empty. Absent in bundles from before times. */
+  due_time?: string;
   estimated_hours: number | null;
   actual_hours: number | null;
   /** Values by custom field name. */

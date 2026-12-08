@@ -314,8 +314,8 @@ describe('issue list export and saved filters', () => {
     const csv = await app.request('/api/projects/TASK/issues?format=csv', { headers: admin });
     const lines = String(csv.data).trim().split('\r\n');
     assert.equal(lines.length, 1 + before + 121);
-    assert.ok(lines[0].endsWith(',顧客'));
-    assert.ok(lines.find((l) => l.startsWith(`${withValue.data.issue.issue_key},`))!.endsWith(',ACME'));
+    assert.ok(lines[0].endsWith(',顧客,開始時刻,期限時刻'));
+    assert.ok(lines.find((l) => l.startsWith(`${withValue.data.issue.issue_key},`))!.endsWith(',ACME,,'));
   });
 
   it('are saved only for a project the user belongs to', async () => {

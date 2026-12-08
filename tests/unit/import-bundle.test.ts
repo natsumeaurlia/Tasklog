@@ -223,6 +223,8 @@ describe('importing a Tasklog JSON bundle', () => {
       'watcher_refs',
       'updated_at',
       'checklists',
+      'start_time',
+      'due_time',
     ]);
     assert.deepEqual(first.category_names, [cats[1].name, cats[0].name]);
     assert.deepEqual(first.assignee_refs, [String(userId('sato')), String(userId('tanaka'))]);
@@ -230,7 +232,17 @@ describe('importing a Tasklog JSON bundle', () => {
     assert.deepEqual(first.checklists, [
       {
         title: '準備',
-        items: [{ content: '確認する', checked: 1, assignee_ref: String(userId('tanaka')), start_date: '', due_date: '2026-03-01' }],
+        items: [
+          {
+            content: '確認する',
+            checked: 1,
+            assignee_ref: String(userId('tanaka')),
+            start_date: '',
+            due_date: '2026-03-01',
+            start_time: '',
+            due_time: '',
+          },
+        ],
       },
     ]);
 

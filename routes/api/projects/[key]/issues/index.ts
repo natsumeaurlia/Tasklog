@@ -6,7 +6,7 @@ import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.t
 import { PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
-import { resolveTimes } from '#server/time-of-day.ts';
+import { DUE_TIME_ORDER, resolveTimes } from '#server/time-of-day.ts';
 import type { CustomFieldRow, IssueRow } from '#server/types.ts';
 
 type IssueListItem = IssueRow & {
@@ -153,21 +153,22 @@ export const GET = defineHandler(async (c) => {
     }
   }
 
-  const sortMap: Record<string, string> = {
-    key: 'i.key_id',
-    summary: 'i.summary',
-    status: 'st.display_order',
-    priority: 'i.priority_id',
-    assignee: 'u.name',
-    created: 'i.created_at',
-    updated: 'i.updated_at',
-    start_date: 'i.start_date',
-    due_date: 'i.due_date',
-    issue_type: 'it.display_order',
+  // Within one day, a start without a time comes first and a due date without a time comes last.
+  const sortMap: Record<string, string[]> = {
+    key: ['i.key_id'],
+    summary: ['i.summary'],
+    status: ['st.display_order'],
+    priority: ['i.priority_id'],
+    assignee: ['u.name'],
+    created: ['i.created_at'],
+    updated: ['i.updated_at'],
+    start_date: ['i.start_date', 'i.start_time'],
+    due_date: ['i.due_date', DUE_TIME_ORDER],
+    issue_type: ['it.display_order'],
   };
   const sortKey = sp.get('sort') || 'key';
-  const sortCol = sortMap[sortKey] || 'i.key_id';
   const orderDir = sp.get('order') === 'asc' ? 'ASC' : 'DESC';
+  const sortOrder = (Object.hasOwn(sortMap, sortKey) ? sortMap[sortKey] : ['i.key_id']).map((expr) => `${expr} ${orderDir}`).join(', ');
 
   const isCsv = sp.get('format') === 'csv';
   // A CSV export holds every matching issue; a page of the list holds at most 500.
@@ -197,7 +198,7 @@ export const GET = defineHandler(async (c) => {
            LEFT JOIN categories c ON c.id = i.category_id
            LEFT JOIN milestones m ON m.id = i.milestone_id
            WHERE ${where.join(' AND ')}
-           ORDER BY ${sortCol} ${orderDir}, i.key_id DESC`
+           ORDER BY ${sortOrder}, i.key_id DESC`
       ).bind(...params),
       env.DB.prepare('SELECT id, name FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
     ]);
@@ -220,6 +221,9 @@ export const GET = defineHandler(async (c) => {
       '登録日',
       '更新日',
       ...customFields.map((f) => f.name),
+      // Last, so a reader that takes the columns by position finds the others where they were.
+      '開始時刻',
+      '期限時刻',
     ];
     const lines = [headers.map(csvEscape).join(',')];
     for (const r of issues) {
@@ -242,6 +246,8 @@ export const GET = defineHandler(async (c) => {
           r.created_at,
           r.updated_at,
           ...customFields.map((f) => (safeJsonParse(r.custom_fields_json, {}) as Record<string, unknown>)[f.id] ?? ''),
+          r.start_time,
+          r.due_time,
         ]
           .map(csvEscape)
           .join(',')
@@ -268,7 +274,7 @@ export const GET = defineHandler(async (c) => {
            FROM issues i
            ${pageJoins.join('\n           ')}
            WHERE ${where.join(' AND ')}
-           ORDER BY ${sortCol} ${orderDir}, i.key_id DESC
+           ORDER BY ${sortOrder}, i.key_id DESC
            LIMIT ? OFFSET ?
        )
        SELECT i.*, p.project_key,
@@ -319,7 +325,7 @@ export const GET = defineHandler(async (c) => {
              WHERE target_type = 'issue' AND target_id IN (SELECT id FROM page)
              GROUP BY target_id
          ) src ON src.target_id = i.id
-         ORDER BY ${sortCol} ${orderDir}, i.key_id DESC`
+         ORDER BY ${sortOrder}, i.key_id DESC`
     ).bind(...params, limit, offset),
   ]);
 

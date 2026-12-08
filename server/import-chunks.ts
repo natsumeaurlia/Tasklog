@@ -2,6 +2,7 @@ import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, sanitizeProjectKey } from './http.ts';
 import type { BundleUser, UserLinks } from './import-export.ts';
 import { DEFAULT_THEME } from './themes.ts';
+import { importedTime } from './time-of-day.ts';
 import type { AuthUser, RequestBody } from './types.ts';
 
 /**
@@ -400,6 +401,8 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
     const assigneeRefs = Array.isArray(item.assignee_refs) ? item.assignee_refs : [item.assignee_ref];
     const assigneeIds = unique(assigneeRefs.flatMap((ref) => people.linked(ref) ?? []));
     const creator = people.author(item.created_by_ref) ?? people.importerId;
+    const startDate = String(item.start_date || '');
+    const dueDate = String(item.due_date || '');
     rows.issues.push({
       k,
       ik: issueKey,
@@ -411,8 +414,10 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
       c: categoryIds[0] ?? null,
       m: (item.milestone_name && lists.milestones.get(String(item.milestone_name))) || null,
       a: assigneeIds[0] ?? null,
-      sd: String(item.start_date || ''),
-      dd: String(item.due_date || ''),
+      sd: startDate,
+      dd: dueDate,
+      sh: importedTime(item.start_time, startDate),
+      dh: importedTime(item.due_time, dueDate),
       eh: item.estimated_hours ?? null,
       ah: item.actual_hours ?? null,
       r: [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
@@ -437,6 +442,8 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
           a: people.linked(it.assignee_ref) ?? null,
           sd: text(it.start_date),
           dd: text(it.due_date),
+          sh: importedTime(it.start_time, it.start_date),
+          dh: importedTime(it.due_time, it.due_date),
           p: position,
         });
       });
@@ -471,9 +478,9 @@ const ISSUE_OF_ROW = `JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE(
 const INSERT_ISSUES = `INSERT INTO issues (
     project_id, key_id, issue_key, issue_type_id, summary, description,
     status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
-    estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at
+    estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at, start_time, due_time
   )
-  SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua'].map(VALUE).join(', ')}
+  SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(VALUE).join(', ')}
   FROM json_each(?2) j ORDER BY j.key`;
 
 /** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
@@ -511,8 +518,8 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ),
     ...rowStatements(
       db,
-      `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, position, created_at, updated_at)
-       SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'p'].map(VALUE).join(', ')}, ?3, ?3
+      `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
+       SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(VALUE).join(', ')}, ?3, ?3
        FROM json_each(?2) j ${ISSUE_OF_ROW}
        JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}
        ORDER BY j.key`,

@@ -4,6 +4,7 @@ import { apiContext } from '#server/context.ts';
 import { RESOLUTIONS } from '#server/db.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
+import { isTimeOfDay } from '#server/time-of-day.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
 import { requireProject } from '#server/projects.ts';
 import { parseCsvRows } from '../../../../../importers/csv.ts';
@@ -28,10 +29,23 @@ const COLUMNS = {
   parent: ['親課題', '親課題キー', 'Parent Issue', 'parent_issue_key'],
 };
 
+/** The time columns, read after the custom fields so a custom field with the same name keeps its column. */
+const TIME_COLUMNS = {
+  startTime: ['開始時刻', 'Start Time', 'start_time'],
+  dueTime: ['期限時刻', 'Due Time', 'due_time'],
+};
+
 /** `2024/1/5` or `2024-01-05 10:00` as `2024-01-05`; null when the text is not a date. */
 function csvDate(text: string): string | null {
   const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/.exec(text);
   return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : null;
+}
+
+/** `9:30` or `09:30:00` (as a spreadsheet may save it) as `09:30`; null when the text is not a time of day. */
+function csvTime(text: string): string | null {
+  const m = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(text);
+  const time = m ? `${m[1].padStart(2, '0')}:${m[2]}` : '';
+  return isTimeOfDay(time) ? time : null;
 }
 
 // Import a CSV of issues (Tasklog's CSV export or Backlog's) into an existing project
@@ -85,6 +99,10 @@ export const POST = defineHandler(async (c) => {
   ]);
   const resolutionIds = new Map(RESOLUTIONS.map((r) => [r.name, r.id]));
   const fieldColumns = cfRows.map((f) => ({ field: f, at: header.indexOf(f.name) })).filter((f) => f.at !== -1);
+  const fieldAt = new Set(fieldColumns.map((f) => f.at));
+  const timeCol = Object.fromEntries(
+    Object.entries(TIME_COLUMNS).map(([k, names]) => [k, header.findLastIndex((h, i) => names.includes(h) && !fieldAt.has(i))])
+  ) as Record<keyof typeof TIME_COLUMNS, number>;
 
   // Values that cannot be used are left empty and reported once per column and value.
   const unmatched = new Map<string, number>();
@@ -119,6 +137,14 @@ export const POST = defineHandler(async (c) => {
     if (!Number.isFinite(n) || n < 0) miss(label, value, '時間として読めない');
     return Number.isFinite(n) && n >= 0 ? n : null;
   };
+  const time = (r: string[], at: number, day: string, label: string) => {
+    const value = pick(r, at);
+    if (!value) return '';
+    const t = csvTime(value);
+    if (t === null) miss(label, value, '時刻として読めない');
+    else if (!day) miss(label, value, `${label.replace('時刻', '日')}が無い`);
+    return t !== null && day ? t : '';
+  };
 
   const skipped: string[] = [];
   const prepared = [];
@@ -132,25 +158,33 @@ export const POST = defineHandler(async (c) => {
       skipped.push(`${i + 2}行目「${summary}」: ${fields.error}`);
       continue;
     }
+    // Read in column order, so the warnings come in the same order as before the time columns.
+    const leading = [
+      lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
+      summary,
+      col.description === -1 ? '' : r[col.description] || '',
+      lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
+      lookup(r, col.priority, priorityIds, '優先度') ?? 3,
+      lookup(r, col.resolution, resolutionIds, '完了理由'),
+      lookup(r, col.assignee, memberIds, '担当者'),
+      lookup(r, col.category, categoryIds, 'カテゴリー'),
+      lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
+    ];
+    const startDate = date(r, col.start, '開始日');
+    const dueDate = date(r, col.due, '期限日');
     prepared.push({
       id: 0,
       oldKey: pick(r, col.key),
       parentKey: pick(r, col.parent),
       values: [
-        lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
-        summary,
-        col.description === -1 ? '' : r[col.description] || '',
-        lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
-        lookup(r, col.priority, priorityIds, '優先度') ?? 3,
-        lookup(r, col.resolution, resolutionIds, '完了理由'),
-        lookup(r, col.assignee, memberIds, '担当者'),
-        lookup(r, col.category, categoryIds, 'カテゴリー'),
-        lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
-        date(r, col.start, '開始日'),
-        date(r, col.due, '期限日'),
+        ...leading,
+        startDate,
+        dueDate,
         hours(r, col.estimated, '予定時間'),
         hours(r, col.actual, '実績時間'),
         JSON.stringify(fields.values satisfies CustomFieldValues),
+        time(r, timeCol.startTime, startDate, '開始時刻'),
+        time(r, timeCol.dueTime, dueDate, '期限時刻'),
       ],
     });
   }
@@ -171,8 +205,8 @@ export const POST = defineHandler(async (c) => {
           .prepare(
             `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, resolution_id,
                assignee_id, category_id, milestone_id, start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
-               created_by, updated_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               start_time, due_time, created_by, updated_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .bind(project.id, seq, `${project.project_key}-${seq}`, ...row.values, user.id, user.id, now, now);
       })
@@ -222,7 +256,7 @@ export const POST = defineHandler(async (c) => {
     );
   if (parentUpdates.length > 0) await db.batch(parentUpdates);
 
-  const read = new Set([...Object.values(col), ...fieldColumns.map((f) => f.at)]);
+  const read = new Set([...Object.values(col), ...Object.values(timeCol), ...fieldColumns.map((f) => f.at)]);
   const ignoredColumns = header.filter((h, i) => h && !read.has(i));
   const warnings = [...skipped, ...parentProblems, ...[...unmatched].map(([what, n]) => `${what}（${n}件）`)];
   return json({ ok: true, imported: prepared.length, skipped: skipped.length, warnings, ignoredColumns }, 201);
