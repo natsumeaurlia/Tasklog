@@ -215,6 +215,16 @@ describe('Layer 1 security headers and edge defense', () => {
     assert.equal(keyRes.status, 201);
   });
 
+  it('lets an API key through beside a cookie of some other app that is not encoded as a URI', async () => {
+    const { app, sqlite } = await createSecurityHarness('https://tasklog.example.com');
+    const strayCookie = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin'), Cookie: 'displayZoom=100%', Origin: 'https://external-client.example' },
+      body: { summary: 'api key issue with a stray cookie' },
+    });
+    assert.equal(strayCookie.status, 201);
+  });
+
   it('enforces the 2MB body limit on standard API routes', async () => {
     const { app, sqlite } = await createSecurityHarness('https://tasklog.example.com');
     const apiKey = seededApiKey(sqlite, 'admin');

@@ -1,4 +1,4 @@
-import { parseCookies, error, nowSql } from './http.ts';
+import { error, nowSql } from './http.ts';
 import { checkIpRestriction, evaluateIpRestriction } from './ip-guard.ts';
 import { ssoReady } from './sso.ts';
 import type { AuthUser, Env, OrgSettingsRow, SessionRow, UserRole } from './types.ts';
@@ -213,9 +213,18 @@ function presentedToken(request: Request): string {
   );
 }
 
-/** The session token in the cookie a browser sends, or '' when the request has none. */
+/**
+ * The session token in the cookie a browser sends, or '' when the request has none. Only that cookie is read: another
+ * app on the domain may set cookies that are not encoded as URIs, and they must not fail a request. A token is hex.
+ */
 export function sessionCookieOf(request: Request): string {
-  return parseCookies(request).tasklog_session || '';
+  let token = '';
+  for (const part of (request.headers.get('Cookie') || '').split(';')) {
+    const idx = part.indexOf('=');
+    // The last one wins, as with parseCookies.
+    if (idx !== -1 && part.slice(0, idx).trim() === 'tasklog_session') token = part.slice(idx + 1).trim();
+  }
+  return token;
 }
 
 /** The session token a request presents: the session cookie, or a bearer / `apiKey` value that is not an API key. */
