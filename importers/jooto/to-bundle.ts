@@ -154,10 +154,9 @@ const sqlTime = (date: JDate): string => date?.time ?? '';
 /** The people of one project as bundle users, leaving out viewers unless they are asked for. */
 function projectUsers(
   board: JBoard,
-  users: readonly JUser[],
+  byKey: ReadonlyMap<string, JUser>,
   includeViewers: boolean
 ): { users: BundleUser[]; refs: Set<string>; excluded: string[] } {
-  const byKey = new Map(users.map((user) => [user.key, user]));
   const roles = new Map(board.members.map((member) => [member.user_key, member.role]));
   const referenced = new Set<string>(board.members.map((member) => member.user_key));
   for (const task of board.tasks) {
@@ -202,8 +201,12 @@ function projectUsers(
 /** Maps one Jooto project to the bundle that creates it in Tasklog, with the attachments to send after it. */
 export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>, board: JBoard, options: MappingOptions): ProjectImport {
   const warnings: string[] = [];
-  const people = projectUsers(board, snapshot.users, options.includeViewers ?? false);
-  const nameOf = new Map(snapshot.users.map((user) => [user.key, user.display_name || user.name]));
+  const userByKey = new Map(snapshot.users.map((user) => [user.key, user]));
+  const people = projectUsers(board, userByKey, options.includeViewers ?? false);
+  const nameOf = (key: string): string | undefined => {
+    const user = userByKey.get(key);
+    return user ? user.display_name || user.name : undefined;
+  };
   const ref = (key: string | null): string | null => (key !== null && people.refs.has(key) ? key : null);
   const refs = (keys: readonly string[]): string[] => keys.filter((key) => people.refs.has(key));
 
@@ -256,7 +259,7 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
   /** A comment, by its author when they link and an administrator imports, else with their name on top of the text. */
   const commentOf = (comment: JTask['comments'][number], files: readonly string[]): BundleComment => {
     const authorRef = ref(comment.author_key);
-    const name = comment.author_name || (comment.author_key === null ? '' : (nameOf.get(comment.author_key) ?? ''));
+    const name = comment.author_name || (comment.author_key === null ? '' : (nameOf(comment.author_key) ?? ''));
     const keepsAuthor = authorRef !== null && options.authors?.isAdmin === true && options.authors.linked.has(authorRef);
     // The files go to the issue, as the upload API knows no comments; the comment keeps their names.
     const fileLines = files.map((file) => `添付: ${file}`).join('\n');
@@ -281,11 +284,14 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       if (!isClosedStatus(task.status) && listClosed) mismatches.open_status_in_closed_list++;
     }
 
-    const categories = task.label_keys.flatMap((key) => {
+    const categories: string[] = [];
+    let minRank = Infinity;
+    for (const key of task.label_keys) {
       const name = categoryOf.get(key);
-      return name === undefined ? [] : [name];
-    });
-    const ranks = task.label_keys.flatMap((key) => PRIORITY_LABELS[labelName.get(key) ?? ''] ?? []);
+      if (name !== undefined) categories.push(name);
+      const rank = PRIORITY_LABELS[labelName.get(key) ?? ''];
+      if (rank !== undefined && rank < minRank) minRank = rank;
+    }
     const assignees = refs(task.assignee_keys);
     const watchers = refs(task.follower_keys);
     const customValues: Record<string, string> = {};
@@ -295,7 +301,7 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
     const checklists: BundleChecklist[] = task.checklists.map((checklist) => ({
       title: checklist.title,
       items: checklist.items.map((item) => {
-        const others = item.assignee_keys.slice(1).map((key) => nameOf.get(key) ?? key);
+        const others = item.assignee_keys.slice(1).map((key) => nameOf(key) ?? key);
         return {
           content: `${item.content}${others.length > 0 ? `（ほかの担当: ${others.join('、')}）` : ''}`,
           checked: item.checked ? 1 : 0,
@@ -317,12 +323,19 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       throw new MappingError(
         `${board.title}: タスク「${task.title}」のタスク番号 ${keyId} は取り込めません（1〜${MAX_KEY_ID.toLocaleString('en-US')} の整数のみ）`
       );
-    const filesOf = new Map<string, string[]>();
+    let filesOf: Map<string, string[]> | null = null;
     for (const attachment of task.attachments) {
-      if (attachment.comment_key !== null)
-        filesOf.set(attachment.comment_key, [...(filesOf.get(attachment.comment_key) ?? []), attachment.file_name]);
+      if (attachment.comment_key !== null) {
+        filesOf ??= new Map();
+        let list = filesOf.get(attachment.comment_key);
+        if (!list) {
+          list = [];
+          filesOf.set(attachment.comment_key, list);
+        }
+        list.push(attachment.file_name);
+      }
     }
-    const comments = options.withoutComments ? [] : task.comments.map((comment) => commentOf(comment, filesOf.get(comment.key) ?? []));
+    const comments = options.withoutComments ? [] : task.comments.map((comment) => commentOf(comment, filesOf?.get(comment.key) ?? []));
     for (const attachment of task.attachments) {
       attachments.push({
         source_key: attachment.key,
@@ -350,7 +363,7 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       description: task.description,
       issue_type_name: ISSUE_TYPE,
       status_name: archived && archiveStatus !== null ? archiveStatus : (statusOf.get(task.list_key) ?? statusNames.at(0) ?? ''),
-      priority_id: ranks.length > 0 ? Math.min(...ranks) : NORMAL_PRIORITY,
+      priority_id: minRank === Infinity ? NORMAL_PRIORITY : minRank,
       category_name: categories[0] ?? null,
       category_names: categories,
       assignee_ref: assignees[0] ?? null,

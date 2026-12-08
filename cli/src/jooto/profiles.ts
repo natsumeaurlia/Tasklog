@@ -124,9 +124,14 @@ const assumedV0: SqliteProfile = {
                  WHERE t.board_id = ? ORDER BY cm.created_at, cm.id`,
     attachments: `SELECT id, task_id, comment_id, owner_id, name AS file_name, content_type, size, uploaded_at
                     FROM attachments WHERE board_id = ? ORDER BY id`,
-    taskTimes: `SELECT task_id, MIN(created_at) AS created_at, MAX(created_at) AS updated_at,
-                  (SELECT a2.sender_id FROM activities a2 WHERE a2.task_id = a.task_id ORDER BY a2.created_at, a2.id LIMIT 1) AS creator_id
-                  FROM activities a WHERE board_id = ? AND task_id IS NOT NULL GROUP BY task_id`,
+    taskTimes: `SELECT task_id, created_at, updated_at, creator_id FROM (
+                  SELECT task_id,
+                         MIN(created_at) OVER (PARTITION BY task_id) AS created_at,
+                         MAX(created_at) OVER (PARTITION BY task_id) AS updated_at,
+                         sender_id AS creator_id,
+                         ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at, id) AS rn
+                    FROM activities WHERE board_id = ? AND task_id IS NOT NULL
+                ) WHERE rn = 1`,
   },
   isTimed: (value) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value),
   attachmentPaths: ({ id, file_name }) => [`${id}/${file_name}`, `${id}_${file_name}`, file_name],

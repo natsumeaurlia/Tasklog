@@ -7,8 +7,8 @@ import type { JBoard, JootoSnapshot } from '../../../importers/jooto/model.ts';
 
 /** Reads the files of the attachments an export holds. */
 export interface AttachmentFiles {
-  /** The whole file. */
-  read(locator: string): Promise<Uint8Array>;
+  /** The whole file, or bytes from `start` up to `end` (not included). */
+  read(locator: string, start?: number, end?: number): Promise<Uint8Array>;
   /** The file in pieces of at most `size` bytes, from the start. */
   pieces(locator: string, size: number): AsyncIterable<Uint8Array>;
 }

@@ -157,14 +157,26 @@ export function isTimeZone(name: string): boolean {
   }
 }
 
+const SV_DATE_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+
 /** The date and time an instant falls on in a time zone. */
 export function zonedDate(instant: Date, timeZone: string): { date: string; time: string } {
-  const parts = Object.fromEntries(
-    formatterFor(timeZone)
-      .formatToParts(instant)
-      .map((part) => [part.type, part.value])
-  );
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
+  const formatter = formatterFor(timeZone);
+  const formatted = formatter.format(instant);
+  if (SV_DATE_TIME.test(formatted)) return { date: formatted.slice(0, 10), time: formatted.slice(11, 16) };
+  let year = '';
+  let month = '';
+  let day = '';
+  let hour = '';
+  let minute = '';
+  for (const part of formatter.formatToParts(instant)) {
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+    else if (part.type === 'day') day = part.value;
+    else if (part.type === 'hour') hour = part.value;
+    else if (part.type === 'minute') minute = part.value;
+  }
+  return { date: `${year}-${month}-${day}`, time: `${hour}:${minute}` };
 }
 
 /** The instant a wall-clock date and time (`YYYY-MM-DD`, `HH:MM`) names in a time zone. */

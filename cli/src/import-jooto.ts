@@ -360,6 +360,7 @@ function homeNotes(project: ProjectImport, source: JootoSource, skipped: Prepare
 interface People {
   importer: Importer;
   decisions: Map<string, UserDecision>;
+  linked: Set<string>;
 }
 
 interface Run {
@@ -372,15 +373,25 @@ interface Run {
   people?: People;
 }
 
-/** Reads one project and turns it into what is sent. Called again to send, so a large export is never held whole. */
-async function prepare(run: Run, index: number): Promise<Prepared> {
+/** Exact UTF-8 byte length of the JSON body sent for one bundle, measured per issue so a large bundle is never stringified whole. */
+function bundleByteLength(bundle: TasklogBundle, links: UserLinkChoices | undefined): number {
+  const envelope = links ? { ...bundle, issues: [], user_links: links } : { ...bundle, issues: [] };
+  let bytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+  if (bundle.issues.length > 0) {
+    bytes += bundle.issues.length - 1;
+    for (const issue of bundle.issues) bytes += Buffer.byteLength(JSON.stringify(issue), 'utf8');
+  }
+  return bytes;
+}
+
+/** Reads one project and turns it into what is sent. Multi-project pushes call it again per project so only one is held at a time. */
+async function prepare(run: Run, index: number, measureBytes = true): Promise<Prepared> {
   const { source, options, people } = run;
   const board = await source.readBoard(run.boards[index].key);
-  const linked = new Set([...(people?.decisions.values() ?? [])].filter((d) => d.result !== 'none').map((d) => d.ref));
   const project = boardToImport(source.meta, board, {
     ...options.mapping,
     now: new Date(run.deps.now()),
-    ...(people ? { authors: { isAdmin: people.importer.isAdmin, linked } } : {}),
+    ...(people ? { authors: { isAdmin: people.importer.isAdmin, linked: people.linked } } : {}),
   });
   const key = run.keys[index];
   project.project_key = key;
@@ -394,8 +405,7 @@ async function prepare(run: Run, index: number): Promise<Prepared> {
     homeWiki(project, source.meta.source.kind, sorted.send.length, homeNotes(project, source, sorted.skipped), today),
   ];
   const links = people ? linksFor(project.bundle.users, people.decisions) : undefined;
-  const sent = links ? { ...project.bundle, user_links: links } : project.bundle;
-  return { project, key, ...sorted, links, bytes: Buffer.byteLength(JSON.stringify(sent), 'utf8') };
+  return { project, key, ...sorted, links, bytes: measureBytes ? bundleByteLength(project.bundle, links) : 0 };
 }
 
 /** The keys each chosen project asks for, decided before any is read in full. */
@@ -499,10 +509,40 @@ function blockers(prepared: readonly Prepared[], options: Options): string[] {
   return problems;
 }
 
+/** Issues grouped per yielded chunk when writing a single pretty-printed bundle. */
+const ISSUE_SERIALIZE_BATCH = 64;
+
+/** Yields a single bundle formatted identically to `JSON.stringify(bundle, null, 2)` without allocating one whole string. */
+function* serializePrettyBundle(bundle: TasklogBundle): Iterable<string> {
+  const entries = Object.entries(bundle).filter(([, value]) => value !== undefined);
+  yield '{';
+  for (let i = 0; i < entries.length; i++) {
+    const [key, value] = entries[i];
+    const comma = i + 1 < entries.length ? ',' : '';
+    if (key === 'issues' && Array.isArray(value) && value.length > 0) {
+      yield '  "issues": [';
+      const batch: string[] = [];
+      for (let j = 0; j < value.length; j++) {
+        const suffix = j + 1 < value.length ? ',' : '';
+        batch.push(`    ${JSON.stringify(value[j], null, 2).replaceAll('\n', '\n    ')}${suffix}`);
+        if (batch.length >= ISSUE_SERIALIZE_BATCH) {
+          yield batch.join('\n');
+          batch.length = 0;
+        }
+      }
+      if (batch.length > 0) yield batch.join('\n');
+      yield `  ]${comma}`;
+      continue;
+    }
+    yield `  ${JSON.stringify(key)}: ${JSON.stringify(value, null, 2).replaceAll('\n', '\n  ')}${comma}`;
+  }
+  yield '}';
+}
+
 /** The space export for several projects, one project per line, or the project's bundle on its own. */
 function* serialize(bundles: readonly TasklogBundle[], kind: JSourceKind): Iterable<string> {
   if (bundles.length === 1) {
-    yield JSON.stringify(bundles[0], null, 2);
+    yield* serializePrettyBundle(bundles[0]);
     return;
   }
   yield `{"format":"tasklog-space-export-v1","source":${JSON.stringify(`jooto:${kind}`)},"projects":[`;
@@ -643,7 +683,7 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
     };
   }
 
-  const prepared = push.keepBundles ? planned : await prepare(run, index);
+  const prepared = push.keepBundles ? planned : await prepare(run, index, false);
   let project = action.action === 'resume' ? action.project : undefined;
   let result: ImportResult | null = null;
   if (action.action === 'new') {
@@ -672,6 +712,8 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
     io.err(`${prepared.key}: 前回の送信で作られていたプロジェクトを使います`);
     record.set(entry, { ...record.get(entry)!, status: 'imported', project: action.project });
   }
+  // Free issue payloads before uploading attachments.
+  prepared.project.bundle.issues = [];
   const target = project!;
   let sent: AttachmentsSent = { sent: 0, found: 0, tooLarge: [] };
   if (prepared.send.length > 0 && run.source.files) {
@@ -745,17 +787,23 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     if (!options) return await listProjects(source, io, flagOn(parsed, 'json'));
     const boards = selectBoards(source, options);
     const run: Run = { io, deps, source, options, boards, keys: askedKeys(boards, options) };
+    const allSourceUsers = sourceUsers(source);
     let decisions: UserDecision[] = [];
     if (transport && importer) {
-      decisions = decideUsers(sourceUsers(source), options.userMap, importer, await activeUsers(transport));
-      run.people = { importer, decisions: new Map(decisions.map((decision) => [decision.ref, decision])) };
+      decisions = decideUsers(allSourceUsers, options.userMap, importer, await activeUsers(transport));
+      run.people = {
+        importer,
+        decisions: new Map(decisions.map((decision) => [decision.ref, decision])),
+        linked: new Set(decisions.filter((decision) => decision.result !== 'none').map((decision) => decision.ref)),
+      };
     }
 
-    // Only a file needs every bundle at once; otherwise the issues go here and each project is read again to send it.
-    const keepBundles = options.mode === 'file' || options.mode === 'file+push';
+    // Hold bundles only for file output or a single-project push; multi-project pushes re-read one project at a time.
+    const keepBundles = options.mode === 'file' || options.mode === 'file+push' || (options.mode === 'push' && boards.length === 1);
+    const measureBytes = options.mode !== 'file' || options.json;
     const prepared: Prepared[] = [];
     for (const [index] of boards.entries()) {
-      const one = await prepare(run, index);
+      const one = await prepare(run, index, measureBytes);
       if (!keepBundles) one.project.bundle.issues = [];
       prepared.push(one);
     }
@@ -765,9 +813,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
       ...source.meta.warnings,
       ...prepared.flatMap((p) => p.project.warnings.map((warning) => `${p.project.name}: ${warning}`)),
     ];
-    const unused = Object.keys(options.userMap).filter(
-      (key) => !sourceUsers(source).some((user) => userMapKey(user, options.userMap) === key)
-    );
+    const unused = Object.keys(options.userMap).filter((key) => !allSourceUsers.some((user) => userMapKey(user, options.userMap) === key));
     warnings.push(...unused.map((key) => `--user-map の「${key}」に当たる Jooto のユーザーがいません`));
     const notes = [...source.notes];
     if (options.mode === 'file' && Object.values(options.userMap).some((value) => typeof value !== 'string'))
@@ -779,7 +825,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     const freeNote = freePlanNote(rows);
     if (freeNote) notes.push(freeNote);
 
-    if (keepBundles) {
+    if (options.mode === 'file' || options.mode === 'file+push') {
       const bundles = prepared.map((p) => p.project.bundle);
       if (options.out === '-') {
         for (const chunk of serialize(bundles, kind)) {
@@ -790,6 +836,9 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
         return 0;
       }
       writeAtomicChunks(options.out!, serialize(bundles, kind));
+      if (options.mode === 'file') {
+        for (const p of prepared) p.project.bundle.issues = [];
+      }
     }
 
     // GET requests only: what each project needs, from the record of earlier runs and from the server.

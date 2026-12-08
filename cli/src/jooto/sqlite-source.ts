@@ -144,7 +144,7 @@ class Problems {
   }
 }
 
-function groupBy<T>(rows: readonly Row[], keyOf: (row: Row) => string, valueOf: (row: Row) => T): Map<string, T[]> {
+function groupBy<T>(rows: Iterable<Row>, keyOf: (row: Row) => string, valueOf: (row: Row) => T): Map<string, T[]> {
   const groups = new Map<string, T[]>();
   for (const row of rows) {
     const key = keyOf(row);
@@ -245,13 +245,17 @@ class SqliteSource implements JootoSource {
         .map((entry) => [entry.path, entry])
     );
     this.files = {
-      read: (locator) => input.archive.read(locator),
+      read: (locator, start, end) => input.archive.read(locator, start, end),
       pieces: (locator, size) => input.archive.pieces(locator, size),
     };
   }
 
   private all(sql: string, ...params: SQLInputValue[]): Row[] {
     return this.db.prepare(sql).all(...params);
+  }
+
+  private iterate(sql: string, ...params: SQLInputValue[]): IterableIterator<Row> {
+    return this.db.prepare(sql).iterate(...params) as IterableIterator<Row>;
   }
 
   private date(value: SQLOutputValue, problems: Problems): JDate {
@@ -325,19 +329,19 @@ class SqliteSource implements JootoSource {
     }));
 
     const taskOf = (row: Row) => text(row.task_id);
-    const labelKeys = groupBy(this.all(queries.taskLabels, id), taskOf, (row) => `c${text(row.label_id)}`);
-    const assigneeKeys = groupBy(this.all(queries.taskAssignees, id), taskOf, (row) => `u${text(row.user_id)}`);
+    const labelKeys = groupBy(this.iterate(queries.taskLabels, id), taskOf, (row) => `c${text(row.label_id)}`);
+    const assigneeKeys = groupBy(this.iterate(queries.taskAssignees, id), taskOf, (row) => `u${text(row.user_id)}`);
     const followerKeys =
       queries.taskFollowers === null
         ? new Map<string, string[]>()
-        : groupBy(this.all(queries.taskFollowers, id), taskOf, (row) => `u${text(row.user_id)}`);
+        : groupBy(this.iterate(queries.taskFollowers, id), taskOf, (row) => `u${text(row.user_id)}`);
     const itemAssignees = groupBy(
-      this.all(queries.itemAssignees, id),
+      this.iterate(queries.itemAssignees, id),
       (row) => text(row.item_id),
       (row) => `u${text(row.user_id)}`
     );
     const itemsOf = groupBy(
-      this.all(queries.items, id),
+      this.iterate(queries.items, id),
       (row) => text(row.checklist_id),
       (row) => ({
         content: text(row.content),
@@ -347,11 +351,13 @@ class SqliteSource implements JootoSource {
         deadline: this.date(row.deadline, problems),
       })
     );
-    const checklistsOf = groupBy(this.all(queries.checklists, id), taskOf, (row): JChecklist => ({
+    itemAssignees.clear();
+    const checklistsOf = groupBy(this.iterate(queries.checklists, id), taskOf, (row): JChecklist => ({
       title: text(row.title),
       items: itemsOf.get(text(row.id)) ?? [],
     }));
-    const commentsOf = groupBy(this.all(queries.comments, id), taskOf, (row): JComment => ({
+    itemsOf.clear();
+    const commentsOf = groupBy(this.iterate(queries.comments, id), taskOf, (row): JComment => ({
       key: `cm${text(row.id)}`,
       author_key: userKey(row.author_id),
       author_name: isBlank(row.author_id) ? '' : (textOrNull(row.author_name) ?? RETIRED_USER),
@@ -359,13 +365,20 @@ class SqliteSource implements JootoSource {
       created_at: this.timestamp(row.created_at, problems),
       attachment_keys: [],
     }));
-    const commentByTaskKey = new Map<string, JComment>();
-    for (const [task, list] of commentsOf) {
-      for (const comment of list) commentByTaskKey.set(`${task}\0${comment.key}`, comment);
-    }
+    // Index comments only for tasks that actually have a comment attachment, so exports without them allocate nothing.
+    let commentsByTaskAndKey: Map<string, Map<string, JComment>> | null = null;
+    const findComment = (task: string, commentKey: string): JComment | undefined => {
+      commentsByTaskAndKey ??= new Map();
+      let byKey = commentsByTaskAndKey.get(task);
+      if (!byKey) {
+        byKey = new Map((commentsOf.get(task) ?? []).map((comment) => [comment.key, comment]));
+        commentsByTaskAndKey.set(task, byKey);
+      }
+      return byKey.get(commentKey);
+    };
 
     const attachmentsOf = new Map<string, JAttachment[]>();
-    for (const row of this.all(queries.attachments, id)) {
+    for (const row of this.iterate(queries.attachments, id)) {
       if (isBlank(row.task_id)) {
         problems.add('タスクに付いていない添付ファイルは取り込みません');
         continue;
@@ -392,11 +405,12 @@ class SqliteSource implements JootoSource {
       }
       bucket.push(found);
       if (commentKey !== null) {
-        const comment = commentByTaskKey.get(`${task}\0${commentKey}`);
+        const comment = findComment(task, commentKey);
         if (comment) comment.attachment_keys.push(found.key);
       }
     }
-    const times = new Map(this.all(queries.taskTimes, id).map((row) => [text(row.task_id), row]));
+    const times = new Map<string, Row>();
+    for (const row of this.iterate(queries.taskTimes, id)) times.set(text(row.task_id), row);
 
     const tasks: JTask[] = [];
     const statement = this.db.prepare(queries.tasks);
