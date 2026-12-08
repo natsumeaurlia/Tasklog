@@ -74,9 +74,11 @@ jobs:
             --clobber
 
   # Publishes tasklog-cli with npm Trusted Publishing: npm trusts this workflow file through OIDC, so no token is stored.
+  # It runs only once the repository variable NPM_PUBLISH is true, set after npm trusts this workflow: until then a
+  # release goes on as before, without a job that could only fail.
   npm-publish:
     needs: release-please
-    if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
+    if: always() && vars.NPM_PUBLISH == 'true' && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
