@@ -131,7 +131,7 @@ Jooto の「組織」→「組織情報のエクスポート」でリクエス�
 # ZIP にあるプロジェクトの一覧（通信しない）
 tasklog import jooto jooto_export.zip --list-projects
 
-# ZIP の構成を確かめる（値は表示せず、通信もしない）
+# ZIP の構成を確かめる（データベースの値は表示しない。ファイル名と README の本文はそのまま表示する。通信もしない）
 tasklog import jooto jooto_export.zip --inspect
 
 # 件数・警告・ユーザーの結び付け・書き込み行数の見積もりを確かめる（保存も送信もしない）
