@@ -64,6 +64,10 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
   let assigneeId = '';
   let sideIssueKey: string | null = null;
   let sidePanelSeq = 0;
+  /** The 「チェックリスト」 select: whether the chart asks for the dated checklist items. */
+  let showItems = true;
+  /** Issues whose checklist items are folded away; kept only while the chart is open. */
+  const foldedItems = new Set<number>();
 
   const today = new Date();
   const todayUtc = new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
@@ -148,14 +152,26 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
     if (categoryId) q.set('categoryId', categoryId);
     if (milestoneId) q.set('milestoneId', milestoneId);
     q.set('includeClosed', String(includeClosed));
+    if (showItems) q.set('checklistItems', 'true');
 
     // With every project chip removed the chart shows nothing, not every project.
     const data =
       isCrossProject && selectedProjects.length === 0
         ? { issues: [], undatedIssues: [], undatedCount: 0, milestones: [], truncated: false }
         : await api(`/api/gantt?${q.toString()}`);
+    render(data);
+  }
+
+  /** Draws `data`. Folding an issue's items draws again from the same data, keeping the side panel and the scroll. */
+  function render(data: ApiData, refold = false) {
+    const keptPanel = refold ? container.querySelector('#gantt-sidepanel-host > *') : null;
+    const keptScroll = container.querySelector('.gantt-right')?.scrollLeft ?? 0;
     const allIssues = data.issues || [];
-    const datedIssues = allIssues.filter((i: ApiData) => i.start_date || i.due_date);
+    const checklistItems: ApiData[] = data.checklistItems || [];
+    const itemsByIssue = new Map<number, ApiData[]>();
+    for (const item of checklistItems) itemsByIssue.set(item.issue_id, [...(itemsByIssue.get(item.issue_id) ?? []), item]);
+    // An issue without dates is drawn when it has dated checklist items.
+    const datedIssues = allIssues.filter((i: ApiData) => i.start_date || i.due_date || itemsByIssue.has(i.id));
     const undatedIssues = data.undatedIssues || [];
     const milestones = data.milestones || [];
 
@@ -285,10 +301,19 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
           `;
         }
 
+        const items = itemsByIssue.get(iss.id) ?? [];
+        const folded = foldedItems.has(iss.id);
+        const foldButton = items.length
+          ? `<button type="button" class="gantt-item-fold" data-fold-items="${iss.id}" aria-expanded="${!folded}" aria-label="チェックリストの項目を${folded ? '開く' : '畳む'}">${folded ? '▸' : '▾'}</button>`
+          : '';
+        const foldedCount =
+          items.length && folded
+            ? ` <span class="subtask-badge" style="margin:0;" title="チェックリストの項目">${ICONS.itemOpen} ${items.length}</span>`
+            : '';
         leftRowsHtml += `
           <div class="gantt-row ${isChild ? 'is-child' : ''}" data-row-key="${esc(iss.issue_key)}">
             <span class="gantt-row-title">
-              <a href="/view/${esc(iss.issue_key)}" data-nav="/view/${esc(iss.issue_key)}" class="gantt-row-link ${isParent ? 'is-parent' : ''}">${esc(iss.summary)}</a>
+              ${foldButton}<a href="/view/${esc(iss.issue_key)}" data-nav="/view/${esc(iss.issue_key)}" class="gantt-row-link ${isParent ? 'is-parent' : ''}">${esc(iss.summary)}</a>${foldedCount}
             </span>
             <span class="gantt-row-assignee">${iss.assignee_name ? avatarHtml(iss.assignee_name, iss.assignee_color, 'avatar-sm') : ''}</span>
             <span class="pill pill-status gantt-row-status" style="--pill:${safeColor(iss.status_color, '#E5484D')}">${esc(iss.status_name || '')}</span>
@@ -301,6 +326,38 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
             ${barHtml}
           </div>
         `;
+
+        if (folded) continue;
+        for (const item of items) {
+          const itemStart = parseYmd(item.start_date) || parseYmd(item.due_date);
+          const itemEnd = parseYmd(item.due_date) || parseYmd(item.start_date);
+          const done = Boolean(item.checked);
+          const itemOverdue = !done && isOverdue(item.due_date, iss.is_closed);
+          let itemBarHtml = '';
+          if (itemStart && itemEnd) {
+            const spanDays = Math.max(1, diffDays(itemStart, itemEnd) + 1);
+            const period = `${formatDateWithTime(formatYmd(itemStart), item.start_date ? item.start_time : '')} 〜 ${formatDateWithTime(formatYmd(itemEnd), item.due_date ? item.due_time : '')}`;
+            itemBarHtml = `
+              <div class="gantt-bar gantt-item-bar ${done ? 'is-done' : ''}"
+                   data-bar-key="${esc(iss.issue_key)}"
+                   data-item-id="${Number(item.id)}"
+                   data-start="${esc(formatYmd(itemStart))}"
+                   data-end="${esc(formatYmd(itemEnd))}"
+                   style="left:${diffDays(rangeStart, itemStart) * dayWidth}px;width:${Math.max(Math.max(dayWidth, 14), spanDays * dayWidth - 1)}px;"
+                   title="${esc(item.checklist_title)} / ${esc(item.content)} (${esc(period)}) ドラッグで移動・端ドラッグで期間変更">
+                <div class="gantt-bar-handle left" data-resize="left"></div>
+                <div class="gantt-bar-handle right" data-resize="right"></div>
+              </div>`;
+          }
+          leftRowsHtml += `
+            <div class="gantt-row is-child is-checklist-item ${done ? 'is-done' : ''}" data-row-key="${esc(iss.issue_key)}">
+              <span class="gantt-row-title">${done ? ICONS.itemDone : ICONS.itemOpen} ${esc(item.content)}</span>
+              <span class="gantt-row-assignee">${item.assignee_name ? avatarHtml(item.assignee_name, item.assignee_color, 'avatar-sm') : ''}</span>
+              <span class="gantt-row-status-empty"></span>
+              <span class="gantt-row-overdue">${itemOverdue ? flameIconHtml() : ''}</span>
+            </div>`;
+          rightRowsHtml += `<div class="gantt-row is-child is-checklist-item" style="width:${timelineWidth}px;">${itemBarHtml}</div>`;
+        }
       }
     }
 
@@ -384,6 +441,17 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
                 <option value="category" ${grouping === 'category' ? 'selected' : ''}>カテゴリー</option>
               </select>
             </div>
+            ${
+              checklistItems.length > 0 || !showItems
+                ? `<div class="filter-field">
+                    <label for="g-items">チェックリスト</label>
+                    <select class="form-control gantt-group-select" id="g-items">
+                      <option value="show" ${showItems ? 'selected' : ''}>表示</option>
+                      <option value="hide" ${showItems ? '' : 'selected'}>非表示</option>
+                    </select>
+                  </div>`
+                : ''
+            }
           </div>
 
           <div class="gantt-toolbar-actions">
@@ -393,6 +461,7 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
       </div>
 
       ${data.truncated ? `<div class="text-sm" style="background:#fff9db;border:1px solid #ead88b;border-radius:4px;padding:8px 12px;margin-bottom:8px;color:#5c4d00;">表示できる課題の上限 (${datedIssues.length}件) を超えています。絞り込み条件を追加してください。</div>` : ''}
+      ${data.checklistItemsTruncated ? '<div class="text-sm" style="background:#fff9db;border:1px solid #ead88b;border-radius:4px;padding:8px 12px;margin-bottom:8px;color:#5c4d00;">表示できるチェックリストの項目の上限（1,000 件）を超えています。絞り込み条件を追加してください。</div>' : ''}
       ${
         datedIssues.length === 0
           ? `<div style="background:#fff9db;border:1px solid #ead88b;border-radius:4px;padding:18px 22px;color:#5c4d00;font-size:13px;">
@@ -496,6 +565,19 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
     bindOpt('#g-assignee', (v: string) => {
       assigneeId = v;
     });
+    bindOpt('#g-items', (v: string) => {
+      showItems = v === 'show';
+    });
+
+    container.querySelectorAll<HTMLElement>('[data-fold-items]').forEach((button) => {
+      button.onclick = (e: MouseEvent) => {
+        e.stopPropagation();
+        const id = Number(button.dataset.foldItems);
+        if (foldedItems.has(id)) foldedItems.delete(id);
+        else foldedItems.add(id);
+        render(data, true);
+      };
+    });
 
     const meBtn = container.querySelector<HTMLElement>('#g-assignee-me');
     if (meBtn) {
@@ -585,12 +667,17 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
             if (newStart > newEnd) newStart = newEnd;
           }
 
+          const issuePath = `/api/issues/${encodeURIComponent(bar.dataset.barKey!)}`;
+          // An item's bar moves only the item's dates; the times are not sent, so they stay.
+          const itemId = bar.dataset.itemId;
           try {
-            await api(`/api/issues/${encodeURIComponent(bar.dataset.barKey!)}`, {
+            await api(itemId ? `${issuePath}/checklist-items/${encodeURIComponent(itemId)}` : issuePath, {
               method: 'PATCH',
               body: { start_date: formatYmd(newStart), due_date: formatYmd(newEnd) },
             });
-            toast(`${bar.dataset.barKey} の日程を更新しました (${formatYmd(newStart)} 〜 ${formatYmd(newEnd)})`);
+            toast(
+              `${bar.dataset.barKey}${itemId ? ' のチェックリストの項目' : ''} の日程を更新しました (${formatYmd(newStart)} 〜 ${formatYmd(newEnd)})`
+            );
             load();
           } catch (err) {
             toast((err as Error).message, 'error');
@@ -603,7 +690,11 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
       };
     });
 
-    if (sideIssueKey) loadSidePanel(sideIssueKey);
+    const right = container.querySelector('.gantt-right');
+    if (refold && right) right.scrollLeft = keptScroll;
+    const panelHost = container.querySelector('#gantt-sidepanel-host');
+    if (keptPanel && panelHost) panelHost.append(keptPanel);
+    else if (sideIssueKey) loadSidePanel(sideIssueKey);
   }
 
   await load();

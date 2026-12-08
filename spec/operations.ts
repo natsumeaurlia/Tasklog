@@ -368,6 +368,10 @@ const SECTIONS = [
         milestoneId: int('マイルストーンID', { arg: 'milestone_id' }),
         statusIds: str('状態IDをカンマ区切りで指定', { arg: 'status_ids' }),
         includeClosed: str('false を指定すると完了した課題を除く', { arg: 'include_closed', enum: ['true', 'false'] }),
+        checklistItems: str(
+          'true を指定すると、日付のあるチェックリストの項目も checklistItems に返す（1,000 件まで）。日付の無い課題でも、日付のある項目を持つものは issues に入る',
+          { arg: 'checklist_items', enum: ['true', 'false'] }
+        ),
       },
       cli: 'gantt',
       tool: 'get_gantt',
