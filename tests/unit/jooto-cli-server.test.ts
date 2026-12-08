@@ -1,0 +1,314 @@
+import { afterAll, describe, it } from 'bun:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
+import { importJooto } from '../../cli/src/import-jooto.ts';
+import type { JootoImportDeps } from '../../cli/src/import-jooto.ts';
+import type { Io } from '../../cli/src/io.ts';
+import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
+import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import * as downloadRoute from '../../routes/api/attachments/[id]/download.ts';
+import * as meRoute from '../../routes/api/auth/me.ts';
+import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
+import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
+import * as uploadRoute from '../../routes/api/projects/[key]/files/upload.ts';
+import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
+import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
+import * as projectsRoute from '../../routes/api/projects/index.ts';
+import * as usersRoute from '../../routes/api/users/index.ts';
+import type { Env } from '../../server/types.ts';
+import { UsageError } from '../../spec/client.ts';
+import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createRouteApp } from '../helpers/route-app.ts';
+
+/*
+ * `tasklog import jooto` against the real routes, over HTTP, so a difference between what the CLI sends and what the
+ * server takes fails here and not on a user's import.
+ */
+
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-jooto-server-'));
+const servers: { stop(force?: boolean): unknown }[] = [];
+afterAll(() => {
+  for (const server of servers) server.stop(true);
+  fs.rmSync(scratch, { recursive: true, force: true });
+});
+
+const ROUTES = {
+  '/api/auth/me': meRoute,
+  '/api/users': usersRoute,
+  '/api/projects': projectsRoute,
+  '/api/projects/:key': projectRoute,
+  '/api/projects/:key/issues': issuesRoute,
+  '/api/projects/:key/files/upload': uploadRoute,
+  '/api/issues/:key': issueRoute,
+  '/api/attachments/:id/download': downloadRoute,
+  '/api/migration/json/import': jsonImportRoute,
+};
+
+/** Stands between the CLI and the routes: answers a request itself, or passes it on with `forward`. */
+export type Tap = (request: Request, forward: () => Promise<Response>) => Promise<Response>;
+
+let cases = 0;
+
+/** A Tasklog server on an empty port with the demo data, and a way to run the CLI against it as a seeded user. */
+export async function tasklog(deps: Partial<JootoImportDeps> = {}) {
+  const { DB, sqlite } = createMemoryDb();
+  await seedDemoDataIfEmpty({ DB });
+  const STORAGE = createMemoryBucket();
+  const app = createRouteApp({ DB, STORAGE, APP_URL: 'http://localhost:8787' } as unknown as Env, ROUTES);
+  const seen: { method: string; path: string; status: number }[] = [];
+  let tap: Tap = (_request, forward) => forward();
+  const server = Bun.serve({
+    port: 0,
+    async fetch(request) {
+      const response = await tap(request, () => app.fetch(request));
+      seen.push({ method: request.method, path: new URL(request.url).pathname, status: response.status });
+      return response;
+    },
+  });
+  servers.push(server);
+  const home = path.join(scratch, `case-${++cases}`);
+  fs.mkdirSync(home);
+  const out: string[] = [];
+  const err: string[] = [];
+  /** Runs `tasklog import jooto` as the seeded user `handle`. */
+  const run = async (argv: string[], handle = 'admin') => {
+    out.length = 0;
+    err.length = 0;
+    seen.length = 0;
+    const io: Io = {
+      env: {
+        TASKLOG_CONFIG: path.join(home, 'config.json'),
+        TASKLOG_URL: server.url.origin,
+        TASKLOG_API_KEY: seededApiKey(sqlite, handle),
+      },
+      out: (text) => void out.push(text),
+      err: (text) => void err.push(text),
+      interactive: false,
+      readInput: () => Promise.resolve(''),
+      inputLines: async function* () {},
+      ask: () => Promise.resolve(''),
+      connect: httpTransport,
+      fetch: fetchFrom,
+    };
+    const code = await importJooto(argv, io, { loadSqlite: sqliteLoader(), now: () => Date.now(), ...deps });
+    return { code, out: out.join('\n'), err: err.join('\n') };
+  };
+  const count = (sql: string, ...params: (string | number)[]) => (sqlite.prepare(sql).get(...params) as { n: number }).n;
+  const recordFiles = () => {
+    const dir = path.join(home, 'imports');
+    return fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => path.join(dir, name)) : [];
+  };
+  return { sqlite, STORAGE, seen, run, count, home, recordFiles, setTap: (next: Tap) => void (tap = next) };
+}
+
+const HEADER = 'リスト,タスク番号,タスク名,説明,ラベル,担当者,開始日,締切日,チェックリスト,チェックリスト項目,コメント';
+const row = (cells: string[]) => cells.map((cell) => (/[",\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell)).join(',');
+
+export function writeCsv(name: string, rows: string[][]): string {
+  const file = path.join(scratch, name);
+  fs.writeFileSync(file, `﻿${[HEADER, ...rows.map(row)].join('\r\n')}\r\n`);
+  return file;
+}
+
+const BOARD = [
+  ['未着手', '1', '準備', '説明 1', '赤, 青', '山田 太郎', '2026-03-01T09:30:00+09:00', '2026-03-02', '手順', '一', '山田 太郎: 了解'],
+  ['', '', '', '', '', '', '', '', '', '二', '利用者B: 確認します'],
+  ['完了', '2', '確認', '', '青', '', '2026-03-05', '2026-03-06', '', '', ''],
+];
+
+const issuesOf = (count: (sql: string, ...params: string[]) => number, key: string) =>
+  count('SELECT COUNT(*) AS n FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.project_key = ?', key);
+
+describe('tasklog import jooto: sending', () => {
+  it('imports an old CSV in one request, links an author by name for an administrator, and keeps a private record', async () => {
+    const { run, count, seen, sqlite, recordFiles } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_合成ボード.csv', BOARD);
+    const result = await run([csv, '--target-key', 'SYNTH']);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual(
+      seen.filter((request) => request.method !== 'GET').map((request) => `${request.method} ${request.path} ${request.status}`),
+      ['POST /api/migration/json/import 201']
+    );
+    assert.match(result.out, /取り込みました: SYNTH \(合成ボード\) \[課題 2件 \/ コメント 2件 \/ 紐付け 1名/);
+    assert.equal(issuesOf(count, 'SYNTH'), 2);
+    const comments = sqlite
+      .prepare(
+        `SELECT u.user_id AS author, c.content FROM issue_comments c JOIN issues i ON i.id = c.issue_id
+           JOIN projects p ON p.id = i.project_id JOIN users u ON u.id = c.created_by WHERE p.project_key = 'SYNTH' ORDER BY c.id`
+      )
+      .all();
+    assert.deepEqual(
+      comments.map((comment) => ({ ...comment })),
+      [
+        { author: 'admin', content: '了解' },
+        { author: 'admin', content: '**利用者B**（Jooto での投稿者）\n\n確認します' },
+      ]
+    );
+    const home = sqlite
+      .prepare("SELECT w.content FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.project_key = 'SYNTH' AND w.name = 'Home'")
+      .get() as { content: string };
+    assert.match(home.content, /Jooto（旧エクスポート CSV） から移行したプロジェクトです。/);
+
+    const [file] = recordFiles();
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+    const text = fs.readFileSync(file, 'utf8');
+    assert.doesNotMatch(text, /合成ボード|山田|利用者B|@|pk_/);
+    assert.equal(Object.values(JSON.parse(text).imports as Record<string, { status: string }>)[0].status, 'done');
+  });
+
+  it('adds nothing when the same command runs again, and imports again once the project is deleted', async () => {
+    const { run, count, seen, sqlite } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_再実行.csv', BOARD);
+    assert.equal((await run([csv, '--target-key', 'AGAIN'])).code, 0);
+    const projects = count('SELECT COUNT(*) AS n FROM projects');
+
+    const again = await run([csv, '--target-key', 'AGAIN']);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /取り込み済みのため飛ばしました（AGAIN。もう一度作るには --target-key で別のキーを指定してください）/);
+    assert.equal(count('SELECT COUNT(*) AS n FROM projects'), projects);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+
+    sqlite.prepare("DELETE FROM projects WHERE project_key = 'AGAIN'").run();
+    const after = await run([csv, '--target-key', 'AGAIN']);
+    assert.equal(after.code, 0, after.err);
+    assert.equal(issuesOf(count, 'AGAIN'), 2);
+  });
+
+  it('stops before sending when the key is taken and the record knows nothing of it', async () => {
+    const { run, count, seen } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_使用中.csv', BOARD);
+    const taken = await run([csv, '--target-key', 'WEB']).catch((e: Error) => e);
+    assert.ok(taken instanceof UsageError);
+    assert.match(taken.message, /プロジェクトキー WEB は既に使われています。--target-key で別のキーを指定してください/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'WEB_%'"), 0);
+  });
+
+  it('warns when the server gives another key than the one asked for, and goes on with it', async () => {
+    const { run, count, sqlite } = await tasklog();
+    // A project sato is not in is a 404 to sato, so the key looks free; the server then takes the next one.
+    sqlite.prepare("INSERT INTO projects (project_key, name, created_by) VALUES ('HIDDEN', '見えない', 1)").run();
+    const csv = writeCsv('2026-12-08_120000_見えない.csv', BOARD);
+    const result = await run([csv, '--target-key', 'HIDDEN'], 'sato');
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /警告: プロジェクトキー HIDDEN は使われていたため、HIDDEN_2 として取り込みました/);
+    assert.equal(issuesOf(count, 'HIDDEN_2'), 2);
+    const again = await run([csv, '--target-key', 'HIDDEN'], 'sato');
+    assert.match(again.err, /取り込み済みのため飛ばしました（HIDDEN_2。/);
+  });
+
+  it('puts every author name on top and links no one by name when the importer is not an administrator', async () => {
+    const { run, sqlite } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_一般.csv', BOARD);
+    const result = await run([csv, '--target-key', 'MEMBER'], 'sato');
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /スペース管理者でないため/);
+    const contents = sqlite
+      .prepare(
+        "SELECT c.content FROM issue_comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id WHERE p.project_key = 'MEMBER' ORDER BY c.id"
+      )
+      .all()
+      .map((comment) => (comment as { content: string }).content);
+    assert.deepEqual(contents, ['**山田 太郎**（Jooto での投稿者）\n\n了解', '**利用者B**（Jooto での投稿者）\n\n確認します']);
+  });
+
+  it('follows the user map: null links no one, an id links that user, an email links by it', async () => {
+    const { run, sqlite } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_対応表.csv', BOARD);
+    const map = path.join(scratch, 'map.json');
+    const satoId = (sqlite.prepare("SELECT id FROM users WHERE user_id = 'sato'").get() as { id: number }).id;
+    fs.writeFileSync(map, JSON.stringify({ 'name:山田 太郎': null, 'name:利用者B': satoId }));
+    const dry = await run([csv, '--target-key', 'MAPPED', '--user-map', map, '--dry-run']);
+    assert.match(dry.out, /山田 太郎\s+結び付けなし\s+対応表/);
+    assert.match(dry.out, new RegExp(`利用者B\\s+既存のユーザー（ID ${satoId}）\\s+対応表`));
+    assert.match(dry.out, /Tasklog: 新しいプロジェクトとして作る/);
+
+    assert.equal((await run([csv, '--target-key', 'MAPPED', '--user-map', map])).code, 0);
+    const authors = sqlite
+      .prepare(
+        "SELECT u.user_id AS author FROM issue_comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id JOIN users u ON u.id = c.created_by WHERE p.project_key = 'MAPPED' ORDER BY c.id"
+      )
+      .all()
+      .map((comment) => (comment as { author: string }).author);
+    assert.deepEqual(authors, ['admin', 'sato']);
+
+    fs.writeFileSync(map, JSON.stringify({ 'name:利用者B': 'tanaka@tasklog.example' }));
+    const byEmail = await run([csv, '--target-key', 'BYMAIL', '--user-map', map, '--dry-run']);
+    assert.match(byEmail.out, /利用者B\s+既存のユーザー（ID \d+）\s+対応表/);
+  });
+
+  it('stops a guest before anything is read or sent', async () => {
+    const { run, sqlite, seen } = await tasklog();
+    sqlite.prepare("UPDATE users SET role = 'guest' WHERE user_id = 'tanaka'").run();
+    const csv = writeCsv('2026-12-08_120000_ゲスト.csv', BOARD);
+    await assert.rejects(run([csv], 'tanaka'), /ゲストアカウントではプロジェクトをインポートできません/);
+    assert.deepEqual(
+      seen.map((request) => request.path),
+      ['/api/auth/me']
+    );
+  });
+
+  it('sends nothing when a project is over the body limit', async () => {
+    const { run, seen } = await tasklog({ limits: { body: 2_000, attachment: 25 * 1024 * 1024 } });
+    const csv = writeCsv('2026-12-08_120000_大きい.csv', [['未着手', '1', '大きい', 'あ'.repeat(1_000), '', '', '', '', '', '', '']]);
+    await assert.rejects(run([csv, '--target-key', 'LARGE']), /JSON が上限（48MB）を超えるため送れません: 大きい。--no-comments/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+  });
+});
+
+describe('tasklog import jooto: when a send was cut off', () => {
+  /** Imports, then makes the record say the answer never came, as when the connection dropped. */
+  async function cutOff(key: string) {
+    const server = await tasklog();
+    const csv = writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
+    let drop = true;
+    server.setTap(async (request, forward) => {
+      const response = await forward();
+      if (drop && request.method === 'POST') {
+        drop = false;
+        return new Response('upstream went away', { status: 502 });
+      }
+      return response;
+    });
+    await assert.rejects(server.run([csv, '--target-key', key]));
+    const [file] = server.recordFiles();
+    const status = () => Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).imports as Record<string, { status: string }>)[0].status;
+    assert.equal(status(), 'sending');
+    return { ...server, csv, status };
+  }
+
+  it('takes the project it made as imported when the issues are all there', async () => {
+    const { run, csv, count, status } = await cutOff('CUT');
+    const result = await run([csv, '--target-key', 'CUT']);
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /CUT: 前回の送信で作られていたプロジェクトを使います/);
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'CUT%'"), 1);
+    assert.equal(status(), 'done');
+  });
+
+  it('stops when the project it made holds another number of issues', async () => {
+    const { run, csv, sqlite } = await cutOff('HALF');
+    sqlite.prepare("DELETE FROM issues WHERE key_id = 2 AND project_id = (SELECT id FROM projects WHERE project_key = 'HALF')").run();
+    await assert.rejects(
+      run([csv, '--target-key', 'HALF']),
+      /前回の送信が途中で失敗したプロジェクト HALF が残っています（課題 1 \/ 2 件）。Tasklog で HALF を削除してから/
+    );
+  });
+
+  it('sends again when no project was made', async () => {
+    const { run, csv, count, sqlite } = await cutOff('GONE');
+    sqlite.prepare("DELETE FROM projects WHERE project_key = 'GONE'").run();
+    assert.equal((await run([csv, '--target-key', 'GONE'])).code, 0);
+    assert.equal(issuesOf(count, 'GONE'), 2);
+  });
+
+  it('stops when someone else made a project with that key', async () => {
+    const { run, csv, sqlite } = await cutOff('OTHER');
+    sqlite.prepare("UPDATE projects SET created_by = (SELECT id FROM users WHERE user_id = 'sato') WHERE project_key = 'OTHER'").run();
+    await assert.rejects(run([csv, '--target-key', 'OTHER']), /プロジェクトキー OTHER は別の人が作ったプロジェクトに使われています/);
+  });
+});

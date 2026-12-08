@@ -18,6 +18,11 @@ export interface RouteApp {
   request(path: string, options?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<RouteResponse>;
 }
 
+/** A RouteApp that also answers a request as it came, for serving the routes over HTTP to a client under test. */
+export interface ServedRouteApp extends RouteApp {
+  fetch(request: Request): Promise<Response>;
+}
+
 /**
  * Serves route modules in-process behind the real API middleware, with bindings the test
  * supplies. The dev server cannot stand in for a binding such as EMAIL or guarantee that AI
@@ -25,7 +30,7 @@ export interface RouteApp {
  * URL pattern their file path maps to (`routes/api/issues/[key]/comments/index.ts` is
  * `/api/issues/:key/comments`).
  */
-export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { origin = 'http://localhost:8787' } = {}): RouteApp {
+export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { origin = 'http://localhost:8787' } = {}): ServedRouteApp {
   const app = new Hono();
   app.use(apiMiddleware as unknown as MiddlewareHandler);
   for (const [pattern, module] of Object.entries(routes)) {
@@ -49,6 +54,11 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
       await background.flush();
       const isJson = (res.headers.get('Content-Type') ?? '').includes('application/json');
       return { status: res.status, headers: res.headers, data: isJson ? await res.json() : await res.text() };
+    },
+    async fetch(request) {
+      const res = await app.fetch(request, env, executionCtx);
+      await background.flush();
+      return res;
     },
   };
 }

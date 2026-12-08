@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
-import type { BundleUser, TasklogBundle } from '../../importers/bundle.ts';
+import type { Transport } from '../../spec/client.ts';
+import type { TasklogBundle, UserLinkChoices } from '../../importers/bundle.ts';
 import { looksLikeZip } from '../../importers/jooto/detect.ts';
 import { addCounts, emptyCounts, estimateRows, freePlanNote } from '../../importers/jooto/estimate.ts';
 import type { ImportCounts } from '../../importers/jooto/estimate.ts';
@@ -12,14 +13,20 @@ import { MappingError, boardToImport, homeWiki, projectKeyFor } from '../../impo
 import type { AttachmentToSend, ClosedReason, MappingOptions, ProjectImport } from '../../importers/jooto/to-bundle.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import type { FlagSpec, Parsed } from './args.ts';
+import { requireConnection, resolveSettings } from './config.ts';
 import { writeAtomicChunks } from './import-backlog.ts';
-import type { Io } from './io.ts';
+import type { Connection, Io } from './io.ts';
 import { inspectExport } from './jooto/inspect.ts';
 import type { InspectReport } from './jooto/inspect.ts';
+import { activeUsers, decideProject, sendProject, whoImports } from './jooto/push.ts';
+import type { ImportResult, ProjectAction } from './jooto/push.ts';
+import { ImportRecord } from './jooto/record.ts';
 import { openCsv } from './jooto/source.ts';
 import type { JootoSource } from './jooto/source.ts';
 import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
+import { decideUsers, decisionRows, linksFor, readUserMap, userMapKey, withMappedEmails } from './jooto/users.ts';
+import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
 import { ZipError } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
 
@@ -104,12 +111,11 @@ export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 export interface JootoImportDeps {
   loadSqlite: LoadSqlite;
   now: () => number;
+  /** Smaller limits than the server's, so a test can reach them with small files. */
+  limits?: { body: number; attachment: number };
 }
 
 const defaultDeps: JootoImportDeps = { loadSqlite: sqliteLoader(), now: () => Date.now() };
-
-/** A user map file: Jooto email or `name:<display name>` to a Tasklog email, a user id or null. */
-type UserMap = Record<string, string | number | null>;
 
 type Mode = 'dry-run' | 'file' | 'file+push' | 'push';
 
@@ -128,46 +134,10 @@ interface Options {
   out: string | undefined;
   mode: Mode;
   json: boolean;
+  limits: { body: number; attachment: number };
 }
 
 const all = (parsed: Parsed, name: string): string[] => (parsed.flags.get(name) ?? []).map(String);
-
-function readUserMap(file: string | undefined): UserMap {
-  if (file === undefined) return {};
-  let text: string;
-  try {
-    text = readFileSync(file, 'utf8');
-  } catch (err) {
-    throw new UsageError(`--user-map のファイルを読み込めません: ${file}（${(err as Error).message}）`);
-  }
-  let map: unknown;
-  try {
-    map = JSON.parse(text);
-  } catch {
-    throw new UsageError(`--user-map の内容が JSON として正しくありません: ${file}`);
-  }
-  if (typeof map !== 'object' || map === null || Array.isArray(map))
-    throw new UsageError('--user-map は JSON のオブジェクトにしてください');
-  for (const [key, value] of Object.entries(map)) {
-    const valid =
-      value === null || (typeof value === 'number' && Number.isInteger(value)) || (typeof value === 'string' && value.includes('@'));
-    if (!valid) throw new UsageError(`--user-map の「${key}」の値は、メールアドレス、ユーザー ID（数値）、null のどれかにしてください`);
-  }
-  return map as UserMap;
-}
-
-/** The entry of the map for a Jooto user: by email first, then by `name:<display name>`. */
-export function userMapKey(user: Pick<BundleUser, 'email' | 'name'>, map: UserMap): string | undefined {
-  return [user.email ? user.email.toLowerCase() : '', `name:${user.name}`].find((candidate) => candidate && candidate in map);
-}
-
-/** The bundle users with the map's Tasklog email addresses put in; an id or null is a link the server is told. */
-export function withMappedEmails(users: readonly BundleUser[], map: UserMap): BundleUser[] {
-  return users.map((user) => {
-    const value = map[userMapKey(user, map) ?? ''];
-    return typeof value === 'string' ? { ...user, email: value.trim().toLowerCase() } : user;
-  });
-}
 
 function checkWritable(out: string): void {
   const resolved = path.resolve(out);
@@ -183,7 +153,7 @@ function checkWritable(out: string): void {
   }
 }
 
-function readOptions(parsed: Parsed): Options {
+function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
   const on = (name: string) => flagOn(parsed, name);
   const [allProjects, includeArchived, allowPartial, dryRun, push, json] = [
     'all-projects',
@@ -254,6 +224,7 @@ function readOptions(parsed: Parsed): Options {
     out,
     mode: dryRun ? 'dry-run' : out === undefined ? 'push' : push ? 'file+push' : 'file',
     json,
+    limits: deps.limits ?? { body: MAX_BODY_BYTES, attachment: MAX_ATTACHMENT_BYTES },
   };
 }
 
@@ -335,8 +306,9 @@ export interface Prepared {
   key: string;
   send: AttachmentToSend[];
   skipped: { attachment: AttachmentToSend; reason: SkipReason }[];
-  /** The JSON the import API is sent, and its size in bytes. */
-  body: string;
+  /** What the server is told about the people, when there is a server. */
+  links: UserLinkChoices | undefined;
+  /** The size of the JSON the import API is sent. */
   bytes: number;
 }
 
@@ -356,7 +328,7 @@ function sortAttachments(project: ProjectImport, source: JootoSource, options: O
     const reason: SkipReason | null =
       attachment.locator === null || source.files === null
         ? 'missing'
-        : attachment.size !== null && attachment.size > MAX_ATTACHMENT_BYTES
+        : attachment.size !== null && attachment.size > options.limits.attachment
           ? 'too_large'
           : !options.attachments
             ? 'not_asked'
@@ -382,8 +354,11 @@ function homeNotes(project: ProjectImport, source: JootoSource, skipped: Prepare
   return notes;
 }
 
-/** The body the JSON import takes for one project. */
-const bodyOf = (bundle: TasklogBundle): string => JSON.stringify(bundle);
+/** The people as the server will link them, known once the CLI has asked the server. */
+interface People {
+  importer: Importer;
+  decisions: Map<string, UserDecision>;
+}
 
 interface Run {
   io: Io;
@@ -392,17 +367,18 @@ interface Run {
   options: Options;
   boards: BoardSummary[];
   keys: string[];
-  authors?: MappingOptions['authors'];
+  people?: People;
 }
 
 /** Reads one project and turns it into what is sent. Called again to send, so a large export is never held whole. */
 async function prepare(run: Run, index: number): Promise<Prepared> {
-  const { source, options } = run;
+  const { source, options, people } = run;
   const board = await source.readBoard(run.boards[index].key);
+  const linked = new Set([...(people?.decisions.values() ?? [])].filter((d) => d.result !== 'none').map((d) => d.ref));
   const project = boardToImport(source.meta, board, {
     ...options.mapping,
     now: new Date(run.deps.now()),
-    ...(run.authors ? { authors: run.authors } : {}),
+    ...(people ? { authors: { isAdmin: people.importer.isAdmin, linked } } : {}),
   });
   const key = run.keys[index];
   project.project_key = key;
@@ -415,8 +391,9 @@ async function prepare(run: Run, index: number): Promise<Prepared> {
   project.bundle.wikis = [
     homeWiki(project, source.meta.source.kind, sorted.send.length, homeNotes(project, source, sorted.skipped), today),
   ];
-  const body = bodyOf(project.bundle);
-  return { project, key, ...sorted, body, bytes: Buffer.byteLength(body, 'utf8') };
+  const links = people ? linksFor(project.bundle.users, people.decisions) : undefined;
+  const sent = links ? { ...project.bundle, user_links: links } : project.bundle;
+  return { project, key, ...sorted, links, bytes: Buffer.byteLength(JSON.stringify(sent), 'utf8') };
 }
 
 /** The keys each chosen project asks for, decided before any is read in full. */
@@ -467,7 +444,7 @@ function summaryOf(prepared: Prepared): Summary {
   };
 }
 
-function projectLines(prepared: Prepared, label: string): string[] {
+function projectLines(prepared: Prepared, label: string, options: Options): string[] {
   const { project } = prepared;
   const lines = [
     '',
@@ -486,7 +463,7 @@ function projectLines(prepared: Prepared, label: string): string[] {
       .slice(1)
       .map((line) => `    ${line}`),
     `  件数: ${describeCounts(project.counts)}`,
-    `  JSON の大きさ: ${formatBytes(prepared.bytes)}${prepared.bytes > MAX_BODY_BYTES ? '（上限 48MB を超えるため送れません）' : ''}`,
+    `  JSON の大きさ: ${formatBytes(prepared.bytes)}${prepared.bytes > options.limits.body ? '（上限 48MB を超えるため送れません）' : ''}`,
   ];
   const { closed_status_in_open_list: closedInOpen, open_status_in_closed_list: openInClosed } = project.mismatches;
   if (closedInOpen + openInClosed > 0)
@@ -507,7 +484,7 @@ function projectLines(prepared: Prepared, label: string): string[] {
 /** Where the run stops before it writes anything: a body over 48MB, or an attachment that would be lost. */
 function blockers(prepared: readonly Prepared[], options: Options): string[] {
   const problems: string[] = [];
-  const oversized = prepared.filter((p) => p.bytes > MAX_BODY_BYTES).map((p) => p.project.name);
+  const oversized = prepared.filter((p) => p.bytes > options.limits.body).map((p) => p.project.name);
   if (oversized.length > 0)
     problems.push(
       `次のプロジェクトの JSON が上限（48MB）を超えるため送れません: ${oversized.join('、')}。--no-comments を指定するか、-p で残りのプロジェクトだけを選んでください`
@@ -521,13 +498,13 @@ function blockers(prepared: readonly Prepared[], options: Options): string[] {
 }
 
 /** The space export for several projects, one project per line, or the project's bundle on its own. */
-function* serialize(bodies: readonly string[], kind: JSourceKind): Iterable<string> {
-  if (bodies.length === 1) {
-    yield JSON.stringify(JSON.parse(bodies[0]), null, 2);
+function* serialize(bundles: readonly TasklogBundle[], kind: JSourceKind): Iterable<string> {
+  if (bundles.length === 1) {
+    yield JSON.stringify(bundles[0], null, 2);
     return;
   }
   yield `{"format":"tasklog-space-export-v1","source":${JSON.stringify(`jooto:${kind}`)},"projects":[`;
-  for (let i = 0; i < bodies.length; i++) yield `${bodies[i]}${i + 1 < bodies.length ? ',' : ''}`;
+  for (let i = 0; i < bundles.length; i++) yield `${JSON.stringify(bundles[i])}${i + 1 < bundles.length ? ',' : ''}`;
   yield ']}';
 }
 
@@ -579,97 +556,282 @@ async function inspect(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<n
   return 0;
 }
 
+/** The server a run talks to: needed to send, used for a dry run when one is set up, none for a file. */
+function connectionFor(options: Options, env: Io['env']): Connection | undefined {
+  if (options.mode === 'file') return undefined;
+  if (options.mode === 'dry-run') {
+    const { url, apiKey } = resolveSettings(env);
+    return url && apiKey ? { url, apiKey } : undefined;
+  }
+  return requireConnection(env);
+}
+
+/** Every Jooto user of the input, named as the bundles name them. */
+const sourceUsers = (source: JootoSource) =>
+  source.meta.users.map((user) => ({ ref: user.key, name: user.display_name || user.name, email: user.email }));
+
+const ACTION_TEXT = { new: '新しいプロジェクトとして作る', skip: '取り込み済み（飛ばす）', resume: '添付ファイルの続きから送る' } as const;
+
+const actionText = (action: ProjectAction): string => (action.action === 'stop' ? `止まる: ${action.reason}` : ACTION_TEXT[action.action]);
+
+function userLines(decisions: readonly UserDecision[], importer: Importer): string[] {
+  const lines = [
+    'ユーザーの結び付け:',
+    ...renderTable(decisionRows(decisions), ['name', 'result', 'by'])
+      .split('\n')
+      .map((line) => `  ${line}`),
+    '  結果は有効なユーザーで判定しています。招待中・停止中のアカウントに同じメールアドレスがあると、そのアカウントに結び付きます。',
+  ];
+  if (!importer.isAdmin)
+    lines.push('  スペース管理者でないため、課題の登録者とコメントの投稿者はあなたになり、招待中のアカウントは作られません。');
+  return lines;
+}
+
+function userSummary(decisions: readonly UserDecision[], importer: Importer): string[] {
+  const count = (result: UserDecision['result']) => decisions.filter((d) => d.result === result).length;
+  const unlinked = decisions.filter((d) => d.result === 'none').map((d) => d.name);
+  const lines = [
+    `ユーザーの結び付け: 既存のユーザー ${count('existing')} 人 / 招待 ${count('invite')} 人 / 結び付けなし ${count('none')} 人`,
+  ];
+  if (unlinked.length > 0) lines.push(`  結び付かない人: ${unlinked.join('、')}（--user-map で変えられます。確認は --dry-run）`);
+  if (!importer.isAdmin)
+    lines.push('  スペース管理者でないため、課題の登録者とコメントの投稿者はあなたになり、招待中のアカウントは作られません');
+  return lines;
+}
+
+/** What one project of a push came to. */
+interface ProjectOutcome {
+  name: string;
+  state: 'imported' | 'skipped' | 'resumed';
+  project: { id: number; project_key: string };
+  counts: ImportResult['counts'] | null;
+  users: ImportResult['users'] | null;
+  attachments: { sent: number; left: number };
+  warnings: string[];
+}
+
+interface Push {
+  run: Run;
+  transport: Transport;
+  record: ImportRecord;
+  prepared: Prepared[];
+  keepBundles: boolean;
+}
+
+/** Sends one project, or only what is left of it, and keeps the record up to date at each step. */
+async function pushProject(push: Push, index: number, action: Exclude<ProjectAction, { action: 'stop' }>): Promise<ProjectOutcome> {
+  const { run, transport, record } = push;
+  const { io, deps } = run;
+  const planned = push.prepared[index];
+  const entry = ImportRecord.entryKey(planned.project.source_project_key, planned.key);
+  const warnings: string[] = [];
+  if (action.action === 'skip') {
+    io.err(
+      `${planned.project.name}: 取り込み済みのため飛ばしました（${action.project.project_key}。もう一度作るには --target-key で別のキーを指定してください）`
+    );
+    return {
+      name: planned.project.name,
+      state: 'skipped',
+      project: action.project,
+      counts: null,
+      users: null,
+      attachments: { sent: 0, left: 0 },
+      warnings,
+    };
+  }
+
+  const prepared = push.keepBundles ? planned : await prepare(run, index);
+  let project = action.action === 'resume' ? action.project : undefined;
+  let result: ImportResult | null = null;
+  if (action.action === 'new') {
+    const started = {
+      status: 'sending' as const,
+      started_at: new Date(deps.now()).toISOString(),
+      expected: { issues: prepared.project.counts.issues, comments: prepared.project.counts.comments },
+      attachments: {},
+    };
+    record.set(entry, started);
+    io.err(`Tasklog へ送信中: ${prepared.key}（${prepared.project.name}）...`);
+    try {
+      result = await sendProject(transport, prepared.project.bundle, prepared.links ?? {});
+    } catch (err) {
+      io.err(`送信の結果が分かりません: ${prepared.key}。同じコマンドをもう一度実行すると、Tasklog の状態を確かめてから続けます`);
+      throw err;
+    }
+    project = { id: result.project.id, project_key: result.project.project_key };
+    if (project.project_key !== prepared.key) {
+      const warning = `プロジェクトキー ${prepared.key} は使われていたため、${project.project_key} として取り込みました`;
+      io.err(`警告: ${warning}`);
+      warnings.push(warning);
+    }
+    record.set(entry, { ...started, status: 'imported', project });
+  } else if (action.confirmed) {
+    io.err(`${prepared.key}: 前回の送信で作られていたプロジェクトを使います`);
+    record.set(entry, { ...record.get(entry)!, status: 'imported', project: action.project });
+  }
+  const left = prepared.send.length;
+  if (left === 0) record.set(entry, { ...record.get(entry)!, status: 'done' });
+  return {
+    name: prepared.project.name,
+    state: action.action === 'new' ? 'imported' : 'resumed',
+    project: project!,
+    counts: result?.counts ?? null,
+    users: result?.users ?? null,
+    attachments: { sent: 0, left },
+    warnings,
+  };
+}
+
+function outcomeLine(outcome: ProjectOutcome): string | null {
+  const { project, counts, users, attachments } = outcome;
+  if (outcome.state === 'skipped') return null;
+  const files = `添付 ${attachments.sent} 件${attachments.left > 0 ? `（未送信 ${attachments.left} 件。同じコマンドで続きを送れます）` : ''}`;
+  if (outcome.state === 'resumed') return `続きを送りました: ${project.project_key} (${outcome.name}) [${files}]`;
+  return `取り込みました: ${project.project_key} (${outcome.name}) [課題 ${counts?.issues ?? 0}件 / コメント ${counts?.comments ?? 0}件 / 紐付け ${users?.linked ?? 0}名 / 招待 ${users?.invited ?? 0}名 / ${files}]`;
+}
+
 async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<number> {
   if (flagOn(parsed, 'list-projects')) {
     const others = [...parsed.flags.keys()].filter((name) => !['list-projects', 'json', 'timezone'].includes(name));
     if (others.length > 0) throw new UsageError('--list-projects には --json 以外の移行オプションを同時に指定できません');
     if (parsed.positionals.length === 0) throw new UsageError('一覧を表示する ZIP か CSV を指定してください');
   }
-  const options = flagOn(parsed, 'list-projects') ? undefined : readOptions(parsed);
+  const options = flagOn(parsed, 'list-projects') ? undefined : readOptions(parsed, deps);
   if (options?.out !== undefined && options.out !== '-') checkWritable(options.out);
-  if (options && (options.mode === 'push' || options.mode === 'file+push'))
-    throw new UsageError('直接の取り込みはまだ使えません。-o で JSON に書き出してください');
+  const connection = options ? connectionFor(options, io.env) : undefined;
+  const transport = connection ? io.connect(connection, { sameOriginOnly: true }) : undefined;
+  const importer = transport ? await whoImports(transport) : undefined;
 
   const source = await openSource(parsed.positionals, options?.timeZone ?? DEFAULT_TIMEZONE, deps);
   try {
     if (!options) return await listProjects(source, io, flagOn(parsed, 'json'));
     const boards = selectBoards(source, options);
     const run: Run = { io, deps, source, options, boards, keys: askedKeys(boards, options) };
+    let decisions: UserDecision[] = [];
+    if (transport && importer) {
+      decisions = decideUsers(sourceUsers(source), options.userMap, importer, await activeUsers(transport));
+      run.people = { importer, decisions: new Map(decisions.map((decision) => [decision.ref, decision])) };
+    }
 
-    // Only the file needs every body at once; the others drop the issues and read the project again to send it.
+    // Only a file needs every bundle at once; otherwise the issues go here and each project is read again to send it.
+    const keepBundles = options.mode === 'file' || options.mode === 'file+push';
     const prepared: Prepared[] = [];
     for (const [index] of boards.entries()) {
       const one = await prepare(run, index);
-      if (options.mode !== 'file') {
-        one.body = '';
-        one.project.bundle.issues = [];
-      }
+      if (!keepBundles) one.project.bundle.issues = [];
       prepared.push(one);
     }
 
+    const kind = source.meta.source.kind;
     const warnings = [
       ...source.meta.warnings,
       ...prepared.flatMap((p) => p.project.warnings.map((warning) => `${p.project.name}: ${warning}`)),
     ];
     const unused = Object.keys(options.userMap).filter(
-      (key) => !prepared.some((p) => p.project.bundle.users.some((user) => userMapKey(user, options.userMap) === key))
+      (key) => !sourceUsers(source).some((user) => userMapKey(user, options.userMap) === key)
     );
     warnings.push(...unused.map((key) => `--user-map の「${key}」に当たる Jooto のユーザーがいません`));
     const notes = [...source.notes];
-    const linksInMap = Object.values(options.userMap).some((value) => typeof value !== 'string');
-    if (options.mode === 'file' && linksInMap)
+    if (options.mode === 'file' && Object.values(options.userMap).some((value) => typeof value !== 'string'))
       notes.push('--user-map のユーザー ID と null は、-o で書き出した JSON には入りません（画面から取り込むときに選んでください）');
+    if (options.mode === 'dry-run' && !transport)
+      notes.push('接続設定が無いため、ユーザーの結び付けとプロジェクトキーの空きは確かめていません');
     const total = prepared.reduce((sum, p) => addCounts(sum, p.project.counts), emptyCounts());
     const rows = estimateRows(total);
     const freeNote = freePlanNote(rows);
     if (freeNote) notes.push(freeNote);
-    const summaries = prepared.map(summaryOf);
-    const partial = prepared.some((p) => p.skipped.some((skip) => isLost(skip.reason)));
 
-    if (options.mode === 'file') {
-      const bodies = prepared.map((p) => p.body);
+    if (keepBundles) {
+      const bundles = prepared.map((p) => p.project.bundle);
       if (options.out === '-') {
-        for (const chunk of serialize(bodies, source.meta.source.kind)) {
+        for (const chunk of serialize(bundles, kind)) {
           if (io.writeLine) await io.writeLine(chunk);
           else io.out(chunk);
         }
         for (const warning of warnings) io.err(`警告: ${warning}`);
         return 0;
       }
-      writeAtomicChunks(options.out!, serialize(bodies, source.meta.source.kind));
+      writeAtomicChunks(options.out!, serialize(bundles, kind));
     }
 
-    const report = {
-      ok: true,
-      partial,
+    // GET requests only: what each project needs, from the record of earlier runs and from the server.
+    const record =
+      transport && connection
+        ? ImportRecord.open(io.env, new URL(connection.url).origin, { kind: `jooto:${kind}`, fingerprint: source.meta.source.fingerprint })
+        : undefined;
+    const actions: (ProjectAction | null)[] = [];
+    for (const p of prepared)
+      actions.push(
+        transport && importer && record
+          ? await decideProject(transport, record, ImportRecord.entryKey(p.project.source_project_key, p.key), p.key, importer)
+          : null
+      );
+    const pending = prepared.filter((_, i) => actions[i]?.action !== 'skip');
+    const problems = [...blockers(pending, options), ...actions.flatMap((a) => (a?.action === 'stop' ? [a.reason] : []))];
+
+    const shown = (p: Prepared) => {
+      const refs = new Set(p.project.bundle.users.map((user) => user.ref));
+      return decisions.filter((decision) => refs.has(decision.ref));
+    };
+    const report = (ok: boolean, imported: ProjectOutcome[] | null) => ({
+      ok,
+      partial: prepared.some((p) => p.skipped.some((skip) => isLost(skip.reason))),
       mode: options.mode,
       out: options.out ?? null,
       source: source.label,
-      exported: summaries,
-      imported: null,
+      exported: prepared.map((p, i) => ({
+        ...summaryOf(p),
+        ...(actions[i] ? { action: actions[i] } : {}),
+        ...(transport ? { users: shown(p).map(({ link: _link, ...decision }) => decision) } : {}),
+      })),
+      imported: imported ? { projects: imported } : null,
       warnings,
-      notes,
-    };
+      notes: problems.length > 0 ? [...notes, ...problems] : notes,
+    });
+
+    let imported: ProjectOutcome[] | null = null;
+    if ((options.mode === 'push' || options.mode === 'file+push') && transport && importer && record) {
+      if (problems.length > 0) {
+        if (options.json) io.out(JSON.stringify(report(false, null), null, 2));
+        throw new UsageError(['何も送らずに止めました:', ...problems.map((problem) => `  - ${problem}`)].join('\n'));
+      }
+      for (const warning of warnings) io.err(`警告: ${warning}`);
+      const all = prepared.flatMap((p) => shown(p));
+      userSummary([...new Map(all.map((d) => [d.ref, d])).values()], importer).forEach((line) => io.err(line));
+      const push: Push = { run, transport, record, prepared, keepBundles };
+      imported = [];
+      for (const [index, action] of actions.entries())
+        imported.push(await pushProject(push, index, action as Exclude<ProjectAction, { action: 'stop' }>));
+    }
+
     if (options.json) {
-      io.out(JSON.stringify(report, null, 2));
+      io.out(JSON.stringify(report(true, imported), null, 2));
       return 0;
     }
     if (options.mode === 'dry-run') {
       io.out(`確認しました（書き込みなし / ${source.label}、時刻帯 ${options.timeZone}）`);
-      prepared.forEach((p, i) => projectLines(p, `[${i + 1}/${prepared.length}]`).forEach((line) => io.out(line)));
-      const problems = blockers(prepared, options);
+      prepared.forEach((p, i) => {
+        projectLines(p, `[${i + 1}/${prepared.length}]`, options).forEach((line) => io.out(line));
+        const action = actions[i];
+        if (action) io.out(`  Tasklog: ${actionText(action)}`);
+      });
       const lines = [
+        ...(importer ? ['', ...userLines([...new Map(prepared.flatMap(shown).map((d) => [d.ref, d])).values()], importer)] : []),
         ...(problems.length > 0 ? ['', '直接取り込むと、次の理由で何も送らずに止まります:', ...problems.map((p) => `  - ${p}`)] : []),
         '',
         `合計: ${describeCounts(total)}`,
         `書き込み行数の見積もり: 約 ${rows.toLocaleString('en-US')} 行`,
       ];
       lines.forEach((line) => io.out(line));
-    } else {
+    }
+    if (options.out !== undefined)
       io.out(`保存しました: ${options.out}（${prepared.length} プロジェクト / 課題 ${total.issues} 件 / コメント ${total.comments} 件）`);
+    for (const outcome of imported ?? []) {
+      const line = outcomeLine(outcome);
+      if (line) io.out(line);
     }
     for (const note of notes) io.err(`補足: ${note}`);
-    for (const warning of warnings) io.err(`警告: ${warning}`);
+    if (!imported) for (const warning of warnings) io.err(`警告: ${warning}`);
     return 0;
   } finally {
     await source.close();
