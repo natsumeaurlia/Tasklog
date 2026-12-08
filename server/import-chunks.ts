@@ -37,6 +37,12 @@ export function jsonChunks(rows: readonly unknown[]): string[] {
   return out;
 }
 
+/**
+ * The rows bound as `?2`, as a table. With `open`, a SQL condition, the table is empty unless it holds when the
+ * statement runs, so a write that comes after its import closed writes nothing.
+ */
+export const rowsOf = (open?: string) => (open ? `json_each(CASE WHEN ${open} THEN ?2 ELSE '[]' END)` : 'json_each(?2)');
+
 /** One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. */
 function rowStatements(
   db: D1Database,
@@ -49,6 +55,11 @@ function rowStatements(
 }
 
 export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
+
+/** The longest source key an import keeps. Keys are kept whole, so two keys that differ only at the end stay apart. */
+export const MAX_SOURCE_KEY_CHARS = 2000;
+/** A source key as an import looks it up and stores it: the text of a string or number, trimmed. */
+export const sourceKeyOf = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '');
 export const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const truthy = (value: unknown) => value === true || value === 1 || value === '1' || value === 'true';
 const unique = <T>(items: T[]): T[] => [...new Set(items)];
@@ -505,7 +516,7 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
         l: JSON.stringify(changeLog),
         a: people.author(cm.author_ref) ?? (cm.author ? people.byName.get(String(cm.author)) : undefined) ?? people.importerId,
         at,
-        sk: cm.source_key === null || cm.source_key === undefined || cm.source_key === '' ? null : String(cm.source_key),
+        sk: sourceKeyOf(cm.source_key) || null,
       },
     ];
   });
@@ -514,35 +525,39 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
 const VALUE = (field: string) => `json_extract(j.value, '$.${field}')`;
 const ISSUE_OF_ROW = `JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
 
-const INSERT_ISSUES = `INSERT INTO issues (
+const insertIssues = (rows: string) => `INSERT INTO issues (
     project_id, key_id, issue_key, issue_type_id, summary, description,
     status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
     estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at, start_time, due_time
   )
   SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(VALUE).join(', ')}
-  FROM json_each(?2) j ORDER BY j.key`;
+  FROM ${rows} j ORDER BY j.key`;
 
-/** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
-export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string): D1PreparedStatement[] {
+/**
+ * The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. With
+ * `open`, they write only while it holds (see `rowsOf`).
+ */
+export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string, open?: string): D1PreparedStatement[] {
+  const from = rowsOf(open);
   return [
-    ...rowStatements(db, INSERT_ISSUES, projectId, rows.issues),
+    ...rowStatements(db, insertIssues(from), projectId, rows.issues),
     ...rowStatements(
       db,
       `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
-       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM ${from} j ${ISSUE_OF_ROW} ORDER BY j.key`,
       projectId,
       rows.assignees,
       now
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${VALUE('c')} FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${VALUE('c')} FROM ${from} j ${ISSUE_OF_ROW}`,
       projectId,
       rows.categories
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${VALUE('u')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${VALUE('u')}, ?3 FROM ${from} j ${ISSUE_OF_ROW}`,
       projectId,
       rows.watchers,
       now
@@ -550,7 +565,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ...rowStatements(
       db,
       `INSERT INTO issue_checklists (issue_id, title, position, created_at)
-       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM ${from} j ${ISSUE_OF_ROW} ORDER BY j.key`,
       projectId,
       rows.checklists,
       now
@@ -559,7 +574,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
       db,
       `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
        SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(VALUE).join(', ')}, ?3, ?3
-       FROM json_each(?2) j ${ISSUE_OF_ROW}
+       FROM ${from} j ${ISSUE_OF_ROW}
        JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}
        ORDER BY j.key`,
       projectId,
@@ -570,11 +585,16 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
 }
 
 /** Records the source key of each issue written by key id, so a later request knows it is imported. */
-export function issueRefStatements(db: D1Database, projectId: number, refs: readonly { k: number; sk: string }[]): D1PreparedStatement[] {
+export function issueRefStatements(
+  db: D1Database,
+  projectId: number,
+  refs: readonly { k: number; sk: string }[],
+  open?: string
+): D1PreparedStatement[] {
   return rowStatements(
     db,
     `INSERT INTO import_refs (project_id, kind, source_key, target_id)
-     SELECT ?1, 'issue', ${VALUE('sk')}, i.id FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+     SELECT ?1, 'issue', ${VALUE('sk')}, i.id FROM ${rowsOf(open)} j ${ISSUE_OF_ROW}`,
     projectId,
     refs
   );

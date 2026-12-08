@@ -58,40 +58,52 @@ type Statement = {
   run(this: void): Promise<unknown>;
 };
 
-/**
- * Holds the first query or batch whose SQL matches `pattern` until `release()`, so a test can run another request
- * between one request's reads and its write. `parked` resolves once that query is waiting.
- */
-export function holdNextWrite(DB: D1Database, pattern: RegExp): { parked: Promise<void>; release(): void } {
+/** Runs `act` before the first query or batch whose SQL matches `pattern`, and lets the rest through. */
+function interceptNext(DB: D1Database, pattern: RegExp, act: () => Promise<void>): void {
   const db = DB as unknown as { prepare(this: void, sql: string): Statement; batch(this: void, statements: Statement[]): Promise<unknown> };
   const sqlOf = new WeakMap<object, string>();
   let armed = true;
-  let release = () => {};
-  let markParked = () => {};
-  const parked = new Promise<void>((resolve) => (markParked = resolve));
-  const gate = new Promise<void>((resolve) => (release = resolve));
-  const wait = async (sql: string[]) => {
+  const before = async (sql: string[]) => {
     if (!armed || !sql.some((text) => pattern.test(text))) return;
     armed = false;
-    markParked();
-    await gate;
+    await act();
   };
   const tag = (stmt: Statement, sql: string): Statement => {
     sqlOf.set(stmt, sql);
     const { bind, first, all, run } = stmt;
     stmt.bind = (...params) => tag(bind(...params), sql);
-    stmt.first = async (...args) => (await wait([sql]), first(...args));
-    stmt.all = async () => (await wait([sql]), all());
-    stmt.run = async () => (await wait([sql]), run());
+    stmt.first = async (...args) => (await before([sql]), first(...args));
+    stmt.all = async () => (await before([sql]), all());
+    stmt.run = async () => (await before([sql]), run());
     return stmt;
   };
   const { prepare, batch } = db;
   db.prepare = (sql) => tag(prepare(sql), sql);
   db.batch = async (statements) => {
-    await wait(statements.map((stmt) => sqlOf.get(stmt) ?? ''));
+    await before(statements.map((stmt) => sqlOf.get(stmt) ?? ''));
     return batch(statements);
   };
+}
+
+/**
+ * Holds the first query or batch whose SQL matches `pattern` until `release()`, so a test can run another request
+ * between one request's reads and its write. `parked` resolves once that query is waiting.
+ */
+export function holdNextWrite(DB: D1Database, pattern: RegExp): { parked: Promise<void>; release(): void } {
+  let release = () => {};
+  let markParked = () => {};
+  const parked = new Promise<void>((resolve) => (markParked = resolve));
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  interceptNext(DB, pattern, async () => {
+    markParked();
+    await gate;
+  });
   return { parked, release: () => release() };
+}
+
+/** Fails the first query or batch whose SQL matches `pattern`, as D1 does when a statement fails. */
+export function failNextQuery(DB: D1Database, pattern: RegExp): void {
+  interceptNext(DB, pattern, () => Promise.reject(new Error('D1_ERROR: injected failure')));
 }
 
 let issuedKeys = 0;

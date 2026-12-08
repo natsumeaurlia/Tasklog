@@ -16,6 +16,9 @@ import {
   peopleOf,
   projectListStatements,
   projectListsFrom,
+  rowsOf,
+  sourceKeyOf,
+  MAX_SOURCE_KEY_CHARS,
   text,
   truthy,
   utf8Length,
@@ -24,7 +27,7 @@ import {
   type KeyedIssue,
 } from './import-chunks.ts';
 import { linkBundleUsers, parseBundleUsers, resolveBundleUsers, type BundleUser, type UserLinks } from './import-export.ts';
-import { upsertSearchIndexBatch, type SearchIndexEntry } from './jp-search.ts';
+import { MAX_INDEX_TEXT_CHARS, upsertSearchIndexBatch, type SearchIndexEntry } from './jp-search.ts';
 import { roleFromMembership } from './projects.ts';
 import type { AuthUser, Env, RequestBody, UserRole } from './types.ts';
 
@@ -77,7 +80,12 @@ function importAccess(user: AuthUser, record: Pick<ImportRecord, 'started_by' | 
 }
 
 const isObject = (value: unknown): value is RequestBody => typeof value === 'object' && value !== null && !Array.isArray(value);
-const keyOf = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim().slice(0, 255) : '');
+const keyTooLong = (...keys: string[]) =>
+  keys.some((key) => key.length > MAX_SOURCE_KEY_CHARS)
+    ? error(`source_key は ${MAX_SOURCE_KEY_CHARS} 文字までです`, 400, 'VALIDATION_ERROR')
+    : null;
+/** The largest issue number an import takes, far enough below the safe integers for numbering to carry on after it. */
+const MAX_KEY_ID = 999_999_999;
 const projectOf = (r: ImportRecord): ImportedProjectRef => ({ id: r.project_id, project_key: r.project_key, name: r.project_name });
 
 /**
@@ -96,10 +104,19 @@ export async function findImport(
     return { denied: error('取り込みが見つかりません', 404, 'IMPORT_NOT_FOUND'), record: null };
   }
   if (write && record.status === 'done' && !record.has_ids) {
-    return { denied: error('この取り込みは完了しています', 409, 'IMPORT_FINISHED'), record: null };
+    return { denied: importFinished(), record: null };
   }
   return { denied: null, record };
 }
+
+const importFinished = () => error('この取り込みは完了しています', 409, 'IMPORT_FINISHED');
+
+/**
+ * SQL that holds while `record` takes writes: until it finishes, or for good when its source has ids. A write that checks
+ * it in the batch that finishing would also have to wait for cannot land after the finish counted.
+ */
+const openSql = (record: Pick<ImportRecord, 'id'>) =>
+  `EXISTS (SELECT 1 FROM import_sources WHERE id = ${Number(record.id)} AND (status = 'importing' OR has_ids = 1))`;
 
 /** The users an import links refs to, as it recorded them when it started or resumed. */
 function userLinksOf(record: Pick<ImportRecord, 'user_links_json'>): Map<string, number> {
@@ -109,18 +126,13 @@ function userLinksOf(record: Pick<ImportRecord, 'user_links_json'>): Map<string,
 
 const userChoices = (body: RequestBody): Record<string, unknown> => (isObject(body.user_links) ? body.user_links : {});
 
-function refCountsStatement(db: D1Database, projectId: number): D1PreparedStatement {
-  return db.prepare('SELECT kind, COUNT(*) AS n FROM import_refs WHERE project_id = ? GROUP BY kind').bind(projectId);
-}
-
-function refCountsFrom(rows: readonly { kind: string; n: number }[]) {
-  const of = (kind: string) => rows.find((r) => r.kind === kind)?.n ?? 0;
-  return { issues: of('issue'), comments: of('comment'), attachments: of('attachment') };
-}
-
 async function refCounts(db: D1Database, projectId: number) {
-  const { results } = await refCountsStatement(db, projectId).all<{ kind: string; n: number }>();
-  return refCountsFrom(results);
+  const { results } = await db
+    .prepare('SELECT kind, COUNT(*) AS n FROM import_refs WHERE project_id = ? GROUP BY kind')
+    .bind(projectId)
+    .all<{ kind: string; n: number }>();
+  const of = (kind: string) => results.find((r) => r.kind === kind)?.n ?? 0;
+  return { issues: of('issue'), comments: of('comment'), attachments: of('attachment') };
 }
 
 /** What an import would do with the users and projects of an export, without writing anything. */
@@ -128,10 +140,12 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
   const source = text(body.source).trim();
   if (!source) return error('source を指定してください', 400, 'VALIDATION_ERROR');
   const projects = list(body.projects).map((p) => ({
-    sourceKey: keyOf(isObject(p) ? p.source_project_key : null),
+    sourceKey: sourceKeyOf(isObject(p) ? p.source_project_key : null),
     projectKey: isObject(p) ? p.project_key : null,
   }));
   if (projects.some((p) => !p.sourceKey)) return error('projects[].source_project_key を指定してください', 400, 'VALIDATION_ERROR');
+  const planKeyTooLong = keyTooLong(...projects.map((p) => p.sourceKey));
+  if (planKeyTooLong) return planKeyTooLong;
 
   const decisions = await resolveBundleUsers(db, importer, parseBundleUsers(body.users), userChoices(body));
   const [existingRes, keysRes] = await db.batch([
@@ -184,8 +198,10 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
  */
 export async function startImport(db: D1Database, importer: AuthUser, body: RequestBody): Promise<Response> {
   const source = text(body.source).trim().slice(0, 64);
-  const sourceKey = keyOf(body.source_project_key);
+  const sourceKey = sourceKeyOf(body.source_project_key);
   if (!source || !sourceKey) return error('source と source_project_key を指定してください', 400, 'VALIDATION_ERROR');
+  const startKeyTooLong = keyTooLong(sourceKey);
+  if (startKeyTooLong) return startKeyTooLong;
   if (!isObject(body.project)) return error('project を指定してください', 400, 'VALIDATION_ERROR');
   const listsError = headerListsError(body);
   if (listsError) return error(listsError, 400, 'VALIDATION_ERROR');
@@ -339,20 +355,22 @@ interface ExistingCommentRow {
   sk: string;
 }
 
-const INSERT_COMMENTS_NEW = `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
+const insertCommentsNew = (
+  rows: string
+) => `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
   SELECT i.id, json_extract(j.value, '$.c'), json_extract(j.value, '$.l'), json_extract(j.value, '$.a'),
          json_extract(j.value, '$.at'), json_extract(j.value, '$.at')
-  FROM json_each(?2) j
+  FROM ${rows} j
   JOIN issues i ON i.project_id = ?1 AND i.key_id = json_extract(j.value, '$.k')
   ORDER BY j.key`;
 
 // The batch runs alone on one SQLite writer, so comments inserted in `ORDER BY j.key` get strictly ascending ids.
 // Pairing each issue's newest rows in reverse order maps every comment with a source key to its inserted id in one pass.
-const INSERT_REFS_NEW = `WITH expected AS (
+const insertRefsNew = (rows: string) => `WITH expected AS (
     SELECT i.id AS issue_id,
            json_extract(j.value, '$.sk') AS sk,
            ROW_NUMBER() OVER (PARTITION BY i.id ORDER BY j.key DESC) AS rn
-    FROM json_each(?2) j
+    FROM ${rows} j
     JOIN issues i ON i.project_id = ?1 AND i.key_id = json_extract(j.value, '$.k')
   ),
   actual AS (
@@ -368,19 +386,21 @@ const INSERT_REFS_NEW = `WITH expected AS (
   JOIN actual a ON a.issue_id = e.issue_id AND a.rn = e.rn
   WHERE e.sk IS NOT NULL`;
 
-const INSERT_COMMENTS_EXISTING = `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
+const insertCommentsExisting = (
+  rows: string
+) => `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
   SELECT i.id, json_extract(j.value, '$.c'), json_extract(j.value, '$.l'), json_extract(j.value, '$.a'),
          json_extract(j.value, '$.at'), json_extract(j.value, '$.at')
-  FROM json_each(?2) j
+  FROM ${rows} j
   JOIN issues i ON i.id = CAST(json_extract(j.value, '$.i') AS INTEGER)
   ORDER BY j.key`;
 
-const INSERT_REFS_EXISTING = `WITH expected AS (
+const insertRefsExisting = (rows: string) => `WITH expected AS (
     SELECT i.id AS issue_id,
            json_extract(j.value, '$.sk') AS sk,
            CAST(json_extract(j.value, '$.pm') AS INTEGER) AS pm,
            ROW_NUMBER() OVER (PARTITION BY i.id ORDER BY j.key DESC) AS rn
-    FROM json_each(?2) j
+    FROM ${rows} j
     JOIN issues i ON i.id = CAST(json_extract(j.value, '$.i') AS INTEGER)
   ),
   bounds AS (
@@ -399,19 +419,26 @@ const INSERT_REFS_EXISTING = `WITH expected AS (
   JOIN actual a ON a.issue_id = e.issue_id AND a.rn = e.rn
   WHERE e.sk IS NOT NULL`;
 
-function newCommentStatements(db: D1Database, projectId: number, rows: readonly CommentRow[]): D1PreparedStatement[] {
+function newCommentStatements(db: D1Database, projectId: number, rows: readonly CommentRow[], open: string): D1PreparedStatement[] {
   const hasSourceKey = rows.some((r) => r.sk !== null);
+  const from = rowsOf(open);
   return jsonChunks(rows).flatMap((chunk) =>
     hasSourceKey
-      ? [db.prepare(INSERT_COMMENTS_NEW).bind(projectId, chunk), db.prepare(INSERT_REFS_NEW).bind(projectId, chunk)]
-      : [db.prepare(INSERT_COMMENTS_NEW).bind(projectId, chunk)]
+      ? [db.prepare(insertCommentsNew(from)).bind(projectId, chunk), db.prepare(insertRefsNew(from)).bind(projectId, chunk)]
+      : [db.prepare(insertCommentsNew(from)).bind(projectId, chunk)]
   );
 }
 
-function existingCommentStatements(db: D1Database, projectId: number, rows: readonly ExistingCommentRow[]): D1PreparedStatement[] {
+function existingCommentStatements(
+  db: D1Database,
+  projectId: number,
+  rows: readonly ExistingCommentRow[],
+  open: string
+): D1PreparedStatement[] {
+  const from = rowsOf(open);
   return jsonChunks(rows).flatMap((chunk) => [
-    db.prepare(INSERT_COMMENTS_EXISTING).bind(projectId, chunk),
-    db.prepare(INSERT_REFS_EXISTING).bind(projectId, chunk),
+    db.prepare(insertCommentsExisting(from)).bind(projectId, chunk),
+    db.prepare(insertRefsExisting(from)).bind(projectId, chunk),
   ]);
 }
 
@@ -431,10 +458,10 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
   const issues: { item: RequestBody; sk: string; wanted: number }[] = [];
   const seenIssueKeys = new Set<string>();
   for (const item of items) {
-    const sk = isObject(item) ? keyOf(item.source_key) : '';
+    const sk = isObject(item) ? sourceKeyOf(item.source_key) : '';
     const wanted = isObject(item) ? Number(item.key_id) : NaN;
-    if (!isObject(item) || !sk || !Number.isInteger(wanted) || wanted < 1) {
-      return error('課題ごとに source_key と key_id（1 以上の整数）を指定してください', 400, 'VALIDATION_ERROR');
+    if (!isObject(item) || !sk || !Number.isSafeInteger(wanted) || wanted < 1 || wanted > MAX_KEY_ID) {
+      return error(`課題ごとに source_key と key_id（1 から ${MAX_KEY_ID} までの整数）を指定してください`, 400, 'VALIDATION_ERROR');
     }
     if (seenIssueKeys.has(sk)) return error(`source_key ${sk} の課題が 2 回あります`, 400, 'VALIDATION_ERROR');
     seenIssueKeys.add(sk);
@@ -442,7 +469,9 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
   }
 
   const projectId = record.project_id;
-  const commentKeys = issues.flatMap(({ item }) => list(item.comments).flatMap((cm) => (isObject(cm) && keyOf(cm.source_key)) || []));
+  const commentKeys = issues.flatMap(({ item }) => list(item.comments).flatMap((cm) => (isObject(cm) && sourceKeyOf(cm.source_key)) || []));
+  const chunkKeyTooLong = keyTooLong(...issues.map((i) => i.sk), ...commentKeys);
+  if (chunkKeyTooLong) return chunkKeyTooLong;
   const readStmts: D1PreparedStatement[] = [
     db
       .prepare(
@@ -455,6 +484,11 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
     db
       .prepare('SELECT key_id FROM issues WHERE project_id = ?1 AND key_id IN (SELECT value FROM json_each(?2))')
       .bind(projectId, JSON.stringify(issues.map((i) => i.wanted))),
+    db
+      .prepare(
+        'SELECT MAX(issue_seq, (SELECT COALESCE(MAX(key_id), 0) FROM issues WHERE project_id = ?1)) AS top FROM projects WHERE id = ?1'
+      )
+      .bind(projectId),
     ...projectListStatements(db, projectId),
   ];
   const hasCommentKeys = commentKeys.length > 0;
@@ -468,7 +502,7 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
     );
   }
   const readRes = await db.batch(readStmts);
-  const [issueRefs, usedKeys, ...restRes] = readRes;
+  const [issueRefs, usedKeys, topRes, ...restRes] = readRes;
   const listResults = restRes.slice(0, 5);
   const commentRefs = hasCommentKeys ? restRes[5] : null;
   type ImportedIssueRef = { source_key: string; issue_id: number | null; max_comment_id: number };
@@ -490,17 +524,10 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
       keyIds.set(issue.sk, issue.wanted);
     }
   }
-  if (renumber.length > 0) {
-    const reserved = await db
-      .prepare(
-        `UPDATE projects SET issue_seq = MAX(issue_seq, (SELECT COALESCE(MAX(key_id), 0) FROM issues WHERE project_id = ?1), ?2) + ?3
-          WHERE id = ?1 RETURNING issue_seq`
-      )
-      .bind(projectId, Math.max(0, ...keyIds.values()), renumber.length)
-      .first<{ issue_seq: number }>();
-    let next = (reserved?.issue_seq ?? 0) - renumber.length;
-    for (const issue of renumber) keyIds.set(issue.sk, ++next);
-  }
+  // Nothing is reserved: the write batch takes the numbers, so a request that fails takes them again when sent again.
+  let next = Math.max((topRes.results[0] as { top: number } | undefined)?.top ?? 0, ...keyIds.values());
+  for (const issue of renumber) keyIds.set(issue.sk, ++next);
+  if (next > MAX_KEY_ID) return error(`課題番号が ${MAX_KEY_ID} を超えるため取り込めません`, 400, 'VALIDATION_ERROR');
   const keyed: (KeyedIssue & { sk: string })[] = fresh.map(({ item, sk }) => {
     const keyId = keyIds.get(sk) ?? 0;
     return { item, sk, keyId, issueKey: `${record.project_key}-${keyId}` };
@@ -546,31 +573,36 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
   }
 
   const rows = buildIssueRows(keyed, projectListsFrom(listResults), people, now);
-  const existingIssueIds = [...new Set(existingComments.map((row) => row.i))];
-  const indexSelects = touchedIndexStatements(
-    db,
-    projectId,
-    keyed.map((k) => k.keyId),
-    existingIssueIds
-  );
+  // Every write checks that the import still takes them, in the same batch, so a request that meets a finish either
+  // lands before it and is counted, or writes nothing and is refused.
+  const open = openSql(record);
   const writeStmts: D1PreparedStatement[] = [
-    ...issueRowStatements(db, projectId, rows, now),
+    ...issueRowStatements(db, projectId, rows, now, open),
     ...issueRefStatements(
       db,
       projectId,
-      keyed.map(({ keyId, sk }) => ({ k: keyId, sk }))
+      keyed.map(({ keyId, sk }) => ({ k: keyId, sk })),
+      open
     ),
-    ...newCommentStatements(db, projectId, newComments),
-    ...existingCommentStatements(db, projectId, existingComments),
+    ...newCommentStatements(db, projectId, newComments, open),
+    ...existingCommentStatements(db, projectId, existingComments, open),
   ];
   if (keyed.length > 0) {
     writeStmts.push(
-      db.prepare('UPDATE projects SET issue_seq = MAX(issue_seq, ?2) WHERE id = ?1').bind(projectId, Math.max(0, ...keyIds.values()))
+      db
+        .prepare(`UPDATE projects SET issue_seq = MAX(issue_seq, ?2) WHERE id = ?1 AND ${open}`)
+        .bind(projectId, Math.max(0, ...keyIds.values()))
     );
   }
-  writeStmts.push(...indexSelects);
+  writeStmts.push(db.prepare(`SELECT ${open} AS open`));
   const res = await db.batch(writeStmts);
-  await indexIssues(db, res[res.length - 2].results as IndexedIssue[], res[res.length - 1].results as IndexedComment[]);
+  if (!(res[res.length - 1].results[0] as { open: number }).open) return importFinished();
+  await indexIssues(
+    db,
+    projectId,
+    keyed.map((k) => k.keyId),
+    [...new Set(existingComments.map((row) => row.i))]
+  );
 
   return json({
     inserted: { issues: keyed.length, comments: insertedComments, checklists: rows.checklists.length, items: rows.items.length },
@@ -580,46 +612,66 @@ export async function importIssueChunk(db: D1Database, importer: AuthUser, recor
   });
 }
 
-function touchedIndexStatements(
-  db: D1Database,
-  projectId: number,
-  keyIds: readonly number[],
-  issueIds: readonly number[]
-): [D1PreparedStatement, D1PreparedStatement] {
-  const issueCols = 'id, project_id, issue_key, summary, description, updated_at';
+/** The issues a request wrote: new ones by key id, imported ones that gained comments by id. SQL with its binds. */
+function touchedScope(projectId: number, keyIds: readonly number[], issueIds: readonly number[]): { sql: string; binds: unknown[] } {
   if (issueIds.length === 0) {
-    const keysJson = JSON.stringify(keyIds);
-    const scope = 'SELECT id FROM issues WHERE project_id = ?1 AND key_id IN (SELECT value FROM json_each(?2))';
-    return [
-      db
-        .prepare(`SELECT ${issueCols} FROM issues WHERE project_id = ?1 AND key_id IN (SELECT value FROM json_each(?2))`)
-        .bind(projectId, keysJson),
-      db
-        .prepare(`SELECT issue_id, content, is_internal FROM issue_comments WHERE issue_id IN (${scope}) AND content != '' ORDER BY id`)
-        .bind(projectId, keysJson),
-    ];
+    return {
+      sql: 'SELECT id FROM issues WHERE project_id = ?1 AND key_id IN (SELECT value FROM json_each(?2))',
+      binds: [projectId, JSON.stringify(keyIds)],
+    };
   }
-  if (keyIds.length === 0) {
-    const idsJson = JSON.stringify(issueIds);
-    return [
-      db.prepare(`SELECT ${issueCols} FROM issues WHERE id IN (SELECT value FROM json_each(?1))`).bind(idsJson),
+  if (keyIds.length === 0) return { sql: 'SELECT value FROM json_each(?1)', binds: [JSON.stringify(issueIds)] };
+  return {
+    sql: 'SELECT id FROM issues WHERE project_id = ?1 AND (key_id IN (SELECT value FROM json_each(?2)) OR id IN (SELECT value FROM json_each(?3)))',
+    binds: [projectId, JSON.stringify(keyIds), JSON.stringify(issueIds)],
+  };
+}
+
+/**
+ * Puts the issues a request wrote into the search index, after the request's data is saved. It reads only the text the
+ * index keeps: each issue's comments up to the length it cuts the body at, however long their history. The index fills in
+ * by itself later, so a failure is only logged.
+ */
+async function indexIssues(db: D1Database, projectId: number, keyIds: readonly number[], issueIds: readonly number[]): Promise<void> {
+  if (keyIds.length === 0 && issueIds.length === 0) return;
+  const { sql, binds } = touchedScope(projectId, keyIds, issueIds);
+  const max = MAX_INDEX_TEXT_CHARS;
+  try {
+    const [issuesRes, commentsRes] = await db.batch([
       db
         .prepare(
-          "SELECT issue_id, content, is_internal FROM issue_comments WHERE issue_id IN (SELECT value FROM json_each(?1)) AND content != '' ORDER BY id"
+          `SELECT id, project_id, issue_key, summary, substr(description, 1, ${max}) AS description, updated_at FROM issues WHERE id IN (${sql})`
         )
-        .bind(idsJson),
-    ];
+        .bind(...binds),
+      db
+        .prepare(
+          `SELECT issue_id, content FROM (
+             SELECT id, issue_id, substr(content, 1, ${max}) AS content,
+                    SUM(length(content)) OVER (PARTITION BY issue_id ORDER BY id ROWS UNBOUNDED PRECEDING) - length(content) AS before
+               FROM issue_comments WHERE issue_id IN (${sql}) AND content != '' AND is_internal = 0
+           ) WHERE before < ${max} ORDER BY id`
+        )
+        .bind(...binds),
+    ]);
+    const commentsByIssue = new Map<number, string[]>();
+    for (const c of commentsRes.results as { issue_id: number; content: string }[]) {
+      const bucket = commentsByIssue.get(c.issue_id);
+      if (bucket) bucket.push(c.content);
+      else commentsByIssue.set(c.issue_id, [c.content]);
+    }
+    const entries: SearchIndexEntry[] = (issuesRes.results as IndexedIssue[]).map((issue) => ({
+      entityType: 'issue',
+      entityId: issue.id,
+      projectId: issue.project_id,
+      entityKey: issue.issue_key,
+      title: issue.summary,
+      body: [issue.description, ...(commentsByIssue.get(issue.id) ?? [])].filter(Boolean).join('\n'),
+      updatedAt: issue.updated_at,
+    }));
+    await upsertSearchIndexBatch(db, entries);
+  } catch (err) {
+    console.error('Failed to index imported issues:', err);
   }
-  const keysJson = JSON.stringify(keyIds);
-  const idsJson = JSON.stringify(issueIds);
-  const scope =
-    'SELECT id FROM issues WHERE project_id = ?1 AND (key_id IN (SELECT value FROM json_each(?2)) OR id IN (SELECT value FROM json_each(?3)))';
-  return [
-    db.prepare(`SELECT ${issueCols} FROM issues WHERE id IN (${scope})`).bind(projectId, keysJson, idsJson),
-    db
-      .prepare(`SELECT issue_id, content, is_internal FROM issue_comments WHERE issue_id IN (${scope}) AND content != '' ORDER BY id`)
-      .bind(projectId, keysJson, idsJson),
-  ];
 }
 
 interface IndexedIssue {
@@ -629,40 +681,6 @@ interface IndexedIssue {
   summary: string;
   description: string;
   updated_at: string;
-}
-interface IndexedComment {
-  issue_id: number;
-  content: string;
-  is_internal: number;
-}
-
-/** Puts the issues a request wrote into the search index. The index fills in by itself later, so a failure is only logged. */
-async function indexIssues(db: D1Database, issues: IndexedIssue[], comments: IndexedComment[]): Promise<void> {
-  if (issues.length === 0) return;
-  const commentsByIssue = new Map<number, string[]>();
-  for (const comment of comments) {
-    if (comment.is_internal) continue;
-    let bucket = commentsByIssue.get(comment.issue_id);
-    if (!bucket) {
-      bucket = [];
-      commentsByIssue.set(comment.issue_id, bucket);
-    }
-    bucket.push(comment.content);
-  }
-  const entries: SearchIndexEntry[] = issues.map((issue) => ({
-    entityType: 'issue',
-    entityId: issue.id,
-    projectId: issue.project_id,
-    entityKey: issue.issue_key,
-    title: issue.summary,
-    body: [issue.description, ...(commentsByIssue.get(issue.id) ?? [])].filter(Boolean).join('\n'),
-    updatedAt: issue.updated_at,
-  }));
-  try {
-    await upsertSearchIndexBatch(db, entries);
-  } catch (err) {
-    console.error('Failed to index imported issues:', err);
-  }
 }
 
 /** `jooto` as `Jooto`, for the text an import writes. */
@@ -682,9 +700,9 @@ export interface AttachmentInput {
 /** Reads an attachment's description from query parameters or a JSON body. */
 export function attachmentInput(get: (name: string) => unknown): AttachmentInput | Response {
   const input: AttachmentInput = {
-    sourceKey: keyOf(get('source_key')),
-    issue: keyOf(get('issue')),
-    comment: keyOf(get('comment')),
+    sourceKey: sourceKeyOf(get('source_key')),
+    issue: sourceKeyOf(get('issue')),
+    comment: sourceKeyOf(get('comment')),
     filename:
       text(get('filename'))
         .replace(/\p{Cc}/gu, '')
@@ -692,10 +710,10 @@ export function attachmentInput(get: (name: string) => unknown): AttachmentInput
         .slice(0, 255) || 'file.bin',
     contentType: text(get('content_type')).trim().slice(0, 255),
     uploadedAt: text(get('uploaded_at')).trim(),
-    ownerRef: keyOf(get('owner_ref')),
+    ownerRef: sourceKeyOf(get('owner_ref')),
   };
   if (!input.sourceKey || !input.issue) return error('source_key と issue を指定してください', 400, 'VALIDATION_ERROR');
-  return input;
+  return keyTooLong(input.sourceKey, input.issue, input.comment, input.ownerRef) ?? input;
 }
 
 /** The size a request says its body has; an attachment is not read without one. */
@@ -761,7 +779,7 @@ const DATE_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 
 /**
  * Records a stored file as an attachment of its issue, with its link at the end of its comment when it has one.
- * `cleanup` runs when that fails, so a retry starts from nothing.
+ * `cleanup` runs when that fails or the import finished meanwhile, so a retry starts from nothing.
  */
 async function recordAttachment(
   db: D1Database,
@@ -775,11 +793,12 @@ async function recordAttachment(
   const contentType = attachmentContentType(input.contentType, input.filename);
   const owner = peopleOf(importer, userLinksOf(record)).author(input.ownerRef || null) ?? importer.id;
   const { issueId, commentId } = target;
+  const open = openSql(record);
   const stmts = [
     db
       .prepare(
         `INSERT INTO attachments (project_id, issue_id, folder_path, is_shared_file, is_folder, filename, content_type, size_bytes, r2_key, uploaded_by, created_at)
-         VALUES (?, ?, '/', 0, 0, ?, ?, ?, ?, ?, ?)`
+         SELECT ?, ?, '/', 0, 0, ?, ?, ?, ?, ?, ? WHERE ${open}`
       )
       .bind(
         record.project_id,
@@ -793,7 +812,8 @@ async function recordAttachment(
       ),
     db
       .prepare(
-        "INSERT INTO import_refs (project_id, kind, source_key, target_id) SELECT ?, 'attachment', ?, MAX(id) FROM attachments WHERE issue_id = ?"
+        `INSERT INTO import_refs (project_id, kind, source_key, target_id)
+         SELECT ?, 'attachment', ?, (SELECT MAX(id) FROM attachments WHERE issue_id = ?) WHERE ${open}`
       )
       .bind(record.project_id, input.sourceKey, issueId),
     ...extra,
@@ -805,17 +825,22 @@ async function recordAttachment(
       db
         .prepare(
           `UPDATE issue_comments SET content = CASE WHEN content = '' THEN '' ELSE content || char(10, 10) END
-             || ?1 || (SELECT MAX(id) FROM attachments WHERE issue_id = ?2) || '/download)' WHERE id = ?3`
+             || ?1 || (SELECT MAX(id) FROM attachments WHERE issue_id = ?2) || '/download)' WHERE id = ?3 AND ${open}`
         )
         .bind(opening, issueId, commentId)
     );
   }
+  stmts.push(db.prepare(`SELECT ${open} AS open`));
   let res: D1Result[];
   try {
     res = await db.batch(stmts);
   } catch (err) {
     await cleanup();
     throw err;
+  }
+  if (!(res[res.length - 1].results[0] as { open: number }).open) {
+    await cleanup();
+    return importFinished();
   }
   return json(
     {
@@ -1013,11 +1038,10 @@ export async function finishImport(
   body: RequestBody
 ): Promise<Response> {
   const db = env.DB;
-  const [leftoversRes, countsRes] = await db.batch([
-    db.prepare('SELECT r2_key, upload_id FROM import_uploads WHERE import_id = ?').bind(record.id),
-    refCountsStatement(db, record.project_id),
-  ]);
-  const leftovers = leftoversRes.results as Pick<UploadRow, 'r2_key' | 'upload_id'>[];
+  const { results: leftovers } = await db
+    .prepare('SELECT r2_key, upload_id FROM import_uploads WHERE import_id = ?')
+    .bind(record.id)
+    .all<Pick<UploadRow, 'r2_key' | 'upload_id'>>();
   for (const u of leftovers) {
     try {
       await env.STORAGE.resumeMultipartUpload(u.r2_key, u.upload_id).abort();
@@ -1026,25 +1050,22 @@ export async function finishImport(
     }
   }
 
-  const counts = refCountsFrom(countsRes.results as { kind: string; n: number }[]);
   const notes = list(body.notes)
     .map((n) => text(n).replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .slice(0, 100);
   const label = sourceLabel(record.source);
-  const home = [
-    `# ${record.project_name}`,
-    '',
-    `${label} から移行したプロジェクトです。`,
-    '',
-    `- 取り込んだ日: ${nowSql().slice(0, 10)}`,
-    `- 取り込み元: ${label}`,
-    `- 課題: ${counts.issues} 件`,
-    `- コメント: ${counts.comments} 件`,
-    `- 添付ファイル: ${counts.attachments} 件`,
-    ...(notes.length > 0 ? ['', '## 取り込まなかったもの', '', ...notes.map((n) => `- ${n}`)] : []),
-  ].join('\n');
-  await db.batch([
+  // The counts come from the same statement that closes the import, so a write that lands before it is counted and
+  // one after it writes nothing (see `openSql`). The Home page takes them from the summary that statement saved.
+  const counted = (kind: string) => `(SELECT COUNT(*) FROM import_refs WHERE project_id = ?2 AND kind = '${kind}')`;
+  const [closed] = await db.batch([
+    db
+      .prepare(
+        `UPDATE import_sources SET status = 'done', updated_at = ?3,
+           summary_json = json_object('issues', ${counted('issue')}, 'comments', ${counted('comment')}, 'attachments', ${counted('attachment')})
+         WHERE id = ?1 RETURNING summary_json`
+      )
+      .bind(record.id, record.project_id, nowSql()),
     db
       .prepare(
         'UPDATE projects SET issue_seq = MAX(issue_seq, (SELECT COALESCE(MAX(key_id), 0) FROM issues WHERE project_id = ?1)) WHERE id = ?1'
@@ -1052,13 +1073,29 @@ export async function finishImport(
       .bind(record.project_id),
     db
       .prepare(
-        "INSERT OR IGNORE INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, 'Home', ?, '[]', 1, ?, ?)"
+        `INSERT OR IGNORE INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by)
+         SELECT project_id, 'Home', ?2 || json_extract(summary_json, '$.issues') || ?3 || json_extract(summary_json, '$.comments')
+                || ?4 || json_extract(summary_json, '$.attachments') || ?5, '[]', 1, ?6, ?6
+           FROM import_sources WHERE id = ?1`
       )
-      .bind(record.project_id, home, importer.id, importer.id),
+      .bind(
+        record.id,
+        [
+          `# ${record.project_name}`,
+          '',
+          `${label} から移行したプロジェクトです。`,
+          '',
+          `- 取り込んだ日: ${nowSql().slice(0, 10)}`,
+          `- 取り込み元: ${label}`,
+          '- 課題: ',
+        ].join('\n'),
+        ' 件\n- コメント: ',
+        ' 件\n- 添付ファイル: ',
+        [' 件', ...(notes.length > 0 ? ['', '## 取り込まなかったもの', '', ...notes.map((n) => `- ${n}`)] : [])].join('\n'),
+        importer.id
+      ),
     db.prepare('DELETE FROM import_uploads WHERE import_id = ?').bind(record.id),
-    db
-      .prepare("UPDATE import_sources SET status = 'done', summary_json = ?, updated_at = ? WHERE id = ?")
-      .bind(JSON.stringify(counts), nowSql(), record.id),
   ]);
-  return json({ import_id: record.id, status: 'done', project: projectOf(record), summary: counts });
+  const summary = safeJsonParse((closed.results[0] as { summary_json: string }).summary_json, {});
+  return json({ import_id: record.id, status: 'done', project: projectOf(record), summary });
 }

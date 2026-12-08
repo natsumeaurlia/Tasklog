@@ -14,7 +14,7 @@ import * as createRoute from '../../routes/api/migration/imports/index.ts';
 import * as planRoute from '../../routes/api/migration/imports/plan.ts';
 import { PART_SIZE } from '../../server/import-api.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryBucket, createMemoryDb, holdNextWrite, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryBucket, createMemoryDb, failNextQuery, holdNextWrite, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 type Row = Record<string, unknown>;
@@ -251,6 +251,97 @@ describe('import API: plan and start', () => {
   });
 });
 
+describe('import API: writes against finishing, failures and limits', () => {
+  it('lets finishing and a last request of issues end one way: counted, or refused', async () => {
+    const { app, DB, admin, start, sendIssues, STORAGE, count } = await workspace();
+    const id = await start({ has_ids: false, users: [] });
+    const hold = holdNextWrite(DB, /INSERT INTO issues/);
+    const late = sendIssues(id, [issue(1, { assignee_refs: [], watcher_refs: [] })]);
+    await hold.parked;
+    const finished = await app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: admin, body: {} });
+    assert.equal(finished.status, 200);
+    hold.release();
+    const refused = await late;
+    assert.deepEqual([refused.status, refused.data.error?.code], [409, 'IMPORT_FINISHED']);
+    const status = await app.request(`/api/migration/imports/${id}`, { headers: admin });
+    assert.deepEqual(status.data.counts, finished.data.summary);
+    assert.deepEqual(status.data.import.summary, status.data.counts);
+
+    // An attachment racing the finish of another import is refused the same way, and its file is not kept.
+    const other = await start({ source_project_key: 'board-2', has_ids: false, users: [] });
+    await sendIssues(other, [issue(1, { assignee_refs: [], watcher_refs: [] })]);
+    const attachments = count('attachments');
+    const holdFile = holdNextWrite(DB, /INSERT INTO attachments/);
+    const file = app.request(`/api/migration/imports/${other}/attachments?source_key=a-1&issue=t-1&filename=a.txt`, {
+      method: 'PUT',
+      headers: admin,
+      raw: 'hello',
+    });
+    await holdFile.parked;
+    assert.equal((await app.request(`/api/migration/imports/${other}/finish`, { method: 'POST', headers: admin, body: {} })).status, 200);
+    holdFile.release();
+    const refusedFile = await file;
+    assert.deepEqual([refusedFile.status, refusedFile.data.error?.code], [409, 'IMPORT_FINISHED']);
+    assert.equal(count('attachments'), attachments);
+    assert.equal(STORAGE.objects.size, 0);
+  });
+
+  it('takes the same number again when a request with a renumbered issue fails and is sent again', async () => {
+    const { app, admin, sqlite, all, start, sendIssues } = await workspace();
+    const id = await start({ users: [] });
+    await app.request('/api/projects/BOARD/issues', { method: 'POST', headers: admin, body: { summary: '先にある課題' } });
+    const seq = () => all("SELECT issue_seq FROM projects WHERE project_key = 'BOARD'")[0].issue_seq;
+    const before = seq();
+    sqlite.exec(
+      "CREATE TRIGGER fail_comment_ref BEFORE INSERT ON import_refs WHEN NEW.kind = 'comment' BEGIN SELECT RAISE(ABORT, 'injected'); END"
+    );
+    const failed = await sendIssues(id, [issue(1, { assignee_refs: [], watcher_refs: [] })]);
+    assert.ok(failed.status >= 400);
+    assert.equal(seq(), before);
+    sqlite.exec('DROP TRIGGER fail_comment_ref');
+    const sent = await sendIssues(id, [issue(1, { assignee_refs: [], watcher_refs: [] })]);
+    assert.deepEqual(sent.data.renumbered, [{ source_key: 't-1', key_id: 1, issue_key: 'BOARD-2' }]);
+  });
+
+  it('keeps the comments it wrote when reading the issue back for search fails', async () => {
+    const { DB, all, start, sendIssues } = await workspace();
+    const id = await start({ users: [] });
+    const long = 'あ'.repeat(9_000);
+    const history = Array.from({ length: 12 }, (_, n) => ({ source_key: `c-1-${n}`, content: `${n}${long}`, author_ref: 'u-a' }));
+    assert.equal((await sendIssues(id, [issue(1, { comments: history.slice(0, 6) })])).status, 200);
+    assert.equal((await sendIssues(id, [issue(1, { comments: history.slice(0, 11) })])).status, 200);
+
+    failNextQuery(DB, /^\s*SELECT issue_id, content/);
+    const res = await sendIssues(id, [issue(1, { comments: history })]);
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.inserted.comments, 1);
+    assert.equal(all("SELECT COUNT(*) AS n FROM issue_comments WHERE content LIKE '11%'")[0].n, 1);
+  });
+
+  it('tells long source keys apart, and refuses keys and numbers it cannot keep', async () => {
+    const { all, start, sendIssues } = await workspace();
+    const id = await start({ users: [] });
+    const stem = `list:未着手/task:${'長いタスク名'.repeat(60)}`;
+    const plain = (sk: string, keyId: number, comments: Row[] = []) =>
+      issue(keyId, { source_key: sk, assignee_refs: [], watcher_refs: [], checklists: [], comments });
+    const comment = { source_key: `${stem}/comment:1`, content: '長いキーのコメント', author_ref: 'u-a' };
+    assert.equal((await sendIssues(id, [plain(`${stem}-1`, 1, [comment])])).data.inserted.issues, 1);
+    const second = await sendIssues(id, [plain(`${stem}-2`, 2)]);
+    assert.deepEqual([second.data.inserted.issues, second.data.skipped.issues], [1, 0]);
+    const again = await sendIssues(id, [plain(`${stem}-1`, 1, [comment])]);
+    assert.deepEqual([again.data.inserted.comments, again.data.skipped.comments], [0, 1]);
+
+    const tooLong = await sendIssues(id, [plain('k'.repeat(2_001), 3)]);
+    assert.deepEqual([tooLong.status, tooLong.data.error?.code], [400, 'VALIDATION_ERROR']);
+    for (const keyId of [1e20, 2 ** 53, 1_000_000_000]) {
+      const res = await sendIssues(id, [plain(`t-big-${keyId}`, keyId)]);
+      assert.deepEqual([res.status, res.data.error?.code], [400, 'VALIDATION_ERROR'], String(keyId));
+    }
+    assert.equal((await sendIssues(id, [plain('t-max', 999_999_999)])).status, 200);
+    assert.equal(all("SELECT issue_seq FROM projects WHERE project_key = 'BOARD'")[0].issue_seq, 999_999_999);
+  });
+});
+
 describe('import API: a header it cannot use', () => {
   it('refuses broken lists before it invites anyone or makes a project', async () => {
     const { app, admin, count } = await workspace();
@@ -419,7 +510,7 @@ describe('import API: issues', () => {
     assert.equal(all("SELECT summary FROM issues WHERE issue_key = 'BOARD-1'")[0].summary, 'タスク 1');
 
     // A full request stays far under the 50 D1 calls of a Workers Free request: 2 for the API key, 1 for the import,
-    // 1 batch of reads, 1 batch of writes, and 2 for each 10 issues of the search index.
+    // 1 batch of reads, 1 batch of writes, 1 batch reading them back for search, and 2 for each 10 issues of the index.
     const from = queries();
     const full = await sendIssues(
       id,
@@ -429,7 +520,7 @@ describe('import API: issues', () => {
     );
     assert.equal(full.status, 200, JSON.stringify(full.data));
     assert.equal(full.data.inserted.comments, 200);
-    assert.ok(queries() - from <= 15, `${queries() - from} D1 calls`);
+    assert.ok(queries() - from <= 16, `${queries() - from} D1 calls`);
   });
 
   it('writes the times of issues and checklist items, and leaves out a time it cannot use', async () => {
@@ -649,7 +740,7 @@ describe('import API: issues', () => {
     assert.equal(retry.status, 200, JSON.stringify(retry.data));
     assert.deepEqual(retry.data.inserted, { issues: 0, comments: 0, checklists: 0, items: 0 });
     assert.equal(queries() - callsBefore, 4);
-    assert.equal(batchStatements, 10);
+    assert.equal(batchStatements, 11);
   });
 });
 
