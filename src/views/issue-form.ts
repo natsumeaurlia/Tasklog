@@ -53,6 +53,13 @@ function issueCategoryIds(issue: ApiData): number[] {
   return issue?.category_id != null ? [Number(issue.category_id)] : [];
 }
 
+/** The categories of a saved draft. A draft written while the form held a single category keeps it in `category_id`. */
+function draftCategoryIds(draft: IssueFormDraft & { category_id?: unknown }, fallback: number[]): number[] {
+  if (Array.isArray(draft.category_ids)) return draft.category_ids.map(Number);
+  if (typeof draft.category_id === 'string') return draft.category_id ? [Number(draft.category_id)] : [];
+  return fallback;
+}
+
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((item, idx) => item === b[idx]);
 }
@@ -153,7 +160,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       ...savedDraft.data,
       assignee_ids: Array.isArray(savedDraft.data.assignee_ids) ? savedDraft.data.assignee_ids : baseValues.assignee_ids,
       reviewer_ids: Array.isArray(savedDraft.data.reviewer_ids) ? savedDraft.data.reviewer_ids : baseValues.reviewer_ids,
-      category_ids: Array.isArray(savedDraft.data.category_ids) ? savedDraft.data.category_ids : baseValues.category_ids,
+      category_ids: draftCategoryIds(savedDraft.data, baseValues.category_ids),
       related_issue_keys: Array.isArray(savedDraft.data.related_issue_keys)
         ? savedDraft.data.related_issue_keys
         : baseValues.related_issue_keys,
@@ -176,7 +183,9 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
   let selectedParentLabel = initialValues.parent_label;
   let selectedAssigneeIds: number[] = [...initialValues.assignee_ids];
   let selectedReviewerIds: number[] = [...initialValues.reviewer_ids];
-  let selectedCategoryIds: number[] = [...initialValues.category_ids];
+  // The select holds the primary category; the others an issue has are kept here, and shown only when there are some.
+  let extraCategoryIds: number[] = initialValues.category_ids.slice(1);
+  let extraCategoriesOpen = false;
   let relatedIssueKeys: string[] = [...initialValues.related_issue_keys];
   const notifyUserIds = new Set<number>(initialValues.notify_user_ids);
 
@@ -237,20 +246,36 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     selectedParentLabel = initialValues.parent_label;
     selectedAssigneeIds = [...initialValues.assignee_ids];
     selectedReviewerIds = [...initialValues.reviewer_ids];
-    selectedCategoryIds = [...initialValues.category_ids];
+    extraCategoryIds = initialValues.category_ids.slice(1);
+    extraCategoriesOpen = false;
     relatedIssueKeys = [];
     notifyUserIds.clear();
     draw();
   }
 
-  function categoryChipsHtml(): string {
-    if (meta.categories.length === 0) return '<span class="text-xs text-muted">カテゴリーは未登録です</span>';
-    return meta.categories
-      .map((c: ApiData) => {
-        const on = selectedCategoryIds.includes(Number(c.id));
-        return `<button type="button" class="notify-chip ${on ? 'selected' : ''}" data-cat-id="${c.id}" aria-pressed="${on}">${c.color ? `<span class="status-dot" style="background:${safeColor(c.color)}"></span>` : ''}<span>${esc(c.name)}</span></button>`;
+  /** The category list to save: the primary category from the select, then the others. */
+  function withPrimary(primaryId: number): number[] {
+    return [...(primaryId ? [primaryId] : []), ...extraCategoryIds.filter((id) => id !== primaryId)];
+  }
+
+  /** The categories beyond the primary one: a chip each, and a select to add another. Nothing until they are asked for. */
+  function extraCategoriesHtml(primaryId: number): string {
+    const others = meta.categories.filter((c: ApiData) => Number(c.id) !== primaryId && !extraCategoryIds.includes(Number(c.id)));
+    if (extraCategoryIds.length === 0 && !extraCategoriesOpen) {
+      return primaryId && others.length > 0
+        ? '<button type="button" class="text-xs" id="form-cat-more" style="background:none;border:none;color:var(--link);cursor:pointer;padding:2px 0;">+ 他のカテゴリーも付ける</button>'
+        : '';
+    }
+    const chips = extraCategoryIds
+      .map((id) => {
+        const c = meta.categories.find((cat: ApiData) => Number(cat.id) === id);
+        return c ? `<button type="button" class="notify-chip selected" data-cat-remove="${id}" title="外す">${esc(c.name)} ×</button>` : '';
       })
       .join('');
+    const add = others.length
+      ? `<select class="form-control" id="form-cat-add" style="width:auto;" aria-label="他のカテゴリーを追加"><option value="">他のカテゴリーを追加</option>${optionsHtml(others, '')}</select>`
+      : '';
+    return `<div class="notify-chips" style="align-items:center;">${chips}${add}</div>`;
   }
 
   function draw() {
@@ -390,8 +415,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                 <div class="issue-meta-row">
                   <span class="issue-meta-label">カテゴリー</span>
                   <div class="issue-meta-val" style="flex-wrap:wrap;">
-                    <div class="notify-chips" id="form-cat-chips" role="group" aria-label="カテゴリー（複数選択可）" style="flex:1;min-width:180px;">${categoryChipsHtml()}</div>
+                    <select class="form-control" name="category_id" id="form-cat-sel">
+                      <option value=""></option>
+                      ${optionsHtml(meta.categories, initialValues.category_ids[0] ?? '')}
+                    </select>
                     <button type="button" class="btn-circle" id="quick-add-cat" title="カテゴリーを追加">+</button>
+                    <div id="form-cat-extra" style="flex-basis:100%;">${extraCategoriesHtml(initialValues.category_ids[0] ?? 0)}</div>
                   </div>
                 </div>
 
@@ -479,7 +508,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         assignee_ids: [...selectedAssigneeIds],
         reviewer_ids: [...selectedReviewerIds],
         ball_holder_id: String(raw.ball_holder_id || ''),
-        category_ids: [...selectedCategoryIds],
+        category_ids: withPrimary(Number(raw.category_id) || 0),
         milestone_id: String(raw.milestone_id || ''),
         start_date: String(raw.start_date || ''),
         due_date: String(raw.due_date || ''),
@@ -719,30 +748,43 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       session.schedule();
       toast(`マイルストーン「${name}」を追加しました`);
     };
-    // Categories: the first one chosen is the primary category.
-    const catChips = container.querySelector<HTMLElement>('#form-cat-chips')!;
-    const bindCategoryChips = () => {
-      catChips.querySelectorAll<HTMLElement>('[data-cat-id]').forEach((chip) => {
+    // Categories: the select is the primary one, and the other categories sit under it.
+    const catSel = container.querySelector<HTMLSelectElement>('#form-cat-sel')!;
+    const catExtra = container.querySelector<HTMLElement>('#form-cat-extra')!;
+    const renderExtraCategories = () => {
+      const primaryId = Number(catSel.value) || 0;
+      extraCategoryIds = extraCategoryIds.filter((id) => id !== primaryId);
+      catExtra.innerHTML = extraCategoriesHtml(primaryId);
+      catExtra.querySelector<HTMLElement>('#form-cat-more')?.addEventListener('click', () => {
+        extraCategoriesOpen = true;
+        renderExtraCategories();
+      });
+      catExtra.querySelectorAll<HTMLElement>('[data-cat-remove]').forEach((chip) => {
         chip.onclick = () => {
-          const id = Number(chip.dataset.catId);
-          selectedCategoryIds = selectedCategoryIds.includes(id)
-            ? selectedCategoryIds.filter((v) => v !== id)
-            : [...selectedCategoryIds, id];
-          chip.classList.toggle('selected', selectedCategoryIds.includes(id));
-          chip.setAttribute('aria-pressed', String(selectedCategoryIds.includes(id)));
+          extraCategoryIds = extraCategoryIds.filter((id) => id !== Number(chip.dataset.catRemove));
+          renderExtraCategories();
           session.schedule();
         };
       });
+      const add = catExtra.querySelector<HTMLSelectElement>('#form-cat-add');
+      if (add) {
+        add.onchange = () => {
+          if (!add.value) return;
+          extraCategoryIds = [...extraCategoryIds, Number(add.value)];
+          renderExtraCategories();
+          session.schedule();
+        };
+      }
     };
-    bindCategoryChips();
+    catSel.addEventListener('change', renderExtraCategories);
+    renderExtraCategories();
     container.querySelector<HTMLElement>('#quick-add-cat')!.onclick = async () => {
       const name = prompt('新しいカテゴリー名');
       if (!name) return;
       const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/categories`, { method: 'POST', body: { name } });
       meta.categories.push(res.category);
-      selectedCategoryIds = [...selectedCategoryIds, Number(res.category.id)];
-      catChips.innerHTML = categoryChipsHtml();
-      bindCategoryChips();
+      catSel.insertAdjacentHTML('beforeend', `<option value="${res.category.id}" selected>${esc(res.category.name)}</option>`);
+      renderExtraCategories();
       session.schedule();
       toast(`カテゴリー「${name}」を追加しました`);
     };
@@ -755,7 +797,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       payload.assignee_ids = assigneePicker.getSelected();
       payload.reviewer_ids = reviewerPicker.getSelected();
       payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
-      payload.category_ids = [...selectedCategoryIds];
+      payload.category_ids = withPrimary(Number(payload.category_id) || 0);
       payload.notify_user_ids = [...notifyUserIds];
       payload.custom_fields = takeCustomFieldValues(payload);
       const addRelations = async (issueKey: string) => {

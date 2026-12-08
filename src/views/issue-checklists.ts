@@ -4,7 +4,7 @@ import { api, esc, formatDateShort, optionsHtml, toast, type ApiData } from '../
  * The チェックリスト section of the issue detail: a card per issue with each checklist, its 完了数/全数 and its items.
  * Every change answers with the issue's whole checklist list, so the section re-renders itself without reloading the issue.
  */
-export function mountIssueChecklists(host: HTMLElement, issueKey: string, initial: ApiData[], members: ApiData[]) {
+export function mountIssueChecklists(host: HTMLElement, addHost: HTMLElement, issueKey: string, initial: ApiData[], members: ApiData[]) {
   const base = `/api/issues/${encodeURIComponent(issueKey)}`;
   let checklists: ApiData[] = initial;
   /** The checklist or item open in its edit form, at most one at a time. */
@@ -91,8 +91,13 @@ export function mountIssueChecklists(host: HTMLElement, issueKey: string, initia
   }
 
   function render() {
-    if (checklists.length === 0 && !adding) {
-      host.innerHTML = `<div class="mb-3"><button type="button" class="btn-pill" style="height:30px;" data-cl-add>+ チェックリストを追加</button></div>`;
+    // Without checklists the section is only an add button beside 子課題を追加, so an issue that has none looks as before.
+    const empty = checklists.length === 0 && !adding;
+    addHost.innerHTML = empty
+      ? '<button type="button" class="btn-pill" style="height:30px;" data-cl-add>+ チェックリストを追加</button>'
+      : '';
+    if (empty) {
+      host.innerHTML = '';
     } else {
       host.innerHTML = `<div class="card mb-3">
           <div class="card-header">
@@ -107,7 +112,7 @@ export function mountIssueChecklists(host: HTMLElement, issueKey: string, initia
   }
 
   function bind() {
-    host.querySelectorAll<HTMLElement>('[data-cl-add]').forEach((b) => {
+    [...host.querySelectorAll<HTMLElement>('[data-cl-add]'), ...addHost.querySelectorAll<HTMLElement>('[data-cl-add]')].forEach((b) => {
       b.onclick = () => {
         adding = true;
         render();

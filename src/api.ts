@@ -331,8 +331,8 @@ export function priorityLabel(priorityId: number): string {
 }
 
 /**
- * The category names of an issue, the primary first, written as plain text like the single category was. A category
- * with a colour gets the status dot in front of its name. Empty when the issue has no category.
+ * The category names of an issue, the primary first, as plain text; one plain category reads exactly as `category_name`.
+ * A category with a colour gets the status dot in front of its name. Empty when the issue has no category.
  */
 export function categoryNamesHtml(issue: ApiData): string {
   const list: ApiData[] = Array.isArray(issue?.categories)
@@ -341,10 +341,11 @@ export function categoryNamesHtml(issue: ApiData): string {
       ? [{ name: issue.category_name, color: '' }]
       : [];
   return list
-    .map((c) => {
-      const dot = c.color ? `<span class="status-dot" style="width:8px;height:8px;background:${safeColor(c.color)}"></span>` : '';
-      return `<span class="items-center gap-1" style="display:inline-flex;white-space:nowrap;">${dot}${esc(c.name)}</span>`;
-    })
+    .map((c) =>
+      c.color
+        ? `<span class="items-center gap-1" style="display:inline-flex;white-space:nowrap;"><span class="status-dot" style="width:8px;height:8px;background:${safeColor(c.color)}"></span>${esc(c.name)}</span>`
+        : esc(c.name)
+    )
     .join('<span class="text-muted">、</span>');
 }
 

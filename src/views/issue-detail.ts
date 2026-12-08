@@ -556,6 +556,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span class="board-count-pill">${doneChildren}/${data.children.length}</span>
             </button>
             ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" style="height:30px;">+ 子課題を追加</a>` : ''}
+            <span id="issue-checklist-add-host"></span>
           </div>
           ${subtasksOpen ? `<div class="card">${childRows}</div>` : ''}
         </div>
@@ -1060,6 +1061,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     });
     mountIssueChecklists(
       container.querySelector<HTMLElement>('#issue-checklists-host')!,
+      container.querySelector<HTMLElement>('#issue-checklist-add-host')!,
       i.issue_key,
       data.checklists || [],
       meta?.members || []

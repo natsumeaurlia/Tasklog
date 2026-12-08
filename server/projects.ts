@@ -145,7 +145,11 @@ export async function createColorOrderedResource(
     if (!body.name) return error(emptyNameError, 400);
     const color = body.color === undefined || body.color === '' ? defaultColor : String(body.color).trim();
     if (color !== '' && !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
-    const orderSubquery = `(SELECT COALESCE(MAX(display_order), 0) + 1 FROM ${table} WHERE project_id = ?)`;
+    // Categories list by name until someone orders them by hand, so a new one joins the end only of a hand-made order.
+    const orderSubquery =
+      table === 'categories'
+        ? `(SELECT CASE WHEN MAX(display_order) > 0 THEN MAX(display_order) + 1 ELSE 0 END FROM ${table} WHERE project_id = ?)`
+        : `(SELECT COALESCE(MAX(display_order), 0) + 1 FROM ${table} WHERE project_id = ?)`;
     const isClosed = body.is_closed ? 1 : 0;
     const hiddenOnBoard = parseBoolFlag(body.hidden_on_board) ? 1 : 0;
     const sql = withClosed

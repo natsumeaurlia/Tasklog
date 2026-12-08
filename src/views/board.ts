@@ -19,6 +19,15 @@ import { renderAvatarStackHtml, renderBallMiniHtml, renderReviewerMiniHtml } fro
 
 const PAGE_SIZE = 500;
 
+/**
+ * Whether a card lists its categories: only for an issue with more than one category or a coloured one, so a board
+ * whose issues each carry one plain category looks as it does without them.
+ */
+function showsCategories(issue: ApiData): boolean {
+  const categories: ApiData[] = issue.categories || [];
+  return categories.length > 1 || categories.some((c) => Boolean(c.color));
+}
+
 export async function renderBoard(container: HTMLElement, projectKey: string) {
   const meta = state.projectMeta;
   const filter: Record<string, string> = { issueTypeId: '', categoryId: '', milestoneId: '', assigneeId: '' };
@@ -114,7 +123,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             </div>
                           </div>
                           <div style="font-size:13px;color:#222;margin-bottom:8px;line-height:1.45;">${esc(i.summary)}</div>
-                          ${i.categories?.length ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : ''}
+                          ${showsCategories(i) ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : ''}
                           <div class="flex justify-between items-center">
                             <div class="flex items-center gap-2">
                               ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}

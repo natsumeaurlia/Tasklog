@@ -106,6 +106,31 @@ describe('editing statuses and categories', () => {
     assert.equal(res.data.status.hidden_on_board, 1);
   });
 
+  it('keeps listing categories by name until someone orders them by hand', async () => {
+    const { app, as } = await workspace();
+    const names = async () =>
+      ((await app.request('/api/projects/MKT', { headers: as('admin') })).data.categories as { name: string }[]).map((c) => c.name);
+    for (const name of ['ゆ', 'あ', 'さ']) {
+      assert.equal(
+        (await app.request('/api/projects/MKT/categories', { method: 'POST', headers: as('admin'), body: { name } })).status,
+        201
+      );
+    }
+    assert.deepEqual(await names(), ['あ', 'さ', 'ゆ']);
+
+    const list = (await app.request('/api/projects/MKT', { headers: as('admin') })).data.categories as { id: number }[];
+    // Ordered by hand: ゆ, あ, さ. A category added afterwards joins the end.
+    for (const [index, id] of [list[2].id, list[0].id, list[1].id].entries()) {
+      await app.request(`/api/projects/MKT/categories/${id}`, {
+        method: 'PATCH',
+        headers: as('admin'),
+        body: { display_order: index + 1 },
+      });
+    }
+    await app.request('/api/projects/MKT/categories', { method: 'POST', headers: as('admin'), body: { name: 'か' } });
+    assert.deepEqual(await names(), ['ゆ', 'あ', 'さ', 'か']);
+  });
+
   it('lets a project member recolour, uncolour and reorder categories', async () => {
     const { app, as } = await workspace();
     const member = as('suzuki');
