@@ -418,11 +418,11 @@ describe('manual run and scheduled cron execution', () => {
     const logged = console.error;
     console.error = () => {};
     try {
-      await scheduledRecurringCron(
-        { cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} },
-        w.env,
-        { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext
-      );
+      await scheduledRecurringCron({ cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} }, w.env, {
+        waitUntil() {},
+        passThroughOnException() {},
+        props: {},
+      } as unknown as ExecutionContext);
     } finally {
       console.error = logged;
     }
