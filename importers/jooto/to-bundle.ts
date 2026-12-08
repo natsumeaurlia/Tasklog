@@ -91,9 +91,9 @@ const sanitizeProjectKey = (raw: string): string =>
     .replace(/[^A-Z0-9_]/g, '')
     .slice(0, 20);
 
-/** The key a project asks for: the one given, the name when it has two letters or digits, or `JOOTO`. */
+/** The key a project asks for: the one given, the name from its first letter on (as the import form asks), or `JOOTO`. */
 export function projectKeyFor(name: string, given: string | undefined): string {
-  const fromName = (name.match(/[A-Za-z0-9]/g) ?? []).length >= 2 ? sanitizeProjectKey(name) : '';
+  const fromName = sanitizeProjectKey(name).replace(/^[^A-Z]+/, '');
   const key = given === undefined ? fromName : sanitizeProjectKey(given);
   return key.length >= 2 ? key : 'JOOTO';
 }

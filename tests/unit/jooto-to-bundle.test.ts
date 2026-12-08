@@ -325,6 +325,13 @@ describe('Jooto to Tasklog: people and keys', () => {
     assert.equal(project.bundle.project.project_key, 'SITE');
   });
 
+  it('starts a key taken from the name with a letter, as the import form asks', () => {
+    assert.equal(projectKeyFor('合成ボード_tasks', undefined), 'TASKS');
+    assert.equal(projectKeyFor('2026 Plan', undefined), 'PLAN');
+    assert.equal(projectKeyFor('第2期 B', undefined), 'JOOTO');
+    assert.equal(projectKeyFor('Web 改修', '2026_ops'), '2026_OPS');
+  });
+
   it('counts what it writes and estimates rows', () => {
     const project = boardToImport(SNAPSHOT, BOARD, { now: NOW });
     assert.deepEqual(project.counts, {
