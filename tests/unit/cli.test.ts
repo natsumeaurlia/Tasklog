@@ -1039,6 +1039,21 @@ describe('tasklog CLI: HTTP', () => {
     return { url: `http://127.0.0.1:${port}`, seen, close };
   }
 
+  it('takes a 201 that names what it created in Location as the answer it is, not as a redirect', async () => {
+    const server = await listen(() => ({ status: 201, headers: { Location: '/api/things/7' }, body: JSON.stringify({ id: 7 }) }));
+    try {
+      const created = await httpTransport({ url: server.url, apiKey: 'pk_test' })({
+        method: 'POST',
+        path: '/api/things',
+        query: {},
+        body: { name: 'x' },
+      });
+      assert.deepEqual([created.status, created.data], [201, { id: 7 }]);
+    } finally {
+      await server.close();
+    }
+  });
+
   it('does not follow a redirect, so neither the key nor the device code reaches another server', async () => {
     const elsewhere = await listen(() => ({ status: 200, body: JSON.stringify({ user: { user_id: 'x', name: 'x', role: 'admin' } }) }));
     // Another port is another origin, as a proxy that sends the client to another host would be.

@@ -15,10 +15,13 @@ function unreachable(url: string, cause: unknown): ConnectionError {
   return new ConnectionError(`サーバーに接続できません: ${url}（${reason}）`);
 }
 
-/** Where a redirect points, as a URL safe to print, or null when it names nothing a URL can be made of. */
+/**
+ * Where a redirect points, or null when the response is no redirect. Only a 3xx is one: a 201 names in Location what
+ * it created, and is the answer itself.
+ */
 function redirectTarget(response: Response, from: URL): string | null {
   const location = response.headers.get('Location');
-  if (location === null) return null;
+  if (location === null || response.status < 300 || response.status > 399) return null;
   try {
     return new URL(location, from).href;
   } catch {
