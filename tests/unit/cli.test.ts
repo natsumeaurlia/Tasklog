@@ -947,6 +947,27 @@ updateConfig(process.env, (config) => { ${body} });
     assert.equal((await run(['auth', 'logout', '--all'], { env: fresh('all-none') })).code, 0);
   });
 
+  it('removes a settings file without profiles on logout, whatever it holds, as tasklog 2.2 did', async () => {
+    for (const [name, text] of [
+      ['broken', '{ not json'],
+      ['not-an-object', '[]'],
+      ['no-login', '{}'],
+      ['legacy', JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'TASK' })],
+    ]) {
+      const file = fresh(`plain-${name}`);
+      fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
+      fs.writeFileSync(file.TASKLOG_CONFIG, text, { mode: 0o600 });
+      const logout = await run(['auth', 'logout'], { env: { ...file, TASKLOG_PROFILE: 'elsewhere' } });
+      assert.deepEqual(
+        [logout.code, logout.out, fs.existsSync(file.TASKLOG_CONFIG)],
+        [0, '保存した接続先と API キーを削除しました', false],
+        name
+      );
+    }
+    const none = await run(['auth', 'logout'], { env: fresh('plain-none') });
+    assert.deepEqual([none.code, none.out], [0, '保存した接続先と API キーを削除しました']);
+  });
+
   it('reads a settings file written before profiles, and leaves it as it is', async () => {
     const legacy = fresh('legacy');
     fs.mkdirSync(path.dirname(legacy.TASKLOG_CONFIG), { recursive: true });

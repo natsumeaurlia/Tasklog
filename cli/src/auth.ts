@@ -8,6 +8,7 @@ import {
   checkProfileName,
   configPath,
   hasProfile,
+  holdsProfiles,
   loadConfig,
   profileNameFor,
   profileNames,
@@ -317,6 +318,12 @@ function logout(argv: readonly string[], io: Io): number {
     return 0;
   }
   const requested = flagValue(parsed, 'profile');
+  if (requested === undefined && !holdsProfiles(io.env)) {
+    // tasklog 2.2 and earlier removed the file on logout without reading it, and a file without profiles still goes so.
+    removeConfig(io.env);
+    io.out('保存した接続先と API キーを削除しました');
+    return 0;
+  }
   const removed = updateConfig(io.env, (config) => {
     if (requested !== undefined && !hasProfile(config, requested)) {
       throw new UsageError(`profile「${requested}」はありません。${profileNames(config)}`);

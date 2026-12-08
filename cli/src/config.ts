@@ -303,6 +303,26 @@ export function updateConfig<T>(env: Env, change: (config: Config) => T): T {
   }
 }
 
+/** Whether the settings file holds profiles; one written by tasklog 2.2 and earlier, or one that is not JSON, does not. */
+export function holdsProfiles(env: Env): boolean {
+  let text: string;
+  try {
+    text = readFileSync(configPath(env), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  return (
+    typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) && (parsed as Record<string, unknown>).version !== undefined
+  );
+}
+
 /** Removes the settings file whatever it holds, as `logout --all` asks, without reading it first. */
 export function removeConfig(env: Env): void {
   try {
