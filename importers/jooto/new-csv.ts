@@ -60,20 +60,20 @@ function readTable(file: { name: string; text: string }): Table {
   if (kind === null || kind === 'old')
     throw new Error(`${file.name}: Jooto の新エクスポート CSV（リスト名・タスク名の列がある形）ではありません`);
   const index = new Map(header.map((cell, i) => [headerName(cell), i]));
-  return {
-    kind,
-    name: file.name,
-    rows: rows
-      .slice(1)
-      .map((row, i) => ({
-        line: i + 2,
-        cell: (column: string) => {
-          const at = index.get(column);
-          return at === undefined ? '' : (row[at] ?? '');
-        },
-      }))
-      .filter((row) => [...index.keys()].some((column) => row.cell(column).trim() !== '')),
-  };
+  const columnIndices = [...index.values()];
+  const tableRows: Table['rows'] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const row = rows[i];
+    if (!columnIndices.some((at) => (row[at] ?? '').trim() !== '')) continue;
+    tableRows.push({
+      line: i + 1,
+      cell: (column: string) => {
+        const at = index.get(column);
+        return at === undefined ? '' : (row[at] ?? '');
+      },
+    });
+  }
+  return { kind, name: file.name, rows: tableRows };
 }
 
 const STATUS_WORDS = ['未着手', '進行中', '完了', '保留', '中止'];
@@ -98,6 +98,7 @@ export function readNewCsv(source: NewCsvSource): JootoSnapshot {
   const lists = new Map<string, JList>();
   const labels = new Map<string, JLabel>();
   const tasks: JTask[] = [];
+  const taskKeys = new Set<string>();
   const firstByName = new Map<string, JTask>();
 
   const listKey = (name: string): string => {
@@ -132,7 +133,8 @@ export function readNewCsv(source: NewCsvSource): JootoSnapshot {
     let task: JTask | null = taskTable.kind !== 'new_tasks' && previous?.name === name ? previous.task : null;
     if (!task) {
       let key = name;
-      for (let n = 2; tasks.some((task) => task.key === key); n++) key = `${name}#${n}`;
+      for (let n = 2; taskKeys.has(key); n++) key = `${name}#${n}`;
+      taskKeys.add(key);
       if (key !== name)
         warnings.push(`${where}: リスト「${listName}」に同じ名前のタスク「${title}」が複数あるため、別のタスクとして取り込みます`);
       const statusText = status.trim();

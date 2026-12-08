@@ -55,8 +55,14 @@ async function sendOne(
   files: AttachmentFiles,
   limit: number
 ): Promise<ImportAttachmentResponse> {
-  const size = attachment.size ?? (await files.read(attachment.locator)).length;
-  if (size <= limit) return client.attachment(importId, metaOf(attachment), await files.read(attachment.locator));
+  let content: Uint8Array | null = null;
+  let size = attachment.size;
+  if (size === null) {
+    content = await files.read(attachment.locator);
+    size = content.length;
+  }
+  if (size <= limit) return client.attachment(importId, metaOf(attachment), content ?? (await files.read(attachment.locator)));
+  content = null;
   try {
     return await sendInParts(client, importId, attachment, files, size);
   } catch (err) {

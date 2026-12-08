@@ -107,7 +107,12 @@ describe('Jooto new CSV', () => {
   it('reads a task file without items as one task per row', () => {
     const tasks = readNewCsv({
       boardName: 'x',
-      files: [{ name: 'tasks.csv', text: [TASKS_HEADER, 'A,一,,保留,,,,,,,,', 'A,一,,中止,,,,,,,,'].join('\n') }],
+      files: [
+        {
+          name: 'tasks.csv',
+          text: [TASKS_HEADER, 'A,一,,保留,,,,,,,,', ',,,,,,,,,,,', 'A,一,,中止,,,,,,,,', 'A,一,,未着手,,,,,,,,'].join('\n'),
+        },
+      ],
       fingerprint: '',
       timeZone: 'Asia/Tokyo',
     });
@@ -116,6 +121,7 @@ describe('Jooto new CSV', () => {
       [
         ['list:A/task:一', 'pending'],
         ['list:A/task:一#2', 'cancel'],
+        ['list:A/task:一#3', 'to_do'],
       ]
     );
   });

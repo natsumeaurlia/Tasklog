@@ -680,6 +680,23 @@ describe('sending attachments', () => {
     const result = await sendAttachments(client, stored.id, [attachment(302, 't999'), attachment(303, 't102')], files, () => {});
     assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: ['手順.txt'], tooLarge: [] });
   });
+
+  it('reads an attachment with unknown size only once when it fits in a single request', async () => {
+    const { stored, client, files, attachment } = await setup();
+    let reads = 0;
+    const countedFiles = {
+      read: (locator: string) => {
+        reads++;
+        return files.read(locator);
+      },
+      pieces: (locator: string, size: number) => files.pieces(locator, size),
+    };
+    const unknownSize: AttachmentToSend = { ...attachment(303, 't102'), size: null };
+    const result = await sendAttachments(client, stored.id, [unknownSize], countedFiles, () => {});
+    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: [], tooLarge: [] });
+    assert.equal(reads, 1);
+    assert.deepEqual(stored.attachments.get('a303')!.bytes, FIXTURE_FILES[303].data);
+  });
 });
 
 describe('tasklog import jooto: help', () => {

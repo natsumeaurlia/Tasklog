@@ -52,6 +52,7 @@ interface ZipEntry extends ExportEntry {
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
+const utf8Loose = new TextDecoder('utf-8');
 const shiftJis = new TextDecoder('shift_jis');
 
 /** A name as UTF-8, or as Shift_JIS when the bytes are not valid UTF-8 (archives made on Japanese Windows). */
@@ -142,7 +143,7 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
       e += 4 + length;
     }
 
-    const name = (flags & 0x800) !== 0 ? new TextDecoder('utf-8').decode(nameBytes) : decodeName(nameBytes);
+    const name = (flags & 0x800) !== 0 ? utf8Loose.decode(nameBytes) : decodeName(nameBytes);
     entries.push({
       path: normalizePath(name),
       size,
@@ -160,37 +161,48 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
 /** The bytes from `start` to `end` of a stream, which is stopped once they are read. */
 async function slice(stream: Readable, start: number, end: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let total = 0;
   let position = 0;
-  for await (const chunk of stream as AsyncIterable<Buffer>) {
-    const from = Math.max(start - position, 0);
-    const to = Math.min(end - position, chunk.length);
-    if (to > from) chunks.push(chunk.subarray(from, to));
-    position += chunk.length;
-    if (position >= end) break;
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      const from = Math.max(start - position, 0);
+      const to = Math.min(end - position, chunk.length);
+      if (to > from) {
+        chunks.push(chunk.subarray(from, to));
+        total += to - from;
+      }
+      position += chunk.length;
+      if (position >= end) break;
+    }
+  } finally {
+    stream.destroy();
   }
-  stream.destroy();
-  return Buffer.concat(chunks);
+  return Buffer.concat(chunks, total);
 }
 
 /** A stream cut into pieces of `size` bytes. */
 async function* piecesOf(stream: Readable, size: number): AsyncIterable<Buffer> {
   let pending: Buffer[] = [];
   let pendingLength = 0;
-  for await (const chunk of stream as AsyncIterable<Buffer>) {
-    let rest = chunk;
-    while (pendingLength + rest.length >= size) {
-      const take = size - pendingLength;
-      yield Buffer.concat([...pending, rest.subarray(0, take)]);
-      rest = rest.subarray(take);
-      pending = [];
-      pendingLength = 0;
+  try {
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      let rest = chunk;
+      while (pendingLength + rest.length >= size) {
+        const take = size - pendingLength;
+        yield Buffer.concat([...pending, rest.subarray(0, take)], size);
+        rest = rest.subarray(take);
+        pending = [];
+        pendingLength = 0;
+      }
+      if (rest.length > 0) {
+        pending.push(rest);
+        pendingLength += rest.length;
+      }
     }
-    if (rest.length > 0) {
-      pending.push(rest);
-      pendingLength += rest.length;
-    }
+    if (pendingLength > 0) yield Buffer.concat(pending, pendingLength);
+  } finally {
+    stream.destroy();
   }
-  if (pendingLength > 0) yield Buffer.concat(pending);
 }
 
 /** The shallowest entry whose file name is one of `names`, the earlier name first. */
@@ -231,17 +243,23 @@ class ZipArchive implements ExportArchive {
     return entry;
   }
 
-  /** The content of an entry as a stream, inflated when it is compressed. */
-  private async stream(entry: ZipEntry): Promise<Readable> {
+  /** Offset of an entry's payload bytes after checking its local header signature. */
+  private async dataStart(entry: ZipEntry): Promise<number> {
     const local = await readAt(this.handle, entry.localOffset, 30);
     if (local.readUInt32LE(0) !== LOCAL) throw new ZipError(`ZIP のファイルの見出しが壊れています: ${entry.path}`);
     // The local header's own name and extra lengths can differ from the central directory's.
-    const dataStart = entry.localOffset + 30 + local.readUInt16LE(26) + local.readUInt16LE(28);
+    return entry.localOffset + 30 + local.readUInt16LE(26) + local.readUInt16LE(28);
+  }
+
+  /** The content of an entry as a stream, inflated when it is compressed. */
+  private async stream(entry: ZipEntry): Promise<Readable> {
+    const dataStart = await this.dataStart(entry);
     if (entry.compressedSize === 0) return Readable.from([]);
     const raw = createReadStream(this.file, { start: dataStart, end: dataStart + entry.compressedSize - 1 });
     if (entry.method === 0) return raw;
     const inflate = createInflateRaw();
     raw.on('error', (err) => inflate.destroy(err));
+    inflate.on('close', () => raw.destroy());
     return raw.pipe(inflate);
   }
 
@@ -249,6 +267,20 @@ class ZipArchive implements ExportArchive {
     const entry = this.entry(locator);
     const stop = Math.min(end ?? entry.size, entry.size);
     if (stop <= start) return Buffer.alloc(0);
+    if (entry.method === 0 && start >= 0) {
+      const dataStart = await this.dataStart(entry);
+      if (stop > entry.compressedSize) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
+      const want = stop - start;
+      const buf = Buffer.allocUnsafe(want);
+      let offset = 0;
+      while (offset < want) {
+        const { bytesRead } = await this.handle.read(buf, offset, want - offset, dataStart + start + offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset !== want) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
+      return buf;
+    }
     const bytes = await slice(await this.stream(entry), start, stop);
     if (bytes.length !== stop - start) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
     return bytes;

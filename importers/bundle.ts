@@ -259,14 +259,15 @@ const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(valu
 export function issuePieces(issue: BundleIssue, limits = ISSUE_REQUEST_LIMITS): BundleIssue[] {
   if (issue.comments.length <= limits.comments && jsonBytes(issue) <= limits.bytes) return [issue];
   const pieces: BundleIssue[] = [];
+  const baseBytes = jsonBytes({ ...issue, comments: [] });
   let comments: BundleComment[] = [];
-  let bytes = jsonBytes({ ...issue, comments: [] });
+  let bytes = baseBytes;
   for (const comment of issue.comments) {
     const size = jsonBytes(comment) + 1;
     if (comments.length > 0 && (comments.length >= limits.comments || bytes + size > limits.bytes)) {
       pieces.push({ ...issue, comments });
       comments = [];
-      bytes = jsonBytes({ ...issue, comments: [] });
+      bytes = baseBytes;
     }
     comments.push(comment);
     bytes += size;

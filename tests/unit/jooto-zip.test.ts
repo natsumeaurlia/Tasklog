@@ -120,6 +120,45 @@ describe('openExport: ZIP', () => {
     assert.equal(await archive.readme(), null);
     await archive.close();
   });
+
+  it('rejects a corrupt stored entry when its local header or compressed size does not match', async () => {
+    const raw = Buffer.from(buildZip([{ name: 'stored.txt', data: TEXT, method: 0 }]));
+    const centralAt = raw.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+
+    // Local header signature corrupted.
+    const badHeader = Buffer.from(raw);
+    badHeader.writeUInt32LE(0, 0);
+    const badHeaderFile = path.join(scratch, 'bad-header.zip');
+    fs.writeFileSync(badHeaderFile, badHeader);
+    const badHeaderArchive = await openExport(badHeaderFile);
+    await assert.rejects(
+      badHeaderArchive.read('stored.txt'),
+      (err: Error) => err instanceof ZipError && /見出しが壊れています/.test(err.message)
+    );
+    await badHeaderArchive.close();
+
+    // Central directory claims a smaller compressedSize than uncompressed size.
+    const shortCompressed = Buffer.from(raw);
+    shortCompressed.writeUInt32LE(10, centralAt + 20);
+    const shortFile = path.join(scratch, 'short-stored.zip');
+    fs.writeFileSync(shortFile, shortCompressed);
+    const shortArchive = await openExport(shortFile);
+    await assert.rejects(
+      shortArchive.read('stored.txt'),
+      (err: Error) => err instanceof ZipError && /大きさが合いません/.test(err.message)
+    );
+    await assert.rejects(
+      shortArchive.read('stored.txt', 5, 20),
+      (err: Error) => err instanceof ZipError && /大きさが合いません/.test(err.message)
+    );
+    await assert.rejects(
+      shortArchive.read('stored.txt', 20, 30),
+      (err: Error) => err instanceof ZipError && /大きさが合いません/.test(err.message)
+    );
+    // A range strictly within the available bytes still reads those bytes.
+    assert.deepEqual(await shortArchive.read('stored.txt', 2, 8), Buffer.from(TEXT).subarray(2, 8));
+    await shortArchive.close();
+  });
 });
 
 describe('openExport: unpacked folder', () => {

@@ -138,15 +138,20 @@ function projectUsers(
   const roles = new Map(board.members.map((member) => [member.user_key, member.role]));
   const referenced = new Set<string>(board.members.map((member) => member.user_key));
   for (const task of board.tasks) {
-    for (const key of [
-      ...task.assignee_keys,
-      ...task.follower_keys,
-      ...(task.creator_key === null ? [] : [task.creator_key]),
-      ...task.checklists.flatMap((checklist) => checklist.items.flatMap((item) => item.assignee_keys)),
-      ...task.comments.flatMap((comment) => (comment.author_key === null ? [] : [comment.author_key])),
-      ...task.attachments.flatMap((attachment) => (attachment.owner_key === null ? [] : [attachment.owner_key])),
-    ])
-      referenced.add(key);
+    for (const key of task.assignee_keys) referenced.add(key);
+    for (const key of task.follower_keys) referenced.add(key);
+    if (task.creator_key !== null) referenced.add(task.creator_key);
+    for (const checklist of task.checklists) {
+      for (const item of checklist.items) {
+        for (const key of item.assignee_keys) referenced.add(key);
+      }
+    }
+    for (const comment of task.comments) {
+      if (comment.author_key !== null) referenced.add(comment.author_key);
+    }
+    for (const attachment of task.attachments) {
+      if (attachment.owner_key !== null) referenced.add(attachment.owner_key);
+    }
   }
 
   const out: BundleUser[] = [];
@@ -218,7 +223,10 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
   const counts = emptyCounts();
   const mismatches = { closed_status_in_open_list: 0, open_status_in_closed_list: 0 };
   const listTasks = new Map<string, number>();
-  let maxNumber = Math.max(0, ...board.tasks.map((task) => task.number ?? 0));
+  let maxNumber = 0;
+  for (const task of board.tasks) {
+    if (task.number !== null && task.number > maxNumber) maxNumber = task.number;
+  }
   let commentClock = options.now.getTime();
   const attachments: AttachmentToSend[] = [];
 

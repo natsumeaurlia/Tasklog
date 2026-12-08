@@ -359,6 +359,10 @@ class SqliteSource implements JootoSource {
       created_at: this.timestamp(row.created_at, problems),
       attachment_keys: [],
     }));
+    const commentByTaskKey = new Map<string, JComment>();
+    for (const [task, list] of commentsOf) {
+      for (const comment of list) commentByTaskKey.set(`${task}\0${comment.key}`, comment);
+    }
 
     const attachmentsOf = new Map<string, JAttachment[]>();
     for (const row of this.all(queries.attachments, id)) {
@@ -384,9 +388,14 @@ class SqliteSource implements JootoSource {
         locator: entry.path,
       };
       const task = text(row.task_id);
-      attachmentsOf.set(task, [...(attachmentsOf.get(task) ?? []), found]);
+      let bucket = attachmentsOf.get(task);
+      if (!bucket) {
+        bucket = [];
+        attachmentsOf.set(task, bucket);
+      }
+      bucket.push(found);
       if (commentKey !== null) {
-        const comment = commentsOf.get(task)?.find((candidate) => candidate.key === commentKey);
+        const comment = commentByTaskKey.get(`${task}\0${commentKey}`);
         if (comment) comment.attachment_keys.push(found.key);
       }
     }
