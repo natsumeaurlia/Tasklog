@@ -461,6 +461,25 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual(typed.connections.at(-1), { url: 'http://localhost:8787', apiKey: 'pk_typed' });
   });
 
+  it('warns of plain http only before signing in at the terminal, and says nothing more with --with-token, as 2.2.0', async () => {
+    const piped = await run(['auth', 'login', '--url', 'http://tasklog.test', '--with-token'], {
+      env: { ...env, TASKLOG_CONFIG: path.join(scratch, 'plain-piped.json') },
+      input: 'pk_plain\n',
+    });
+    assert.equal(piped.code, 0);
+    assert.equal(piped.err, '');
+
+    const asked = await run(['auth', 'login', '--url', 'http://tasklog.test'], {
+      env: { ...env, TASKLOG_CONFIG: path.join(scratch, 'plain-typed.json') },
+      interactive: true,
+      answers: ['pk_plain'],
+      respond: (request) =>
+        request.path === '/api/cli-auth/requests' ? { status: 404, data: { error: { code: 'NOT_FOUND', message: 'なし' } } } : undefined,
+    });
+    assert.equal(asked.code, 0);
+    assert.match(asked.err, /この接続は暗号化されません/);
+  });
+
   it('forgets the login on logout', async () => {
     assert.equal((await run(['auth', 'logout'], { env })).code, 0);
     assert.equal(fs.existsSync(env.TASKLOG_CONFIG), false);
