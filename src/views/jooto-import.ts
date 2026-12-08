@@ -1,6 +1,13 @@
 import { api, esc, navigate, openModal, toast } from '../api.ts';
 import type { ApiError } from '../api.ts';
-import { ISSUE_REQUEST_LIMITS, issuePieces, issuesToSend, nextIssueRequest } from '../../importers/bundle.ts';
+import {
+  ISSUE_REQUEST_LIMITS,
+  issuePieces,
+  issuesToSend,
+  nextIssueRequest,
+  oversizedIssues,
+  oversizedText,
+} from '../../importers/bundle.ts';
 import type {
   ImportCreateResponse,
   ImportIssuesResponse,
@@ -275,6 +282,11 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
     plan.users.filter((user) => (user.ref in links ? links[user.ref] !== null : user.result !== 'none')).map((user) => user.ref)
   );
   const project = mapBoard(activeCsv, choices, { isAdmin: plan.importer.is_admin, linked });
+  const oversized = oversizedIssues(project.bundle.issues);
+  if (oversized.length > 0) {
+    toast(oversizedText(oversized), 'error');
+    return;
+  }
   const progress = progressDialog();
   let created: ImportCreateResponse;
   try {

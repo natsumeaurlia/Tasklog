@@ -201,7 +201,7 @@ export interface ImportRefsResponse {
 
 /** `POST /api/migration/imports/{import}/issues`. */
 export interface ImportIssuesRequest {
-  issues: BundleIssue[];
+  issues: IssuePiece[];
 }
 
 export interface ImportIssuesResponse {
@@ -254,42 +254,54 @@ export const ISSUE_REQUEST_LIMITS = { issues: 50, comments: 200, bytes: 900_000 
 
 const encoder = new TextEncoder();
 const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(value)).length;
+/** The bytes a piece may take: the request limit less the `{"issues":[]}` around it. */
+const pieceBudget = (limits: typeof ISSUE_REQUEST_LIMITS) => limits.bytes - jsonBytes({ issues: [] });
+
+/** An issue whole, or the next comments of one sent before, with just the keys that find it imported. */
+export type IssuePiece = BundleIssue | Pick<BundleIssue, 'key_id' | 'source_key' | 'comments'>;
 
 /**
  * An issue as one or more pieces that each fit in a request: an issue with too many comments, or too large with them,
  * is sent again with the next comments. The server adds the comments of an issue it already has.
  */
-export function issuePieces(issue: BundleIssue, limits = ISSUE_REQUEST_LIMITS): BundleIssue[] {
-  if (issue.comments.length <= limits.comments && jsonBytes(issue) <= limits.bytes) return [issue];
-  const pieces: BundleIssue[] = [];
-  const baseBytes = jsonBytes({ ...issue, comments: [] });
+export function issuePieces(issue: BundleIssue, limits = ISSUE_REQUEST_LIMITS): IssuePiece[] {
+  const budget = pieceBudget(limits);
+  if (issue.comments.length <= limits.comments && jsonBytes(issue) <= budget) return [issue];
+  const pieces: IssuePiece[] = [];
+  let base: IssuePiece = { ...issue, comments: [] };
   let comments: BundleComment[] = [];
-  let bytes = baseBytes;
+  let bytes = jsonBytes(base);
   for (const comment of issue.comments) {
     const size = jsonBytes(comment) + 1;
-    if (comments.length > 0 && (comments.length >= limits.comments || bytes + size > limits.bytes)) {
-      pieces.push({ ...issue, comments });
+    if (comments.length > 0 && (comments.length >= limits.comments || bytes + size > budget)) {
+      pieces.push({ ...base, comments });
+      base = { key_id: issue.key_id, source_key: issue.source_key, comments: [] };
       comments = [];
-      bytes = baseBytes;
+      bytes = jsonBytes(base);
     }
     comments.push(comment);
     bytes += size;
   }
-  pieces.push({ ...issue, comments });
+  pieces.push({ ...base, comments });
   return pieces;
 }
+
+/** The issues no request can carry, as a piece of them is over the byte limit by itself: a huge description or comment. */
+export function oversizedIssues(issues: readonly BundleIssue[], limits = ISSUE_REQUEST_LIMITS): BundleIssue[] {
+  const budget = pieceBudget(limits);
+  return issues.filter((issue) => issuePieces(issue, limits).some((piece) => jsonBytes(piece) > budget));
+}
+
+/** What the CLI and the web page say of `oversizedIssues` before they write anything. */
+export const oversizedText = (issues: readonly BundleIssue[]) =>
+  `1 回に送れる大きさ（${ISSUE_REQUEST_LIMITS.bytes.toLocaleString('en-US')} バイト）を超える説明かコメントがあるため取り込めません: ${issues.map((i) => `#${i.key_id}`).join('、')}`;
 
 /**
  * The next request's worth of pieces from `start`: at most `size` pieces, 200 comments and 900KB, and never two pieces
  * of one issue (the second relies on the first being in). The first piece is always taken.
  */
-export function nextIssueRequest(
-  pieces: readonly BundleIssue[],
-  start: number,
-  size: number,
-  limits = ISSUE_REQUEST_LIMITS
-): BundleIssue[] {
-  const taken: BundleIssue[] = [];
+export function nextIssueRequest(pieces: readonly IssuePiece[], start: number, size: number, limits = ISSUE_REQUEST_LIMITS): IssuePiece[] {
+  const taken: IssuePiece[] = [];
   const keys = new Set<string | undefined>();
   let comments = 0;
   let bytes = jsonBytes({ issues: [] });

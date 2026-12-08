@@ -209,6 +209,19 @@ describe('tasklog import jooto against the import routes', () => {
     );
   });
 
+  it('names an issue no request can carry and stops before it makes the project', async () => {
+    const { run, count, seen } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_重いボード.csv', [
+      ['未着手', '1', '普通の課題', '', '', '', '', '', '', '', ''],
+      ['未着手', '2', '長すぎる説明', 'あ'.repeat(320_000), '', '', '', '', '', '', ''],
+    ]);
+    const result = await run(['jooto', 'run', csv, '--yes', '--project-key', '重いボード=HEAVY']);
+    assert.equal(result.code, 1);
+    assert.match(result.err, /900,000 バイト.*#2$/m);
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key = 'HEAVY'"), 0);
+    assert.equal(seen.filter((request) => request.route === '/api/migration/imports').length, 0);
+  });
+
   it('imports a ZIP with its attachments, each sent with its length, and adds nothing when run again', async () => {
     const { run, count, seen, STORAGE } = await tasklog();
     const zip = path.join(scratch, 'jooto-export.zip');

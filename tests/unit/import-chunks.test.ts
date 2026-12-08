@@ -253,6 +253,23 @@ describe('import API: plan and start', () => {
   });
 });
 
+describe('import API: a later piece of an issue', () => {
+  it('adds the comments of a piece that carries only the keys of an issue it has', async () => {
+    const { all, start, sendIssues } = await workspace();
+    const id = await start({ users: [] });
+    assert.equal((await sendIssues(id, [issue(1, { comments: [] })])).status, 200);
+    const later = await sendIssues(id, [{ source_key: 't-1', key_id: 1, comments: [{ source_key: 'c-1-9', content: '続き' }] }]);
+    assert.deepEqual(later.data.inserted, { issues: 0, comments: 1, checklists: 0, items: 0 });
+    assert.deepEqual(
+      all("SELECT i.summary, c.content FROM issues i JOIN issue_comments c ON c.issue_id = i.id WHERE i.issue_key = 'BOARD-1'").map((r) => [
+        r.summary,
+        r.content,
+      ]),
+      [['タスク 1', '続き']]
+    );
+  });
+});
+
 describe('import API: writes against finishing, failures and limits', () => {
   it('lets finishing and a last request of issues end one way: counted, or refused', async () => {
     const { app, DB, admin, start, sendIssues, STORAGE, count } = await workspace();

@@ -12,7 +12,7 @@ import type {
   ImportPlanResponse,
   ImportRefKind,
   ImportRefsResponse,
-  BundleIssue,
+  IssuePiece,
 } from '../../../importers/bundle.ts';
 import { ConnectionError } from '../http.ts';
 import type { Connection, Io } from '../io.ts';
@@ -114,7 +114,7 @@ export class ImportClient {
     return keys;
   }
 
-  issues(importId: number, issues: BundleIssue[]): Promise<ImportIssuesResponse> {
+  issues(importId: number, issues: IssuePiece[]): Promise<ImportIssuesResponse> {
     return this.json('課題の送信', { method: 'POST', path: `/api/migration/imports/${importId}/issues`, query: {}, body: { issues } });
   }
 

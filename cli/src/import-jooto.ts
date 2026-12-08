@@ -1,6 +1,6 @@
 import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { ApiError, UsageError } from '../../spec/client.ts';
-import { issuePieces, issuesToSend, nextIssueRequest } from '../../importers/bundle.ts';
+import { issuePieces, issuesToSend, nextIssueRequest, oversizedIssues, oversizedText } from '../../importers/bundle.ts';
 import type { BundleUser, ImportCreateResponse, ImportPlanResponse, UserLinkChoices } from '../../importers/bundle.ts';
 import { addCounts, emptyCounts, estimateRows, freePlanNote } from '../../importers/jooto/estimate.ts';
 import type { ImportCounts } from '../../importers/jooto/estimate.ts';
@@ -366,6 +366,8 @@ class ImportRun {
     });
     const { users } = applyUserMap(project.bundle.users, options.userMap);
     const { issues } = project.bundle;
+    const oversized = oversizedIssues(issues);
+    if (oversized.length > 0) throw new ExportError(`${label} ${project.name}: ${oversizedText(oversized)}`);
     const created = await this.client.create({
       project: project.bundle.project,
       users,
