@@ -335,6 +335,14 @@ export function requireAuth(user: AuthUser | null): AuthGuard {
   return { denied: null, user };
 }
 
+/** Signed in through a session rather than a personal API key, so a leaked key cannot mint or manage keys. */
+export function requireSession(user: AuthUser | null, request: Request): AuthGuard {
+  const guard = requireAuth(user);
+  if (guard.denied) return guard;
+  const keyRefused = refuseApiKey(request);
+  return keyRefused ? { denied: keyRefused, user: null } : guard;
+}
+
 /** Signed in as a space admin or member. Guests work only in the projects they are added to, so they cannot create one. */
 export function requireNonGuest(user: AuthUser | null): AuthGuard {
   if (!user) return { denied: error('ログインが必要です', 401, 'UNAUTHORIZED'), user: null };
