@@ -43,13 +43,19 @@ export function configPath(env: Env): string {
   return path.join(env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'tasklog', 'config.json');
 }
 
-/** The name a profile gets when none is given: the host of its URL, with the port when it is not the default one. */
-export function profileNameFor(url: string): string {
+/**
+ * The name a profile gets when none is given: the host of its URL, with the port when it is not the default one,
+ * and an IPv6 address without its brackets. Undefined when that is not a name `--profile` would take, such as a
+ * host longer than a name may be.
+ */
+export function profileNameFor(url: string): string | undefined {
+  let host: string;
   try {
-    return new URL(url).host.toLowerCase() || 'default';
+    host = new URL(url).host.toLowerCase().replace(/[[\]]/g, '');
   } catch {
-    return 'default';
+    return undefined;
   }
+  return PROFILE_NAME.test(host) ? host : undefined;
 }
 
 export function checkProfileName(name: string): string {
@@ -91,7 +97,7 @@ export function loadConfig(env: Env): Config {
   if (value.version === undefined) {
     const profile = parseProfile(value);
     if (!profile || (!profile.url && !profile.apiKey && !profile.project)) return { version: 2, profiles: emptyProfiles() };
-    const name = profile.url ? profileNameFor(profile.url) : 'default';
+    const name = (profile.url && profileNameFor(profile.url)) || 'default';
     const profiles = emptyProfiles();
     profiles[name] = profile;
     return { version: 2, current: name, profiles };

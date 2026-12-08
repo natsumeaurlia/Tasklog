@@ -208,7 +208,7 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   const requested = flagValue(parsed, 'profile');
   if (requested !== undefined) checkProfileName(requested);
   const config = loadConfig(io.env);
-  const savedName = requested ?? (io.env.TASKLOG_PROFILE || config.current);
+  const savedName = requested ?? activeProfileName(io.env, config);
   const saved = savedName !== undefined && hasProfile(config, savedName) ? config.profiles[savedName] : undefined;
 
   let typed = flagValue(parsed, 'url') ?? parsed.positionals.at(0) ?? (io.env.TASKLOG_URL || saved?.url);
@@ -218,6 +218,9 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   const { protocol, hostname: host } = new URL(url);
   if (protocol === 'http:' && !LOOPBACK_HOSTS.has(host)) io.err('この接続は暗号化されません。API キーが盗聴されるおそれがあります');
   const name = requested ?? profileNameFor(url);
+  if (name === undefined) {
+    throw new UsageError(`URL のホスト名を profile の名前にできません: ${host}。--profile で名前を付けてください（例: --profile work）`);
+  }
 
   let apiKey: string;
   let expiresAt: string | null = null;

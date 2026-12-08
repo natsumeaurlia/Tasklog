@@ -734,6 +734,37 @@ describe('tasklog CLI: login', () => {
     assert.equal(fs.existsSync(lock), false);
   });
 
+  it('refuses, before contacting the server, a profile it could not find again', async () => {
+    const names = fresh('names');
+    const unknown = await run(['auth', 'login', 'https://tasklog.test', '--with-token'], {
+      env: { ...names, TASKLOG_PROFILE: 'nope' },
+      input: 'pk_unknown',
+    });
+    assert.equal(unknown.code, 2);
+    assert.match(unknown.err, /TASKLOG_PROFILE の profile「nope」はありません/);
+    assert.deepEqual(unknown.requests, []);
+    assert.equal(fs.existsSync(names.TASKLOG_CONFIG), false);
+
+    // The host of an IPv6 URL, without its brackets, is a name that --profile takes as well.
+    assert.equal((await run(['auth', 'login', 'http://[::1]:8787', '--with-token'], { env: names, input: 'pk_v6' })).code, 0);
+    const saved = JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8'));
+    assert.deepEqual(Object.keys(saved.profiles), ['::1:8787']);
+    const again = await run(['auth', 'login', 'http://[::1]:8787', '--with-token', '--profile', saved.current], {
+      env: names,
+      input: 'pk_v6b',
+    });
+    assert.equal(again.code, 0, again.err);
+
+    const longHost = await run(['auth', 'login', `https://${'a'.repeat(60)}.example.com`, '--with-token'], {
+      env: names,
+      input: 'pk_long',
+    });
+    assert.equal(longHost.code, 2);
+    assert.match(longHost.err, /--profile/);
+    assert.deepEqual(longHost.requests, []);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8')).profiles), ['::1:8787']);
+  });
+
   it('reads a settings file written before profiles, and leaves it as it is', async () => {
     const legacy = fresh('legacy');
     fs.mkdirSync(path.dirname(legacy.TASKLOG_CONFIG), { recursive: true });
@@ -750,6 +781,12 @@ describe('tasklog CLI: login', () => {
     assert.ok(status.out.includes('URL: https://tasklog.test'));
     assert.ok(status.out.includes('既定のプロジェクト: TASK'));
     assert.equal(fs.readFileSync(legacy.TASKLOG_CONFIG, 'utf8'), text);
+
+    // One for an IPv6 server reads the same way, under a name TASKLOG_PROFILE can give.
+    fs.writeFileSync(legacy.TASKLOG_CONFIG, JSON.stringify({ url: 'http://[::1]:8787', apiKey: 'pk_v6' }), { mode: 0o600 });
+    const v6 = await run(['issue', 'list', '-p', 'TASK'], { env: { ...legacy, TASKLOG_PROFILE: '::1:8787' }, respond: listIssues });
+    assert.equal(v6.code, 0, v6.err);
+    assert.deepEqual(v6.connections, [{ url: 'http://[::1]:8787', apiKey: 'pk_v6' }]);
   });
 
   it('handles auth help, rejects extra logout arguments, and validates malformed config files', async () => {
