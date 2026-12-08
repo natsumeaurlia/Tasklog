@@ -48,6 +48,8 @@ interface RunOptions {
   /** Answers to the questions the command asks, in order. */
   answers?: string[];
   respond?: (request: ApiRequest) => ApiResponse | undefined;
+  /** Stands in for waiting, such as between polls; by default the wait is over at once. */
+  sleep?: (ms: number) => Promise<void>;
 }
 
 /** Runs the CLI against a stand-in server, with the terminal and the config file under the control of the test. */
@@ -95,7 +97,7 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
     },
     sleep(ms) {
       slept.push(ms);
-      return Promise.resolve();
+      return options.sleep ? options.sleep(ms) : Promise.resolve();
     },
   };
   const code = await main(argv, io);
@@ -644,6 +646,52 @@ describe('tasklog CLI: login', () => {
     });
     assert.equal((await run(['auth', 'logout', '--all'], { env: profiles })).code, 0);
     assert.equal(fs.existsSync(profiles.TASKLOG_CONFIG), false);
+  });
+
+  it('keeps what other commands saved while a login waited for the browser', async () => {
+    const shared = fresh('concurrent');
+    assert.equal((await run(['auth', 'login', 'https://old.test', '--with-token'], { env: shared, input: 'pk_old' })).code, 0);
+
+    let polled!: () => void;
+    const waiting = new Promise<void>((resolve) => (polled = resolve));
+    let release!: () => void;
+    const approved = new Promise<void>((resolve) => (release = resolve));
+    const slow = run(['auth', 'login', 'https://slow.test'], {
+      env: shared,
+      interactive: true,
+      respond: browserServer([{ ...APPROVED, api_key: 'pk_slow' }]),
+      sleep: () => {
+        polled();
+        return approved;
+      },
+    });
+    await waiting;
+    // While the browser is still open, another terminal adds one server and forgets another.
+    assert.equal((await run(['auth', 'login', 'https://fast.test', '--with-token'], { env: shared, input: 'pk_fast' })).code, 0);
+    assert.equal((await run(['auth', 'logout', '--profile', 'old.test'], { env: shared })).code, 0);
+    release();
+    assert.equal((await slow).code, 0);
+
+    const saved = JSON.parse(fs.readFileSync(shared.TASKLOG_CONFIG, 'utf8'));
+    assert.deepEqual(Object.keys(saved.profiles).sort(), ['fast.test', 'slow.test']);
+    assert.equal(saved.current, 'slow.test');
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(shared.TASKLOG_CONFIG)).filter((name) => name.startsWith('concurrent')),
+      ['concurrent.json'],
+      'no lock or temporary file is left behind'
+    );
+  });
+
+  it('saves past a lock left by a command that crashed while saving', async () => {
+    const crashed = fresh('stale-lock');
+    fs.mkdirSync(path.dirname(crashed.TASKLOG_CONFIG), { recursive: true });
+    const lock = `${crashed.TASKLOG_CONFIG}.lock`;
+    fs.writeFileSync(lock, '');
+    const longAgo = new Date(Date.now() - 10 * 60 * 1000);
+    fs.utimesSync(lock, longAgo, longAgo);
+    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: crashed, input: 'pk_after' })).code, 0);
+    assert.equal(JSON.parse(fs.readFileSync(crashed.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'].apiKey, 'pk_after');
+    assert.equal(fs.existsSync(lock), false);
   });
 
   it('reads a settings file written before profiles, and leaves it as it is', async () => {

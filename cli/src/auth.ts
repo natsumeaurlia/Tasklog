@@ -11,9 +11,8 @@ import {
   loadConfig,
   profileNameFor,
   profileNames,
-  removeConfig,
   resolveSettings,
-  saveConfig,
+  updateConfig,
 } from './config.ts';
 import type { Config } from './config.ts';
 import type { Io } from './io.ts';
@@ -242,10 +241,11 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   const user = parseMeUser(await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} }));
   if (!user) throw new UsageError('API キーが正しくありません。画面右上のメニュー「個人設定・APIキー」で確認してください');
 
-  const project = flagValue(parsed, 'project') ?? (hasProfile(config, name) ? config.profiles[name].project : undefined);
-  config.profiles[name] = { url, apiKey, project };
-  config.current = name;
-  saveConfig(io.env, config);
+  updateConfig(io.env, (latest) => {
+    const project = flagValue(parsed, 'project') ?? (hasProfile(latest, name) ? latest.profiles[name].project : undefined);
+    latest.profiles[name] = { url, apiKey, project };
+    latest.current = name;
+  });
   io.out(`${url} に ${user.name}（${user.user_id}）としてログインしました`);
   io.out(`設定を保存しました: ${configPath(io.env)}`);
   if (expiresAt) io.out(`API キーの有効期限: ${expiresAt.slice(0, 10)}`);
@@ -288,11 +288,12 @@ function switchProfile(argv: readonly string[], io: Io): number {
   const { positionals } = parseArgs(argv, []);
   if (positionals.length !== 1) throw new UsageError('切り替える接続先の名前を 1 つ指定してください（例: tasklog auth switch staging）');
   const [name] = positionals;
-  const config = loadConfig(io.env);
-  if (!hasProfile(config, name)) throw new UsageError(`profile「${name}」はありません。${profileNames(config)}`);
-  config.current = name;
-  saveConfig(io.env, config);
-  io.out(`接続先を ${name}（${config.profiles[name].url ?? ''}）に切り替えました`);
+  const url = updateConfig(io.env, (config) => {
+    if (!hasProfile(config, name)) throw new UsageError(`profile「${name}」はありません。${profileNames(config)}`);
+    config.current = name;
+    return config.profiles[name].url;
+  });
+  io.out(`接続先を ${name}（${url ?? ''}）に切り替えました`);
   return 0;
 }
 
@@ -303,24 +304,25 @@ function logout(argv: readonly string[], io: Io): number {
     throw new UsageError(`引数が多すぎます: ${parsed.positionals.join(' ')}（接続先を指定する場合は --profile を使ってください）`);
   }
   if (flagOn(parsed, 'all')) {
-    removeConfig(io.env);
+    updateConfig(io.env, (config) => {
+      config.profiles = {};
+      config.current = undefined;
+    });
     io.out('保存したすべての接続先と API キーを削除しました');
     return 0;
   }
-  const config = loadConfig(io.env);
   const requested = flagValue(parsed, 'profile');
-  if (requested !== undefined && !hasProfile(config, requested)) {
-    throw new UsageError(`profile「${requested}」はありません。${profileNames(config)}`);
-  }
-  const name = requested ?? activeProfileName(io.env, config);
-  if (name === undefined || !hasProfile(config, name)) {
-    io.out('保存した接続先はありません');
-    return 0;
-  }
-  delete config.profiles[name];
-  if (config.current === undefined || !hasProfile(config, config.current)) config.current = Object.keys(config.profiles).sort().at(0);
-  saveConfig(io.env, config);
-  io.out(`接続先 ${name} の API キーを削除しました`);
+  const removed = updateConfig(io.env, (config) => {
+    if (requested !== undefined && !hasProfile(config, requested)) {
+      throw new UsageError(`profile「${requested}」はありません。${profileNames(config)}`);
+    }
+    const name = requested ?? activeProfileName(io.env, config);
+    if (name === undefined || !hasProfile(config, name)) return undefined;
+    delete config.profiles[name];
+    if (config.current === undefined || !hasProfile(config, config.current)) config.current = Object.keys(config.profiles).sort().at(0);
+    return name;
+  });
+  io.out(removed === undefined ? '保存した接続先はありません' : `接続先 ${removed} の API キーを削除しました`);
   return 0;
 }
 

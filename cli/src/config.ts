@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
@@ -22,6 +22,11 @@ export interface Config {
 type Env = Io['env'];
 
 const PROFILE_NAME = /^[A-Za-z0-9._:-]{1,64}$/;
+/** How long a command waits for another one to finish saving. */
+const LOCK_WAIT_MS = 5000;
+/** A save takes milliseconds, so a lock this old was left by a command that stopped while saving. */
+const LOCK_STALE_MS = 30_000;
+const LOCK_RETRY_MS = 50;
 
 const emptyProfiles = (): Record<string, Profile> => Object.create(null) as Record<string, Profile>;
 
@@ -106,22 +111,80 @@ export function loadConfig(env: Env): Config {
   };
 }
 
-/** The file holds API keys, so only its owner may read it. A config with no profile left removes the file. */
-export function saveConfig(env: Env, config: Config): void {
-  if (Object.keys(config.profiles).length === 0) {
-    removeConfig(env);
-    return;
-  }
-  const file = configPath(env);
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const ordered: Config = { version: 2, current: config.current, profiles: config.profiles };
-  writeFileSync(file, `${JSON.stringify(ordered, null, 2)}\n`, { mode: 0o600 });
-  // The mode given to writeFileSync only applies to a file it creates.
-  chmodSync(file, 0o600);
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-export function removeConfig(env: Env): void {
-  rmSync(configPath(env), { force: true });
+/** Milliseconds since the lock was taken, or 0 when it is gone already. */
+function lockAge(lock: string): number {
+  try {
+    return Date.now() - statSync(lock).mtimeMs;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    throw err;
+  }
+}
+
+/** Takes the lock next to the settings file, and answers how to release it. */
+function lockConfig(file: string): () => void {
+  const lock = `${file}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      closeSync(openSync(lock, 'wx', 0o600));
+      return () => rmSync(lock, { force: true });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    if (lockAge(lock) > LOCK_STALE_MS) rmSync(lock, { force: true });
+    else if (Date.now() > deadline) {
+      throw new UsageError(
+        `別の tasklog が設定ファイルを保存中です。しばらくしてからやり直してください（終わらない場合は ${lock} を削除してください）`
+      );
+    } else sleepSync(LOCK_RETRY_MS);
+  }
+}
+
+/**
+ * The file holds API keys, so only its owner may read it. It is written whole to a temporary file that then takes
+ * its place, so that a command stopped halfway leaves the previous file. A config with no profile left removes it.
+ */
+function writeConfig(file: string, config: Config): void {
+  if (Object.keys(config.profiles).length === 0) {
+    rmSync(file, { force: true });
+    return;
+  }
+  const ordered: Config = { version: 2, current: config.current, profiles: config.profiles };
+  // Only a command holding the lock writes here, so one name will do; `wx` refuses a file or link left in its place.
+  const temporary = `${file}.tmp`;
+  rmSync(temporary, { force: true });
+  try {
+    writeFileSync(temporary, `${JSON.stringify(ordered, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    renameSync(temporary, file);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+/**
+ * Changes the settings file: under a lock, reads it as it is now, applies `change` and writes the result. A login
+ * waits minutes for the browser, so a command must not save what it read when it started: that would undo what
+ * other commands saved meanwhile. `change` may throw to leave the file as it is.
+ */
+export function updateConfig<T>(env: Env, change: (config: Config) => T): T {
+  const file = configPath(env);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const unlock = lockConfig(file);
+  try {
+    const config = loadConfig(env);
+    const before = JSON.stringify(config);
+    const result = change(config);
+    // Nothing changed, such as a logout with nothing to forget: a file written before profiles stays as it is.
+    if (JSON.stringify(config) !== before) writeConfig(file, config);
+    return result;
+  } finally {
+    unlock();
+  }
 }
 
 /** The name of the profile commands use: the one TASKLOG_PROFILE names, else the current one. */
