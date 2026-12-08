@@ -14,7 +14,7 @@ import * as createRoute from '../../routes/api/migration/imports/index.ts';
 import * as planRoute from '../../routes/api/migration/imports/plan.ts';
 import { PART_SIZE } from '../../server/import-api.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryBucket, createMemoryDb, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryBucket, createMemoryDb, holdNextWrite, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 type Row = Record<string, unknown>;
@@ -248,6 +248,46 @@ describe('import API: plan and start', () => {
     await app.request(`/api/migration/imports/${first}/finish`, { method: 'POST', headers: admin, body: {} });
     const done = await app.request('/api/migration/imports', { method: 'POST', headers: admin, body: other });
     assert.equal(done.status, 409);
+  });
+});
+
+describe('import API: a header it cannot use', () => {
+  it('refuses broken lists before it invites anyone or makes a project', async () => {
+    const { app, admin, count } = await workspace();
+    const before = ['users', 'projects', 'import_sources'].map(count);
+    const invitee = { ref: 'u-n', name: '新しい人', email: 'person-new@example.com', role: 'member' };
+    for (const broken of [{ statuses: [null] }, { issueTypes: [{ color: '#1C7ED6' }] }, { categories: 'x' }, { milestones: [3] }]) {
+      const res = await app.request('/api/migration/imports', {
+        method: 'POST',
+        headers: admin,
+        body: header({ users: [invitee], ...broken }),
+      });
+      assert.deepEqual([res.status, res.data.error?.code], [400, 'VALIDATION_ERROR'], JSON.stringify(broken));
+    }
+    assert.deepEqual(['users', 'projects', 'import_sources'].map(count), before);
+  });
+});
+
+describe('import API: resuming the same import twice at once', () => {
+  it('keeps the users both requests link and adds a new list once', async () => {
+    const { app, DB, admin, all, userId, start } = await workspace();
+    const id = await start({ users: [] });
+    const resume = (user: Row) =>
+      app.request('/api/migration/imports', {
+        method: 'POST',
+        headers: admin,
+        body: header({ users: [user], categories: [{ name: '赤' }, { name: '青' }, { name: '緑' }] }),
+      });
+    const hold = holdNextWrite(DB, /UPDATE import_sources SET/);
+    const first = resume({ ref: 'u-s', name: '佐藤', email: 'sato@tasklog.example', role: 'member' });
+    await hold.parked;
+    const second = await resume({ ref: 'u-t', name: '田中', email: 'tanaka@tasklog.example', role: 'member' });
+    hold.release();
+    assert.deepEqual([second.status, (await first).status], [200, 200]);
+
+    const [record] = all('SELECT user_links_json, project_id FROM import_sources WHERE id = ?', id);
+    assert.deepEqual(JSON.parse(String(record.user_links_json)), { 'u-s': userId('sato'), 'u-t': userId('tanaka') });
+    assert.deepEqual(all("SELECT COUNT(*) AS n FROM categories WHERE project_id = ? AND name = '緑'", record.project_id as number)[0].n, 1);
   });
 });
 

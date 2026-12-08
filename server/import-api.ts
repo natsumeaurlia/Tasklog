@@ -6,6 +6,7 @@ import {
   commentRows,
   createImportedProject,
   freeProjectKey,
+  headerListsError,
   issueRefStatements,
   issueRowStatements,
   jsonChunks,
@@ -101,7 +102,7 @@ export async function findImport(
 }
 
 /** The users an import links refs to, as it recorded them when it started or resumed. */
-function userLinksOf(record: ImportRecord): Map<string, number> {
+function userLinksOf(record: Pick<ImportRecord, 'user_links_json'>): Map<string, number> {
   const raw = safeJsonParse(record.user_links_json, {}) as unknown;
   return new Map(Object.entries(isObject(raw) ? raw : {}).filter((e): e is [string, number] => Number.isInteger(e[1])));
 }
@@ -186,6 +187,8 @@ export async function startImport(db: D1Database, importer: AuthUser, body: Requ
   const sourceKey = keyOf(body.source_project_key);
   if (!source || !sourceKey) return error('source と source_project_key を指定してください', 400, 'VALIDATION_ERROR');
   if (!isObject(body.project)) return error('project を指定してください', 400, 'VALIDATION_ERROR');
+  const listsError = headerListsError(body);
+  if (listsError) return error(listsError, 400, 'VALIDATION_ERROR');
   const fingerprint = text(body.fingerprint).slice(0, 255);
   const users = parseBundleUsers(body.users);
 
@@ -269,19 +272,23 @@ async function continueImport(
   const fresh = users.filter((u) => !known.has(u.ref));
   const links: UserLinks =
     fresh.length > 0 ? await linkBundleUsers(db, importer, fresh, userChoices(body)) : { byRef: new Map(), invited: 0 };
-  const merged = new Map([...known, ...links.byRef]);
   const extraLists = await missingListStatements(db, existing.project_id, body);
   if (access !== 'admin' && (links.byRef.size > 0 || extraLists.length > 0)) {
     return error('取り込みにメンバーやリストを足すには、プロジェクト管理者の権限が必要です', 403, 'FORBIDDEN');
   }
-  await db.batch([
+  // The new links are merged into the stored ones in the UPDATE itself, so a resume running at the same time keeps its own.
+  const written = await db.batch([
     ...extraLists,
     ...memberStatements(db, existing.project_id, importer, links, fresh),
     db
-      .prepare('UPDATE import_sources SET fingerprint = ?, user_links_json = ?, updated_at = ? WHERE id = ?')
-      .bind(fingerprint, JSON.stringify(Object.fromEntries(merged)), nowSql(), existing.id),
+      .prepare(
+        'UPDATE import_sources SET fingerprint = ?, user_links_json = json_patch(user_links_json, ?), updated_at = ? WHERE id = ? RETURNING user_links_json'
+      )
+      .bind(fingerprint, JSON.stringify(Object.fromEntries(links.byRef)), nowSql(), existing.id),
   ]);
-  return json({ import_id: existing.id, state, project: projectOf(existing), users: { linked: merged.size, invited: links.invited } });
+  const saved = written[written.length - 1].results[0] as Pick<ImportRecord, 'user_links_json'> | undefined;
+  const linked = saved ? userLinksOf(saved).size : known.size + links.byRef.size;
+  return json({ import_id: existing.id, state, project: projectOf(existing), users: { linked, invited: links.invited } });
 }
 
 export async function importStatus(db: D1Database, record: ImportRecord): Promise<Response> {

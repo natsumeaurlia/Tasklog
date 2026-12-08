@@ -127,6 +127,19 @@ describe('importing a Tasklog JSON bundle', () => {
     assert.equal(revisions.c, 1);
   });
 
+  it('answers a broken list with 400 as before, and leaves no project behind', async () => {
+    const { app, sqlite, as } = await workspace();
+    const projects = () => (sqlite.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number }).n;
+    const before = projects();
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(1, { statuses: [null] }),
+    });
+    assert.deepEqual([res.status, res.data.error?.code], [400, 'IMPORT_FAILED']);
+    assert.equal(projects(), before);
+  });
+
   it('takes the next free key on a second import and leaves the import tables alone', async () => {
     const { app, sqlite, as } = await workspace();
     await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(3) });

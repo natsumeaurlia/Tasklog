@@ -94,12 +94,42 @@ export async function uniqueProjectKey(db: D1Database, requested: unknown): Prom
 
 const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
 
-/** The statements that add a bundle header's issue types, statuses, categories, milestones and custom fields. */
+const LIST_KEYS = ['issueTypes', 'statuses', 'categories', 'milestones', 'customFields'] as const;
+type ListGroup = 'types' | 'statuses' | 'categories' | 'milestones' | 'customFields';
+
+/**
+ * Why a bundle header's lists cannot be imported, or null: each list that is there is an array of objects, and an
+ * issue type or status has a name. Checked before anything is written.
+ */
+export function headerListsError(header: RequestBody): string | null {
+  for (const key of LIST_KEYS) {
+    const items: unknown = header[key];
+    if (items === undefined || items === null) continue;
+    if (!Array.isArray(items)) return `${key} は配列で指定してください`;
+    for (const item of items as unknown[]) {
+      if (typeof item !== 'object' || item === null || Array.isArray(item)) return `${key} の要素はオブジェクトで指定してください`;
+      const name: unknown = (item as RequestBody).name;
+      if (
+        (key === 'issueTypes' || key === 'statuses') &&
+        ((typeof name !== 'string' && typeof name !== 'number') || String(name).trim() === '')
+      ) {
+        return `${key} の要素には name を指定してください`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * The statements that add a bundle header's issue types, statuses, categories, milestones and custom fields. With
+ * `onlyMissing`, each adds its row only while the project has none of that name, so two requests adding the same
+ * list at once add it once.
+ */
 function listStatements(
   db: D1Database,
   projectId: number,
   header: RequestBody,
-  { defaults, orderFrom }: { defaults: boolean; orderFrom: { types: number; statuses: number } }
+  { defaults, orderFrom, onlyMissing = false }: { defaults: boolean; orderFrom: { types: number; statuses: number }; onlyMissing?: boolean }
 ) {
   const typesIn = list(header.issueTypes);
   const statusesIn = list(header.statuses);
@@ -114,59 +144,64 @@ function listStatements(
     return true;
   });
 
+  const insert = (table: string, row: Record<string, unknown>) => {
+    const cols = Object.keys(row);
+    const missing = onlyMissing ? ` WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE project_id = ? AND name = ?)` : '';
+    return db
+      .prepare(`INSERT INTO ${table} (${cols.join(', ')}) SELECT ${cols.map(() => '?').join(', ')}${missing}`)
+      .bind(...cols.map((col) => row[col]), ...(onlyMissing ? [projectId, row.name] : []));
+  };
   const groups = {
     types: types.map((t, i) =>
-      db
-        .prepare('INSERT INTO issue_types (project_id, name, color, display_order) VALUES (?, ?, ?, ?)')
-        .bind(projectId, t.name, isValidHexColor(t.color) ? t.color : '#1C7ED6', orderFrom.types + i + 1)
+      insert('issue_types', {
+        project_id: projectId,
+        name: String(t.name),
+        color: isValidHexColor(t.color) ? t.color : '#1C7ED6',
+        display_order: orderFrom.types + i + 1,
+      })
     ),
-    statuses: statuses.map((s, i) =>
-      db
-        .prepare('INSERT INTO statuses (project_id, name, color, display_order, is_closed, hidden_on_board) VALUES (?, ?, ?, ?, ?, ?)')
-        .bind(
-          projectId,
-          s.name,
-          isValidHexColor(s.color) ? s.color : '#3E63DD',
-          orderFrom.statuses + i + 1,
-          s.is_closed ? 1 : 0,
-          truthy(s.hidden_on_board) ? 1 : 0
-        )
+    statuses: statuses.map((st, i) =>
+      insert('statuses', {
+        project_id: projectId,
+        name: String(st.name),
+        color: isValidHexColor(st.color) ? st.color : '#3E63DD',
+        display_order: orderFrom.statuses + i + 1,
+        is_closed: st.is_closed ? 1 : 0,
+        hidden_on_board: truthy(st.hidden_on_board) ? 1 : 0,
+      })
     ),
     // Without a display order the categories list by name, as they did before ordering existed.
     categories: categories.map((c) =>
-      db
-        .prepare('INSERT INTO categories (project_id, name, color, display_order) VALUES (?, ?, ?, ?)')
-        .bind(
-          projectId,
-          c.name,
-          isValidHexColor(c.color) ? c.color : '',
-          Number.isInteger(c.display_order) && c.display_order > 0 ? c.display_order : 0
-        )
+      insert('categories', {
+        project_id: projectId,
+        name: String(c.name),
+        color: isValidHexColor(c.color) ? c.color : '',
+        display_order: Number.isInteger(c.display_order) && c.display_order > 0 ? c.display_order : 0,
+      })
     ),
     milestones: milestones.map((m) =>
-      db
-        .prepare('INSERT INTO milestones (project_id, name, description, start_date, release_due_date) VALUES (?, ?, ?, ?, ?)')
-        .bind(projectId, m.name, m.description || '', m.start_date || '', m.release_due_date || '')
+      insert('milestones', {
+        project_id: projectId,
+        name: String(m.name),
+        description: m.description || '',
+        start_date: m.start_date || '',
+        release_due_date: m.release_due_date || '',
+      })
     ),
-    customFields: customFields.map((f, i) => {
-      const fieldType = ['text', 'textarea', 'number', 'date', 'select'].includes(f.field_type) ? f.field_type : 'text';
-      return db
-        .prepare(
-          'INSERT INTO custom_fields (project_id, name, field_type, options_json, required, display_order) VALUES (?, ?, ?, ?, ?, ?)'
-        )
-        .bind(
-          projectId,
-          String(f.name),
-          fieldType,
-          JSON.stringify(Array.isArray(f.options) ? f.options.map(String) : []),
-          f.required ? 1 : 0,
-          i + 1
-        );
-    }),
+    customFields: customFields.map((f, i) =>
+      insert('custom_fields', {
+        project_id: projectId,
+        name: String(f.name),
+        field_type: ['text', 'textarea', 'number', 'date', 'select'].includes(f.field_type) ? f.field_type : 'text',
+        options_json: JSON.stringify(Array.isArray(f.options) ? f.options.map(String) : []),
+        required: f.required ? 1 : 0,
+        display_order: i + 1,
+      })
+    ),
   };
   const names = {
     types: types.map((t) => String(t.name)),
-    statuses: statuses.map((s) => String(s.name)),
+    statuses: statuses.map((st) => String(st.name)),
     categories: categories.map((c) => String(c.name)),
     milestones: milestones.map((m) => String(m.name)),
     customFields: customFields.map((f) => String(f.name)),
@@ -212,30 +247,31 @@ export async function createImportedProject(
     .run();
   const projectId = res.meta.last_row_id;
 
-  const { groups, names } = listStatements(db, projectId, header, { defaults: true, orderFrom: { types: 0, statuses: 0 } });
-  const setup = [
-    db
-      .prepare('INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned) VALUES (?, ?, ?, 0)')
-      .bind(projectId, importer.id, 'admin'),
-    ...memberStatements(db, projectId, importer, links, users),
-  ];
-  const offsets: Record<keyof typeof groups, number> = { types: 0, statuses: 0, categories: 0, milestones: 0, customFields: 0 };
-  for (const key of Object.keys(groups) as (keyof typeof groups)[]) {
-    offsets[key] = setup.length;
-    setup.push(...groups[key]);
-  }
-  const finalizeStart = setup.length;
-  setup.push(...finalize(projectId));
-
-  let setupRes: D1Result[];
+  // Everything after the project row is undone with it, building the statements included.
+  let setup: { groups: ReturnType<typeof listStatements>; offsets: Record<ListGroup, number>; finalizeStart: number; results: D1Result[] };
   try {
-    setupRes = await db.batch(setup);
+    const lists = listStatements(db, projectId, header, { defaults: true, orderFrom: { types: 0, statuses: 0 } });
+    const statements = [
+      db
+        .prepare('INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned) VALUES (?, ?, ?, 0)')
+        .bind(projectId, importer.id, 'admin'),
+      ...memberStatements(db, projectId, importer, links, users),
+    ];
+    const offsets: Record<ListGroup, number> = { types: 0, statuses: 0, categories: 0, milestones: 0, customFields: 0 };
+    for (const key of Object.keys(lists.groups) as ListGroup[]) {
+      offsets[key] = statements.length;
+      statements.push(...lists.groups[key]);
+    }
+    const finalizeStart = statements.length;
+    statements.push(...finalize(projectId));
+    setup = { groups: lists, offsets, finalizeStart, results: await db.batch(statements) };
   } catch (err) {
     await db.prepare('DELETE FROM projects WHERE id = ?').bind(projectId).run();
     throw err;
   }
-  const ids = (key: keyof typeof groups) =>
-    new Map(names[key].map((n, i): [string, number] => [n, setupRes[offsets[key] + i].meta.last_row_id]));
+  const { names } = setup.groups;
+  const ids = (key: ListGroup) =>
+    new Map(names[key].map((n, i): [string, number] => [n, setup.results[setup.offsets[key] + i].meta.last_row_id]));
   const types = ids('types');
   const statuses = ids('statuses');
   return {
@@ -249,7 +285,7 @@ export async function createImportedProject(
       defaultTypeId: [...types.values()][0] ?? null,
       defaultStatusId: [...statuses.values()][0] ?? null,
     },
-    finalizeResults: setupRes.slice(finalizeStart),
+    finalizeResults: setup.results.slice(setup.finalizeStart),
   };
 }
 
@@ -331,7 +367,7 @@ export async function missingListStatements(db: D1Database, projectId: number, h
     customFields: missing(header.customFields, have(customFields)),
   };
   const from = order.results[0] as { types: number; statuses: number };
-  const { groups } = listStatements(db, projectId, partial, { defaults: false, orderFrom: from });
+  const { groups } = listStatements(db, projectId, partial, { defaults: false, orderFrom: from, onlyMissing: true });
   return Object.values(groups).flat();
 }
 
