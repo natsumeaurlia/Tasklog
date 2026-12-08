@@ -409,4 +409,23 @@ describe('manual run and scheduled cron execution', () => {
     ).n;
     assert.equal(remainingDue, 0);
   });
+
+  it('keeps its hourly work going on a database that has no CLI sign-in table yet', async () => {
+    // A deploy with --skip-migrations runs the new code on the schema as it was.
+    const w = await setupWorkspace();
+    w.sqlite.exec('DROP TABLE cli_auth_requests');
+    w.sqlite.prepare("INSERT INTO rate_limits (bucket_key, count, reset_at) VALUES ('old', 1, '2000-01-01 00:00:00')").run();
+    const logged = console.error;
+    console.error = () => {};
+    try {
+      await scheduledRecurringCron(
+        { cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} },
+        w.env,
+        { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext
+      );
+    } finally {
+      console.error = logged;
+    }
+    assert.equal((w.sqlite.prepare("SELECT COUNT(*) AS n FROM rate_limits WHERE bucket_key = 'old'").get() as { n: number }).n, 0);
+  });
 });
