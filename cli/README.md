@@ -4,7 +4,7 @@
 
 ## インストール
 
-Node.js 22 以降が必要です。依存パッケージはありません。
+Node.js 20 以降が必要です。依存パッケージはありません。
 
 ```bash
 npm install -g tasklog-cli   # tasklog コマンドとして登録
