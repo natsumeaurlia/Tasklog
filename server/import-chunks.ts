@@ -38,14 +38,18 @@ export function utf8Length(text: string): number {
   return bytes;
 }
 
+/** A UTF-16 half with no other half: SQLite reads it from JSON otherwise than from a bound string. */
+const LONE_SURROGATE = /\p{Cs}/u;
+
 /**
  * Whether `json_extract` gives back what binding the row's values stores, as the import did before the chunks: it
- * does for null, a string and a number, but not for a number or boolean in a column of text the bundle filled as it
- * was (`text`), and not for an array (bound as bytes) or an object (refused).
+ * does for null, a string and a number, but not for a string with a lone surrogate, a number or boolean in a column of
+ * text the bundle filled as it was (`text`), an array (bound as bytes) or an object (refused).
  */
 function sameThroughJson(row: object, text: ReadonlySet<string>): boolean {
   for (const [field, value] of Object.entries(row)) {
-    if (value === null || value === undefined || typeof value === 'string') continue;
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' && !LONE_SURROGATE.test(value)) continue;
     if (typeof value === 'number' && !text.has(field)) continue;
     return false;
   }

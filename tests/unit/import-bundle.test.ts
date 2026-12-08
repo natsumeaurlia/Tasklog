@@ -604,6 +604,26 @@ describe('importing a Tasklog JSON bundle', () => {
     assert.deepEqual({ ...(row as Row) }, { issue: '20260102.0', comment: '5.0' });
   });
 
+  it('stores a lone surrogate as binding the string stores it, in a short comment and in one too long for a chunk', async () => {
+    const { app, sqlite, as } = await workspace();
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(0, {
+        issues: [{ key_id: 1, summary: '半端', comments: [{ content: '\uD800短い' }, { content: `\uD800${'a'.repeat(1_100_000)}` }] }],
+      }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data).slice(0, 300));
+    const bound = (sqlite.prepare('SELECT hex(CAST(? AS BLOB)) AS h').get('\uD800') as { h: string }).h;
+    const heads = sqlite
+      .prepare(
+        'SELECT hex(substr(CAST(c.content AS BLOB), 1, 3)) AS h FROM issue_comments c JOIN issues i ON i.id = c.issue_id WHERE i.project_id = ? ORDER BY c.id'
+      )
+      .all(res.data.project.id)
+      .map((r) => (r as Row).h);
+    assert.deepEqual(heads, [bound, bound]);
+  });
+
   it('refuses categories whose refs repeat or that an issue names by a ref no category has, and links by ref or by name otherwise', async () => {
     const { app, sqlite, as } = await workspace();
     const projects = () => (sqlite.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number }).n;
