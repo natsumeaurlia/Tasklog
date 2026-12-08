@@ -206,7 +206,7 @@ describe('importing a Tasklog JSON bundle', () => {
     const bundle = exported.data as Row & { issues: Row[]; statuses: Row[]; categories: Row[]; project: Row };
     assert.deepEqual(Object.keys(bundle.project).slice(-2), ['git_enabled', 'archived']);
     assert.deepEqual(Object.keys(bundle.statuses[0]), ['name', 'color', 'display_order', 'is_closed', 'hidden_on_board']);
-    assert.deepEqual(Object.keys(bundle.categories[0]), ['name', 'color', 'display_order']);
+    assert.deepEqual(Object.keys(bundle.categories[0]), ['name', 'color', 'display_order', 'ref']);
     const first = bundle.issues.find((i) => i.issue_key === issue.issue_key)!;
     assert.deepEqual(Object.keys(first), [
       'key_id',
@@ -236,8 +236,10 @@ describe('importing a Tasklog JSON bundle', () => {
       'checklists',
       'start_time',
       'due_time',
+      'category_refs',
     ]);
     assert.deepEqual(first.category_names, [cats[1].name, cats[0].name]);
+    assert.deepEqual(first.category_refs, [String(cats[1].id), String(cats[0].id)]);
     assert.deepEqual(first.assignee_refs, [String(userId('sato')), String(userId('tanaka'))]);
     assert.deepEqual(first.watcher_refs, [String(userId('suzuki'))]);
     assert.deepEqual(first.checklists, [
@@ -538,6 +540,229 @@ describe('importing a Tasklog JSON bundle', () => {
       comments.map((c) => c.content),
       ['c1', 'c2', 'c3']
     );
+  });
+
+  it('refuses the broken lists the import always failed on, before inviting anyone or making a project', async () => {
+    const { app, sqlite, as } = await workspace();
+    const count = (table: string) => (sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const before = { projects: count('projects'), users: count('users') };
+    for (const overrides of [
+      { statuses: [{}] },
+      { issueTypes: [{ name: 'タスク' }, 'バグ'] },
+      { statuses: [{ name: null }] },
+      { categories: {} },
+      { categories: [{ name: '画面' }, null] },
+      { milestones: 'v1' },
+      { milestones: [{ name: 'v1', description: { text: '最初' } }] },
+    ]) {
+      const res = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(1, overrides) });
+      assert.deepEqual([res.status, res.data.error?.code], [400, 'IMPORT_FAILED'], JSON.stringify(overrides));
+    }
+    const second = { ...bundle(1, { categories: {} }), project: { project_key: 'PIN2', name: '二つ目' } };
+    const many = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { projects: [bundle(1), second] },
+    });
+    assert.equal(many.status, 400);
+    assert.deepEqual({ projects: count('projects'), users: count('users') }, before);
+
+    // What the import has always taken stays taken: a list that is not one, no list, and entries without a name.
+    for (const overrides of [
+      { statuses: {}, issueTypes: 'タスク' },
+      { categories: null, milestones: 0 },
+      { categories: ['画面', { name: '' }, { color: '#FFFFFF' }] },
+    ]) {
+      const res = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(1, overrides) });
+      assert.equal(res.status, 201, JSON.stringify([overrides, res.data]));
+    }
+  });
+
+  it('gives an issue without a type or status the first type and status named by an integer, as before', async () => {
+    const { app, sqlite, as } = await workspace();
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(1, {
+        issueTypes: [{ name: 'A' }, { name: '2' }],
+        statuses: [{ name: 'B' }, { name: '1' }],
+        issues: [{ key_id: 1, summary: '種別も状態も無い' }],
+      }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    const row = sqlite
+      .prepare(
+        `SELECT it.name AS type, st.name AS status FROM issues i JOIN issue_types it ON it.id = i.issue_type_id
+         JOIN statuses st ON st.id = i.status_id WHERE i.project_id = ?`
+      )
+      .get(res.data.project.id);
+    assert.deepEqual({ ...(row as Row) }, { type: '2', status: '1' });
+  });
+
+  it('imports a value whose escaped JSON is over the limit of one bound value, keeping the order of issues and comments', async () => {
+    const { app, sqlite, as } = await workspace();
+    const quotes = '"'.repeat(1_100_000);
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(0, {
+        issues: [
+          { key_id: 1, summary: '前', comments: [{ content: '前のコメント' }] },
+          {
+            key_id: 2,
+            summary: '長い説明',
+            description: quotes,
+            checklists: [{ title: '長い項目', items: [{ content: quotes, checked: true }] }],
+            comments: [
+              { content: '短い' },
+              { content: quotes, change_log: [{ field: 'summary', label: '件名', old: 'a', new: 'b' }] },
+              { content: '後' },
+            ],
+          },
+          { key_id: 3, summary: '後', comments: [{ content: '後のコメント' }] },
+        ],
+      }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data).slice(0, 300));
+    assert.deepEqual(res.data.counts, { issues: 3, comments: 5, wikis: 1 });
+    const pid = res.data.project.id as number;
+    const issues = sqlite.prepare('SELECT key_id, summary, length(description) AS n FROM issues WHERE project_id = ? ORDER BY id').all(pid);
+    assert.deepEqual(
+      issues.map((r) => ({ ...(r as Row) })),
+      [
+        { key_id: 1, summary: '前', n: 0 },
+        { key_id: 2, summary: '長い説明', n: 1_100_000 },
+        { key_id: 3, summary: '後', n: 0 },
+      ]
+    );
+    const comments = sqlite
+      .prepare(
+        `SELECT i.key_id AS k, length(c.content) AS n, c.change_log_json AS log FROM issue_comments c JOIN issues i ON i.id = c.issue_id
+         WHERE i.project_id = ? ORDER BY c.id`
+      )
+      .all(pid);
+    assert.deepEqual(
+      comments.map((r) => [(r as Row).k, (r as Row).n, (r as Row).log]),
+      [
+        [1, 6, '[]'],
+        [2, 2, '[]'],
+        [2, 1_100_000, '[{"field":"summary","label":"件名","old":"a","new":"b"}]'],
+        [2, 1, '[]'],
+        [3, 6, '[]'],
+      ]
+    );
+    const item = sqlite
+      .prepare(
+        `SELECT length(it.content) AS n, it.checked FROM issue_checklist_items it JOIN issue_checklists cl ON cl.id = it.checklist_id
+         JOIN issues i ON i.id = cl.issue_id WHERE i.project_id = ?`
+      )
+      .get(pid);
+    assert.deepEqual({ ...(item as Row) }, { n: 1_100_000, checked: 1 });
+  });
+
+  it('keeps categories of the same name apart through an export and an import, and old bundles link by name', async () => {
+    const { app, sqlite, as } = await workspace();
+    const task = sqlite.prepare("SELECT id FROM projects WHERE project_key = 'TASK'").get() as { id: number };
+    const add = (color: string) =>
+      Number(sqlite.prepare("INSERT INTO categories (project_id, name, color) VALUES (?, '同名', ?)").run(task.id, color).lastInsertRowid);
+    const [red, blue] = [add('#E5484D'), add('#3E63DD')];
+    const issue = sqlite.prepare('SELECT id, key_id FROM issues WHERE project_id = ? ORDER BY key_id LIMIT 1').get(task.id) as Row;
+    sqlite.prepare('UPDATE issues SET category_id = ? WHERE id = ?').run(blue, issue.id as number);
+    sqlite.prepare('DELETE FROM issue_categories WHERE issue_id = ?').run(issue.id as number);
+    for (const id of [red, blue])
+      sqlite.prepare('INSERT INTO issue_categories (issue_id, category_id) VALUES (?, ?)').run(issue.id as number, id);
+
+    const exported = (await app.request('/api/projects/TASK/export/json', { headers: as('admin') })).data as Row & { issues: Row[] };
+    const first = exported.issues.find((i) => i.key_id === issue.key_id)!;
+    assert.deepEqual(first.category_names, ['同名', '同名']);
+    assert.deepEqual(first.category_refs, [String(blue), String(red)]);
+
+    const categoriesOf = (projectKey: string) =>
+      sqlite
+        .prepare(
+          `SELECT c.color, c.id = i.category_id AS primary_one FROM issues i JOIN issue_categories ic ON ic.issue_id = i.id
+           JOIN categories c ON c.id = ic.category_id WHERE i.issue_key = ? ORDER BY c.color`
+        )
+        .all(`${projectKey}-${String(issue.key_id)}`)
+        .map((r) => ({ ...(r as Row) }));
+    const copy = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { ...exported, project: { ...(exported.project as Row), project_key: 'SAME' } },
+    });
+    assert.equal(copy.status, 201, JSON.stringify(copy.data));
+    assert.deepEqual(categoriesOf('SAME'), [
+      { color: '#3E63DD', primary_one: 1 },
+      { color: '#E5484D', primary_one: 0 },
+    ]);
+
+    // Without refs, as main exported them, the issue links by name: both names lead to the last category of that name.
+    const old = {
+      ...exported,
+      project: { ...(exported.project as Row), project_key: 'OLDNAME' },
+      categories: (exported.categories as Row[]).map(({ name }) => ({ name })),
+      issues: exported.issues.map(({ category_refs: _refs, category_names: _names, ...rest }) => rest),
+    };
+    const byName = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: old });
+    assert.equal(byName.status, 201, JSON.stringify(byName.data));
+    assert.deepEqual(categoriesOf('OLDNAME'), [{ color: '', primary_one: 1 }]);
+  });
+
+  it('leaves out of the export the people taken off the project, so an import does not make them members again', async () => {
+    const { app, sqlite, as, userId } = await workspace();
+    const run = (sql: string, ...params: (string | number)[]) => sqlite.prepare(sql).run(...params);
+    const task = sqlite.prepare("SELECT id FROM projects WHERE project_key = 'TASK'").get() as { id: number };
+    const person = (handle: string) =>
+      Number(
+        run(
+          "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES (?, ?, ?, '', 'member', 'active', '#4655C4')",
+          handle,
+          `${handle}@example.com`,
+          handle
+        ).lastInsertRowid
+      );
+    const [gone, staying] = [person('gone'), person('staying')];
+    for (const id of [gone, staying]) run("INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, 'member')", task.id, id);
+    const issue = sqlite
+      .prepare('SELECT id, key_id, assignee_id FROM issues WHERE project_id = ? ORDER BY key_id LIMIT 1')
+      .get(task.id) as Row;
+    const issueId = issue.id as number;
+    run('UPDATE issues SET assignee_id = ? WHERE id = ?', userId('sato'), issueId);
+    run('DELETE FROM issue_assignees WHERE issue_id = ?', issueId);
+    for (const id of [userId('sato'), gone, staying])
+      run("INSERT INTO issue_assignees (issue_id, user_id, role) VALUES (?, ?, 'assignee')", issueId, id);
+    for (const id of [gone, staying]) run('INSERT INTO issue_watchers (issue_id, user_id) VALUES (?, ?)', issueId, id);
+    const listId = Number(run("INSERT INTO issue_checklists (issue_id, title, position) VALUES (?, '準備', 0)", issueId).lastInsertRowid);
+    run("INSERT INTO issue_checklist_items (checklist_id, content, assignee_id, position) VALUES (?, '外れた人', ?, 0)", listId, gone);
+    run("INSERT INTO issue_checklist_items (checklist_id, content, assignee_id, position) VALUES (?, '残る人', ?, 1)", listId, staying);
+    run('DELETE FROM project_members WHERE project_id = ? AND user_id = ?', task.id, gone);
+
+    const exported = (await app.request('/api/projects/TASK/export/json', { headers: as('admin') })).data as Row & {
+      users: Row[];
+      issues: Row[];
+    };
+    assert.equal(
+      exported.users.some((u) => u.ref === String(gone)),
+      false
+    );
+    const first = exported.issues.find((i) => i.key_id === issue.key_id)! as Row & { checklists: { items: Row[] }[] };
+    assert.deepEqual(first.assignee_refs, [String(userId('sato')), String(staying)]);
+    assert.deepEqual(first.watcher_refs, [String(staying)]);
+    assert.deepEqual(
+      first.checklists[0].items.map((it) => it.assignee_ref),
+      [null, String(staying)]
+    );
+
+    const copy = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { ...exported, project: { ...(exported.project as Row), project_key: 'RESTORE' } },
+    });
+    assert.equal(copy.status, 201, JSON.stringify(copy.data));
+    const members = sqlite.prepare('SELECT user_id FROM project_members WHERE project_id = ?').all(copy.data.project.id);
+    const memberIds = members.map((m) => (m as { user_id: number }).user_id);
+    assert.equal(memberIds.includes(gone), false);
+    assert.equal(memberIds.includes(staying), true);
   });
 
   it('computes UTF-8 byte lengths identically to TextEncoder across ASCII, CJK, surrogate pairs, and lone surrogates', () => {

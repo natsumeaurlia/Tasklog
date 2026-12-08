@@ -19,6 +19,7 @@ type ExportedIssue = Pick<
   | 'estimated_hours'
   | 'actual_hours'
   | 'assignee_id'
+  | 'category_id'
   | 'created_by'
   | 'created_at'
   | 'updated_at'
@@ -51,8 +52,8 @@ function byIssue<R extends { issue_key: string }, T>(rows: R[], value: (row: R) 
   return out;
 }
 
-/** A list led by the issue's own column, which an issue saved before the lists existed holds without a list row. */
-function primaryFirst(primary: string | null, rest: string[] = []): string[] {
+/** A list of ids led by the issue's own column, which an issue saved before the lists existed holds without a list row. */
+function primaryFirst(primary: number | null, rest: number[] = []): number[] {
   return primary === null ? rest : [primary, ...rest.filter((v) => v !== primary)];
 }
 
@@ -86,11 +87,11 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare(
       'SELECT name, color, display_order, is_closed, hidden_on_board FROM statuses WHERE project_id = ? ORDER BY display_order'
     ).bind(project.id),
-    env.DB.prepare('SELECT name, color, display_order FROM categories WHERE project_id = ?').bind(project.id),
+    env.DB.prepare('SELECT id, name, color, display_order FROM categories WHERE project_id = ?').bind(project.id),
     env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
     env.DB.prepare(
       `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date, i.start_time, i.due_time,
-                i.estimated_hours, i.actual_hours, i.assignee_id, i.created_by, i.created_at, i.updated_at, i.resolution_id, i.custom_fields_json,
+                i.estimated_hours, i.actual_hours, i.assignee_id, i.category_id, i.created_by, i.created_at, i.updated_at, i.resolution_id, i.custom_fields_json,
                 it.name as issue_type_name, st.name as status_name, c.name as category_name, m.name as milestone_name,
                 pi.issue_key as parent_issue_key
          FROM issues i
@@ -121,7 +122,7 @@ export const GET = defineHandler(async (c) => {
     ).bind(project.id),
     // Every category, assignee and watcher of each issue, the primary category and assignee first.
     env.DB.prepare(
-      `SELECT i.issue_key, c.name FROM issue_categories ic JOIN issues i ON i.id = ic.issue_id JOIN categories c ON c.id = ic.category_id
+      `SELECT i.issue_key, c.id FROM issue_categories ic JOIN issues i ON i.id = ic.issue_id JOIN categories c ON c.id = ic.category_id
          WHERE i.project_id = ? ORDER BY i.key_id, c.id = i.category_id DESC, c.display_order, c.name, c.id`
     ).bind(project.id),
     env.DB.prepare(
@@ -163,9 +164,6 @@ export const GET = defineHandler(async (c) => {
     start_time: string;
     due_time: string;
   };
-  for (const row of issueAssignees.results as ExportedPerson[]) userIdSet.add(row.user_id);
-  for (const row of issueWatchers.results as ExportedPerson[]) userIdSet.add(row.user_id);
-  for (const item of checklistItems.results as ExportedItem[]) if (item.assignee_id !== null) userIdSet.add(item.assignee_id);
   const users =
     userIdSet.size === 0
       ? { results: [] as (Pick<UserRow, 'id' | 'name' | 'email' | 'role'> & { project_role: UserRole })[] }
@@ -180,6 +178,10 @@ export const GET = defineHandler(async (c) => {
   const fieldNames = new Map((customFields.results as CustomFieldRow[]).map((f) => [String(f.id), f.name]));
 
   const ref = (id: number | null) => (id === null ? null : String(id));
+  // The import makes every user of a bundle a member, so the lists added since name only the users the export always
+  // listed: someone taken off the project who still watches or holds an item is left out rather than let back in.
+  const listed = (id: number | null): id is number => id !== null && userIdSet.has(id);
+  const listedRef = (id: number | null) => (listed(id) ? String(id) : null);
   const commentsByIssue = byIssue(comments.results as ExportedComment[], (c) => ({
     content: c.content,
     change_log: c.change_log_json === '[]' ? [] : safeJsonParse(c.change_log_json, []),
@@ -187,9 +189,17 @@ export const GET = defineHandler(async (c) => {
     author_ref: ref(c.created_by),
     created_at: c.created_at,
   }));
-  const categoryNames = byIssue(issueCategories.results as { issue_key: string; name: string }[], (r) => r.name);
-  const assigneeRefs = byIssue(issueAssignees.results as ExportedPerson[], (r) => String(r.user_id));
-  const watcherRefs = byIssue(issueWatchers.results as ExportedPerson[], (r) => String(r.user_id));
+  const categoryRows = categories.results as { id: number; name: string; color: string; display_order: number }[];
+  const categoryName = new Map(categoryRows.map((cat) => [cat.id, cat.name]));
+  const categoryIds = byIssue(issueCategories.results as { issue_key: string; id: number }[], (r) => r.id);
+  const assigneeIds = byIssue(
+    (issueAssignees.results as ExportedPerson[]).filter((r) => listed(r.user_id)),
+    (r) => r.user_id
+  );
+  const watcherRefs = byIssue(
+    (issueWatchers.results as ExportedPerson[]).filter((r) => listed(r.user_id)),
+    (r) => String(r.user_id)
+  );
   const itemsByChecklist = new Map<number, ExportedItem[]>();
   for (const item of checklistItems.results as ExportedItem[]) {
     let bucket = itemsByChecklist.get(item.checklist_id);
@@ -204,7 +214,7 @@ export const GET = defineHandler(async (c) => {
     items: (itemsByChecklist.get(cl.id) ?? []).map((it) => ({
       content: it.content,
       checked: it.checked,
-      assignee_ref: ref(it.assignee_id),
+      assignee_ref: listedRef(it.assignee_id),
       start_date: it.start_date,
       due_date: it.due_date,
       start_time: it.start_time,
@@ -244,33 +254,38 @@ export const GET = defineHandler(async (c) => {
     relations: relations.results,
     issueTypes: issueTypes.results,
     statuses: statuses.results,
-    categories: categories.results,
+    // Names can repeat, so the issues name their categories by `ref` too.
+    categories: categoryRows.map(({ id, ...cat }) => ({ ...cat, ref: String(id) })),
     milestones: milestones.results,
     users: bundleUsers,
     issues: (issues.results as ExportedIssue[]).map(
-      ({ assignee_id, created_by, custom_fields_json, updated_at, start_time, due_time, ...i }) => ({
-        ...i,
-        // Keyed by field name, since the field ids of the importing space differ.
-        custom_fields:
-          fieldNames.size === 0
-            ? {}
-            : Object.fromEntries(
-                Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
-                  .filter(([id]) => fieldNames.has(id))
-                  .map(([id, value]) => [fieldNames.get(id), value])
-              ),
-        assignee_ref: ref(assignee_id),
-        created_by_ref: ref(created_by),
-        comments: commentsByIssue.get(i.issue_key) ?? [],
-        category_names: primaryFirst(i.category_name, categoryNames.get(i.issue_key)),
-        assignee_refs: primaryFirst(ref(assignee_id), assigneeRefs.get(i.issue_key)),
-        watcher_refs: watcherRefs.get(i.issue_key) ?? [],
-        updated_at,
-        checklists: checklistsByIssue.get(i.issue_key) ?? [],
-        // After the fields a bundle had before, like every field added since.
-        start_time,
-        due_time,
-      })
+      ({ assignee_id, category_id, created_by, custom_fields_json, updated_at, start_time, due_time, ...i }) => {
+        const issueCategoryIds = primaryFirst(i.category_name === null ? null : category_id, categoryIds.get(i.issue_key));
+        return {
+          ...i,
+          // Keyed by field name, since the field ids of the importing space differ.
+          custom_fields:
+            fieldNames.size === 0
+              ? {}
+              : Object.fromEntries(
+                  Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
+                    .filter(([id]) => fieldNames.has(id))
+                    .map(([id, value]) => [fieldNames.get(id), value])
+                ),
+          assignee_ref: ref(assignee_id),
+          created_by_ref: ref(created_by),
+          comments: commentsByIssue.get(i.issue_key) ?? [],
+          category_names: issueCategoryIds.map((id) => categoryName.get(id) ?? ''),
+          assignee_refs: primaryFirst(assignee_id, assigneeIds.get(i.issue_key)).map(String),
+          watcher_refs: watcherRefs.get(i.issue_key) ?? [],
+          updated_at,
+          checklists: checklistsByIssue.get(i.issue_key) ?? [],
+          // After the fields a bundle had before, like every field added since.
+          start_time,
+          due_time,
+          category_refs: issueCategoryIds.map(String),
+        };
+      }
     ),
     wikis: (wikis.results as Pick<WikiRow, 'name' | 'content' | 'tags_json' | 'created_at' | 'updated_at'>[]).map((w) => ({
       name: w.name,

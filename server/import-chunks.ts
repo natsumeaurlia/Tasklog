@@ -38,37 +38,67 @@ export function utf8Length(text: string): number {
   return bytes;
 }
 
-/** `rows` as JSON arrays of at most `MAX_JSON_BYTES` each. */
-export function jsonChunks(rows: readonly unknown[]): string[] {
-  const out: string[] = [];
+/**
+ * `rows` in order as JSON arrays of at most `MAX_JSON_BYTES` each. A row over that on its own is left as the row: its
+ * escaped JSON can pass D1's limit on one value even when each of its values is within it.
+ */
+export function jsonChunks(rows: readonly object[]): (string | object)[] {
+  const out: (string | object)[] = [];
   let part: string[] = [];
   let size = 2;
+  const flush = () => {
+    if (part.length > 0) out.push(`[${part.join(',')}]`);
+    part = [];
+    size = 2;
+  };
   for (const row of rows) {
     const text = JSON.stringify(row);
     const bytes = utf8Length(text) + 1;
-    if (part.length > 0 && size + bytes > MAX_JSON_BYTES) {
-      out.push(`[${part.join(',')}]`);
-      part = [];
-      size = 2;
+    if (size + bytes > MAX_JSON_BYTES) flush();
+    if (2 + bytes > MAX_JSON_BYTES) {
+      out.push(row);
+      continue;
     }
     part.push(text);
     size += bytes;
   }
-  if (part.length > 0) out.push(`[${part.join(',')}]`);
+  flush();
   return out;
 }
 
-/** One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. */
+/** A row's value as `json_extract` gives it back from the row's JSON. */
+function columnValue(value: unknown): unknown {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  return typeof value === 'object' ? JSON.stringify(value) : value;
+}
+
+/** SQL that reads each field of a row through `value`, which gives the SQL expression of a field. */
+type RowSql = (value: (field: string) => string) => string;
+
+/**
+ * One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. A row too long
+ * for a chunk binds each field as a value of its own after those, with a one-row array as `?2`, as the import did
+ * before the chunks.
+ */
 function rowStatements(
   db: D1Database,
-  sql: string,
+  sql: RowSql,
   projectId: number,
-  rows: readonly unknown[],
+  rows: readonly object[],
   ...extra: unknown[]
 ): D1PreparedStatement[] {
   if (rows.length === 0) return [];
-  const stmt = db.prepare(sql);
-  return jsonChunks(rows).map((json) => stmt.bind(projectId, json, ...extra));
+  let chunked: D1PreparedStatement | undefined;
+  return jsonChunks(rows).map((part) => {
+    if (typeof part === 'string') {
+      chunked ??= db.prepare(sql(VALUE));
+      return chunked.bind(projectId, part, ...extra);
+    }
+    const fields = Object.keys(part);
+    const at = new Map(fields.map((field, i) => [field, `?${3 + extra.length + i}`]));
+    return db.prepare(sql((field) => at.get(field) ?? 'NULL')).bind(projectId, '[0]', ...extra, ...Object.values(part).map(columnValue));
+  });
 }
 
 export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
@@ -81,6 +111,8 @@ export interface ProjectLists {
   types: Map<string, number>;
   statuses: Map<string, number>;
   categories: Map<string, number>;
+  /** By the `ref` a bundle gives each category, which tells apart categories of the same name. */
+  categoryRefs: Map<string, number>;
   milestones: Map<string, number>;
   customFields: Map<string, number>;
   defaultTypeId: number | null;
@@ -116,6 +148,35 @@ export async function uniqueProjectKey(db: D1Database, requested: unknown): Prom
 }
 
 const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
+
+const isName = (value: unknown) => typeof value === 'string' || typeof value === 'number';
+
+/**
+ * Why the lists of a bundle cannot be imported, or null. These are the lists the import failed on part-way before it
+ * checked them: a type or status without a name, and categories or milestones given as something other than a list,
+ * with an empty entry, or with a name or text that is not a string.
+ */
+export function bundleListsError(bundle: RequestBody): string | null {
+  for (const key of ['issueTypes', 'statuses'] as const) {
+    const items: unknown = bundle[key];
+    if (!Array.isArray(items)) continue;
+    if (items.some((it: RequestBody | null) => !it || typeof it !== 'object' || !isName(it.name))) {
+      return `${key} の項目には name が必要です`;
+    }
+  }
+  for (const key of ['categories', 'milestones'] as const) {
+    const items: unknown = bundle[key];
+    if (!items) continue;
+    if (!Array.isArray(items)) return `${key} は配列で指定してください`;
+    const fields = key === 'milestones' ? ['name', 'description', 'start_date', 'release_due_date'] : ['name'];
+    for (const it of items as (RequestBody | null | undefined)[]) {
+      if (it === null || it === undefined) return `${key} に空の項目があります`;
+      if (!it.name) continue;
+      if (fields.some((field) => it[field] && !isName(it[field]))) return `${key} の項目の値は文字列で指定してください`;
+    }
+  }
+  return null;
+}
 
 type ListGroup = 'types' | 'statuses' | 'categories' | 'milestones' | 'customFields';
 
@@ -197,6 +258,7 @@ function listStatements(
     types: types.map((t) => String(t.name)),
     statuses: statuses.map((st) => String(st.name)),
     categories: categories.map((c) => String(c.name)),
+    categoryRefs: categories.map((c) => (c.ref === null || c.ref === undefined || c.ref === '' ? null : String(c.ref))),
     milestones: milestones.map((m) => String(m.name)),
     customFields: customFields.map((f) => String(f.name)),
   };
@@ -264,16 +326,24 @@ export async function createImportedProject(
     new Map(names[key].map((n, i): [string, number] => [n, setup.results[setup.offsets[key] + i].meta.last_row_id]));
   const types = ids('types');
   const statuses = ids('statuses');
+  const categoryRefs = new Map<string, number>();
+  names.categoryRefs.forEach((ref, i) => {
+    if (ref !== null) categoryRefs.set(ref, setup.results[setup.offsets.categories + i].meta.last_row_id);
+  });
+  // An issue without a type or status takes the first of an object keyed by name, as the import always has: an
+  // object lists integer-like names first, so a type named "2" comes before "A" whatever the order of the bundle.
+  const first = (byName: Map<string, number>) => Object.values(Object.fromEntries(byName))[0] ?? null;
   return {
     project: { id: projectId, project_key: projectKey, name },
     lists: {
       types,
       statuses,
       categories: ids('categories'),
+      categoryRefs,
       milestones: ids('milestones'),
       customFields: ids('customFields'),
-      defaultTypeId: [...types.values()][0] ?? null,
-      defaultStatusId: [...statuses.values()][0] ?? null,
+      defaultTypeId: first(types),
+      defaultStatusId: first(statuses),
     },
   };
 }
@@ -374,10 +444,14 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
   for (const { item, keyId: k, issueKey } of keyed) {
     // The single field leads: a bundle exported before the lists carried it can hold it with an empty list.
     const categoryIds: number[] = [];
-    if (item.category_name) pushUnique(categoryIds, lists.categories.get(String(item.category_name)));
-    if (Array.isArray(item.category_names)) {
-      for (const n of item.category_names) {
-        if (n) pushUnique(categoryIds, lists.categories.get(String(n)));
+    if (Array.isArray(item.category_refs) && lists.categoryRefs.size > 0) {
+      for (const ref of item.category_refs) pushUnique(categoryIds, lists.categoryRefs.get(String(ref)));
+    } else {
+      if (item.category_name) pushUnique(categoryIds, lists.categories.get(String(item.category_name)));
+      if (Array.isArray(item.category_names)) {
+        for (const n of item.category_names) {
+          if (n) pushUnique(categoryIds, lists.categories.get(String(n)));
+        }
       }
     }
     const assigneeIds: number[] = [];
@@ -482,18 +556,20 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
   return out;
 }
 
-const VALUE = (field: string) => `json_extract(j.value, '$.${field}')`;
+function VALUE(field: string): string {
+  return `json_extract(j.value, '$.${field}')`;
+}
 // CROSS JOIN keeps the rows as the outer loop. Without it, the SQLite of D1 may scan the whole chunk once per issue of
 // the project, which grows with the square of the issues. Because `json_each` walks a JSON array in index order and
 // every join is a 1-to-1 lookup pinned behind it, rows emit in array order without an extra `ORDER BY j.key` temp B-tree.
-const ISSUE_OF_ROW = `CROSS JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
+const issueOfRow = (v: (field: string) => string) => `CROSS JOIN issues i ON i.project_id = ?1 AND i.key_id = ${v('k')}`;
 
-const INSERT_ISSUES = `INSERT INTO issues (
+const INSERT_ISSUES: RowSql = (v) => `INSERT INTO issues (
     project_id, key_id, issue_key, issue_type_id, summary, description,
     status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
     estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at, start_time, due_time
   )
-  SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(VALUE).join(', ')}
+  SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(v).join(', ')}
   FROM json_each(?2) j`;
 
 /** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
@@ -502,39 +578,42 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ...rowStatements(db, INSERT_ISSUES, projectId, rows.issues),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
-       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      (v) => `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
+       SELECT i.id, ${v('u')}, 'assignee', ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.assignees,
       now
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${VALUE('c')} FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      (v) => `INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT i.id, ${v('c')} FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.categories
     ),
     ...rowStatements(
       db,
-      `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${VALUE('u')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      (v) =>
+        `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${v('u')}, ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.watchers,
       now
     ),
     ...rowStatements(
       db,
-      `INSERT INTO issue_checklists (issue_id, title, position, created_at)
-       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+      (v) => `INSERT INTO issue_checklists (issue_id, title, position, created_at)
+       SELECT i.id, ${v('t')}, ${v('p')}, ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.checklists,
       now
     ),
     ...rowStatements(
       db,
-      `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
-       SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(VALUE).join(', ')}, ?3, ?3
-       FROM json_each(?2) j ${ISSUE_OF_ROW}
-       CROSS JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}`,
+      (
+        v
+      ) => `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
+       SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(v).join(', ')}, ?3, ?3
+       FROM json_each(?2) j ${issueOfRow(v)}
+       CROSS JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${v('cp')}`,
       projectId,
       rows.items,
       now
@@ -546,8 +625,8 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
 export function commentRowStatements(db: D1Database, projectId: number, comments: readonly CommentRow[]): D1PreparedStatement[] {
   return rowStatements(
     db,
-    `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
-     SELECT i.id, ${['c', 'l', 'a', 'at', 'at'].map(VALUE).join(', ')} FROM json_each(?2) j ${ISSUE_OF_ROW}`,
+    (v) => `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
+     SELECT i.id, ${['c', 'l', 'a', 'at', 'at'].map(v).join(', ')} FROM json_each(?2) j ${issueOfRow(v)}`,
     projectId,
     comments
   );
@@ -568,10 +647,10 @@ export function parentStatements(db: D1Database, projectId: number, links: reado
 export function relationStatements(db: D1Database, projectId: number, pairs: readonly { a: number; b: number }[]): D1PreparedStatement[] {
   return rowStatements(
     db,
-    `INSERT OR IGNORE INTO issue_relations (issue_id, related_issue_id)
+    (v) => `INSERT OR IGNORE INTO issue_relations (issue_id, related_issue_id)
      SELECT a.id, b.id FROM json_each(?2) j
-     CROSS JOIN issues a ON a.project_id = ?1 AND a.key_id = ${VALUE('a')}
-     CROSS JOIN issues b ON b.project_id = ?1 AND b.key_id = ${VALUE('b')}
+     CROSS JOIN issues a ON a.project_id = ?1 AND a.key_id = ${v('a')}
+     CROSS JOIN issues b ON b.project_id = ?1 AND b.key_id = ${v('b')}
      WHERE a.id <> b.id`,
     projectId,
     pairs

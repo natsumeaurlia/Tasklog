@@ -1,6 +1,7 @@
 import {
   appendCommentRows,
   buildIssueRows,
+  bundleListsError,
   commentRowStatements,
   createImportedProject,
   hasAuthorRef,
@@ -195,6 +196,8 @@ export async function importTasklogBundle(
   links: UserLinks
 ): Promise<ImportedProject> {
   const userId = importer.id;
+  const listsError = bundleListsError(bundle);
+  if (listsError) throw new Error(listsError);
   const { project, lists } = await createImportedProject(db, importer, bundle, links, parseBundleUsers(bundle.users));
   const projectId = project.id;
   const projectKey = project.project_key;

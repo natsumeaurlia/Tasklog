@@ -2,6 +2,7 @@ import { defineHandler } from 'void';
 import { requireNonGuest } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
+import { bundleListsError } from '#server/import-chunks.ts';
 import { importTasklogBundle, linkBundleUsers, parseBundleUsers } from '#server/import-export.ts';
 import type { ImportedProject } from '#server/import-export.ts';
 import type { RequestBody } from '#server/types.ts';
@@ -17,6 +18,11 @@ export const POST = defineHandler(async (c) => {
   const multiProject = Array.isArray(body.projects) && body.projects.length > 0;
   const bundles: RequestBody[] = multiProject ? body.projects : body.project ? [body] : [];
   if (bundles.length === 0) return error('有効なTasklogエクスポートJSONを指定してください', 400);
+  // Every project is checked before anyone is invited or any project is made.
+  for (const bundle of bundles) {
+    const listsError = bundleListsError(bundle);
+    if (listsError) return error(listsError, 400, 'IMPORT_FAILED');
+  }
   const choices = body.user_links && typeof body.user_links === 'object' ? body.user_links : {};
   try {
     const links = await linkBundleUsers(
