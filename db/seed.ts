@@ -393,6 +393,11 @@ export async function seedDemoDataIfEmpty(env: { DB: D1Database }): Promise<bool
       .run();
   }
 
+  // The demo issues name their category in `issues.category_id`; the category list of an issue lives in `issue_categories`.
+  await env.DB.prepare(
+    'INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT id, category_id FROM issues WHERE category_id IS NOT NULL'
+  ).run();
+
   return true;
 }
 
