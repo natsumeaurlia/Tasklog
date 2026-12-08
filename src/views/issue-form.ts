@@ -263,7 +263,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     const others = meta.categories.filter((c: ApiData) => Number(c.id) !== primaryId && !extraCategoryIds.includes(Number(c.id)));
     if (extraCategoryIds.length === 0 && !extraCategoriesOpen) {
       return primaryId && others.length > 0
-        ? '<button type="button" class="text-xs" id="form-cat-more" style="background:none;border:none;color:var(--link);cursor:pointer;padding:2px 0;">+ 他のカテゴリーも付ける</button>'
+        ? '<button type="button" class="text-xs" id="form-cat-more" style="background:none;border:none;color:var(--link);cursor:pointer;padding:2px 0;white-space:nowrap;">+ 他のカテゴリーも付ける</button>'
         : '';
     }
     const chips = extraCategoryIds
@@ -275,7 +275,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     const add = others.length
       ? `<select class="form-control" id="form-cat-add" style="width:auto;" aria-label="他のカテゴリーを追加"><option value="">他のカテゴリーを追加</option>${optionsHtml(others, '')}</select>`
       : '';
-    return `<div class="notify-chips" style="align-items:center;">${chips}${add}</div>`;
+    return `<div class="notify-chips" style="align-items:center;flex-basis:100%;">${chips}${add}</div>`;
   }
 
   function draw() {
@@ -415,12 +415,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                 <div class="issue-meta-row">
                   <span class="issue-meta-label">カテゴリー</span>
                   <div class="issue-meta-val" style="flex-wrap:wrap;">
-                    <select class="form-control" name="category_id" id="form-cat-sel">
+                    <select class="form-control" name="category_id" id="form-cat-sel" style="flex:1 1 0;min-width:0;">
                       <option value=""></option>
                       ${optionsHtml(meta.categories, initialValues.category_ids[0] ?? '')}
                     </select>
                     <button type="button" class="btn-circle" id="quick-add-cat" title="カテゴリーを追加">+</button>
-                    <div id="form-cat-extra" style="flex-basis:100%;">${extraCategoriesHtml(initialValues.category_ids[0] ?? 0)}</div>
+                    <span id="form-cat-extra" style="display:contents;">${extraCategoriesHtml(initialValues.category_ids[0] ?? 0)}</span>
                   </div>
                 </div>
 
