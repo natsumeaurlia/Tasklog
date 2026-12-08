@@ -1,0 +1,585 @@
+import { describe, it } from 'bun:test';
+import assert from 'node:assert/strict';
+import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import * as projectIssuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
+import * as attachmentRoute from '../../routes/api/migration/imports/[id]/attachments/index.ts';
+import * as completeRoute from '../../routes/api/migration/imports/[id]/attachments/multipart/[upload]/complete.ts';
+import * as partRoute from '../../routes/api/migration/imports/[id]/attachments/multipart/[upload]/parts/[n].ts';
+import * as multipartRoute from '../../routes/api/migration/imports/[id]/attachments/multipart/index.ts';
+import * as finishRoute from '../../routes/api/migration/imports/[id]/finish.ts';
+import * as importRoute from '../../routes/api/migration/imports/[id]/index.ts';
+import * as issuesRoute from '../../routes/api/migration/imports/[id]/issues.ts';
+import * as refsRoute from '../../routes/api/migration/imports/[id]/refs.ts';
+import * as createRoute from '../../routes/api/migration/imports/index.ts';
+import * as planRoute from '../../routes/api/migration/imports/plan.ts';
+import { PART_SIZE } from '../../server/import-api.ts';
+import type { Env } from '../../server/types.ts';
+import { createMemoryBucket, createMemoryDb, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
+import { createRouteApp } from '../helpers/route-app.ts';
+
+type Row = Record<string, unknown>;
+
+async function workspace() {
+  const { DB, sqlite } = createMemoryDb();
+  await seedDemoDataIfEmpty({ DB });
+  const STORAGE = createMemoryBucket();
+  const app = createRouteApp({ DB, STORAGE, APP_URL: 'http://localhost:8787' } as unknown as Env, {
+    '/api/migration/imports/plan': planRoute,
+    '/api/migration/imports': createRoute,
+    '/api/migration/imports/:id': importRoute,
+    '/api/migration/imports/:id/refs': refsRoute,
+    '/api/migration/imports/:id/issues': issuesRoute,
+    '/api/migration/imports/:id/finish': finishRoute,
+    '/api/migration/imports/:id/attachments': attachmentRoute,
+    '/api/migration/imports/:id/attachments/multipart': multipartRoute,
+    '/api/migration/imports/:id/attachments/multipart/:upload/parts/:n': partRoute,
+    '/api/migration/imports/:id/attachments/multipart/:upload/complete': completeRoute,
+    '/api/projects/:key/issues': projectIssuesRoute,
+  });
+  const as = (handle: string) => ({ 'X-API-Key': seededApiKey(sqlite, handle) });
+  const userId = (handle: string) => (sqlite.prepare('SELECT id FROM users WHERE user_id = ?').get(handle) as { id: number }).id;
+  const all = (sql: string, ...params: (string | number)[]) => sqlite.prepare(sql).all(...params) as Row[];
+  const count = (table: string) => (sqlite.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  const queries = () => (DB as unknown as { _queries: () => number })._queries();
+  const admin = as('admin');
+  /** Starts an import as `headers` and returns its id. */
+  const start = async (overrides: Row = {}, headers = admin) => {
+    const res = await app.request('/api/migration/imports', { method: 'POST', headers, body: header(overrides) });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    return res.data.import_id as number;
+  };
+  const sendIssues = (id: number, issues: Row[], headers = admin) =>
+    app.request(`/api/migration/imports/${id}/issues`, { method: 'POST', headers, body: { issues } });
+  return { app, sqlite, STORAGE, as, admin, userId, all, count, queries, start, sendIssues };
+}
+
+/** The header of a synthetic board export. */
+function header(overrides: Row = {}): Row {
+  return {
+    source: 'jooto',
+    source_project_key: 'board-1',
+    fingerprint: 'fp-1',
+    has_ids: true,
+    project: { project_key: 'BOARD', name: '合成ボード' },
+    users: [
+      { ref: 'u-a', name: '利用者A', email: 'person-a@example.com', role: 'member', project_role: 'admin' },
+      { ref: 'u-b', name: '利用者B', email: 'person-b@example.com', role: 'member' },
+    ],
+    user_links: {},
+    issueTypes: [{ name: 'タスク', color: '#1C7ED6' }],
+    statuses: [
+      { name: '未着手', color: '#E5484D', is_closed: 0 },
+      { name: 'アーカイブ', color: '#9E9E9E', is_closed: 1, hidden_on_board: 1 },
+    ],
+    categories: [
+      { name: '赤', color: '#E5484D', display_order: 1 },
+      { name: '青', color: '#3E63DD', display_order: 2 },
+    ],
+    customFields: [{ name: '元のリスト', field_type: 'text' }],
+    ...overrides,
+  };
+}
+
+/** Issue `n` of the synthetic export, with two categories and assignees, a watcher, a checklist and a comment. */
+function issue(n: number, overrides: Row = {}): Row {
+  return {
+    source_key: `t-${n}`,
+    key_id: n,
+    summary: `タスク ${n}`,
+    description: `説明 ${n}`,
+    issue_type_name: 'タスク',
+    status_name: '未着手',
+    category_names: ['赤', '青'],
+    assignee_refs: ['u-a', 'u-b'],
+    watcher_refs: ['u-b'],
+    created_by_ref: 'u-a',
+    created_at: '2026-01-02 03:04:05',
+    updated_at: '2026-01-03 03:04:05',
+    custom_fields: { 元のリスト: '未着手' },
+    checklists: [
+      {
+        title: '準備',
+        items: [
+          { content: '項目 1', checked: 1, assignee_ref: 'u-a', start_date: '2026-01-01', due_date: '2026-01-05' },
+          { content: '項目 2', checked: 0 },
+        ],
+      },
+    ],
+    comments: [
+      { source_key: `c-${n}-1`, content: `コメント ${n}`, author_ref: 'u-b', author: '利用者B', created_at: '2026-01-02 04:00:00' },
+    ],
+    ...overrides,
+  };
+}
+
+describe('import API: plan and start', () => {
+  it('plans links, existing imports and project keys without writing', async () => {
+    const { app, admin, as, userId, count, start } = await workspace();
+    const existing = await start();
+    const before = ['users', 'projects', 'import_sources'].map(count);
+    const body = {
+      source: 'jooto',
+      users: [
+        { ref: 'u-s', name: '佐藤', email: 'SATO@tasklog.example' },
+        { ref: 'u-n', name: '新しい人', email: 'person-c@example.com' },
+        { ref: 'u-x', name: '結び付けない人', email: 'person-d@example.com' },
+        { ref: 'u-t', name: '選んだ人', email: '' },
+      ],
+      user_links: { 'u-x': null, 'u-t': userId('tanaka') },
+      projects: [
+        { source_project_key: 'board-1', project_key: 'BOARD' },
+        { source_project_key: 'board-2', project_key: 'TASK' },
+        { source_project_key: 'board-3', project_key: 'new' },
+        { source_project_key: 'board-4', project_key: 'NEW' },
+      ],
+    };
+    const res = await app.request('/api/migration/imports/plan', { method: 'POST', headers: admin, body });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(
+      res.data.users.map((u: Row) => [u.ref, u.result, u.user_id, u.matched_by]),
+      [
+        ['u-s', 'linked', userId('sato'), 'email'],
+        ['u-n', 'invite', null, null],
+        ['u-x', 'none', null, null],
+        ['u-t', 'linked', userId('tanaka'), 'choice'],
+      ]
+    );
+    assert.deepEqual(
+      res.data.projects.map((p: Row) => [p.source_project_key, p.project_key, p.existing]),
+      [
+        ['board-1', 'BOARD', { import_id: existing, project_key: 'BOARD', status: 'importing', has_ids: true }],
+        ['board-2', 'TASK_2', null],
+        ['board-3', 'NEW', null],
+        ['board-4', 'NEW_2', null],
+      ]
+    );
+    assert.deepEqual(res.data.importer, { is_admin: true });
+    assert.deepEqual(['users', 'projects', 'import_sources'].map(count), before);
+
+    // Only a space admin's import invites people.
+    const member = await app.request('/api/migration/imports/plan', { method: 'POST', headers: as('sato'), body });
+    assert.equal(member.data.users[1].result, 'none');
+    assert.deepEqual(member.data.importer, { is_admin: false });
+  });
+
+  it('creates the project with its lists, then resumes, refuses or starts anew', async () => {
+    const { app, admin, all, count, start } = await workspace();
+    const res = await app.request('/api/migration/imports', { method: 'POST', headers: admin, body: header() });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.state, 'created');
+    assert.equal(res.data.project.project_key, 'BOARD');
+    assert.deepEqual(res.data.users, { linked: 2, invited: 2 });
+    const id = res.data.import_id as number;
+    const projectId = res.data.project.id as number;
+    assert.deepEqual(
+      all('SELECT name, is_closed, hidden_on_board FROM statuses WHERE project_id = ? ORDER BY display_order', projectId).map((r) => [
+        r.name,
+        r.is_closed,
+        r.hidden_on_board,
+      ]),
+      [
+        ['未着手', 0, 0],
+        ['アーカイブ', 1, 1],
+      ]
+    );
+    assert.deepEqual(
+      all('SELECT name, color, display_order FROM categories WHERE project_id = ? ORDER BY display_order', projectId).map((r) => [
+        r.name,
+        r.color,
+        r.display_order,
+      ]),
+      [
+        ['赤', '#E5484D', 1],
+        ['青', '#3E63DD', 2],
+      ]
+    );
+    const projects = count('projects');
+
+    const again = await app.request('/api/migration/imports', { method: 'POST', headers: admin, body: header() });
+    assert.equal(again.status, 200);
+    assert.deepEqual([again.data.import_id, again.data.state, again.data.users], [id, 'resumed', { linked: 2, invited: 0 }]);
+
+    // A newer export of a source with ids resumes and adds the lists it names that the project lacks.
+    const newer = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: header({ fingerprint: 'fp-2', categories: [{ name: '赤' }, { name: '緑', color: '#30A46C' }] }),
+    });
+    assert.equal(newer.data.state, 'resumed');
+    assert.deepEqual(
+      all('SELECT name FROM categories WHERE project_id = ? ORDER BY id', projectId).map((r) => r.name),
+      ['赤', '青', '緑']
+    );
+    assert.equal(count('projects'), projects);
+
+    // A different file of a source without ids is refused; `as_new` imports it as another project.
+    const other = header({ source_project_key: 'board-9', has_ids: false });
+    const first = await start(other);
+    const refused = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: { ...other, fingerprint: 'fp-9' },
+    });
+    assert.equal(refused.status, 409);
+    assert.equal(refused.data.error.code, 'IMPORT_EXISTS');
+    assert.deepEqual([refused.data.import_id, refused.data.project_key], [first, 'BOARD_2']);
+    const anew = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: { ...other, fingerprint: 'fp-9', as_new: true },
+    });
+    assert.equal(anew.status, 201);
+    assert.equal(anew.data.project.project_key, 'BOARD_3');
+    assert.deepEqual(
+      all("SELECT source_project_key FROM import_sources WHERE source_project_key LIKE 'board-9%' ORDER BY id").map(
+        (r) => r.source_project_key
+      ),
+      ['board-9', 'board-9#2']
+    );
+
+    // After finishing, a source with ids takes a later export as an addition; one without ids refuses it.
+    await app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: admin, body: {} });
+    const incremental = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: header({ fingerprint: 'fp-3' }),
+    });
+    assert.deepEqual([incremental.status, incremental.data.state], [200, 'incremental']);
+    await app.request(`/api/migration/imports/${first}/finish`, { method: 'POST', headers: admin, body: {} });
+    const done = await app.request('/api/migration/imports', { method: 'POST', headers: admin, body: other });
+    assert.equal(done.status, 409);
+  });
+});
+
+describe('import API: issues', () => {
+  it('writes issues with what hangs off them once, however often a request is sent', async () => {
+    const { all, count, queries, start, sendIssues } = await workspace();
+    const id = await start();
+    const res = await sendIssues(id, [issue(1), issue(2), issue(3, { comments: [] })]);
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(res.data.inserted, { issues: 3, comments: 2, checklists: 3, items: 6 });
+    assert.deepEqual(res.data.skipped, { issues: 0, comments: 0 });
+    assert.deepEqual(res.data.renumbered, []);
+
+    const personA = (all("SELECT id FROM users WHERE email = 'person-a@example.com'")[0] as { id: number }).id;
+    const personB = (all("SELECT id FROM users WHERE email = 'person-b@example.com'")[0] as { id: number }).id;
+    const [first] = all("SELECT * FROM issues WHERE issue_key = 'BOARD-1'");
+    assert.equal(first.created_by, personA);
+    assert.equal(first.assignee_id, personA);
+    assert.equal(first.updated_at, '2026-01-03 03:04:05');
+    assert.deepEqual(
+      all('SELECT user_id FROM issue_assignees WHERE issue_id = ? ORDER BY user_id', first.id as number).map((r) => r.user_id),
+      [personA, personB].sort((a, b) => a - b)
+    );
+    assert.equal(all('SELECT * FROM issue_categories WHERE issue_id = ?', first.id as number).length, 2);
+    assert.deepEqual(
+      all('SELECT user_id FROM issue_watchers WHERE issue_id = ?', first.id as number).map((r) => r.user_id),
+      [personB]
+    );
+    assert.deepEqual(
+      all(
+        `SELECT it.content, it.checked, it.assignee_id, it.due_date FROM issue_checklist_items it
+           JOIN issue_checklists cl ON cl.id = it.checklist_id WHERE cl.issue_id = ? ORDER BY it.position`,
+        first.id as number
+      ).map((r) => [r.content, r.checked, r.assignee_id, r.due_date]),
+      [
+        ['項目 1', 1, personA, '2026-01-05'],
+        ['項目 2', 0, null, ''],
+      ]
+    );
+    assert.deepEqual(
+      all('SELECT content, created_by, created_at FROM issue_comments WHERE issue_id = ?', first.id as number).map((r) => [
+        r.content,
+        r.created_by,
+        r.created_at,
+      ]),
+      [['コメント 1', personB, '2026-01-02 04:00:00']]
+    );
+    assert.equal(all("SELECT * FROM search_index_meta WHERE entity_type = 'issue' AND entity_key = 'BOARD-1'").length, 1);
+
+    // The same request again adds nothing.
+    const tables = [
+      'issues',
+      'issue_comments',
+      'issue_assignees',
+      'issue_categories',
+      'issue_watchers',
+      'issue_checklists',
+      'issue_checklist_items',
+      'import_refs',
+    ];
+    const before = tables.map(count);
+    const again = await sendIssues(id, [issue(1), issue(2), issue(3, { comments: [] })]);
+    assert.deepEqual(again.data.inserted, { issues: 0, comments: 0, checklists: 0, items: 0 });
+    assert.deepEqual(again.data.skipped, { issues: 3, comments: 2 });
+    assert.deepEqual(tables.map(count), before);
+
+    // An imported issue gains only the comments not imported yet; one without a key of its own is not added to it.
+    const more = await sendIssues(id, [
+      issue(1, {
+        summary: '変わった件名',
+        comments: [
+          { source_key: 'c-1-1', content: 'コメント 1' },
+          { source_key: 'c-1-2', content: '続きのコメント', author_ref: 'u-a' },
+          { content: 'キーの無いコメント' },
+        ],
+      }),
+    ]);
+    assert.deepEqual(more.data.inserted, { issues: 0, comments: 1, checklists: 0, items: 0 });
+    assert.deepEqual(more.data.skipped, { issues: 1, comments: 2 });
+    assert.deepEqual(
+      all('SELECT content FROM issue_comments WHERE issue_id = ? ORDER BY id', first.id as number).map((r) => r.content),
+      ['コメント 1', '続きのコメント']
+    );
+    assert.equal(all("SELECT summary FROM issues WHERE issue_key = 'BOARD-1'")[0].summary, 'タスク 1');
+
+    // A full request stays far under the 50 D1 calls of a Workers Free request: 2 for the API key, 1 for the import,
+    // 1 batch of reads, 1 batch of writes, and 2 for each 10 issues of the search index.
+    const from = queries();
+    const full = await sendIssues(
+      id,
+      Array.from({ length: 50 }, (_, n) =>
+        issue(n + 10, { comments: [0, 1, 2, 3].map((c) => ({ source_key: `c-${n + 10}-${c}`, content: `c ${c}` })) })
+      )
+    );
+    assert.equal(full.status, 200, JSON.stringify(full.data));
+    assert.equal(full.data.inserted.comments, 200);
+    assert.ok(queries() - from <= 15, `${queries() - from} D1 calls`);
+  });
+
+  it('imports an issue whose number is taken under the next free one, and only once', async () => {
+    const { app, admin, all, start, sendIssues } = await workspace();
+    const id = await start();
+    const made = await app.request('/api/projects/BOARD/issues', {
+      method: 'POST',
+      headers: admin,
+      body: { summary: 'Tasklog で作った課題' },
+    });
+    assert.equal(made.data.issue.issue_key, 'BOARD-1');
+
+    const res = await sendIssues(id, [issue(1), issue(2)]);
+    assert.deepEqual(res.data.renumbered, [{ source_key: 't-1', key_id: 1, issue_key: 'BOARD-3' }]);
+    assert.equal(res.data.warnings.length, 1);
+    assert.match(res.data.warnings[0], /#1 .*BOARD-3/);
+    assert.deepEqual(
+      all(
+        'SELECT issue_key, summary FROM issues WHERE project_id = (SELECT id FROM projects WHERE project_key = ?) ORDER BY key_id',
+        'BOARD'
+      ).map((r) => [r.issue_key, r.summary]),
+      [
+        ['BOARD-1', 'Tasklog で作った課題'],
+        ['BOARD-2', 'タスク 2'],
+        ['BOARD-3', 'タスク 1'],
+      ]
+    );
+    const again = await sendIssues(id, [issue(1), issue(2)]);
+    assert.deepEqual([again.data.inserted.issues, again.data.renumbered], [0, []]);
+    const next = await app.request('/api/projects/BOARD/issues', { method: 'POST', headers: admin, body: { summary: '次の課題' } });
+    assert.equal(next.data.issue.issue_key, 'BOARD-4');
+  });
+
+  it('records only the importer as the author when a member imports, and never links an unlinked author by name', async () => {
+    const { as, all, userId, start, sendIssues } = await workspace();
+    const sato = as('sato');
+    const id = await start(
+      {
+        users: [
+          { ref: 'u-t', name: '田中', email: 'tanaka@tasklog.example', role: 'member' },
+          { ref: 'u-n', name: '新しい人', email: 'person-c@example.com', role: 'member' },
+        ],
+      },
+      sato
+    );
+    assert.equal(all("SELECT * FROM users WHERE email = 'person-c@example.com'").length, 0);
+    await sendIssues(
+      id,
+      [
+        issue(1, {
+          created_by_ref: 'u-t',
+          assignee_refs: ['u-t', 'u-n'],
+          comments: [{ source_key: 'c-1', content: '田中さんのコメント', author_ref: 'u-t' }],
+        }),
+      ],
+      sato
+    );
+    const [row] = all("SELECT * FROM issues WHERE issue_key = 'BOARD-1'");
+    assert.deepEqual([row.created_by, row.assignee_id], [userId('sato'), userId('tanaka')]);
+    assert.equal(all('SELECT created_by FROM issue_comments WHERE issue_id = ?', row.id as number)[0].created_by, userId('sato'));
+
+    // An admin's import: an author the importer chose not to link stays unlinked even when the name matches someone.
+    const { admin, all: allAdmin, userId: idOf, start: startAdmin, sendIssues: sendAdmin } = await workspace();
+    const other = await startAdmin(
+      { user_links: { 'u-a': null }, users: [{ ref: 'u-a', name: '佐藤 美咲', email: 'sato@tasklog.example' }] },
+      admin
+    );
+    await sendAdmin(other, [issue(1, { comments: [{ source_key: 'c-1', content: '本文', author_ref: 'u-a', author: '佐藤 美咲' }] })]);
+    assert.equal(allAdmin("SELECT created_by FROM issue_comments WHERE content = '本文'")[0].created_by, idOf('admin'));
+  });
+
+  it('refuses requests over the limits and issues without their keys', async () => {
+    const { start, sendIssues, app, admin } = await workspace();
+    const id = await start();
+    const tooMany = await sendIssues(
+      id,
+      Array.from({ length: 51 }, (_, n) => issue(n + 1))
+    );
+    assert.deepEqual([tooMany.status, tooMany.data.error.code], [413, 'IMPORT_CHUNK_TOO_LARGE']);
+    const tooBig = await sendIssues(id, [issue(1, { description: 'あ'.repeat(300_001) })]);
+    assert.deepEqual([tooBig.status, tooBig.data.error.code], [413, 'IMPORT_CHUNK_TOO_LARGE']);
+    const noKey = await sendIssues(id, [issue(1, { key_id: undefined })]);
+    assert.equal(noKey.status, 400);
+    const twice = await sendIssues(id, [issue(1), issue(1)]);
+    assert.equal(twice.status, 400);
+    const refs = await app.request(`/api/migration/imports/${id}/refs?kind=other`, { headers: admin });
+    assert.equal(refs.status, 400);
+  });
+});
+
+describe('import API: attachments, finish and access', () => {
+  it('stores an attachment once and links it from its comment', async () => {
+    const { app, admin, sqlite, all, STORAGE, start, sendIssues } = await workspace();
+    const id = await start();
+    await sendIssues(id, [issue(1), issue(2)]);
+    const base = `/api/migration/imports/${id}/attachments`;
+    const put = (query: string, raw: string | Uint8Array) => app.request(`${base}?${query}`, { method: 'PUT', headers: admin, raw });
+
+    const res = await put(
+      'source_key=a-1&issue=t-1&comment=c-1-1&filename=memo%5B1%5D.txt&content_type=text/plain&uploaded_at=2026-01-04%2005:06:07&owner_ref=u-b',
+      '中身'
+    );
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.equal(res.data.comment_linked, true);
+    const attachment = res.data.attachment as { id: number; size_bytes: number };
+    assert.equal(attachment.size_bytes, new TextEncoder().encode('中身').byteLength);
+    const [row] = all('SELECT * FROM attachments WHERE id = ?', attachment.id);
+    assert.equal(row.created_at, '2026-01-04 05:06:07');
+    assert.equal(new TextDecoder().decode(STORAGE.objects.get(row.r2_key as string)), '中身');
+    assert.equal(
+      all("SELECT content FROM issue_comments WHERE content LIKE 'コメント 1%'")[0].content,
+      `コメント 1\n\n添付: [memo\\[1\\].txt](/api/attachments/${attachment.id}/download)`
+    );
+
+    const image = await put('source_key=a-2&issue=t-2&comment=c-2-1&filename=shot.png&content_type=image/png', new Uint8Array([1, 2, 3]));
+    assert.equal(image.status, 201);
+    assert.match(
+      all("SELECT content FROM issue_comments WHERE content LIKE 'コメント 2%'")[0].content as string,
+      /\n\n!\[shot\.png\]\(\/api\/attachments\/\d+\/download\)$/
+    );
+
+    // Sent again, it is skipped without storing the body.
+    const objects = STORAGE.objects.size;
+    const again = await put('source_key=a-1&issue=t-1&filename=memo.txt', '中身');
+    assert.deepEqual([again.status, again.data], [200, { skipped: true }]);
+    assert.equal(STORAGE.objects.size, objects);
+
+    const missing = await put('source_key=a-3&issue=t-9&filename=x.txt', 'x');
+    assert.deepEqual([missing.status, missing.data.error.code], [404, 'IMPORT_ISSUE_NOT_FOUND']);
+    sqlite.prepare("DELETE FROM issues WHERE issue_key = 'BOARD-2'").run();
+    const deleted = await put('source_key=a-4&issue=t-2&filename=x.txt', 'x');
+    assert.deepEqual([deleted.status, deleted.data], [200, { skipped: true }]);
+  });
+
+  it('uploads a large attachment in parts and resumes a stopped upload', async () => {
+    const { app, admin, all, STORAGE, start, sendIssues } = await workspace();
+    const id = await start();
+    await sendIssues(id, [issue(1)]);
+    const base = `/api/migration/imports/${id}/attachments/multipart`;
+    const startBody = {
+      source_key: 'big-1',
+      issue: 't-1',
+      comment: 'c-1-1',
+      filename: 'video.mp4',
+      content_type: 'video/mp4',
+      size: PART_SIZE + 10,
+    };
+    const started = await app.request(base, { method: 'POST', headers: admin, body: startBody });
+    assert.equal(started.status, 200, JSON.stringify(started.data));
+    assert.deepEqual([started.data.part_size, started.data.uploaded_parts], [PART_SIZE, []]);
+    const uploadId = started.data.upload_id as number;
+
+    const part1 = await app.request(`${base}/${uploadId}/parts/1`, {
+      method: 'PUT',
+      headers: admin,
+      raw: new Uint8Array(PART_SIZE).fill(7),
+    });
+    assert.equal(part1.status, 200, JSON.stringify(part1.data));
+    const resumed = await app.request(base, { method: 'POST', headers: admin, body: startBody });
+    assert.deepEqual([resumed.data.upload_id, resumed.data.uploaded_parts], [uploadId, [1]]);
+    const early = await app.request(`${base}/${uploadId}/complete`, { method: 'POST', headers: admin });
+    assert.deepEqual([early.status, early.data.error.code], [400, 'IMPORT_PARTS_MISSING']);
+
+    await app.request(`${base}/${uploadId}/parts/2`, { method: 'PUT', headers: admin, raw: new Uint8Array(10).fill(8) });
+    const done = await app.request(`${base}/${uploadId}/complete`, { method: 'POST', headers: admin });
+    assert.equal(done.status, 201, JSON.stringify(done.data));
+    assert.deepEqual(
+      [done.data.attachment.size_bytes, done.data.attachment.content_type, done.data.comment_linked],
+      [PART_SIZE + 10, 'video/mp4', true]
+    );
+    const [row] = all('SELECT r2_key FROM attachments WHERE id = ?', done.data.attachment.id as number);
+    assert.equal(STORAGE.objects.get(row.r2_key as string)?.byteLength, PART_SIZE + 10);
+    assert.equal(all('SELECT * FROM import_uploads').length, 0);
+    const afterwards = await app.request(base, { method: 'POST', headers: admin, body: startBody });
+    assert.deepEqual(afterwards.data, { skipped: true });
+
+    // Finishing drops an upload left unfinished.
+    await app.request(base, { method: 'POST', headers: admin, body: { ...startBody, source_key: 'big-2' } });
+    assert.equal(STORAGE.uploads.size, 1);
+    await app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: admin, body: {} });
+    assert.deepEqual([all('SELECT * FROM import_uploads').length, STORAGE.uploads.size], [0, 0]);
+  });
+
+  it('finishes with the numbers carried on and a Home page, and keeps other people out', async () => {
+    const { app, admin, as, sqlite, all, start, sendIssues } = await workspace();
+    const id = await start({ has_ids: false });
+    await sendIssues(id, [issue(1), issue(7)]);
+
+    const refs = await app.request(`/api/migration/imports/${id}/refs?kind=issue&limit=1`, { headers: admin });
+    assert.deepEqual(
+      refs.data.refs.map((r: Row) => r.source_key),
+      ['t-1']
+    );
+    const rest = await app.request(`/api/migration/imports/${id}/refs?kind=issue&after=${refs.data.next}`, { headers: admin });
+    assert.deepEqual([rest.data.refs.map((r: Row) => r.source_key), rest.data.next], [['t-7'], null]);
+
+    const res = await app.request(`/api/migration/imports/${id}/finish`, {
+      method: 'POST',
+      headers: admin,
+      body: { notes: ['添付ファイルの一部'] },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual([res.data.status, res.data.summary], ['done', { issues: 2, comments: 2, attachments: 0 }]);
+    const [project] = all("SELECT id, issue_seq FROM projects WHERE project_key = 'BOARD'");
+    assert.equal(project.issue_seq, 7);
+    const home = all("SELECT content FROM wikis WHERE project_id = ? AND name = 'Home'", project.id as number)[0].content as string;
+    assert.match(home, /Jooto から移行したプロジェクトです。/);
+    assert.match(home, /- 課題: 2 件/);
+    assert.match(home, /## 取り込まなかったもの\n\n- 添付ファイルの一部/);
+    const twice = await app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: admin, body: {} });
+    assert.equal(twice.status, 200);
+    const status = await app.request(`/api/migration/imports/${id}`, { headers: admin });
+    assert.deepEqual(
+      [status.data.import.status, status.data.import.has_ids, status.data.counts],
+      ['done', false, { issues: 2, comments: 2, attachments: 0 }]
+    );
+
+    // A finished import of a source without ids takes no more writes.
+    const late = await sendIssues(id, [issue(8)]);
+    assert.deepEqual([late.status, late.data.error.code], [409, 'IMPORT_FINISHED']);
+
+    // Someone else's import is not found; a guest may not import at all.
+    const stranger = await app.request(`/api/migration/imports/${id}`, { headers: as('suzuki') });
+    assert.deepEqual([stranger.status, stranger.data.error.code], [404, 'IMPORT_NOT_FOUND']);
+    sqlite
+      .prepare(
+        "INSERT INTO users (user_id, email, name, password_hash, role) VALUES ('guest1', 'guest@example.com', 'ゲスト', '', 'guest')"
+      )
+      .run();
+    const guestId = (sqlite.prepare("SELECT id FROM users WHERE user_id = 'guest1'").get() as { id: number }).id;
+    const guest = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: { 'X-API-Key': issueApiKey(sqlite, guestId) },
+      body: header(),
+    });
+    assert.equal(guest.status, 403);
+  });
+});

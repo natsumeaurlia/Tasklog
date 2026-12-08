@@ -189,4 +189,18 @@ describe('issue checklists', () => {
     assert.deepEqual(removed.data.checklists, []);
     assert.equal((sqlite.prepare('SELECT COUNT(*) AS c FROM issue_checklist_items').get() as { c: number }).c, 0);
   });
+
+  it('goes with its issue when the issue is deleted', async () => {
+    const { sqlite, app, admin, newIssue } = await workspace();
+    const issue = await newIssue('消す課題');
+    const base = `/api/issues/${issue.issue_key}`;
+    const list = await app.request(`${base}/checklists`, { method: 'POST', headers: admin, body: { title: '一覧' } });
+    await app.request(`${base}/checklists/${list.data.checklist.id}/items`, { method: 'POST', headers: admin, body: { content: '項目' } });
+    const count = (table: string) => (sqlite.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get() as { c: number }).c;
+    assert.deepEqual([count('issue_checklists'), count('issue_checklist_items')], [1, 1]);
+
+    const removed = await app.request(base, { method: 'DELETE', headers: admin });
+    assert.equal(removed.status, 200, JSON.stringify(removed.data));
+    assert.deepEqual([count('issue_checklists'), count('issue_checklist_items')], [0, 0]);
+  });
 });

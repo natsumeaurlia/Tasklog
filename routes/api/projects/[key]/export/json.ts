@@ -19,6 +19,7 @@ type ExportedIssue = Pick<
   | 'assignee_id'
   | 'created_by'
   | 'created_at'
+  | 'updated_at'
   | 'resolution_id'
   | 'custom_fields_json'
 > & {
@@ -34,6 +35,13 @@ type ExportedComment = Pick<IssueCommentRow, 'content' | 'change_log_json' | 'cr
   author_name: string | null;
 };
 
+/** The values of `rows` grouped by the issue each belongs to, in the order of the rows. */
+function byIssue<R extends { issue_key: string }, T>(rows: R[], value: (row: R) => T): Map<string, T[]> {
+  const out = new Map<string, T[]>();
+  for (const row of rows) out.set(row.issue_key, [...(out.get(row.issue_key) ?? []), value(row)]);
+  return out;
+}
+
 // Export full Tasklog project as JSON
 export const GET = defineHandler(async (c) => {
   const { env } = apiContext(c);
@@ -43,16 +51,32 @@ export const GET = defineHandler(async (c) => {
   const cmInternalFilter = guest ? 'AND cm.is_internal = 0' : '';
   const wikiInternalFilter = guest ? 'AND is_internal = 0' : '';
 
-  const [issueTypes, statuses, categories, milestones, issues, comments, wikis, memberIds, customFields, relations] = await env.DB.batch([
+  const [
+    issueTypes,
+    statuses,
+    categories,
+    milestones,
+    issues,
+    comments,
+    wikis,
+    memberIds,
+    customFields,
+    relations,
+    issueCategories,
+    issueAssignees,
+    issueWatchers,
+    checklists,
+    checklistItems,
+  ] = await env.DB.batch([
     env.DB.prepare('SELECT name, color, display_order FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
-    env.DB.prepare('SELECT name, color, display_order, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order').bind(
-      project.id
-    ),
-    env.DB.prepare('SELECT name FROM categories WHERE project_id = ?').bind(project.id),
+    env.DB.prepare(
+      'SELECT name, color, display_order, is_closed, hidden_on_board FROM statuses WHERE project_id = ? ORDER BY display_order'
+    ).bind(project.id),
+    env.DB.prepare('SELECT name, color, display_order FROM categories WHERE project_id = ?').bind(project.id),
     env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
     env.DB.prepare(
       `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date,
-                i.estimated_hours, i.actual_hours, i.assignee_id, i.created_by, i.created_at, i.resolution_id, i.custom_fields_json,
+                i.estimated_hours, i.actual_hours, i.assignee_id, i.created_by, i.created_at, i.updated_at, i.resolution_id, i.custom_fields_json,
                 it.name as issue_type_name, st.name as status_name, c.name as category_name, m.name as milestone_name,
                 pi.issue_key as parent_issue_key
          FROM issues i
@@ -81,6 +105,27 @@ export const GET = defineHandler(async (c) => {
          JOIN issues a ON a.id = r.issue_id JOIN issues b ON b.id = r.related_issue_id
          WHERE a.project_id = ?1 AND b.project_id = ?1`
     ).bind(project.id),
+    // Every category, assignee and watcher of each issue, the primary category and assignee first.
+    env.DB.prepare(
+      `SELECT i.issue_key, c.name FROM issue_categories ic JOIN issues i ON i.id = ic.issue_id JOIN categories c ON c.id = ic.category_id
+         WHERE i.project_id = ? ORDER BY i.key_id, c.id = i.category_id DESC, c.display_order, c.name, c.id`
+    ).bind(project.id),
+    env.DB.prepare(
+      `SELECT i.issue_key, ia.user_id FROM issue_assignees ia JOIN issues i ON i.id = ia.issue_id
+         WHERE i.project_id = ? AND ia.role = 'assignee' ORDER BY i.key_id, ia.user_id = i.assignee_id DESC, ia.rowid`
+    ).bind(project.id),
+    env.DB.prepare(
+      'SELECT i.issue_key, w.user_id FROM issue_watchers w JOIN issues i ON i.id = w.issue_id WHERE i.project_id = ? ORDER BY i.key_id, w.created_at, w.user_id'
+    ).bind(project.id),
+    env.DB.prepare(
+      `SELECT i.issue_key, cl.id, cl.title FROM issue_checklists cl JOIN issues i ON i.id = cl.issue_id
+         WHERE i.project_id = ? ORDER BY i.key_id, cl.position, cl.id`
+    ).bind(project.id),
+    env.DB.prepare(
+      `SELECT it.checklist_id, it.content, it.checked, it.assignee_id, it.start_date, it.due_date FROM issue_checklist_items it
+         JOIN issue_checklists cl ON cl.id = it.checklist_id JOIN issues i ON i.id = cl.issue_id
+         WHERE i.project_id = ? ORDER BY it.position, it.id`
+    ).bind(project.id),
   ]);
 
   const userIdSet = new Set<number>();
@@ -92,6 +137,17 @@ export const GET = defineHandler(async (c) => {
   for (const cm of comments.results as ExportedComment[]) {
     if (cm.created_by !== null) userIdSet.add(cm.created_by);
   }
+  type ExportedPerson = { issue_key: string; user_id: number };
+  type ExportedItem = {
+    checklist_id: number;
+    content: string;
+    checked: number;
+    assignee_id: number | null;
+    start_date: string;
+    due_date: string;
+  };
+  for (const row of [...issueAssignees.results, ...issueWatchers.results] as ExportedPerson[]) userIdSet.add(row.user_id);
+  for (const item of checklistItems.results as ExportedItem[]) if (item.assignee_id !== null) userIdSet.add(item.assignee_id);
   const users =
     userIdSet.size === 0
       ? { results: [] as (Pick<UserRow, 'id' | 'name' | 'email' | 'role'> & { project_role: UserRole })[] }
@@ -118,6 +174,23 @@ export const GET = defineHandler(async (c) => {
       created_at: c.created_at,
     });
   }
+  const categoryNames = byIssue(issueCategories.results as { issue_key: string; name: string }[], (r) => r.name);
+  const assigneeRefs = byIssue(issueAssignees.results as ExportedPerson[], (r) => String(r.user_id));
+  const watcherRefs = byIssue(issueWatchers.results as ExportedPerson[], (r) => String(r.user_id));
+  const itemsByChecklist = new Map<number, ExportedItem[]>();
+  for (const item of checklistItems.results as ExportedItem[]) {
+    itemsByChecklist.set(item.checklist_id, [...(itemsByChecklist.get(item.checklist_id) ?? []), item]);
+  }
+  const checklistsByIssue = byIssue(checklists.results as { issue_key: string; id: number; title: string }[], (cl) => ({
+    title: cl.title,
+    items: (itemsByChecklist.get(cl.id) ?? []).map((it) => ({
+      content: it.content,
+      checked: it.checked,
+      assignee_ref: ref(it.assignee_id),
+      start_date: it.start_date,
+      due_date: it.due_date,
+    })),
+  }));
   const bundleUsers: BundleUser[] = users.results.map((u) => ({
     ref: String(u.id),
     name: u.name,
@@ -140,6 +213,7 @@ export const GET = defineHandler(async (c) => {
       wiki_enabled: project.wiki_enabled,
       files_enabled: project.files_enabled,
       git_enabled: project.git_enabled,
+      archived: project.archived,
     },
     customFields: (customFields.results as CustomFieldRow[]).map((f) => ({
       name: f.name,
@@ -153,7 +227,7 @@ export const GET = defineHandler(async (c) => {
     categories: categories.results,
     milestones: milestones.results,
     users: bundleUsers,
-    issues: (issues.results as ExportedIssue[]).map(({ assignee_id, created_by, custom_fields_json, ...i }) => ({
+    issues: (issues.results as ExportedIssue[]).map(({ assignee_id, created_by, custom_fields_json, updated_at, ...i }) => ({
       ...i,
       // Keyed by field name, since the field ids of the importing space differ.
       custom_fields: Object.fromEntries(
@@ -164,6 +238,11 @@ export const GET = defineHandler(async (c) => {
       assignee_ref: ref(assignee_id),
       created_by_ref: ref(created_by),
       comments: commentsByIssue[i.issue_key] || [],
+      category_names: categoryNames.get(i.issue_key) ?? [],
+      assignee_refs: assigneeRefs.get(i.issue_key) ?? [],
+      watcher_refs: watcherRefs.get(i.issue_key) ?? [],
+      updated_at,
+      checklists: checklistsByIssue.get(i.issue_key) ?? [],
     })),
     wikis: (wikis.results as Pick<WikiRow, 'name' | 'content' | 'tags_json' | 'created_at' | 'updated_at'>[]).map((w) => ({
       name: w.name,

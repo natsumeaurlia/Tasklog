@@ -2,6 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
+import * as exportJsonRoute from '../../routes/api/projects/[key]/export/json.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -11,6 +12,7 @@ async function workspace() {
   await seedDemoDataIfEmpty({ DB });
   const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, {
     '/api/migration/json/import': jsonImportRoute,
+    '/api/projects/:key/export/json': exportJsonRoute,
   });
   const as = (handle: string) => ({ 'X-API-Key': seededApiKey(sqlite, handle) });
   const queries = () => (DB as unknown as { _queries: () => number })._queries();
@@ -161,5 +163,102 @@ describe('importing a Tasklog JSON bundle', () => {
     const used = queries() - before;
     // 12 with sign-in and user linking when this was written; the issues themselves go in one batch.
     assert.ok(used <= 12, `D1 queries: ${used}`);
+  });
+
+  it('exports every category, assignee, watcher and checklist after the fields it had, and imports them back', async () => {
+    const { app, sqlite, as, userId } = await workspace();
+    const run = (sql: string, ...params: (string | number)[]) => sqlite.prepare(sql).run(...params);
+    const task = sqlite.prepare("SELECT id FROM projects WHERE project_key = 'TASK'").get() as { id: number };
+    const issue = sqlite.prepare('SELECT id, issue_key FROM issues WHERE project_id = ? ORDER BY key_id LIMIT 1').get(task.id) as Row;
+    const issueId = issue.id as number;
+    run("UPDATE categories SET color = '#E5484D', display_order = 2 WHERE project_id = ?", task.id);
+    const cats = sqlite.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY id LIMIT 2').all(task.id) as {
+      id: number;
+      name: string;
+    }[];
+    run('UPDATE issues SET category_id = ?, assignee_id = ? WHERE id = ?', cats[1].id, userId('sato'), issueId);
+    run('DELETE FROM issue_categories WHERE issue_id = ?', issueId);
+    for (const c of cats) run('INSERT INTO issue_categories (issue_id, category_id) VALUES (?, ?)', issueId, c.id);
+    run('DELETE FROM issue_assignees WHERE issue_id = ?', issueId);
+    for (const u of ['tanaka', 'sato'])
+      run("INSERT INTO issue_assignees (issue_id, user_id, role) VALUES (?, ?, 'assignee')", issueId, userId(u));
+    run('INSERT OR IGNORE INTO issue_watchers (issue_id, user_id) VALUES (?, ?)', issueId, userId('suzuki'));
+    const listId = run("INSERT INTO issue_checklists (issue_id, title, position) VALUES (?, '準備', 0)", issueId).lastInsertRowid;
+    run(
+      "INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, due_date, position) VALUES (?, '確認する', 1, ?, '2026-03-01', 0)",
+      Number(listId),
+      userId('tanaka')
+    );
+
+    const exported = await app.request('/api/projects/TASK/export/json', { headers: as('admin') });
+    assert.equal(exported.status, 200);
+    const bundle = exported.data as Row & { issues: Row[]; statuses: Row[]; categories: Row[]; project: Row };
+    assert.deepEqual(Object.keys(bundle.project).slice(-2), ['git_enabled', 'archived']);
+    assert.deepEqual(Object.keys(bundle.statuses[0]), ['name', 'color', 'display_order', 'is_closed', 'hidden_on_board']);
+    assert.deepEqual(Object.keys(bundle.categories[0]), ['name', 'color', 'display_order']);
+    const first = bundle.issues.find((i) => i.issue_key === issue.issue_key)!;
+    assert.deepEqual(Object.keys(first), [
+      'key_id',
+      'issue_key',
+      'summary',
+      'description',
+      'priority_id',
+      'start_date',
+      'due_date',
+      'estimated_hours',
+      'actual_hours',
+      'created_at',
+      'resolution_id',
+      'issue_type_name',
+      'status_name',
+      'category_name',
+      'milestone_name',
+      'parent_issue_key',
+      'custom_fields',
+      'assignee_ref',
+      'created_by_ref',
+      'comments',
+      'category_names',
+      'assignee_refs',
+      'watcher_refs',
+      'updated_at',
+      'checklists',
+    ]);
+    assert.deepEqual(first.category_names, [cats[1].name, cats[0].name]);
+    assert.deepEqual(first.assignee_refs, [String(userId('sato')), String(userId('tanaka'))]);
+    assert.deepEqual(first.watcher_refs, [String(userId('suzuki'))]);
+    assert.deepEqual(first.checklists, [
+      {
+        title: '準備',
+        items: [{ content: '確認する', checked: 1, assignee_ref: String(userId('tanaka')), start_date: '', due_date: '2026-03-01' }],
+      },
+    ]);
+
+    const imported = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { ...bundle, project: { ...bundle.project, project_key: 'COPY' } },
+    });
+    assert.equal(imported.status, 201, JSON.stringify(imported.data));
+    const copy = sqlite.prepare('SELECT * FROM issues WHERE issue_key = ?').get(`COPY-${String(issue.issue_key).split('-')[1]}`) as Row;
+    const copyId = copy.id as number;
+    const names = (sql: string) => (sqlite.prepare(sql).all(copyId) as { v: string | number }[]).map((r) => r.v);
+    assert.equal(copy.assignee_id, userId('sato'));
+    assert.deepEqual(
+      names('SELECT c.name AS v FROM issue_categories ic JOIN categories c ON c.id = ic.category_id WHERE ic.issue_id = ? ORDER BY c.id'),
+      cats.map((c) => c.name)
+    );
+    assert.deepEqual(
+      names('SELECT user_id AS v FROM issue_assignees WHERE issue_id = ? ORDER BY user_id'),
+      [userId('sato'), userId('tanaka')].sort((a, b) => a - b)
+    );
+    assert.deepEqual(names('SELECT user_id AS v FROM issue_watchers WHERE issue_id = ?'), [userId('suzuki')]);
+    assert.deepEqual(
+      names(
+        'SELECT it.assignee_id AS v FROM issue_checklist_items it JOIN issue_checklists cl ON cl.id = it.checklist_id WHERE cl.issue_id = ?'
+      ),
+      [userId('tanaka')]
+    );
+    assert.equal(copy.updated_at, first.updated_at);
   });
 });

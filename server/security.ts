@@ -6,7 +6,8 @@ import { secureHeaders } from 'hono/secure-headers';
 import { error } from './http.ts';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|projects\/[^/]+\/(files\/upload|import\/csv))$/;
+const LARGE_BODY_PATH_RE =
+  /^\/api\/(migration\/json\/import|migration\/imports\/[^/]+\/attachments(\/multipart\/[^/]+\/parts\/[^/]+)?|projects\/[^/]+\/(files\/upload|import\/csv))$/;
 const ATTACHMENT_DOWNLOAD_RE = /^\/api\/attachments\/[^/]+\/download$/;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const LARGE_MAX_BODY_BYTES = 50 * 1024 * 1024;

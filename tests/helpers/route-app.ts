@@ -15,7 +15,11 @@ export interface RouteResponse {
 
 export interface RouteApp {
   /** Sends a request and waits for the background work it scheduled before returning. */
-  request(path: string, options?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<RouteResponse>;
+  /** `body` goes as JSON; `raw` goes as it is, for a file or a body that is not JSON. */
+  request(
+    path: string,
+    options?: { method?: string; body?: unknown; raw?: string | Uint8Array; headers?: Record<string, string> }
+  ): Promise<RouteResponse>;
 }
 
 /**
@@ -40,8 +44,11 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
   return {
     async request(path, options = {}) {
       const headers = { ...options.headers };
-      let body: string | undefined;
-      if (options.body !== undefined) {
+      let body: string | Uint8Array | undefined;
+      if (options.raw !== undefined) {
+        body = options.raw;
+        headers['Content-Length'] ??= String(typeof body === 'string' ? new TextEncoder().encode(body).byteLength : body.byteLength);
+      } else if (options.body !== undefined) {
         headers['Content-Type'] ??= 'application/json';
         body = JSON.stringify(options.body);
       }

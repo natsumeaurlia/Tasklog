@@ -1,7 +1,16 @@
-import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
-import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
+import {
+  buildIssueRows,
+  commentRowStatements,
+  commentRows,
+  createImportedProject,
+  issueRowStatements,
+  parentStatements,
+  peopleOf,
+  relationStatements,
+  type KeyedIssue,
+} from './import-chunks.ts';
+import { nowSql } from './http.ts';
 import type { AuthUser, RequestBody, UserRole, UserRow } from './types.ts';
-import { DEFAULT_THEME } from './themes.ts';
 import { AVATAR_COLORS, validEmail } from './users.ts';
 
 /** Backlog API v2 payloads; only the fields read by the importer are relied on. */
@@ -58,20 +67,27 @@ export function parseBundleUsers(raw: unknown): BundleUser[] {
   });
 }
 
+/** What the import does with one bundle user: link an existing account, invite a new one, or leave them out. */
+export interface UserDecision {
+  user: BundleUser;
+  result: 'linked' | 'invite' | 'none';
+  userId: number | null;
+  matchedBy: 'choice' | 'email' | null;
+}
+
 /**
- * Decides the Tasklog user behind each bundle user. `choices` holds what the importer picked for a ref:
- * a user id, or null for no link. A ref without a choice links to the user with the same email address,
- * and gets an invite-pending account when there is none, but only a space admin's import adds accounts.
+ * Decides the Tasklog user behind each bundle user, without writing. `choices` holds what the importer picked for a ref:
+ * a user id, or null for no link. A ref without a choice links to the user with the same email address, and is to be
+ * invited when there is none, but only a space admin's import adds accounts. A ref the bundle repeats is decided once.
+ * `takenUserIds` collects the user IDs in use, which inviting needs, when the importer could invite.
  */
-export async function linkBundleUsers(
+export async function resolveBundleUsers(
   db: D1Database,
   importer: AuthUser,
   users: BundleUser[],
-  choices: Record<string, unknown> = {}
-): Promise<UserLinks> {
-  const byRef = new Map<string, number>();
-  let invited = 0;
-
+  choices: Record<string, unknown> = {},
+  takenUserIds?: Set<string>
+): Promise<UserDecision[]> {
   const choiceIds = new Set<number>();
   const lookupEmails = new Set<string>();
   for (const u of users) {
@@ -83,7 +99,6 @@ export async function linkBundleUsers(
 
   const existingById = new Set<number>();
   const existingByEmail = new Map<string, number>();
-  const existingUserIds = new Set<string>();
   const loadStmts: D1PreparedStatement[] = [];
   if (choiceIds.size > 0 || lookupEmails.size > 0) {
     loadStmts.push(
@@ -94,7 +109,7 @@ export async function linkBundleUsers(
         .bind(JSON.stringify([...choiceIds]), JSON.stringify([...lookupEmails]))
     );
   }
-  if (importer.role === 'admin' && lookupEmails.size > 0) {
+  if (takenUserIds && importer.role === 'admin' && lookupEmails.size > 0) {
     loadStmts.push(db.prepare('SELECT user_id FROM users'));
   }
   if (loadStmts.length > 0) {
@@ -104,29 +119,53 @@ export async function linkBundleUsers(
       existingByEmail.set(r.email, r.id);
     }
     if (loadStmts.length > 1) {
-      for (const r of res[1].results as { user_id: string }[]) existingUserIds.add(r.user_id);
+      for (const r of res[1].results as { user_id: string }[]) takenUserIds!.add(r.user_id);
     }
   }
 
   const seenRefs = new Set<string>();
-  const toInvite: { userId: string; email: string; name: string; role: Exclude<UserRole, 'admin'>; color: string }[] = [];
-  const pendingByEmail = new Map<string, number>();
-  const pendingRefLinks: [string, number][] = [];
+  const decisions: UserDecision[] = [];
   for (const u of users) {
     if (seenRefs.has(u.ref)) continue;
     seenRefs.add(u.ref);
     const choice = choices[u.ref];
-    if (choice === null) continue;
-    if (typeof choice === 'number') {
-      if (existingById.has(choice)) byRef.set(u.ref, choice);
-      continue;
+    const none: UserDecision = { user: u, result: 'none', userId: null, matchedBy: null };
+    if (choice === null) {
+      decisions.push(none);
+    } else if (typeof choice === 'number') {
+      decisions.push(existingById.has(choice) ? { user: u, result: 'linked', userId: choice, matchedBy: 'choice' } : none);
+    } else if (!validEmail(u.email)) {
+      // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
+      decisions.push(none);
+    } else {
+      const existing = existingByEmail.get(u.email);
+      if (existing !== undefined) decisions.push({ user: u, result: 'linked', userId: existing, matchedBy: 'email' });
+      else decisions.push(importer.role === 'admin' ? { user: u, result: 'invite', userId: null, matchedBy: null } : none);
     }
-    // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
-    if (!validEmail(u.email)) continue;
-    const existing = existingByEmail.get(u.email);
-    if (existing !== undefined) {
-      byRef.set(u.ref, existing);
-    } else if (importer.role === 'admin') {
+  }
+  return decisions;
+}
+
+/**
+ * Links each bundle user as `resolveBundleUsers` decides, creating the invite-pending accounts it calls for.
+ * Two refs with one email address share the account.
+ */
+export async function linkBundleUsers(
+  db: D1Database,
+  importer: AuthUser,
+  users: BundleUser[],
+  choices: Record<string, unknown> = {}
+): Promise<UserLinks> {
+  const takenUserIds = new Set<string>();
+  const decisions = await resolveBundleUsers(db, importer, users, choices, takenUserIds);
+  const byRef = new Map<string, number>();
+  const toInvite: { userId: string; email: string; name: string; role: Exclude<UserRole, 'admin'>; color: string }[] = [];
+  const pendingByEmail = new Map<string, number>();
+  const pendingRefLinks: [string, number][] = [];
+  for (const { user: u, result, userId } of decisions) {
+    if (result === 'linked' && userId !== null) {
+      byRef.set(u.ref, userId);
+    } else if (result === 'invite') {
       let inviteIdx = pendingByEmail.get(u.email);
       if (inviteIdx === undefined) {
         const base =
@@ -134,17 +173,18 @@ export async function linkBundleUsers(
             .toLowerCase()
             .replace(/[^a-z0-9_.-]/g, '')
             .slice(0, 28) || 'user';
-        let userId = base;
-        for (let n = 2; existingUserIds.has(userId); n++) userId = `${base}${n}`;
-        existingUserIds.add(userId);
+        let handle = base;
+        for (let n = 2; takenUserIds.has(handle); n++) handle = `${base}${n}`;
+        takenUserIds.add(handle);
         const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-        inviteIdx = toInvite.push({ userId, email: u.email, name: u.name, role: u.role, color }) - 1;
+        inviteIdx = toInvite.push({ userId: handle, email: u.email, name: u.name, role: u.role, color }) - 1;
         pendingByEmail.set(u.email, inviteIdx);
       }
       pendingRefLinks.push([u.ref, inviteIdx]);
     }
   }
 
+  let invited = 0;
   if (toInvite.length > 0) {
     const insRes = await db.batch(
       toInvite.map((u) =>
@@ -193,6 +233,11 @@ export async function backlogGet(domain: string, path: string, apiKey: string): 
   return res.json();
 }
 
+/**
+ * Imports one project of a Tasklog or Backlog bundle as a new project. The issues, their comments, parents and relations
+ * go in one batch of a few statements per table; the import keeps no record of the source, so importing the same bundle
+ * again makes another project.
+ */
 export async function importTasklogBundle(
   db: D1Database,
   importer: AuthUser,
@@ -200,245 +245,46 @@ export async function importTasklogBundle(
   links: UserLinks
 ): Promise<ImportedProject> {
   const userId = importer.id;
-  const linked = (ref: unknown) => (ref === null || ref === undefined ? undefined : links.byRef.get(String(ref)));
-  // A record says who wrote it. Only a space administrator's import may say that of other people; in anyone else's,
-  // what the bundle gives to others is recorded as written by the importer.
-  const author = (ref: unknown) => {
-    const id = linked(ref);
-    return importer.role === 'admin' || id === userId ? id : undefined;
-  };
-  let projectKey = sanitizeProjectKey(bundle.project?.project_key || 'IMPORT');
-  if (projectKey.length < 2) projectKey = 'IMPORT';
-
-  // Ensure unique project key in one query
-  const { results: existingKeys } = await db
-    .prepare(
-      "SELECT UPPER(project_key) AS k FROM projects WHERE UPPER(project_key) = UPPER(?) OR UPPER(project_key) LIKE UPPER(?) ESCAPE '\\'"
-    )
-    .bind(projectKey, `${projectKey.replace(/[\\%_]/g, '\\$&')}\\_%`)
-    .all<{ k: string }>();
-  const takenKeys = new Set(existingKeys.map((r) => r.k));
-  let candidateKey = projectKey;
-  for (let suffix = 2; takenKeys.has(candidateKey); suffix++) candidateKey = `${projectKey}_${suffix}`;
-  projectKey = candidateKey;
-
-  const projName = String(bundle.project?.name || projectKey);
-  const p = bundle.project || {};
-  const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
-  const res = await db
-    .prepare(
-      `INSERT INTO projects (project_key, name, description, icon_color, theme, chart_enabled, subtasking_enabled, wiki_enabled, files_enabled, git_enabled, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(
-      projectKey,
-      projName,
-      String(p.description || ''),
-      /^#[0-9a-fA-F]{6}$/.test(String(p.icon_color)) ? p.icon_color : '#4655C4',
-      typeof p.theme === 'string' && p.theme ? p.theme : DEFAULT_THEME,
-      flag(p.chart_enabled),
-      flag(p.subtasking_enabled),
-      flag(p.wiki_enabled),
-      flag(p.files_enabled),
-      flag(p.git_enabled),
-      userId
-    )
-    .run();
-  const projectId = res.meta.last_row_id;
-
-  const setupStmts: D1PreparedStatement[] = [
-    db
-      .prepare('INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned) VALUES (?, ?, ?, 0)')
-      .bind(projectId, userId, 'admin'),
-    ...parseBundleUsers(bundle.users).flatMap((u) => {
-      const memberId = linked(u.ref);
-      if (memberId === undefined || memberId === userId) return [];
-      return [
-        db
-          .prepare(
-            `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
-               SELECT ?, id, CASE WHEN role = 'guest' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
-          )
-          .bind(projectId, u.project_role === 'admin' ? 'admin' : 'member', memberId),
-      ];
-    }),
-  ];
-
-  const typesToCreate = Array.isArray(bundle.issueTypes) && bundle.issueTypes.length > 0 ? bundle.issueTypes : DEFAULT_ISSUE_TYPES;
-  const statusesToCreate = Array.isArray(bundle.statuses) && bundle.statuses.length > 0 ? bundle.statuses : DEFAULT_STATUSES;
-  const categoriesToCreate = (bundle.categories || []).filter((c: { name?: unknown }) => Boolean(c.name));
-  const milestonesToCreate = (bundle.milestones || []).filter((m: { name?: unknown }) => Boolean(m.name));
-  const seenCfNames = new Set<string>();
-  const customFieldsToCreate: RequestBody[] = (Array.isArray(bundle.customFields) ? bundle.customFields : []).filter(
-    (f: RequestBody | null) => {
-      if (!f?.name || seenCfNames.has(String(f.name))) return false;
-      seenCfNames.add(String(f.name));
-      return true;
-    }
-  );
-
-  const stageGroup = <T>(items: T[], build: (item: T, i: number) => D1PreparedStatement, keyOf: (item: T) => string) => {
-    const start = setupStmts.length;
-    items.forEach((item, i) => setupStmts.push(build(item, i)));
-    return () => Object.fromEntries(items.map((item, i) => [keyOf(item), setupRes[start + i].meta.last_row_id]));
-  };
-
-  const getTypeMap = stageGroup(
-    typesToCreate,
-    (t: { name: string; color?: string }, i) =>
-      db
-        .prepare('INSERT INTO issue_types (project_id, name, color, display_order) VALUES (?, ?, ?, ?)')
-        .bind(projectId, t.name, isValidHexColor(t.color) ? t.color : '#1C7ED6', i + 1),
-    (t) => t.name
-  );
-  const getStatusMap = stageGroup(
-    statusesToCreate,
-    (s: { name: string; color?: string; is_closed?: unknown }, i) =>
-      db
-        .prepare('INSERT INTO statuses (project_id, name, color, display_order, is_closed) VALUES (?, ?, ?, ?, ?)')
-        .bind(projectId, s.name, isValidHexColor(s.color) ? s.color : '#3E63DD', i + 1, s.is_closed ? 1 : 0),
-    (s) => s.name
-  );
-  const getCategoryMap = stageGroup(
-    categoriesToCreate,
-    (c: { name: string }) => db.prepare('INSERT INTO categories (project_id, name) VALUES (?, ?)').bind(projectId, c.name),
-    (c) => c.name
-  );
-  const getMilestoneMap = stageGroup(
-    milestonesToCreate,
-    (m: { name: string; description?: string; start_date?: string; release_due_date?: string }) =>
-      db
-        .prepare('INSERT INTO milestones (project_id, name, description, start_date, release_due_date) VALUES (?, ?, ?, ?, ?)')
-        .bind(projectId, m.name, m.description || '', m.start_date || '', m.release_due_date || ''),
-    (m) => m.name
-  );
-  const getCustomFieldMap = stageGroup(
-    customFieldsToCreate,
-    (f, i) => {
-      const fieldType = ['text', 'textarea', 'number', 'date', 'select'].includes(f.field_type) ? f.field_type : 'text';
-      return db
-        .prepare(
-          'INSERT INTO custom_fields (project_id, name, field_type, options_json, required, display_order) VALUES (?, ?, ?, ?, ?, ?)'
-        )
-        .bind(
-          projectId,
-          String(f.name),
-          fieldType,
-          JSON.stringify(Array.isArray(f.options) ? f.options.map(String) : []),
-          f.required ? 1 : 0,
-          i + 1
-        );
-    },
-    (f) => String(f.name)
-  );
-
-  const setupRes = await db.batch(setupStmts);
-  const typeMap = getTypeMap();
-  const statusMap = getStatusMap();
-  const categoryMap = getCategoryMap();
-  const milestoneMap = getMilestoneMap();
-  const customFieldIds = new Map<string, number>(Object.entries(getCustomFieldMap()));
-
-  const customFieldValues = (raw: unknown) =>
-    JSON.stringify(
-      Object.fromEntries(
-        Object.entries(raw && typeof raw === 'object' ? raw : {})
-          .filter(([name]) => customFieldIds.has(name))
-          .map(([name, value]) => [String(customFieldIds.get(name)), value])
-      )
-    );
-
-  const defaultTypeId = Object.values(typeMap)[0] || null;
-  const defaultStatusId = Object.values(statusMap)[0] || null;
-
-  // Issues & comments
-  let maxKeyId = 0;
-  const oldKeyToNewId: Record<string, number> = {};
-  const parentLinks: { issueId: number; parentKey: string }[] = [];
+  const { project, lists } = await createImportedProject(db, importer, bundle, links, parseBundleUsers(bundle.users));
+  const projectId = project.id;
+  const projectKey = project.project_key;
+  const projName = project.name;
+  const people = peopleOf(importer, links.byRef, importer.role === 'admin' ? await usersByUniqueName(db) : undefined);
   const now = nowSql();
 
-  const byName = importer.role === 'admin' ? await usersByUniqueName(db) : new Map<string, number>();
+  // An issue keeps its number; one without takes the number after the largest so far.
+  let maxKeyId = 0;
   const issueItems: RequestBody[] = Array.isArray(bundle.issues) ? bundle.issues : [];
-  const issueKeys = issueItems.map((item) => {
+  const keyed: KeyedIssue[] = issueItems.map((item) => {
     const keyId = Number(item.key_id) || maxKeyId + 1;
     if (keyId > maxKeyId) maxKeyId = keyId;
-    return { keyId, issueKey: `${projectKey}-${keyId}` };
+    return { item, keyId, issueKey: `${projectKey}-${keyId}` };
   });
-  const issueInsertRes = issueItems.length
-    ? await db.batch(
-        issueItems.map((item, i) => {
-          const { keyId, issueKey } = issueKeys[i];
-          const creatorId = author(item.created_by_ref) ?? userId;
-          return db
-            .prepare(
-              `INSERT INTO issues (
-                project_id, key_id, issue_key, issue_type_id, summary, description,
-                status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
-                estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              projectId,
-              keyId,
-              issueKey,
-              (item.issue_type_name && typeMap[item.issue_type_name]) || defaultTypeId,
-              String(item.summary || '(件名なし)'),
-              String(item.description || ''),
-              (item.status_name && statusMap[item.status_name]) || defaultStatusId,
-              Number(item.priority_id) || 3,
-              (item.category_name && categoryMap[item.category_name]) || null,
-              (item.milestone_name && milestoneMap[item.milestone_name]) || null,
-              linked(item.assignee_ref) ?? null,
-              String(item.start_date || ''),
-              String(item.due_date || ''),
-              item.estimated_hours ?? null,
-              item.actual_hours ?? null,
-              [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
-              customFieldValues(item.custom_fields),
-              creatorId,
-              creatorId,
-              item.created_at || now,
-              now
-            );
-        })
-      )
-    : [];
+  // Parents and relations name issues by their key in the bundle, or by the key they get here.
+  const keyIdOf = new Map<string, number>();
+  for (const { item, keyId, issueKey } of keyed) {
+    if (item.issue_key) keyIdOf.set(String(item.issue_key), keyId);
+    keyIdOf.set(issueKey, keyId);
+  }
+  const comments = keyed.flatMap(({ item, keyId }) => commentRows(keyId, item, people, now));
+  const parents = keyed.flatMap(({ item, keyId }) => {
+    const parent = item.parent_issue_key ? keyIdOf.get(String(item.parent_issue_key)) : undefined;
+    return parent === undefined ? [] : [{ c: keyId, p: parent }];
+  });
+  const relations = (Array.isArray(bundle.relations) ? bundle.relations : []).flatMap((rel: RequestBody | null) => {
+    const a = keyIdOf.get(String(rel?.issue_key));
+    const b = keyIdOf.get(String(rel?.related_issue_key));
+    return a !== undefined && b !== undefined && a !== b ? [{ a, b }] : [];
+  });
+  await db.batch([
+    ...issueRowStatements(db, projectId, buildIssueRows(keyed, lists, people, now), now),
+    ...commentRowStatements(db, projectId, comments),
+    ...parentStatements(db, projectId, parents),
+    ...relationStatements(db, projectId, relations),
+    db.prepare('UPDATE projects SET issue_seq = ? WHERE id = ?').bind(maxKeyId, projectId),
+  ]);
 
-  let importedComments = 0;
   const followUpStmts: D1PreparedStatement[] = [];
-  issueItems.forEach((item, idx) => {
-    const newIssueId = issueInsertRes[idx].meta.last_row_id;
-    if (item.issue_key) oldKeyToNewId[item.issue_key] = newIssueId;
-    oldKeyToNewId[issueKeys[idx].issueKey] = newIssueId;
-    if (item.parent_issue_key) parentLinks.push({ issueId: newIssueId, parentKey: item.parent_issue_key });
-
-    for (const cm of item.comments || []) {
-      const changeLog = Array.isArray(cm.change_log) ? cm.change_log : [];
-      if (!cm.content && changeLog.length === 0) continue;
-      const authorId = author(cm.author_ref) ?? (cm.author ? byName.get(String(cm.author)) : undefined) ?? userId;
-      followUpStmts.push(
-        db
-          .prepare(
-            'INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-          )
-          .bind(newIssueId, String(cm.content || ''), JSON.stringify(changeLog), authorId, cm.created_at || now, cm.created_at || now)
-      );
-      importedComments++;
-    }
-  });
-
-  for (const link of parentLinks) {
-    const parentId = oldKeyToNewId[link.parentKey];
-    if (parentId) followUpStmts.push(db.prepare('UPDATE issues SET parent_issue_id = ? WHERE id = ?').bind(parentId, link.issueId));
-  }
-  for (const rel of Array.isArray(bundle.relations) ? bundle.relations : []) {
-    const a = oldKeyToNewId[String(rel?.issue_key)];
-    const b = oldKeyToNewId[String(rel?.related_issue_key)];
-    if (a && b && a !== b)
-      followUpStmts.push(db.prepare('INSERT OR IGNORE INTO issue_relations (issue_id, related_issue_id) VALUES (?, ?)').bind(a, b));
-  }
-  followUpStmts.push(db.prepare('UPDATE projects SET issue_seq = ? WHERE id = ?').bind(maxKeyId, projectId));
-
   let importedWikis = 0;
   const wikiItems = (Array.isArray(bundle.wikis) ? bundle.wikis : []).filter((w: { name?: unknown }) => Boolean(w.name));
   if (wikiItems.length > 0) {
@@ -481,12 +327,10 @@ export async function importTasklogBundle(
         .bind(projectId, `# ${projName}\n\nBacklogから移行されたプロジェクトです。`, userId, userId)
     );
   }
-  await db.batch(followUpStmts);
-
-  const importedIssues = issueItems.length;
+  if (followUpStmts.length > 0) await db.batch(followUpStmts);
 
   return {
     project: { id: projectId, project_key: projectKey, name: projName },
-    counts: { issues: importedIssues, comments: importedComments, wikis: importedWikis },
+    counts: { issues: issueItems.length, comments: comments.length, wikis: importedWikis },
   };
 }

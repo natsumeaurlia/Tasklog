@@ -48,10 +48,18 @@ function sliceRange(data: Uint8Array, range: MemoryRange | undefined): { offset:
   return { offset, bytes: data.subarray(offset, end) };
 }
 
-function toBytes(value: ArrayBuffer | ArrayBufferView | string): Uint8Array {
+type MemoryValue = ArrayBuffer | ArrayBufferView | string | ReadableStream<Uint8Array>;
+
+function toBytes(value: Exclude<MemoryValue, ReadableStream>): Uint8Array {
   if (typeof value === 'string') return new TextEncoder().encode(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+/** The bytes of a value R2 takes, reading a stream to its end as R2 does. */
+async function readValue(value: MemoryValue): Promise<Uint8Array> {
+  if (!(value instanceof ReadableStream)) return toBytes(value).slice();
+  return new Uint8Array(await new Response(value).arrayBuffer());
 }
 
 /**
@@ -62,10 +70,55 @@ function toBytes(value: ArrayBuffer | ArrayBufferView | string): Uint8Array {
 export function createMemoryBucket() {
   const objects = new Map<string, Uint8Array>();
   const meta = (key: string, size: number) => ({ key, size, httpMetadata: {}, writeHttpMetadata() {} });
+  /** Multipart uploads in progress: the parts sent so far by number, under the upload id. */
+  const uploads = new Map<string, { key: string; parts: Map<number, Uint8Array> }>();
+  let uploadCount = 0;
+  const multipart = (key: string, uploadId: string) => ({
+    key,
+    uploadId,
+    async uploadPart(partNumber: number, value: MemoryValue) {
+      const upload = uploads.get(uploadId);
+      if (!upload) throw new Error(`No multipart upload ${uploadId}`);
+      upload.parts.set(partNumber, await readValue(value));
+      return { partNumber, etag: `etag-${uploadId}-${partNumber}` };
+    },
+    async complete(parts: { partNumber: number; etag: string }[]) {
+      const upload = uploads.get(uploadId);
+      if (!upload) throw new Error(`No multipart upload ${uploadId}`);
+      const chunks = parts.map((p) => {
+        const chunk = upload.parts.get(p.partNumber);
+        if (!chunk || p.etag !== `etag-${uploadId}-${p.partNumber}`) throw new Error(`Part ${p.partNumber} was not uploaded`);
+        return chunk;
+      });
+      const data = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+      let offset = 0;
+      for (const chunk of chunks) {
+        data.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      objects.set(key, data);
+      uploads.delete(uploadId);
+      return meta(key, data.byteLength);
+    },
+    async abort() {
+      uploads.delete(uploadId);
+    },
+  });
   return {
     objects,
-    async put(key: string, value: ArrayBuffer | ArrayBufferView | string) {
-      objects.set(key, toBytes(value).slice());
+    uploads,
+    async put(key: string, value: MemoryValue) {
+      const data = await readValue(value);
+      objects.set(key, data);
+      return meta(key, data.byteLength);
+    },
+    async createMultipartUpload(key: string) {
+      const uploadId = `upload-${++uploadCount}`;
+      uploads.set(uploadId, { key, parts: new Map() });
+      return multipart(key, uploadId);
+    },
+    resumeMultipartUpload(key: string, uploadId: string) {
+      return multipart(key, uploadId);
     },
     async head(key: string) {
       const data = objects.get(key);
