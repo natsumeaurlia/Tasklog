@@ -33,6 +33,8 @@ interface Run {
   connections: Connection[];
   /** The pages the command opened in the browser. */
   opened: string[];
+  /** Every sleep duration requested by the command, in milliseconds. */
+  slept: number[];
 }
 
 interface RunOptions {
@@ -51,6 +53,7 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
   const requests: ApiRequest[] = [];
   const connections: Connection[] = [];
   const opened: string[] = [];
+  const slept: number[] = [];
   const answers = [...(options.answers ?? [])];
   const io: Io = {
     env: {
@@ -86,10 +89,13 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
       opened.push(url);
       return Promise.resolve(true);
     },
-    sleep: () => Promise.resolve(),
+    sleep(ms) {
+      slept.push(ms);
+      return Promise.resolve();
+    },
   };
   const code = await main(argv, io);
-  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections, opened };
+  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections, opened, slept };
 }
 
 const ISSUES = {
@@ -524,7 +530,7 @@ describe('tasklog CLI: login', () => {
     assert.match(waited.err, /時間切れです/);
     assert.equal(waited.requests.filter((request) => request.path === '/api/cli-auth/token').length, 2);
 
-    // A request the server limits is tried again after the wait it asks for.
+    // A request the server limits is tried again after the exact wait it asks for, without an extra interval sleep.
     let limited = true;
     const retried = await lapsed((request) => {
       if (request.path === '/api/cli-auth/token' && limited) {
@@ -534,8 +540,18 @@ describe('tasklog CLI: login', () => {
       return browserServer([APPROVED])(request);
     });
     assert.equal(retried.code, 0, retried.err);
+    assert.deepEqual(retried.slept, [3000, 5000]);
     assert.equal(fs.existsSync(fresh('ended').TASKLOG_CONFIG), true);
     fs.rmSync(fresh('ended').TASKLOG_CONFIG);
+
+    // A Retry-After longer than the remaining lifetime fails immediately instead of sleeping past expiry.
+    const tooLong = await lapsed((request) =>
+      request.path === '/api/cli-auth/token'
+        ? { status: 429, data: { error: { code: 'RATE_LIMITED', message: '待って' } }, retryAfter: 900 }
+        : browserServer([], { expires_in: 10 })(request)
+    );
+    assert.equal(tooLong.code, 1);
+    assert.deepEqual(tooLong.slept, [3000]);
 
     assert.equal((await lapsed(browserServer([{ status: 'denied' }]))).code, 1);
     assert.equal(fs.existsSync(fresh('ended').TASKLOG_CONFIG), false);
@@ -558,16 +574,24 @@ describe('tasklog CLI: login', () => {
   });
 
   it('refuses to send the browser anywhere but the approval page of the same server', async () => {
-    for (const path of ['https://evil.example/cli-auth?code=WDJB-MJHT', '/other']) {
+    for (const targetPath of ['https://evil.example/cli-auth?code=WDJB-MJHT', '/other', '/cli-auth-evil?code=WDJB-MJHT']) {
       const login = await run(['auth', 'login', 'https://tasklog.test'], {
         env: fresh('elsewhere'),
         interactive: true,
-        respond: browserServer([APPROVED], { verification_path: path }),
+        respond: browserServer([APPROVED], { verification_path: targetPath }),
       });
-      assert.equal(login.code, 1, path);
-      assert.deepEqual(login.opened, [], path);
-      assert.ok(!login.requests.some((request) => request.path === '/api/cli-auth/token'), path);
+      assert.equal(login.code, 1, targetPath);
+      assert.deepEqual(login.opened, [], targetPath);
+      assert.ok(!login.requests.some((request) => request.path === '/api/cli-auth/token'), targetPath);
     }
+
+    const htmlReply = await run(['auth', 'login', 'https://tasklog.test'], {
+      env: fresh('elsewhere'),
+      interactive: true,
+      respond: (request) => (request.path === '/api/cli-auth/requests' ? { status: 200, data: '<html>login</html>' } : undefined),
+    });
+    assert.equal(htmlReply.code, 1);
+    assert.deepEqual(htmlReply.opened, []);
   });
 
   it('keeps a profile per server, and switches between them', async () => {
@@ -634,6 +658,40 @@ describe('tasklog CLI: login', () => {
     assert.ok(status.out.includes('URL: https://tasklog.test'));
     assert.ok(status.out.includes('既定のプロジェクト: TASK'));
     assert.equal(fs.readFileSync(legacy.TASKLOG_CONFIG, 'utf8'), text);
+  });
+
+  it('handles auth help, rejects extra logout arguments, and validates malformed config files', async () => {
+    const statusHelp = await run(['auth', 'status', '--help'], { env: fresh('help') });
+    assert.equal(statusHelp.code, 0);
+    assert.deepEqual(statusHelp.requests, []);
+    assert.ok(statusHelp.out.includes('tasklog auth status'));
+
+    const safe = fresh('logout-guard');
+    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: safe, input: 'pk_keep' })).code, 0);
+    const badLogout = await run(['auth', 'logout', 'tasklog.test'], { env: safe });
+    assert.equal(badLogout.code, 2);
+    assert.equal(fs.existsSync(safe.TASKLOG_CONFIG), true, 'an invalid logout call keeps the saved login');
+
+    const badConfig = fresh('bad-profiles');
+    fs.mkdirSync(path.dirname(badConfig.TASKLOG_CONFIG), { recursive: true });
+    fs.writeFileSync(badConfig.TASKLOG_CONFIG, JSON.stringify({ version: 2, profiles: [] }), { mode: 0o600 });
+    assert.equal((await run(['auth', 'status'], { env: badConfig })).code, 2);
+
+    fs.writeFileSync(
+      badConfig.TASKLOG_CONFIG,
+      JSON.stringify({ version: 2, current: 'ok', profiles: { broken: null, ok: { url: 'https://tasklog.test', apiKey: 'pk_ok' } } }),
+      { mode: 0o600 }
+    );
+    assert.equal((await run(['auth', 'status'], { env: badConfig })).code, 0);
+
+    const protoEnv = fresh('proto');
+    const protoLogin = await run(['auth', 'login', 'https://tasklog.test', '--with-token', '--profile', '__proto__'], {
+      env: protoEnv,
+      input: 'pk_proto',
+    });
+    assert.equal(protoLogin.code, 0, protoLogin.err);
+    assert.equal(fs.existsSync(protoEnv.TASKLOG_CONFIG), true);
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(protoEnv.TASKLOG_CONFIG, 'utf8')).profiles, '__proto__'), true);
   });
 });
 

@@ -52,7 +52,12 @@ function browserCommand(url: string): [string, string[]] | null {
 
 /** Starts the browser on a web page without a shell, and without waiting for the browser to close. */
 function openBrowser(url: string): Promise<boolean> {
-  const { protocol } = new URL(url);
+  let protocol: string;
+  try {
+    ({ protocol } = new URL(url));
+  } catch {
+    return Promise.resolve(false);
+  }
   const command = protocol === 'http:' || protocol === 'https:' ? browserCommand(url) : null;
   if (!command) return Promise.resolve(false);
   return new Promise((resolve) => {

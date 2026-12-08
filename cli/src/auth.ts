@@ -48,8 +48,10 @@ const HELP = [
 const EXPIRED = '時間切れです。もう一度 tasklog auth login を実行してください';
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-interface Me {
-  user: { user_id: string; name: string; role: string } | null;
+interface MeUser {
+  user_id: string;
+  name: string;
+  role: string;
 }
 
 interface Started {
@@ -69,6 +71,53 @@ interface Collected {
 /** How a browser sign-in ended: with a key, refused with a message, or not offered by the server at all. */
 type BrowserLogin = { apiKey: string; expiresAt: string | null } | { failed: string } | { unsupported: true };
 
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function parseMeUser(data: unknown): MeUser | null {
+  if (!isRecord(data) || !isRecord(data.user)) return null;
+  const { user_id: userId, name, role } = data.user;
+  if (typeof userId !== 'string' || typeof name !== 'string' || typeof role !== 'string') return null;
+  return { user_id: userId, name, role };
+}
+
+function parseStarted(data: unknown): Started | null {
+  if (!isRecord(data)) return null;
+  if (
+    typeof data.device_code !== 'string' ||
+    data.device_code === '' ||
+    typeof data.user_code !== 'string' ||
+    data.user_code === '' ||
+    typeof data.verification_path !== 'string' ||
+    data.verification_path === '' ||
+    typeof data.expires_in !== 'number' ||
+    !Number.isFinite(data.expires_in) ||
+    data.expires_in <= 0 ||
+    typeof data.interval !== 'number' ||
+    !Number.isFinite(data.interval) ||
+    data.interval <= 0
+  ) {
+    return null;
+  }
+  return {
+    device_code: data.device_code,
+    user_code: data.user_code,
+    verification_path: data.verification_path,
+    expires_in: data.expires_in,
+    interval: data.interval,
+  };
+}
+
+function parseCollected(data: unknown): Collected | null {
+  if (!isRecord(data)) return null;
+  const { status } = data;
+  if (status !== 'pending' && status !== 'approved' && status !== 'denied' && status !== 'expired') return null;
+  return {
+    status,
+    api_key: typeof data.api_key === 'string' ? data.api_key : undefined,
+    expires_at: typeof data.expires_at === 'string' ? data.expires_at : null,
+  };
+}
+
 const maskKey = (key: string): string => `${key.slice(0, 7)}${'*'.repeat(8)}`;
 
 /** The URL as typed, with `https://` added when it names no scheme and without a trailing slash. */
@@ -85,21 +134,28 @@ function normalizeUrl(input: string): string {
 /** Starts a sign-in, shows where to approve it, and polls until the browser decides or the request lapses. */
 async function browserLogin(url: string, io: Io, open: boolean): Promise<BrowserLogin> {
   const transport: Transport = io.connect({ url });
-  let started: Started;
+  let rawStarted: unknown;
   try {
-    started = (await send(transport, {
+    rawStarted = await send(transport, {
       method: 'POST',
       path: '/api/cli-auth/requests',
       query: {},
       body: { client_name: hostname(), client_version: VERSION },
-    })) as Started;
+    });
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) return { unsupported: true };
     throw err;
   }
+  const started = parseStarted(rawStarted);
+  if (!started) return { failed: 'サーバーから正しいログイン開始応答を受け取れませんでした' };
 
-  const target = new URL(started.verification_path, `${url}/`);
-  if (target.origin !== new URL(url).origin || !target.pathname.startsWith('/cli-auth')) {
+  let target: URL;
+  try {
+    target = new URL(started.verification_path, `${url}/`);
+  } catch {
+    return { failed: `サーバーが不正な確認先 URL を返したため、中止しました: ${started.verification_path}` };
+  }
+  if (target.origin !== new URL(url).origin || (target.pathname !== '/cli-auth' && !target.pathname.startsWith('/cli-auth/'))) {
     return { failed: `サーバーが別の場所での許可を求めたため、中止しました: ${target.href}` };
   }
   io.err('ブラウザで次の URL を開き、表示された確認コードが一致することを確かめて許可してください。');
@@ -107,26 +163,31 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
   io.err(`確認コード: ${started.user_code}`);
   if (open && !io.env.SSH_CONNECTION && !io.env.SSH_TTY) await io.openBrowser(target.href);
 
-  const intervalMs = Math.max(1, started.interval) * 1000;
-  for (let waited = 0; waited < started.expires_in * 1000;) {
-    await io.sleep(intervalMs);
-    waited += intervalMs;
-    let answer: Collected;
+  const intervalSec = Math.max(1, started.interval);
+  const intervalMs = intervalSec * 1000;
+  const expiresInMs = started.expires_in * 1000;
+  let waitMs = intervalMs;
+  for (let waited = 0; waited < expiresInMs;) {
+    await io.sleep(waitMs);
+    waited += waitMs;
+    waitMs = intervalMs;
+    let rawAnswer: unknown;
     try {
-      answer = (await send(transport, {
+      rawAnswer = await send(transport, {
         method: 'POST',
         path: '/api/cli-auth/token',
         query: {},
         body: { device_code: started.device_code },
-      })) as Collected;
+      });
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) return { failed: EXPIRED };
       if (!(err instanceof ApiError && err.status === 429)) throw err;
-      const backOffMs = (err.retryAfter ?? started.interval) * 1000;
-      await io.sleep(backOffMs);
-      waited += backOffMs;
+      waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
+      if (waited + waitMs > expiresInMs) return { failed: EXPIRED };
       continue;
     }
+    const answer = parseCollected(rawAnswer);
+    if (!answer) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
     if (answer.status === 'approved' && answer.api_key) return { apiKey: answer.api_key, expiresAt: answer.expires_at ?? null };
     if (answer.status === 'denied') return { failed: 'ブラウザで拒否されました' };
     if (answer.status === 'expired') return { failed: EXPIRED };
@@ -178,14 +239,14 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   }
   if (!apiKey) throw new UsageError('API キーが空です');
 
-  const me = (await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} })) as Me;
-  if (!me.user) throw new UsageError('API キーが正しくありません。画面右上のメニュー「個人設定・APIキー」で確認してください');
+  const user = parseMeUser(await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} }));
+  if (!user) throw new UsageError('API キーが正しくありません。画面右上のメニュー「個人設定・APIキー」で確認してください');
 
   const project = flagValue(parsed, 'project') ?? (hasProfile(config, name) ? config.profiles[name].project : undefined);
   config.profiles[name] = { url, apiKey, project };
   config.current = name;
   saveConfig(io.env, config);
-  io.out(`${url} に ${me.user.name}（${me.user.user_id}）としてログインしました`);
+  io.out(`${url} に ${user.name}（${user.user_id}）としてログインしました`);
   io.out(`設定を保存しました: ${configPath(io.env)}`);
   if (expiresAt) io.out(`API キーの有効期限: ${expiresAt.slice(0, 10)}`);
   return 0;
@@ -204,21 +265,21 @@ function printProfiles(io: Io, config: Config): void {
 
 async function status(io: Io): Promise<number> {
   const config = loadConfig(io.env);
-  const { url, apiKey, project } = resolveSettings(io.env);
+  const { url, apiKey, project } = resolveSettings(io.env, config);
   if (!url || !apiKey) {
     io.err('ログインしていません。tasklog auth login を実行してください');
     return 1;
   }
-  const me = (await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} })) as Me;
+  const user = parseMeUser(await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} }));
   io.out(`URL: ${url}`);
   io.out(`API キー: ${maskKey(apiKey)}（${io.env.TASKLOG_API_KEY ? '環境変数 TASKLOG_API_KEY' : configPath(io.env)}）`);
   if (project) io.out(`既定のプロジェクト: ${project}`);
-  if (!me.user) {
+  if (!user) {
     io.err('この API キーでは認証できません');
     printProfiles(io, config);
     return 1;
   }
-  io.out(`ユーザー: ${me.user.name}（${me.user.user_id}、${me.user.role}）`);
+  io.out(`ユーザー: ${user.name}（${user.user_id}、${user.role}）`);
   printProfiles(io, config);
   return 0;
 }
@@ -238,6 +299,9 @@ function switchProfile(argv: readonly string[], io: Io): number {
 /** Forgets a saved login. The key stays valid on the server until it is deleted in the personal settings. */
 function logout(argv: readonly string[], io: Io): number {
   const parsed = parseArgs(argv, [{ name: 'profile' }, { name: 'all', boolean: true }]);
+  if (parsed.positionals.length > 0) {
+    throw new UsageError(`引数が多すぎます: ${parsed.positionals.join(' ')}（接続先を指定する場合は --profile を使ってください）`);
+  }
   if (flagOn(parsed, 'all')) {
     removeConfig(io.env);
     io.out('保存したすべての接続先と API キーを削除しました');
@@ -265,10 +329,10 @@ export async function auth(argv: readonly string[], io: Io): Promise<number> {
   const rest = argv.slice(1);
   const wantsHelp = rest.includes('--help') || rest.includes('-h');
   if (action === 'login' && !wantsHelp) return login(rest, io);
-  if (action === 'status') return status(io);
+  if (action === 'status' && !wantsHelp) return status(io);
   if (action === 'switch' && !wantsHelp) return switchProfile(rest, io);
   if (action === 'logout' && !wantsHelp) return logout(rest, io);
-  if (action !== undefined && !['login', 'switch', 'logout', '--help', '-h'].includes(action)) {
+  if (action !== undefined && !['login', 'status', 'switch', 'logout', '--help', '-h'].includes(action)) {
     throw new UsageError(`不明なサブコマンドです: auth ${action}。login / status / switch / logout のいずれかを指定してください`);
   }
   io.out(HELP);

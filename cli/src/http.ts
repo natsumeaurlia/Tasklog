@@ -19,7 +19,9 @@ function headersFor(connection: Connection): Record<string, string> {
 
 /** The whole seconds a `Retry-After` header asks for, or undefined when it gives none. */
 function retryAfterOf(response: Response): number | undefined {
-  const seconds = Number(response.headers.get('Retry-After'));
+  const raw = response.headers.get('Retry-After');
+  if (!raw) return undefined;
+  const seconds = Number(raw);
   return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
 }
 

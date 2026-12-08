@@ -23,6 +23,16 @@ type Env = Io['env'];
 
 const PROFILE_NAME = /^[A-Za-z0-9._:-]{1,64}$/;
 
+const emptyProfiles = (): Record<string, Profile> => Object.create(null) as Record<string, Profile>;
+
+const nonEmptyString = (value: unknown): string | undefined => (typeof value === 'string' && value !== '' ? value : undefined);
+
+function parseProfile(raw: unknown): Profile | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  return { url: nonEmptyString(obj.url), apiKey: nonEmptyString(obj.apiKey), project: nonEmptyString(obj.project) };
+}
+
 export function configPath(env: Env): string {
   if (env.TASKLOG_CONFIG) return env.TASKLOG_CONFIG;
   return path.join(env.XDG_CONFIG_HOME || path.join(homedir(), '.config'), 'tasklog', 'config.json');
@@ -62,7 +72,7 @@ export function loadConfig(env: Env): Config {
   try {
     text = readFileSync(file, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { version: 2, profiles: {} };
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { version: 2, profiles: emptyProfiles() };
     throw err;
   }
   let parsed: unknown;
@@ -71,20 +81,28 @@ export function loadConfig(env: Env): Config {
   } catch {
     throw new UsageError(`設定ファイルを読み込めません（JSON として正しくありません）: ${file}`);
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { version: 2, profiles: {} };
-  const value = parsed as Profile & { version?: unknown; current?: unknown; profiles?: unknown };
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { version: 2, profiles: emptyProfiles() };
+  const value = parsed as Record<string, unknown>;
   if (value.version === undefined) {
-    if (!value.url && !value.apiKey && !value.project) return { version: 2, profiles: {} };
-    const name = value.url ? profileNameFor(value.url) : 'default';
-    return { version: 2, current: name, profiles: { [name]: { url: value.url, apiKey: value.apiKey, project: value.project } } };
+    const profile = parseProfile(value);
+    if (!profile || (!profile.url && !profile.apiKey && !profile.project)) return { version: 2, profiles: emptyProfiles() };
+    const name = profile.url ? profileNameFor(profile.url) : 'default';
+    const profiles = emptyProfiles();
+    profiles[name] = profile;
+    return { version: 2, current: name, profiles };
   }
-  if (value.version !== 2 || typeof value.profiles !== 'object' || value.profiles === null) {
+  if (value.version !== 2 || typeof value.profiles !== 'object' || value.profiles === null || Array.isArray(value.profiles)) {
     throw new UsageError(`この tasklog では読み込めない形式の設定ファイルです: ${file}`);
+  }
+  const profiles = emptyProfiles();
+  for (const [name, entry] of Object.entries(value.profiles as Record<string, unknown>)) {
+    const profile = parseProfile(entry);
+    if (profile) profiles[name] = profile;
   }
   return {
     version: 2,
     current: typeof value.current === 'string' ? value.current : undefined,
-    profiles: value.profiles as Record<string, Profile>,
+    profiles,
   };
 }
 
@@ -115,8 +133,7 @@ export function activeProfileName(env: Env, config: Config): string | undefined 
 }
 
 /** The settings in effect: an environment variable wins over the value saved in the active profile. */
-export function resolveSettings(env: Env): Profile {
-  const config = loadConfig(env);
+export function resolveSettings(env: Env, config: Config = loadConfig(env)): Profile {
   const name = activeProfileName(env, config);
   const saved = name !== undefined && hasProfile(config, name) ? config.profiles[name] : {};
   return {
