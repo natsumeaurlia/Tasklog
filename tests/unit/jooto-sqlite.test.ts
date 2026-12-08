@@ -173,7 +173,7 @@ describe('openExportSource', () => {
     assert.equal(source.label, '組織情報のエクスポート（展開したフォルダ）');
     const board = await source.readBoard('b1');
     const attachment = board.tasks.find((task) => task.key === 't103')!.attachments[0];
-    assert.deepEqual(await source.files!.read(attachment.locator), Buffer.from(FIXTURE_FILES[302].data));
+    assert.deepEqual(await source.files!.read(attachment.locator!), Buffer.from(FIXTURE_FILES[302].data));
     await source.close();
   });
 
@@ -184,12 +184,12 @@ describe('openExportSource', () => {
     assert.equal(project.project_key, 'ALPHA');
     assert.deepEqual(project.mismatches, { closed_status_in_open_list: 1, open_status_in_closed_list: 0 });
     assert.deepEqual(project.excluded_viewers, ['閲覧 次郎']);
-    const morning = project.bundle.issues.find((issue) => issue.source_key === 't101')!;
+    const morning = project.bundle.issues.find((issue) => issue.key_id === 1)!;
     assert.equal(morning.start_date, '2026-03-15');
     assert.equal(morning.start_time, '08:00');
     assert.deepEqual(Object.keys(morning.custom_fields), ['Jooto ステータス']);
-    const archived = project.bundle.issues.filter((issue) => issue.status_name === 'アーカイブ').map((issue) => issue.source_key);
-    assert.deepEqual(archived, ['t110', 't111', 't112']);
+    const archived = project.bundle.issues.filter((issue) => issue.status_name === 'アーカイブ').map((issue) => issue.key_id);
+    assert.deepEqual(archived, [10, 11, 12]);
     assert.equal(project.attachments.length, 3);
     assert.deepEqual(source.meta.warnings, []);
   });

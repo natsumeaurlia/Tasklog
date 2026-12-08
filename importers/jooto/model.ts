@@ -104,8 +104,8 @@ export interface JAttachment {
   uploaded_at: string | null;
   owner_key: string | null;
   comment_key: string | null;
-  /** Where the file is inside the export: a path in the ZIP or the unpacked folder. */
-  locator: string;
+  /** Where the file is inside the export: a path in the ZIP or the unpacked folder. Null when the export holds no file. */
+  locator: string | null;
 }
 
 export const DEFAULT_TIMEZONE = 'Asia/Tokyo';

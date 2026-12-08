@@ -7,8 +7,10 @@ import {
   ATTACHMENT_ONLY_COMMENT,
   FIELD_ORIGINAL_LIST,
   FIELD_STATUS,
+  MappingError,
   boardToImport,
   closedDecision,
+  homeWiki,
   projectKeyFor,
 } from '../../importers/jooto/to-bundle.ts';
 
@@ -167,12 +169,12 @@ describe('Jooto to Tasklog: lists', () => {
 
   it('puts archived tasks and tasks of archived lists in the archive status with their list kept', () => {
     const { issues } = boardToImport(SNAPSHOT, BOARD, { now: NOW }).bundle;
-    const byKey = new Map(issues.map((issue) => [issue.source_key, issue]));
-    assert.equal(byKey.get('t3')?.status_name, ARCHIVE_STATUS);
-    assert.equal(byKey.get('t3')?.custom_fields[FIELD_ORIGINAL_LIST], '確認待ち');
-    assert.equal(byKey.get('t4')?.status_name, ARCHIVE_STATUS);
-    assert.equal(byKey.get('t4')?.custom_fields[FIELD_ORIGINAL_LIST], '旧要件');
-    assert.equal(byKey.get('t5')?.status_name, '未着手 (2)');
+    const byKey = new Map(issues.map((issue) => [issue.key_id, issue]));
+    assert.equal(byKey.get(3)?.status_name, ARCHIVE_STATUS);
+    assert.equal(byKey.get(3)?.custom_fields[FIELD_ORIGINAL_LIST], '確認待ち');
+    assert.equal(byKey.get(4)?.status_name, ARCHIVE_STATUS);
+    assert.equal(byKey.get(4)?.custom_fields[FIELD_ORIGINAL_LIST], '旧要件');
+    assert.equal(byKey.get(5)?.status_name, '未着手 (2)');
   });
 
   it('counts tasks whose status and list disagree on being finished', () => {
@@ -207,6 +209,19 @@ describe('Jooto to Tasklog: tasks', () => {
   it('numbers a task without a number after the largest and says so', () => {
     assert.equal(project.bundle.issues[4].key_id, 5);
     assert.ok(project.warnings.some((warning) => warning.includes('5 番')));
+  });
+
+  it('stops on a task number Tasklog cannot take', () => {
+    for (const number of [0, 1_000_000_000]) {
+      const board = { ...BOARD, tasks: [task(1, 'l1', { number })] };
+      assert.throws(() => boardToImport(SNAPSHOT, board, { now: NOW }), MappingError);
+    }
+    const board = { ...BOARD, tasks: [task(1, 'l1', { number: 999_999_999 })] };
+    assert.equal(boardToImport(SNAPSHOT, board, { now: NOW }).bundle.issues[0].key_id, 999_999_999);
+  });
+
+  it('sends no source keys, which only the removed import API read', () => {
+    assert.doesNotMatch(JSON.stringify(project.bundle), /source_key/);
   });
 
   it('creates the custom fields only for what the project has, and none for the times', () => {
@@ -253,42 +268,40 @@ describe('Jooto to Tasklog: tasks', () => {
     ]);
   });
 
-  it('keeps comment authors only when linked in an administrator import, and fills missing bodies and times', () => {
+  it('puts the author name on top and links nobody unless an administrator imports with the author linked', () => {
     assert.deepEqual(first.comments, [
+      { content: '**担当 二郎**（Jooto での投稿者）\n\n了解', author_ref: null, author: '', created_at: '2026-03-02 01:00:00' },
       {
-        content: '**担当 二郎**（Jooto での投稿者）\n\n了解',
-        author_ref: 'u2',
-        author: '担当 二郎',
-        created_at: '2026-03-02 01:00:00',
-        source_key: 'cm1',
-      },
-      {
-        content: `**退会 九郎**（Jooto での投稿者）\n\n${ATTACHMENT_ONLY_COMMENT}`,
+        content: `**退会 九郎**（Jooto での投稿者）\n\n${ATTACHMENT_ONLY_COMMENT}\n\n添付: shot.png`,
         author_ref: null,
-        author: '退会 九郎',
+        author: '',
         created_at: '2026-04-01 00:00:02',
-        source_key: 'cm2',
       },
-      { content: '名前なし', author_ref: null, author: null, created_at: '2026-04-01 00:00:03', source_key: 'cm3' },
+      { content: '名前なし', author_ref: null, author: '', created_at: '2026-04-01 00:00:03' },
     ]);
     const linked = boardToImport(SNAPSHOT, BOARD, { now: NOW, authors: { isAdmin: true, linked: new Set(['u2']) } });
-    assert.equal(linked.bundle.issues[0].comments[0].content, '了解');
+    assert.deepEqual(linked.bundle.issues[0].comments[0], {
+      content: '了解',
+      author_ref: 'u2',
+      author: '担当 二郎',
+      created_at: '2026-03-02 01:00:00',
+    });
     const notAdmin = boardToImport(SNAPSHOT, BOARD, { now: NOW, authors: { isAdmin: false, linked: new Set(['u2']) } });
-    assert.ok(notAdmin.bundle.issues[0].comments[0].content.startsWith('**担当 二郎**'));
+    assert.deepEqual(
+      [notAdmin.bundle.issues[0].comments[0].content, notAdmin.bundle.issues[0].comments[0].author_ref],
+      ['**担当 二郎**（Jooto での投稿者）\n\n了解', null]
+    );
   });
 
-  it('lists attachments with the comment they belong to and leaves out an owner who is not in the project', () => {
+  it('leaves the comments out when asked', () => {
+    const project = boardToImport(SNAPSHOT, BOARD, { now: NOW, withoutComments: true });
+    assert.deepEqual(project.bundle.issues[0].comments, []);
+    assert.equal(project.counts.comments, 0);
+  });
+
+  it("sends every attachment to its issue by number, a comment's too", () => {
     assert.deepEqual(project.attachments, [
-      {
-        source_key: 'a1',
-        issue: 't1',
-        comment: 'cm2',
-        filename: 'shot.png',
-        content_type: 'image/png',
-        uploaded_at: '2026-03-02 02:00:00',
-        size: 10,
-        locator: 'attachment/1/shot.png',
-      },
+      { source_key: 'a1', key_id: 1, filename: 'shot.png', content_type: 'image/png', size: 10, locator: 'attachment/1/shot.png' },
     ]);
   });
 });
@@ -343,8 +356,33 @@ describe('Jooto to Tasklog: people and keys', () => {
       attachments: 1,
       attachmentBytes: 10,
     });
-    assert.equal(estimateRows(project.counts), 5 * 22 + 3 * 4 + 2 + 2 * 2 + 3 * 2 + 2 * 3 + 3 + 7);
+    assert.equal(estimateRows(project.counts), 5 * 21 + 3 * 3 + 2 + 2 * 2 + 3 * 2 + 2 * 3 + 3 + 6);
     assert.equal(freePlanNote(100_000), null);
     assert.match(freePlanNote(100_001) ?? '', /Free/);
+  });
+});
+
+describe('Jooto to Tasklog: the Home page', () => {
+  it('says where the project came from, how much came and what did not', () => {
+    const project = boardToImport(SNAPSHOT, BOARD, { now: NOW });
+    assert.deepEqual(homeWiki(project, 'org_zip', 1, ['閲覧者 1 人は招待していない'], '2026-04-01'), {
+      name: 'Home',
+      content: [
+        '# Web 改修',
+        '',
+        'Jooto（組織情報のエクスポート） から移行したプロジェクトです。',
+        '',
+        '- 取り込んだ日: 2026-04-01',
+        '- 取り込み元: Jooto（組織情報のエクスポート）',
+        '- 課題: 5 件',
+        '- コメント: 3 件',
+        '- 添付ファイル: 1 件（課題の添付として送るもの）',
+        '',
+        '## 取り込まなかったもの',
+        '',
+        '- 閲覧者 1 人は招待していない',
+      ].join('\n'),
+    });
+    assert.doesNotMatch(homeWiki(project, 'old_csv', 0, [], '2026-04-01').content, /取り込まなかったもの/);
   });
 });

@@ -6,12 +6,13 @@ import type {
   BundleIssue,
   BundleStatus,
   BundleUser,
+  BundleWiki,
   TasklogBundle,
 } from '../bundle.ts';
 import { emptyCounts } from './estimate.ts';
 import type { ImportCounts } from './estimate.ts';
 import { statusName, utcSql } from './model.ts';
-import type { JBoard, JDate, JList, JStatus, JTask, JUser, JootoSnapshot } from './model.ts';
+import type { JBoard, JDate, JList, JSourceKind, JStatus, JTask, JUser, JootoSnapshot } from './model.ts';
 
 /** Choices the person importing makes, and what the server said about the people. */
 export interface MappingOptions {
@@ -24,10 +25,12 @@ export interface MappingOptions {
   projectKeys?: ReadonlyMap<string, string>;
   /** Invite organisation viewers as guests and add project viewers as members. */
   includeViewers?: boolean;
+  /** Leave the comments out (`--no-comments`). */
+  withoutComments?: boolean;
   /**
-   * Which user refs the server links to a Tasklog user, and whether the importer is a space administrator. A comment
-   * keeps its author only when both hold; otherwise its body starts with the author's Jooto name. Unknown: every comment
-   * gets the name.
+   * Which user refs link to a Tasklog user, and whether the importer is a space administrator. A comment keeps its
+   * author only when both hold; otherwise its body starts with the author's Jooto name. Unknown: every comment gets the
+   * name.
    */
   authors?: { isAdmin: boolean; linked: ReadonlySet<string> };
 }
@@ -45,25 +48,22 @@ export interface ListDecision {
   tasks: number;
 }
 
-/** An attachment to send after the issues, with where to read it from. */
+/** An attachment to send once the project is created, with where to read it from. */
 export interface AttachmentToSend {
+  /** The attachment's key in the export, which the record of what was sent goes by. */
   source_key: string;
-  /** The source key of the issue. */
-  issue: string;
-  /** The source key of the comment the file was attached to. */
-  comment?: string;
+  /** The number of the issue it goes to. */
+  key_id: number;
   filename: string;
   content_type: string;
-  uploaded_at?: string;
-  owner_ref?: string;
+  /** Bytes, or null when the export does not say. */
   size: number | null;
-  locator: string;
+  /** Null when the export holds no file for it. */
+  locator: string | null;
 }
 
 /** One Jooto project as a Tasklog import. */
 export interface ProjectImport {
-  source: string;
-  has_ids: boolean;
   fingerprint: string;
   source_project_key: string;
   name: string;
@@ -86,11 +86,26 @@ export const ARCHIVE_STATUS = 'アーカイブ';
 export const FIELD_STATUS = 'Jooto ステータス';
 export const FIELD_ORIGINAL_LIST = '元のリスト';
 export const ATTACHMENT_ONLY_COMMENT = '（添付ファイルのみのコメント）';
+/** The largest issue number Tasklog takes from an import. */
+export const MAX_KEY_ID = 999_999_999;
+const SOURCE_LABELS: Readonly<Record<JSourceKind, string>> = {
+  org_zip: 'Jooto（組織情報のエクスポート）',
+  old_csv: 'Jooto（旧エクスポート CSV）',
+  new_csv: 'Jooto（新エクスポート CSV）',
+};
 const ARCHIVE_COLOR = '#9E9E9E';
 const STATUS_ORDER: readonly JStatus[] = ['to_do', 'in_progress', 'done', 'cancel', 'pending'];
 const CLOSED_LIST_NAMES = new Set(['完了', '完了済み', '済', '終了', 'クローズ', 'done', 'closed', 'complete', 'completed']);
 const PRIORITY_LABELS: Readonly<Partial<Record<string, number>>> = { '優先度:高': 2, '優先度:中': 3, '優先度:低': 4 };
 const NORMAL_PRIORITY = 3;
+
+/** The export cannot become a bundle Tasklog takes as it is. */
+export class MappingError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MappingError';
+  }
+}
 
 /** A project key as Tasklog stores it: upper-case letters, digits and `_`, at most 20 characters. */
 const sanitizeProjectKey = (raw: string): string =>
@@ -238,18 +253,21 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
   let commentClock = options.now.getTime();
   const attachments: AttachmentToSend[] = [];
 
-  const commentOf = (comment: JTask['comments'][number]): BundleComment => {
+  /** A comment, by its author when they link and an administrator imports, else with their name on top of the text. */
+  const commentOf = (comment: JTask['comments'][number], files: readonly string[]): BundleComment => {
     const authorRef = ref(comment.author_key);
     const name = comment.author_name || (comment.author_key === null ? '' : (nameOf.get(comment.author_key) ?? ''));
     const keepsAuthor = authorRef !== null && options.authors?.isAdmin === true && options.authors.linked.has(authorRef);
-    const body = comment.body || ATTACHMENT_ONLY_COMMENT;
+    // The files go to the issue, as the upload API knows no comments; the comment keeps their names.
+    const fileLines = files.map((file) => `添付: ${file}`).join('\n');
+    const text = comment.body || ATTACHMENT_ONLY_COMMENT;
+    const body = fileLines ? `${text}\n\n${fileLines}` : text;
     commentClock += 1000;
     return {
       content: keepsAuthor || !name ? body : `**${name}**（Jooto での投稿者）\n\n${body}`,
-      author_ref: authorRef,
-      author: name || null,
+      author_ref: keepsAuthor ? authorRef : null,
+      author: keepsAuthor ? name : '',
       created_at: comment.created_at ?? utcSql(new Date(commentClock)),
-      source_key: comment.key,
     };
   };
 
@@ -295,17 +313,22 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       keyId = ++maxNumber;
       warnings.push(`タスク「${task.title}」にタスク番号が無いため、${keyId} 番として取り込みます`);
     }
-    const comments = task.comments.map(commentOf);
+    if (!Number.isInteger(keyId) || keyId < 1 || keyId > MAX_KEY_ID)
+      throw new MappingError(
+        `${board.title}: タスク「${task.title}」のタスク番号 ${keyId} は取り込めません（1〜${MAX_KEY_ID.toLocaleString('en-US')} の整数のみ）`
+      );
+    const filesOf = new Map<string, string[]>();
     for (const attachment of task.attachments) {
-      const owner = ref(attachment.owner_key);
+      if (attachment.comment_key !== null)
+        filesOf.set(attachment.comment_key, [...(filesOf.get(attachment.comment_key) ?? []), attachment.file_name]);
+    }
+    const comments = options.withoutComments ? [] : task.comments.map((comment) => commentOf(comment, filesOf.get(comment.key) ?? []));
+    for (const attachment of task.attachments) {
       attachments.push({
         source_key: attachment.key,
-        issue: task.key,
-        ...(attachment.comment_key === null ? {} : { comment: attachment.comment_key }),
+        key_id: keyId,
         filename: attachment.file_name,
         content_type: attachment.content_type ?? 'application/octet-stream',
-        ...(attachment.uploaded_at === null ? {} : { uploaded_at: attachment.uploaded_at }),
-        ...(owner === null ? {} : { owner_ref: owner }),
         size: attachment.size,
         locator: attachment.locator,
       });
@@ -343,7 +366,6 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       created_by_ref: ref(task.creator_key),
       ...(task.created_at === null ? {} : { created_at: task.created_at }),
       ...(task.updated_at === null ? {} : { updated_at: task.updated_at }),
-      source_key: task.key,
       checklists,
       comments,
     };
@@ -351,8 +373,6 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
 
   const projectKey = projectKeyFor(board.title, options.projectKeys?.get(board.title));
   return {
-    source: snapshot.source.id,
-    has_ids: snapshot.source.has_ids,
     fingerprint: snapshot.source.fingerprint,
     source_project_key: board.key,
     name: board.title,
@@ -382,6 +402,33 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
     excluded_viewers: people.excluded,
     warnings,
   };
+}
+
+/**
+ * The project's Home page: where it came from, how much came, and what did not, so the people who open it know what to
+ * look for in Jooto.
+ */
+export function homeWiki(
+  project: Pick<ProjectImport, 'counts'> & { bundle: Pick<TasklogBundle, 'project'> },
+  kind: JSourceKind,
+  attachments: number,
+  notes: readonly string[],
+  today: string
+): BundleWiki {
+  const label = SOURCE_LABELS[kind];
+  const lines = [
+    `# ${project.bundle.project.name}`,
+    '',
+    `${label} から移行したプロジェクトです。`,
+    '',
+    `- 取り込んだ日: ${today}`,
+    `- 取り込み元: ${label}`,
+    `- 課題: ${project.counts.issues} 件`,
+    `- コメント: ${project.counts.comments} 件`,
+    `- 添付ファイル: ${attachments} 件（課題の添付として送るもの）`,
+    ...(notes.length > 0 ? ['', '## 取り込まなかったもの', '', ...notes.map((note) => `- ${note}`)] : []),
+  ];
+  return { name: 'Home', content: lines.join('\n') };
 }
 
 /** Every project of a snapshot as an import. */

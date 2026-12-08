@@ -371,21 +371,18 @@ class SqliteSource implements JootoSource {
         continue;
       }
       const attachment = { id: text(row.id), file_name: text(row.file_name) };
+      // An attachment whose file the export lacks stays, so the import can name it among what it could not move.
       const entry = this.locate(attachment);
-      if (!entry) {
-        problems.add('エクスポートにファイルが無い添付は取り込みません');
-        continue;
-      }
       const commentKey = isBlank(row.comment_id) ? null : `cm${text(row.comment_id)}`;
       const found: JAttachment = {
         key: `a${attachment.id}`,
-        file_name: attachment.file_name || path.posix.basename(entry.path),
+        file_name: attachment.file_name || (entry ? path.posix.basename(entry.path) : `添付 ${attachment.id}`),
         content_type: textOrNull(row.content_type),
-        size: entry.size,
+        size: entry?.size ?? null,
         uploaded_at: this.timestamp(row.uploaded_at, problems),
         owner_key: userKey(row.owner_id),
         comment_key: commentKey,
-        locator: entry.path,
+        locator: entry?.path ?? null,
       };
       const task = text(row.task_id);
       let bucket = attachmentsOf.get(task);

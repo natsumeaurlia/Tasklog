@@ -73,8 +73,6 @@ export interface BundleComment {
   author: string | null;
   /** UTC, `YYYY-MM-DD HH:MM:SS`. */
   created_at: string;
-  /** The comment's key in the source, so the same comment is not imported twice. */
-  source_key?: string;
 }
 
 export interface BundleIssue {
@@ -105,8 +103,6 @@ export interface BundleIssue {
   /** UTC, `YYYY-MM-DD HH:MM:SS`. Absent: the time of the import. */
   created_at?: string;
   updated_at?: string;
-  /** The issue's key in the source, so the same issue is not imported twice. */
-  source_key?: string;
   checklists?: BundleChecklist[];
   comments: BundleComment[];
 }
@@ -121,9 +117,15 @@ export interface BundleHeader {
   customFields: BundleCustomField[];
 }
 
+export interface BundleWiki {
+  name: string;
+  content: string;
+}
+
 export interface TasklogBundle extends BundleHeader {
   format: 'tasklog-export-v1';
   issues: BundleIssue[];
+  wikis?: BundleWiki[];
 }
 
 /**
