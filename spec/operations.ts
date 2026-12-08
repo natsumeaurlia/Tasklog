@@ -480,6 +480,11 @@ const SECTIONS = [
       body: { name: str('カテゴリー名'), color: str('色（#RRGGBB）。空文字で色なし'), display_order: int('並び順') },
       cli: 'category edit',
     }),
+    pj('PUT', 'categories.reorder', '/categories/order', 'カテゴリーを並べ替える', {
+      description: 'プロジェクトの全部のカテゴリーを、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部のカテゴリー', 'category', 'ids', { required: true }) },
+      cli: 'category reorder',
+    }),
     pj('DELETE', 'categories.delete', '/categories/{category}', 'カテゴリーを削除する', {
       params: { project, category: id('カテゴリー', 'category') },
       cli: 'category remove',
@@ -518,6 +523,11 @@ const SECTIONS = [
         display_order: int('並び順'),
       },
       cli: 'status edit',
+    }),
+    pj('PUT', 'statuses.reorder', '/statuses/order', '状態を並べ替える', {
+      description: 'プロジェクトの全部の状態を、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部の状態', 'status', 'ids', { required: true }) },
+      cli: 'status reorder',
     }),
     pj('DELETE', 'statuses.delete', '/statuses/{status}', '状態を削除する', {
       params: { project, status: id('状態', 'status') },

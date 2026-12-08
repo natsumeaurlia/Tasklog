@@ -4,9 +4,11 @@ import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as categoryRoute from '../../routes/api/projects/[key]/categories/[id].ts';
 import * as categoriesRoute from '../../routes/api/projects/[key]/categories/index.ts';
+import * as categoryOrderRoute from '../../routes/api/projects/[key]/categories/order.ts';
 import * as issueTypesRoute from '../../routes/api/projects/[key]/issue-types/index.ts';
 import * as statusRoute from '../../routes/api/projects/[key]/statuses/[id].ts';
 import * as statusesRoute from '../../routes/api/projects/[key]/statuses/index.ts';
+import * as statusOrderRoute from '../../routes/api/projects/[key]/statuses/order.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -21,8 +23,10 @@ async function workspace() {
     {
       '/api/projects/:key': projectRoute,
       '/api/projects/:key/statuses': statusesRoute,
+      '/api/projects/:key/statuses/order': statusOrderRoute,
       '/api/projects/:key/statuses/:id': statusRoute,
       '/api/projects/:key/categories': categoriesRoute,
+      '/api/projects/:key/categories/order': categoryOrderRoute,
       '/api/projects/:key/categories/:id': categoryRoute,
       '/api/projects/:key/issue-types': issueTypesRoute,
     },
@@ -186,5 +190,44 @@ describe('editing statuses and categories', () => {
     const meta = await app.request('/api/projects/TASK', { headers: member });
     const names = (meta.data.categories as { name: string }[]).map((c) => c.name);
     assert.equal(names.at(-1), '先');
+  });
+});
+
+describe('reordering statuses and categories in one request', () => {
+  it('sets the whole order at once, or changes nothing when the list is not all of the project', async () => {
+    const { app, as, sqlite } = await workspace();
+    const admin = as('admin');
+    const order = (table: string, key = 'TASK') =>
+      (
+        sqlite
+          .prepare(
+            `SELECT x.id FROM ${table} x JOIN projects p ON p.id = x.project_id WHERE p.project_key = ? ORDER BY x.display_order, x.id`
+          )
+          .all(key) as { id: number }[]
+      ).map((r) => r.id);
+    const put = (table: string, ids: number[], headers = admin) =>
+      app.request(`/api/projects/TASK/${table}/order`, { method: 'PUT', headers, body: { ids } });
+
+    const reversed = order('statuses').reverse();
+    const res = await put('statuses', reversed);
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(
+      res.data.statuses.map((s: { id: number }) => s.id),
+      reversed
+    );
+    assert.deepEqual(order('statuses'), reversed);
+
+    for (const ids of [reversed.slice(1), [...reversed.slice(1), order('statuses', 'WEB')[0]]]) {
+      const refused = await put('statuses', ids);
+      assert.deepEqual([refused.status, refused.data.error?.code], [409, 'CONFLICT']);
+    }
+    assert.deepEqual([(await put('statuses', [reversed[0], reversed[0]])).status, (await put('statuses', [])).status], [400, 400]);
+    assert.deepEqual(order('statuses'), reversed);
+
+    // Who may reorder is who may edit one: a member reorders categories, and only a project admin statuses.
+    assert.equal((await put('statuses', order('statuses'), as('sato'))).status, 403);
+    const categories = order('categories').reverse();
+    assert.equal((await put('categories', categories, as('sato'))).status, 200);
+    assert.deepEqual(order('categories'), categories);
   });
 });

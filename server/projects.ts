@@ -228,6 +228,34 @@ export async function updateProjectResource(
   });
 }
 
+/**
+ * Sets the order of a project's statuses or categories in one statement: `ids` names every one of them, first to last.
+ * A list that leaves one out or names another project's changes nothing and answers 409, as the list changed meanwhile.
+ */
+export async function reorderProjectResource(
+  c: CloudContext,
+  guard: ProjectGuard,
+  { table, key }: { table: 'statuses' | 'categories'; key: string }
+): Promise<Response> {
+  return withProjectBody(c, guard, async ({ env, project, body }) => {
+    const ids = Array.isArray(body.ids) ? body.ids.map(Number) : [];
+    if (ids.length === 0 || !ids.every(Number.isSafeInteger) || new Set(ids).size !== ids.length) {
+      return error('ids に並べる順の ID を重複なく指定してください', 400);
+    }
+    const [updated, read] = await env.DB.batch([
+      env.DB.prepare(
+        `UPDATE ${table} SET display_order = (SELECT j.key + 1 FROM json_each(?1) j WHERE j.value = ${table}.id)
+          WHERE project_id = ?2
+            AND (SELECT COUNT(*) FROM ${table} WHERE project_id = ?2) = ?3
+            AND (SELECT COUNT(*) FROM ${table} WHERE project_id = ?2 AND id IN (SELECT value FROM json_each(?1))) = ?3`
+      ).bind(JSON.stringify(ids), project.id, ids.length),
+      env.DB.prepare(`SELECT * FROM ${table} WHERE project_id = ? ORDER BY display_order, id`).bind(project.id),
+    ]);
+    if (updated.meta.changes !== ids.length) return error('一覧が変わっています。読み込み直してから並べ替えてください', 409, 'CONFLICT');
+    return json({ [key]: read.results });
+  });
+}
+
 export async function deleteProjectResource(
   c: CloudContext,
   guard: ProjectGuard,

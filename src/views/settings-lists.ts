@@ -78,7 +78,10 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, me
     await refresh();
   }
 
-  /** Swaps a row with its neighbour and renumbers the whole list, as rows added before ordering existed share 0. */
+  /**
+   * Swaps a row with its neighbour and sends the whole order in one request, which the server applies at once, as rows
+   * added before ordering existed share 0.
+   */
   async function move(list: ApiData[], path: string, id: number, dir: number) {
     const order = [...list];
     const from = order.findIndex((item) => item.id === id);
@@ -86,13 +89,7 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, me
     if (from < 0 || to < 0 || to >= order.length) return;
     [order[from], order[to]] = [order[to], order[from]];
     try {
-      await Promise.all(
-        order.flatMap((item, index) =>
-          item.display_order !== index + 1
-            ? [api(`${base}${path}/${item.id}`, { method: 'PATCH', body: { display_order: index + 1 } })]
-            : []
-        )
-      );
+      await api(`${base}${path}/order`, { method: 'PUT', body: { ids: order.map((item) => item.id) } });
       toast('並び順を変更しました');
     } catch (err) {
       toast((err as Error).message, 'error');
