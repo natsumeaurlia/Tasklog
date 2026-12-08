@@ -12,8 +12,8 @@ export default defineScheduled(async (controller, env, ctx) => {
     ctx,
     origin: env.APP_URL || '',
   });
-  await pruneExpiredRateLimits(env.DB, scheduledAt.getTime());
-  await pruneCliAuthRequests(env.DB, scheduledAt.getTime());
+  const nowMs = scheduledAt.getTime();
+  await Promise.all([pruneExpiredRateLimits(env.DB, nowMs), pruneCliAuthRequests(env.DB, nowMs)]);
   if (result.failed > 0) {
     console.error(`Recurring issues cron completed with ${result.failed} failure(s), created ${result.created}`);
   }

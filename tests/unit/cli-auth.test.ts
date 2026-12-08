@@ -7,8 +7,8 @@ import * as cliAuthTokenRoute from '../../routes/api/cli-auth/token.ts';
 import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as apiKeysRoute from '../../routes/api/users/me/api-keys/index.ts';
 import { createSession, sha256Hex, sqlTime } from '../../server/auth.ts';
-import { pruneCliAuthRequests } from '../../server/cli-auth.ts';
-import type { Env } from '../../server/types.ts';
+import { decideCliAuthRequest, pollCliAuth, pruneCliAuthRequests, showCliAuthRequest, startCliAuth } from '../../server/cli-auth.ts';
+import type { AuthUser, Env } from '../../server/types.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -211,5 +211,91 @@ describe('CLI sign-in through the browser', () => {
       left.map((row) => row.device_code_hash),
       ['d-recent', 'd-live']
     );
+  });
+
+  it('batches D1 round-trips on polling and approval, and skips poll writes while miss-blocked', async () => {
+    const { DB, sqlite } = createMemoryDb();
+    await seedDemoDataIfEmpty({ DB });
+    let trips = 0;
+    const rawMap = new WeakMap<object, D1PreparedStatement>();
+    const wrapStmt = (stmt: D1PreparedStatement): D1PreparedStatement => {
+      const wrapped = {
+        bind(...args: unknown[]) {
+          return wrapStmt(stmt.bind(...args));
+        },
+        async first<T = unknown>(col?: string) {
+          trips++;
+          return col === undefined ? stmt.first<T>() : stmt.first<T>(col);
+        },
+        async all<T = unknown>() {
+          trips++;
+          return stmt.all<T>();
+        },
+        async run<T = unknown>() {
+          trips++;
+          return stmt.run<T>();
+        },
+      } as unknown as D1PreparedStatement;
+      rawMap.set(wrapped, stmt);
+      return wrapped;
+    };
+    const countedDb = {
+      prepare: (sql: string) => wrapStmt(DB.prepare(sql)),
+      async batch<T = unknown>(stmts: D1PreparedStatement[]) {
+        trips++;
+        return DB.batch<T>(stmts.map((s) => rawMap.get(s) ?? s));
+      },
+    } as unknown as D1Database;
+
+    const req = new Request('https://tasklog.test/api/cli-auth/requests', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '203.0.113.20' },
+    });
+    const admin = sqlite
+      .prepare("SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE user_id = 'admin'")
+      .get() as unknown as AuthUser;
+
+    const started = await (
+      await startCliAuth(countedDb, req, { client_name: 'laptop', client_version: '2.2.0' })
+    ).json<{ device_code: string; user_code: string }>();
+
+    trips = 0;
+    const pending = await pollCliAuth(countedDb, req, { device_code: started.device_code });
+    assert.deepEqual(await pending.json(), { status: 'pending' });
+    assert.equal(trips, 1, 'pending poll takes 1 D1 round-trip');
+
+    trips = 0;
+    const shown = await showCliAuthRequest(countedDb, admin, started.user_code);
+    assert.equal(shown.status, 200);
+    assert.equal(trips, 1, 'viewing a valid user code takes 1 D1 round-trip');
+
+    trips = 0;
+    const decided = await decideCliAuthRequest(countedDb, admin, req, started.user_code, { action: 'approve', expires_in_days: 30 });
+    assert.equal(decided.status, 200);
+    assert.equal(trips, 3, 'approving takes 3 D1 round-trips');
+
+    trips = 0;
+    const approved = await pollCliAuth(countedDb, req, { device_code: started.device_code });
+    assert.equal((await approved.json<{ status: string }>()).status, 'approved');
+    assert.equal(trips, 4, 'collecting an approved key takes 4 D1 round-trips');
+
+    const empty = await pollCliAuth(countedDb, req, { device_code: '' });
+    assert.equal(empty.status, 400);
+
+    for (let i = 0; i < 30; i++) {
+      const bad = await pollCliAuth(countedDb, req, { device_code: 'not-a-device-code' });
+      assert.equal(bad.status, 404);
+    }
+    const pollBefore = (
+      sqlite.prepare("SELECT count FROM rate_limits WHERE bucket_key = 'cliauth:poll:203.0.113.20'").get() as { count: number }
+    ).count;
+    trips = 0;
+    const blocked = await pollCliAuth(countedDb, req, { device_code: started.device_code });
+    assert.equal(blocked.status, 429);
+    assert.equal(trips, 1);
+    const pollAfter = (
+      sqlite.prepare("SELECT count FROM rate_limits WHERE bucket_key = 'cliauth:poll:203.0.113.20'").get() as { count: number }
+    ).count;
+    assert.equal(pollAfter, pollBefore, 'blocked poll does not write to the poll bucket');
   });
 });

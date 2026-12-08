@@ -15,7 +15,7 @@ export interface RateLimitVerdict {
   retryAfterSec: number;
 }
 
-interface RateLimitRow {
+export interface RateLimitRow {
   count: number;
   reset_at: string;
 }
@@ -30,21 +30,67 @@ function secondsUntil(resetAt: string, nowMs: number): number {
   return Math.max(1, Math.ceil((parseSqlUtcMs(resetAt) - nowMs) / 1000));
 }
 
-/**
- * Checks whether an existing rate-limit bucket is already exhausted without incrementing it.
- * Useful for failure-counted endpoints such as password sign-in.
- */
-export async function isRateLimited(db: D1Database, key: string, limit: number, nowMs = Date.now()): Promise<RateLimitVerdict> {
-  const nowStr = sqlTime(nowMs);
-  const row = await db
-    .prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ? AND reset_at > ?')
-    .bind(key, nowStr)
-    .first<RateLimitRow>();
+/** Prepared read of an active bucket for callers that batch the check with other queries. */
+export function rateLimitReadStmt(db: D1Database, key: string, nowMs = Date.now()): D1PreparedStatement {
+  return db.prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ? AND reset_at > ?').bind(key, sqlTime(nowMs));
+}
+
+/** Evaluates a row returned by `rateLimitReadStmt` without incrementing the bucket. */
+export function rateLimitReadVerdict(row: RateLimitRow | null | undefined, limit: number, nowMs = Date.now()): RateLimitVerdict {
   if (!row) return { allowed: true, count: 0, remaining: limit, retryAfterSec: 0 };
   if (row.count >= limit) {
     return { allowed: false, count: row.count, remaining: 0, retryAfterSec: secondsUntil(row.reset_at, nowMs) };
   }
   return { allowed: true, count: row.count, remaining: Math.max(0, limit - row.count), retryAfterSec: 0 };
+}
+
+/**
+ * Prepared upsert that increments `rule.key` only when `guard` is not already exhausted, so a single D1 batch
+ * can check a failure bucket and consume a traffic bucket without writing on requests that are already blocked.
+ */
+export function rateLimitConsumeUnlessBlockedStmt(
+  db: D1Database,
+  rule: RateLimitRule,
+  guard: { key: string; limit: number },
+  nowMs = Date.now()
+): D1PreparedStatement {
+  const nowStr = sqlTime(nowMs);
+  const nextReset = sqlTime(nowMs + rule.windowSec * 1000);
+  return db
+    .prepare(
+      `INSERT INTO rate_limits (bucket_key, count, reset_at)
+       SELECT ?, 1, ?
+       WHERE NOT EXISTS (
+         SELECT 1 FROM rate_limits WHERE bucket_key = ? AND reset_at > ? AND count >= ?
+       )
+       ON CONFLICT(bucket_key) DO UPDATE SET
+         count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
+         reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
+       RETURNING count, reset_at`
+    )
+    .bind(rule.key, nextReset, guard.key, nowStr, guard.limit, nowStr, nowStr, nextReset);
+}
+
+/** Evaluates a row returned by a `RETURNING count, reset_at` upsert against `rule.limit`. */
+export function rateLimitConsumeVerdict(row: RateLimitRow | null | undefined, rule: RateLimitRule, nowMs = Date.now()): RateLimitVerdict {
+  const count = row?.count ?? 1;
+  const resetAt = row?.reset_at ?? sqlTime(nowMs + rule.windowSec * 1000);
+  const allowed = count <= rule.limit;
+  return {
+    allowed,
+    count,
+    remaining: Math.max(0, rule.limit - count),
+    retryAfterSec: allowed ? 0 : secondsUntil(resetAt, nowMs),
+  };
+}
+
+/**
+ * Checks whether an existing rate-limit bucket is already exhausted without incrementing it.
+ * Useful for failure-counted endpoints such as password sign-in.
+ */
+export async function isRateLimited(db: D1Database, key: string, limit: number, nowMs = Date.now()): Promise<RateLimitVerdict> {
+  const row = await rateLimitReadStmt(db, key, nowMs).first<RateLimitRow>();
+  return rateLimitReadVerdict(row, limit, nowMs);
 }
 
 /**
@@ -64,15 +110,7 @@ export async function consumeRateLimit(db: D1Database, rule: RateLimitRule, nowM
     )
     .bind(rule.key, nextReset, nowStr, nowStr, nextReset)
     .first<RateLimitRow>();
-  const count = row?.count ?? 1;
-  const resetAt = row?.reset_at ?? nextReset;
-  const allowed = count <= rule.limit;
-  return {
-    allowed,
-    count,
-    remaining: Math.max(0, rule.limit - count),
-    retryAfterSec: allowed ? 0 : secondsUntil(resetAt, nowMs),
-  };
+  return rateLimitConsumeVerdict(row, rule, nowMs);
 }
 
 /** Clears one or more buckets (for example after a successful sign-in). */
