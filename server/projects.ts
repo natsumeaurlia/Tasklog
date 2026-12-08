@@ -147,17 +147,74 @@ export async function createColorOrderedResource(
     if (color !== '' && !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
     const orderSubquery = `(SELECT COALESCE(MAX(display_order), 0) + 1 FROM ${table} WHERE project_id = ?)`;
     const isClosed = body.is_closed ? 1 : 0;
+    const hiddenOnBoard = parseBoolFlag(body.hidden_on_board) ? 1 : 0;
     const sql = withClosed
-      ? `INSERT INTO ${table} (project_id, name, color, display_order, is_closed) VALUES (?, ?, ?, ${orderSubquery}, ?)`
+      ? `INSERT INTO ${table} (project_id, name, color, display_order, is_closed, hidden_on_board) VALUES (?, ?, ?, ${orderSubquery}, ?, ?)`
       : `INSERT INTO ${table} (project_id, name, color, display_order) VALUES (?, ?, ?, ${orderSubquery})`;
     const binds: (string | number)[] = [project.id, String(body.name).trim(), color, project.id];
-    if (withClosed) binds.push(isClosed);
+    if (withClosed) binds.push(isClosed, hiddenOnBoard);
     const res = await env.DB.prepare(sql)
       .bind(...binds)
       .run();
     const item: Record<string, unknown> = { id: res.meta.last_row_id, project_id: project.id, name: body.name, color };
-    if (withClosed) item.is_closed = isClosed;
+    if (withClosed) Object.assign(item, { is_closed: isClosed, hidden_on_board: hiddenOnBoard });
     return json({ [key]: item }, 201);
+  });
+}
+
+type UpdatableField = 'name' | 'color' | 'display_order' | 'is_closed' | 'hidden_on_board';
+
+/**
+ * Changes the fields of a status or category that the body carries, among `fields`. An empty colour is allowed only
+ * when `allowNoColor` is set, as categories may have none.
+ */
+export async function updateProjectResource(
+  c: CloudContext,
+  guard: ProjectGuard,
+  {
+    table,
+    key,
+    fields,
+    emptyNameError,
+    allowNoColor = false,
+  }: { table: 'statuses' | 'categories'; key: string; fields: readonly UpdatableField[]; emptyNameError: string; allowNoColor?: boolean }
+): Promise<Response> {
+  if (guard.denied) return guard.denied;
+  const id = digitsParam(c, 'id');
+  if (id === null) return apiNotFound(c);
+  return withProjectBody(c, guard, async ({ env, project, body }) => {
+    const set: Record<string, string | number> = {};
+    for (const field of fields) {
+      const value = body[field];
+      if (value === undefined) continue;
+      if (field === 'name') {
+        const name = String(value ?? '').trim();
+        if (!name) return error(emptyNameError, 400);
+        set.name = name;
+      } else if (field === 'color') {
+        const color = String(value ?? '').trim();
+        if (color === '' ? !allowNoColor : !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
+        set.color = color;
+      } else if (field === 'display_order') {
+        const order = Number(value);
+        if (!Number.isInteger(order) || order < 0) return error('並び順には 0 以上の整数を指定してください', 400);
+        set.display_order = order;
+      } else {
+        set[field] = parseBoolFlag(value) ? 1 : 0;
+      }
+    }
+    const cols = Object.keys(set);
+    if (cols.length === 0) return error('変更する項目を指定してください', 400);
+    const [updated, read] = await env.DB.batch([
+      env.DB.prepare(`UPDATE ${table} SET ${cols.map((col) => `${col} = ?`).join(', ')} WHERE id = ? AND project_id = ?`).bind(
+        ...cols.map((col) => set[col]),
+        Number(id),
+        project.id
+      ),
+      env.DB.prepare(`SELECT * FROM ${table} WHERE id = ? AND project_id = ?`).bind(Number(id), project.id),
+    ]);
+    if (updated.meta.changes === 0) return apiNotFound(c);
+    return json({ [key]: read.results[0] });
   });
 }
 

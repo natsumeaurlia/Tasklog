@@ -453,6 +453,12 @@ const SECTIONS = [
       cli: 'category add',
       tool: 'add_category',
     }),
+    pj('PATCH', 'categories.update', '/categories/{category}', 'カテゴリーを編集する', {
+      description: '送った項目だけを変える。',
+      params: { project, category: id('カテゴリー', 'category') },
+      body: { name: str('カテゴリー名'), color: str('色（#RRGGBB）。空文字で色なし'), display_order: int('並び順') },
+      cli: 'category edit',
+    }),
     pj('DELETE', 'categories.delete', '/categories/{category}', 'カテゴリーを削除する', {
       params: { project, category: id('カテゴリー', 'category') },
       cli: 'category remove',
@@ -472,8 +478,25 @@ const SECTIONS = [
       cli: 'milestone remove',
     }),
     pj('POST', 'statuses.create', '/statuses', '状態を追加する', {
-      body: { name: reqStr('状態名'), color: str('色（#RRGGBB）'), is_closed: bool('完了として扱う') },
+      body: {
+        name: reqStr('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+      },
       cli: 'status add',
+    }),
+    pj('PATCH', 'statuses.update', '/statuses/{status}', '状態を編集する', {
+      description: '送った項目だけを変える。完了扱いを変えると、期限切れの表示と未完了の件数が変わる。',
+      params: { project, status: id('状態', 'status') },
+      body: {
+        name: str('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+        display_order: int('並び順'),
+      },
+      cli: 'status edit',
     }),
     pj('DELETE', 'statuses.delete', '/statuses/{status}', '状態を削除する', {
       params: { project, status: id('状態', 'status') },

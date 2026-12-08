@@ -39,10 +39,16 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
       total = page.issues.length === 0 ? data.issues.length : page.total;
     }
 
+    // A status marked ボードに表示しない gets no column, and its issues stay off the board.
+    const columns: ApiData[] = meta.statuses.filter((s: ApiData) => !s.hidden_on_board);
+    const hiddenStatusIds = new Set(meta.statuses.filter((s: ApiData) => s.hidden_on_board).map((s: ApiData) => String(s.id)));
     const byStatus: Partial<Record<string, ApiData[]>> = {};
-    for (const s of meta.statuses) byStatus[s.id] = [];
+    for (const s of columns) byStatus[s.id] = [];
     // An issue whose status has no column goes to the first one.
-    for (const i of data.issues) (byStatus[i.status_id] || byStatus[meta.statuses[0]?.id])?.push(i);
+    for (const i of data.issues) {
+      if (hiddenStatusIds.has(String(i.status_id))) continue;
+      (byStatus[i.status_id] || byStatus[columns[0]?.id])?.push(i);
+    }
 
     container.innerHTML = `
       <div class="bl-section-head">
@@ -75,7 +81,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
       </div>
 
       <div class="board-columns">
-        ${meta.statuses
+        ${columns
           .map((s: ApiData) => {
             const cards = byStatus[s.id] || [];
             return `
