@@ -416,7 +416,9 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
 }
 
 const VALUE = (field: string) => `json_extract(j.value, '$.${field}')`;
-const ISSUE_OF_ROW = `JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
+// CROSS JOIN keeps the rows as the outer loop. Without it, the SQLite of D1 may scan the whole chunk once per issue of
+// the project, which grows with the square of the issues.
+const ISSUE_OF_ROW = `CROSS JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
 
 const INSERT_ISSUES = `INSERT INTO issues (
     project_id, key_id, issue_key, issue_type_id, summary, description,
@@ -486,16 +488,10 @@ export function commentRowStatements(db: D1Database, projectId: number, comments
 
 /** Sets parents, child key id to parent key id, within the project. */
 export function parentStatements(db: D1Database, projectId: number, links: readonly { c: number; p: number }[]): D1PreparedStatement[] {
-  return rowStatements(
-    db,
-    `UPDATE issues SET parent_issue_id = (
-       SELECT p.id FROM json_each(?2) j JOIN issues p ON p.project_id = ?1 AND p.key_id = ${VALUE('p')}
-       WHERE ${VALUE('c')} = issues.key_id
-     )
-     WHERE project_id = ?1 AND key_id IN (SELECT ${VALUE('c')} FROM json_each(?2) j)`,
-    projectId,
-    links
-  );
+  // One statement per link: an UPDATE cannot keep JSON rows as its outer loop, so a chunked one reads the chunk per issue.
+  const sql = `UPDATE issues SET parent_issue_id = (SELECT p.id FROM issues p WHERE p.project_id = ?1 AND p.key_id = ?3)
+     WHERE project_id = ?1 AND key_id = ?2`;
+  return links.map(({ c, p }) => db.prepare(sql).bind(projectId, c, p));
 }
 
 /** Relates issues by key id within the project. */
@@ -504,8 +500,8 @@ export function relationStatements(db: D1Database, projectId: number, pairs: rea
     db,
     `INSERT OR IGNORE INTO issue_relations (issue_id, related_issue_id)
      SELECT a.id, b.id FROM json_each(?2) j
-     JOIN issues a ON a.project_id = ?1 AND a.key_id = ${VALUE('a')}
-     JOIN issues b ON b.project_id = ?1 AND b.key_id = ${VALUE('b')}
+     CROSS JOIN issues a ON a.project_id = ?1 AND a.key_id = ${VALUE('a')}
+     CROSS JOIN issues b ON b.project_id = ?1 AND b.key_id = ${VALUE('b')}
      WHERE a.id <> b.id`,
     projectId,
     pairs
