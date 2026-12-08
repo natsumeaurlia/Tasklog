@@ -251,6 +251,51 @@ describe('import API: plan and start', () => {
   });
 });
 
+describe('import API: importing again as a new project', () => {
+  it('picks up the as_new import a lost answer or a stopped run left, and makes a new one only after it', async () => {
+    const { app, admin, count, start } = await workspace();
+    const board = header({ has_ids: false, users: [] });
+    await start(board);
+    const asNew = () => app.request('/api/migration/imports', { method: 'POST', headers: admin, body: { ...board, as_new: true } });
+    const first = await asNew();
+    assert.deepEqual([first.status, first.data.state, first.data.project.project_key], [201, 'created', 'BOARD_2']);
+    const projects = count('projects');
+
+    // The same request again, as a client sends it when the answer was lost.
+    const again = await asNew();
+    assert.deepEqual([again.status, again.data.state, again.data.import_id], [200, 'resumed', first.data.import_id]);
+    assert.equal(count('projects'), projects);
+
+    // A finished copy stays as it is: the next as_new makes another.
+    await app.request(`/api/migration/imports/${first.data.import_id}/finish`, { method: 'POST', headers: admin, body: {} });
+    const second = await asNew();
+    assert.deepEqual([second.status, second.data.state, second.data.project.project_key], [201, 'created', 'BOARD_3']);
+    // So does a copy of another file of a source without ids.
+    const other = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: { ...board, fingerprint: 'fp-other', as_new: true },
+    });
+    assert.deepEqual([other.status, other.data.project.project_key], [201, 'BOARD_4']);
+  });
+
+  it('numbers copies of a board with a long Japanese name, past the 50-byte LIKE limit of D1', async () => {
+    const { app, admin, all, start } = await workspace();
+    const sourceKey = '新しいウェブサイトの企画と制作のためのボード';
+    await start({ source_project_key: sourceKey, users: [] });
+    const anew = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: admin,
+      body: header({ source_project_key: sourceKey, users: [], fingerprint: 'fp-2', as_new: true }),
+    });
+    assert.equal(anew.status, 201, JSON.stringify(anew.data));
+    assert.deepEqual(
+      all('SELECT source_project_key FROM import_sources ORDER BY id').map((r) => r.source_project_key),
+      [sourceKey, `${sourceKey}#2`]
+    );
+  });
+});
+
 describe('import API: issues', () => {
   it('writes issues with what hangs off them once, however often a request is sent', async () => {
     const { all, count, queries, start, sendIssues } = await workspace();

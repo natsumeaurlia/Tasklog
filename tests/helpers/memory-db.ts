@@ -15,7 +15,33 @@ export function createMemoryDb(): { DB: D1Database; sqlite: DatabaseSync } {
     .sort()) {
     sqlite.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8'));
   }
+  likeWithD1Limit(sqlite);
   return { DB: sqliteAsD1(sqlite), sqlite };
+}
+
+/** D1 refuses a LIKE pattern over 50 bytes, which local SQLite takes. */
+const D1_MAX_LIKE_PATTERN_BYTES = 50;
+
+/** Replaces `LIKE` with SQLite's own rules (ASCII-only case folding, `%`, `_`, ESCAPE) plus D1's limit on the pattern. */
+function likeWithD1Limit(sqlite: DatabaseSync): void {
+  const fold = (text: string) => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const literal = (ch: string) => ch.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+  sqlite.function('like', { deterministic: true, varargs: true }, (...args: unknown[]) => {
+    const [pattern, value, escape] = args;
+    if (pattern === null || value === null) return null;
+    const text = String(pattern);
+    if (Buffer.byteLength(text) > D1_MAX_LIKE_PATTERN_BYTES) throw new Error('D1_ERROR: LIKE or GLOB pattern too complex');
+    let source = '';
+    const chars = Array.from(fold(text));
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (escape !== undefined && escape !== null && ch === fold(String(escape))) source += literal(chars[++i] ?? '');
+      else if (ch === '%') source += '[\\s\\S]*';
+      else if (ch === '_') source += '[\\s\\S]';
+      else source += literal(ch);
+    }
+    return new RegExp(`^${source}$`, 'u').test(fold(String(value))) ? 1 : 0;
+  });
 }
 
 /** The API key the demo seed gave a user, by handle. */

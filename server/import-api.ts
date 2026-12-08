@@ -195,15 +195,20 @@ export async function startImport(db: D1Database, importer: AuthUser, body: Requ
     .first<ImportRecord>();
   let recordKey = sourceKey;
   if (existing && truthy(body.as_new)) {
-    // Another import of the same source project: `KEY#2`, `KEY#3`... as the first free one.
+    // Another import of the same source project: `KEY#2`, `KEY#3`... The latest one this user may open that would
+    // resume goes on, so a request sent again after a lost answer, or the same run started again, adds no copy.
+    const prefix = `${sourceKey}#`;
     const { results } = await db
-      .prepare("SELECT source_project_key AS k FROM import_sources WHERE source = ? AND source_project_key LIKE ? ESCAPE '\\'")
-      .bind(source, `${sourceKey.replace(/[\\%_]/g, '\\$&')}#%`)
-      .all<{ k: string }>();
-    const taken = new Set(results.map((r) => r.k));
+      .prepare(importSelect('s.source = ? AND instr(s.source_project_key, ?) = 1 ORDER BY s.id DESC'))
+      .bind(importer.id, source, prefix)
+      .all<ImportRecord>();
+    const copies = results.filter((r) => /^[1-9]\d*$/.test(r.source_project_key.slice(prefix.length)));
+    const unfinished = copies.find((r) => importAccess(importer, r) && resumes(r, fingerprint));
+    if (unfinished) return continueImport(db, importer, unfinished, body, fingerprint, users);
+    const taken = new Set(copies.map((r) => r.source_project_key));
     let n = 2;
-    while (taken.has(`${sourceKey}#${n}`)) n++;
-    recordKey = `${sourceKey}#${n}`;
+    while (taken.has(`${prefix}${n}`)) n++;
+    recordKey = `${prefix}${n}`;
   } else if (existing) {
     return continueImport(db, importer, existing, body, fingerprint, users);
   }
@@ -235,6 +240,11 @@ export async function startImport(db: D1Database, importer: AuthUser, body: Requ
   );
 }
 
+/** Whether an import under way goes on with an export: the same file, or any later export of a source with ids. */
+function resumes(record: Pick<ImportRecord, 'status' | 'fingerprint' | 'has_ids'>, fingerprint: string): boolean {
+  return record.status === 'importing' && (record.fingerprint === fingerprint || Boolean(record.has_ids));
+}
+
 /** The same source project again: carry on with the import it started, or refuse. */
 async function continueImport(
   db: D1Database,
@@ -245,7 +255,7 @@ async function continueImport(
   users: BundleUser[]
 ): Promise<Response> {
   let state: 'resumed' | 'incremental' | null = null;
-  if (existing.status === 'importing' && (existing.fingerprint === fingerprint || existing.has_ids)) state = 'resumed';
+  if (resumes(existing, fingerprint)) state = 'resumed';
   else if (existing.status === 'done' && existing.has_ids) state = 'incremental';
   const access = importAccess(importer, existing);
   const exists = { code: 'IMPORT_EXISTS', message: 'このプロジェクトは取り込み済みです' };
