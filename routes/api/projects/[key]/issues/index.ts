@@ -6,6 +6,7 @@ import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.t
 import { PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { resolveTimes } from '#server/time-of-day.ts';
 import type { CustomFieldRow, IssueRow } from '#server/types.ts';
 
 type IssueListItem = IssueRow & {
@@ -336,10 +337,13 @@ export const POST = defineHandler(async (c) => {
 
   const body = await parseBody(request);
   if (!String(body.summary || '').trim()) return error('件名を入力してください', 400);
+  const times = resolveTimes({}, body);
+  if (times.error !== null) return error(times.error.message, 400, times.error.code);
   const checked = await checkIssueInput(env.DB, project.id, body);
   if (checked.error !== null) return error(checked.error, 400);
   const customFields = await mergeCustomFields(env.DB, project.id, body.custom_fields, {});
   if (customFields.error !== null) return error(customFields.error, 400);
-  const issue = await createIssue(env, ctx, user, project, checked.input, new URL(request.url).origin, customFields.values);
+  const origin = new URL(request.url).origin;
+  const issue = await createIssue(env, ctx, user, project, checked.input, origin, customFields.values, times.value);
   return json({ issue }, 201);
 });

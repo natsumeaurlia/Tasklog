@@ -3,7 +3,7 @@ import type { IssueChecklistItemRow, IssueChecklistRow, RequestBody } from './ty
 
 export type ChecklistItem = Pick<
   IssueChecklistItemRow,
-  'id' | 'content' | 'checked' | 'assignee_id' | 'start_date' | 'due_date' | 'position'
+  'id' | 'content' | 'checked' | 'assignee_id' | 'start_date' | 'due_date' | 'start_time' | 'due_time' | 'position'
 > & {
   assignee_name: string | null;
 };
@@ -20,6 +20,8 @@ type ChecklistJoinRow = {
   assignee_name: string | null;
   start_date: string | null;
   due_date: string | null;
+  start_time: string | null;
+  due_time: string | null;
   item_position: number | null;
 };
 
@@ -33,7 +35,7 @@ export function checklistsStatement(db: D1Database, issueId: number): D1Prepared
     .prepare(
       `SELECT cl.id AS checklist_id, cl.title, cl.position AS checklist_position,
               it.id AS item_id, it.content, it.checked, it.assignee_id, u.name AS assignee_name,
-              it.start_date, it.due_date, it.position AS item_position
+              it.start_date, it.due_date, it.start_time, it.due_time, it.position AS item_position
        FROM issue_checklists cl
        LEFT JOIN issue_checklist_items it ON it.checklist_id = cl.id
        LEFT JOIN users u ON u.id = it.assignee_id
@@ -61,6 +63,8 @@ export function groupChecklists(rows: readonly ChecklistJoinRow[]): Checklist[] 
       assignee_name: row.assignee_name,
       start_date: row.start_date ?? '',
       due_date: row.due_date ?? '',
+      start_time: row.start_time ?? '',
+      due_time: row.due_time ?? '',
       position: row.item_position ?? 0,
     });
   }

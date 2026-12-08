@@ -164,6 +164,8 @@ export interface IssueChecklistItemRow {
   assignee_id: number | null;
   start_date: string;
   due_date: string;
+  start_time: string;
+  due_time: string;
   position: number;
   created_at: string;
   updated_at: string;
@@ -207,6 +209,10 @@ export interface IssueRow {
   milestone_id: number | null;
   start_date: string | null;
   due_date: string | null;
+  /** `HH:MM`, or '' when the start date has no time. */
+  start_time: string;
+  /** `HH:MM`, or '' when the due date has no time. */
+  due_time: string;
   estimated_hours: number | null;
   actual_hours: number | null;
   custom_fields_json: string | null;

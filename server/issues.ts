@@ -20,6 +20,8 @@ import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
+import { resolveTimes } from './time-of-day.ts';
+import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type {
   AuthUser,
@@ -336,7 +338,9 @@ const TEXT_FIELD_SPECS: { field: keyof IssueRow; label: string }[] = [
   { field: 'summary', label: '件名' },
   { field: 'description', label: '詳細' },
   { field: 'start_date', label: '開始日' },
+  { field: 'start_time', label: '開始時刻' },
   { field: 'due_date', label: '期限日' },
+  { field: 'due_time', label: '期限時刻' },
 ];
 
 const FIELDS_BEFORE_CATEGORY = new Set<keyof IssueRow>([...TEXT_FIELD_SPECS.map((spec) => spec.field), 'status_id', 'issue_type_id']);
@@ -435,8 +439,14 @@ export async function applyIssueUpdate(
     }
   };
 
+  // The times are settled first: emptying a date takes its time off, and that is logged like any change.
+  const times = resolveTimes(issue, body);
+  if (times.error !== null) {
+    return { error: times.error.message, status: 400, code: times.error.code, issue: null, changeLog: null, commentId: null };
+  }
+  const textBody: RequestBody = { ...body, ...times.value };
   for (const { field, label } of TEXT_FIELD_SPECS) {
-    if (body[field] !== undefined) stageChange(field, label, body[field], String(body[field] || ''));
+    if (textBody[field] !== undefined) stageChange(field, label, textBody[field], String(textBody[field] || ''));
   }
   for (const { field, label, table } of FK_FIELD_SPECS) {
     if (body[field] !== undefined) {
@@ -723,7 +733,9 @@ export async function createIssue(
   body: CheckedIssueInput,
   /** The site origin that links in notification mail point to. */
   origin: string,
-  customFields: CustomFieldValues = {}
+  customFields: CustomFieldValues = {},
+  /** The times of the dates, from `resolveTimes`. Only the issue form sends them, so other ways in pass none. */
+  times: Partial<Record<TimeField, string>> = {}
 ): Promise<HydratedIssue<IssueRow>> {
   const summary = String(body.summary || '').trim();
   const description = String(body.description || '');
@@ -759,9 +771,9 @@ export async function createIssue(
     `INSERT INTO issues (
       project_id, key_id, issue_key, parent_issue_id, issue_type_id, summary, description,
       status_id, priority_id, assignee_id, category_id, milestone_id,
-      start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
+      start_date, due_date, start_time, due_time, estimated_hours, actual_hours, custom_fields_json,
       created_by, updated_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING *`
   )
     .bind(
@@ -779,6 +791,8 @@ export async function createIssue(
       body.milestone_id ? Number(body.milestone_id) : null,
       String(body.start_date || ''),
       String(body.due_date || ''),
+      times.start_time ?? '',
+      times.due_time ?? '',
       hours(body.estimated_hours),
       hours(body.actual_hours),
       JSON.stringify(customFields),

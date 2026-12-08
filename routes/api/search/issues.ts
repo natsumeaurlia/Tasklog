@@ -136,7 +136,7 @@ const DETAIL_JOINS = `LEFT JOIN issue_types it ON it.id = i.issue_type_id
   LEFT JOIN issues pi ON pi.id = i.parent_issue_id`;
 
 const HIT_BASE_COLUMNS = `i.id, i.project_id, i.key_id, i.issue_key, i.parent_issue_id, i.summary, i.status_id, i.priority_id,
-  i.resolution_id, i.assignee_id, i.category_id, i.milestone_id, i.start_date, i.due_date, i.estimated_hours,
+  i.resolution_id, i.assignee_id, i.category_id, i.milestone_id, i.start_date, i.due_date, i.start_time, i.due_time, i.estimated_hours,
   i.actual_hours, i.created_by, i.created_at, i.updated_at,
   p.project_key, p.name AS project_name,
   st.name AS status_name, st.color AS status_color, st.is_closed,
