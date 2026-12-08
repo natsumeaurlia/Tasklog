@@ -204,12 +204,13 @@ export async function pollCliAuth(db: D1Database, request: Request, body: unknow
 /**
  * Creates the key of an approved request and marks the request collected, in one transaction: the key exists exactly
  * when the request is consumed. A failed insert leaves the request approved to collect again, and of two polls at
- * once only the first still finds it approved.
+ * once only the first still finds it approved. An approver who is no longer active denies the request for good, so
+ * that the account coming back later does not turn the old approval into a key.
  */
 async function collectKey(db: D1Database, request: Request, row: PollRequestRow): Promise<Response> {
   const memo = row.client_name ? `tasklog CLI（${row.client_name}）` : 'tasklog CLI';
   const apiKey = newApiKey();
-  const [created, , approverRes] = await db.batch([
+  const [created, , , approverRes] = await db.batch([
     db
       .prepare(
         `INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at)
@@ -221,6 +222,13 @@ async function collectKey(db: D1Database, request: Request, row: PollRequestRow)
     db
       .prepare("UPDATE cli_auth_requests SET status = 'consumed' WHERE id = ? AND EXISTS (SELECT 1 FROM api_keys WHERE api_key = ?)")
       .bind(row.id, apiKey),
+    db
+      .prepare(
+        `UPDATE cli_auth_requests SET status = 'denied'
+          WHERE id = ? AND status = 'approved'
+            AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = cli_auth_requests.approved_by AND u.status = 'active')`
+      )
+      .bind(row.id),
     db.prepare('SELECT id, user_id, name, email, status FROM users WHERE id = ?').bind(row.approved_by),
   ]);
   const approver = approverRes.results[0] as ApproverRow | undefined;

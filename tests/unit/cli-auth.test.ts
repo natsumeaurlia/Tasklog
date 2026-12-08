@@ -250,6 +250,15 @@ describe('CLI sign-in through the browser', () => {
     const keys = h.countKeys();
     assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
     assert.equal(h.countKeys(), keys);
+
+    // The denial ends the request: bringing the account back does not turn the old approval into a key.
+    h.sqlite.prepare("UPDATE users SET status = 'active' WHERE user_id = 'sato'").run();
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
+    assert.equal(h.countKeys(), keys);
+    assert.equal(
+      (h.sqlite.prepare("SELECT status FROM cli_auth_requests WHERE client_name = 'dev-laptop'").get() as { status: string }).status,
+      'denied'
+    );
   });
 
   it('limits how often one address starts or guesses', async () => {
