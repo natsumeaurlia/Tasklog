@@ -11,6 +11,8 @@ export interface ApiRequest {
   query: Record<string, string>;
   /** JSON body, or undefined when the request has none. */
   body?: Record<string, unknown>;
+  /** Stops the request, and the wait for its answer, when it aborts. */
+  signal?: AbortSignal;
 }
 
 export interface ApiResponse {

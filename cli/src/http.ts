@@ -68,7 +68,7 @@ export async function fetchFrom(connection: Connection, path: string, init: Requ
 export function httpTransport(connection: Connection): Transport {
   return async (request) => {
     const query = new URLSearchParams(request.query).toString();
-    const init: RequestInit = { method: request.method, headers: { Accept: 'application/json' } };
+    const init: RequestInit = { method: request.method, headers: { Accept: 'application/json' }, signal: request.signal };
     if (request.body) {
       init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
       init.body = JSON.stringify(request.body);

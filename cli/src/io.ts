@@ -27,4 +27,6 @@ export interface Io {
   /** Opens a web page in the browser of this machine. Answers whether a browser was started. */
   openBrowser(url: string): Promise<boolean>;
   sleep(ms: number): Promise<void>;
+  /** Milliseconds on a clock that only moves forward, for deadlines. */
+  now(): number;
 }

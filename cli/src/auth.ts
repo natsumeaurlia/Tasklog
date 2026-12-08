@@ -162,14 +162,14 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
   io.err(`確認コード: ${started.user_code}`);
   if (open && !io.env.SSH_CONNECTION && !io.env.SSH_TTY) await io.openBrowser(target.href);
 
+  // The request lapses `expires_in` after the server answered: every wait and every poll ends by then.
+  const deadline = io.now() + started.expires_in * 1000;
   const intervalSec = Math.max(1, started.interval);
-  const intervalMs = intervalSec * 1000;
-  const expiresInMs = started.expires_in * 1000;
-  let waitMs = intervalMs;
-  for (let waited = 0; waited < expiresInMs;) {
+  let waitMs = intervalSec * 1000;
+  for (;;) {
+    if (deadline - io.now() <= waitMs) return { failed: EXPIRED };
     await io.sleep(waitMs);
-    waited += waitMs;
-    waitMs = intervalMs;
+    waitMs = intervalSec * 1000;
     let rawAnswer: unknown;
     try {
       rawAnswer = await send(transport, {
@@ -177,12 +177,15 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
         path: '/api/cli-auth/token',
         query: {},
         body: { device_code: started.device_code },
+        // Node takes whole milliseconds only.
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(deadline - io.now()))),
       });
     } catch (err) {
+      // Whatever stopped the poll, the request it asked about is gone by now.
+      if (io.now() >= deadline) return { failed: EXPIRED };
       if (err instanceof ApiError && err.status === 404) return { failed: EXPIRED };
       if (!(err instanceof ApiError && err.status === 429)) throw err;
       waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
-      if (waited + waitMs > expiresInMs) return { failed: EXPIRED };
       continue;
     }
     const answer = parseCollected(rawAnswer);
@@ -191,7 +194,6 @@ async function browserLogin(url: string, io: Io, open: boolean): Promise<Browser
     if (answer.status === 'denied') return { failed: 'ブラウザで拒否されました' };
     if (answer.status === 'expired') return { failed: EXPIRED };
   }
-  return { failed: EXPIRED };
 }
 
 async function login(argv: readonly string[], io: Io): Promise<number> {

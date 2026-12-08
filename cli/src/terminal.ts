@@ -94,5 +94,6 @@ export function terminalIo(): Io {
     fetch: fetchFrom,
     openBrowser,
     sleep: (ms) => delay(ms),
+    now: () => performance.now(),
   };
 }
