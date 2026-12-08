@@ -6,6 +6,7 @@ export type ChecklistItem = Pick<
   'id' | 'content' | 'checked' | 'assignee_id' | 'start_date' | 'due_date' | 'start_time' | 'due_time' | 'position'
 > & {
   assignee_name: string | null;
+  assignee_color: string | null;
 };
 export type Checklist = Pick<IssueChecklistRow, 'id' | 'title' | 'position'> & { items: ChecklistItem[] };
 
@@ -18,12 +19,26 @@ type ChecklistJoinRow = {
   checked: number | null;
   assignee_id: number | null;
   assignee_name: string | null;
+  assignee_color: string | null;
   start_date: string | null;
   due_date: string | null;
   start_time: string | null;
   due_time: string | null;
   item_position: number | null;
 };
+
+/** How many checklist items each issue of a list page has, and how many are done, for a query whose `page` holds the issue ids. */
+export const CHECKLIST_COUNTS_JOIN = `LEFT JOIN (
+  SELECT cl.issue_id, COUNT(*) AS checklist_total, SUM(ci.checked) AS checklist_done
+    FROM issue_checklists cl
+    JOIN issue_checklist_items ci ON ci.checklist_id = cl.id
+    WHERE cl.issue_id IN (SELECT id FROM page)
+    GROUP BY cl.issue_id
+) clc ON clc.issue_id = i.id`;
+
+/** The columns `CHECKLIST_COUNTS_JOIN` adds, 0 for an issue without checklist items. */
+export const CHECKLIST_COUNT_COLUMNS =
+  'COALESCE(clc.checklist_total, 0) AS checklist_total, COALESCE(clc.checklist_done, 0) AS checklist_done';
 
 const TITLE_MAX = 255;
 const CONTENT_MAX = 1000;
@@ -35,7 +50,7 @@ export function checklistsStatement(db: D1Database, issueId: number): D1Prepared
     .prepare(
       `SELECT cl.id AS checklist_id, cl.title, cl.position AS checklist_position,
               it.id AS item_id, it.content, it.checked, it.assignee_id, u.name AS assignee_name,
-              it.start_date, it.due_date, it.start_time, it.due_time, it.position AS item_position
+              u.avatar_color AS assignee_color, it.start_date, it.due_date, it.start_time, it.due_time, it.position AS item_position
        FROM issue_checklists cl
        LEFT JOIN issue_checklist_items it ON it.checklist_id = cl.id
        LEFT JOIN users u ON u.id = it.assignee_id
@@ -61,6 +76,7 @@ export function groupChecklists(rows: readonly ChecklistJoinRow[]): Checklist[] 
       checked: row.checked ?? 0,
       assignee_id: row.assignee_id,
       assignee_name: row.assignee_name,
+      assignee_color: row.assignee_color,
       start_date: row.start_date ?? '',
       due_date: row.due_date ?? '',
       start_time: row.start_time ?? '',

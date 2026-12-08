@@ -22,6 +22,16 @@ import {
 } from '../api.ts';
 import '../css/search.css';
 import { isImeComposing } from '../ime.ts';
+import {
+  checklistBadgeHtml,
+  hasChecklistItems,
+  itemAssigneeHtml,
+  itemDueHtml,
+  itemStartHtml,
+  itemSummaryHtml,
+  listedItems,
+} from './checklist-rows.ts';
+import type { ListedItem } from './checklist-rows.ts';
 
 /**
  * 課題の検索 (プロジェクト横断): the cross-project issue search. The conditions live in the query string,
@@ -177,7 +187,7 @@ const COLUMNS: Record<ColumnKey, Column> = {
         Number(i.child_count) > 0
           ? ` <span class="subtask-badge" title="完了した子課題 / 子課題">${ICONS.subtask} ${Number(i.child_closed_count)}/${Number(i.child_count)}</span>`
           : ''
-      }`,
+      }${hasChecklistItems(i) ? ` ${checklistBadgeHtml(i)}` : ''}`,
   },
   assignee: {
     label: '担当者',
@@ -723,6 +733,7 @@ async function renderResults(
   const to = Math.min(total, applied.offset + data.issues.length);
   const visible = columns.filter((c) => c.visible).map((c) => c.key);
   const expanded = new Map<number, ApiData[]>();
+  const expandedItems = new Map<number, ListedItem[]>();
   /** まとめて操作: whether rows show checkboxes, and the issues picked so far. */
   let bulk = false;
   const picked = new Map<number, ApiData>();
@@ -765,9 +776,12 @@ async function renderResults(
 
   const rowHtml = (issue: ApiData, child: boolean) => {
     const open = expanded.has(issue.id);
+    const hasChildren = Number(issue.child_count) > 0;
+    const hasItems = hasChecklistItems(issue);
+    const what = hasItems ? (hasChildren ? '子課題とチェックリスト' : 'チェックリスト') : '子課題';
     const expander =
-      !child && Number(issue.child_count) > 0
-        ? `<button type="button" class="issue-search-expand ${open ? 'open' : ''}" data-expand="${issue.id}" aria-expanded="${open}" aria-label="子課題を${open ? '閉じる' : '表示'}">${ICONS.chevronRight}</button>`
+      !child && (hasChildren || hasItems)
+        ? `<button type="button" class="issue-search-expand ${open ? 'open' : ''}" data-expand="${issue.id}" aria-expanded="${open}" aria-label="${what}を${open ? '閉じる' : '表示'}">${ICONS.chevronRight}</button>`
         : '';
     const pick = bulk
       ? `<td class="issue-search-pick"><input type="checkbox" data-pick="${issue.id}" aria-label="${esc(issue.issue_key)} を選択" ${picked.has(issue.id) ? 'checked' : ''} /></td>`
@@ -778,12 +792,29 @@ async function renderResults(
     </tr>`;
   };
 
+  // A checklist item under its issue: only its text, assignee and dates, and a click opens the issue.
+  const itemCells: Partial<Record<ColumnKey, (listed: ListedItem) => string>> = {
+    summary: itemSummaryHtml,
+    assignee: itemAssigneeHtml,
+    startDate: itemStartHtml,
+    dueDate: itemDueHtml,
+  };
+  const itemRowHtml = (issue: ApiData, listed: ListedItem) => `<tr class="issue-search-child" data-row="${esc(issue.issue_key)}">
+      ${bulk ? '<td class="issue-search-pick"></td>' : ''}<td class="issue-search-expander"></td>
+      ${visible.map((key) => `<td class="${COLUMNS[key].className || ''}">${itemCells[key]?.(listed) ?? ''}</td>`).join('')}
+    </tr>`;
+
   const shown = () => data.issues.flatMap((issue: ApiData) => [issue, ...(expanded.get(issue.id) || [])]) as ApiData[];
 
   const drawTable = () => {
     const rows = data.issues.length
       ? data.issues
-          .map((issue: ApiData) => rowHtml(issue, false) + (expanded.get(issue.id) || []).map((c) => rowHtml(c, true)).join(''))
+          .map(
+            (issue: ApiData) =>
+              rowHtml(issue, false) +
+              (expanded.get(issue.id) || []).map((c) => rowHtml(c, true)).join('') +
+              (expandedItems.get(issue.id) || []).map((listed) => itemRowHtml(issue, listed)).join('')
+          )
           .join('')
       : `<tr><td colspan="${visible.length + 2}"><div class="empty-state">条件に一致する課題はありません</div></td></tr>`;
     table.innerHTML = `${headHtml()}<tbody>${rows}</tbody>`;
@@ -809,8 +840,19 @@ async function renderResults(
     const expand = target.closest<HTMLElement>('[data-expand]');
     if (expand) {
       const id = Number(expand.dataset.expand);
-      if (expanded.has(id)) expanded.delete(id);
-      else expanded.set(id, (await api(`/api/search/issues?parentIssueId=${id}&sort=key&order=asc&count=100`)).issues);
+      if (expanded.has(id)) {
+        expanded.delete(id);
+        expandedItems.delete(id);
+      } else {
+        // The children and the checklist items are read side by side, each only when the issue has some.
+        const issue = data.issues.find((i: ApiData) => i.id === id);
+        const [children, detail] = await Promise.all([
+          Number(issue?.child_count) > 0 ? api(`/api/search/issues?parentIssueId=${id}&sort=key&order=asc&count=100`) : null,
+          issue && hasChecklistItems(issue) ? api(`/api/issues/${encodeURIComponent(issue.issue_key)}`) : null,
+        ]);
+        expanded.set(id, children?.issues ?? []);
+        if (detail) expandedItems.set(id, listedItems(detail.checklists, issue.is_closed));
+      }
       drawTable();
       return;
     }

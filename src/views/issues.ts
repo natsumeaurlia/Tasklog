@@ -30,6 +30,16 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
+import {
+  checklistBadgeHtml,
+  hasChecklistItems,
+  itemAssigneeHtml,
+  itemDueHtml,
+  itemStartHtml,
+  itemSummaryHtml,
+  listedItems,
+} from './checklist-rows.ts';
+import type { ListedItem } from './checklist-rows.ts';
 
 interface IssueFilter {
   [key: string]: string | number;
@@ -79,7 +89,8 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
   let searchMode: string = 'simple';
   let bulkMode = false;
   let selectedIds = new Set<number>();
-  let expandedParents = new Map<number, ApiData[]>(); // parentId -> children[]
+  // parentId -> the children and checklist items shown under it
+  let expandedParents = new Map<number, { children: ApiData[]; items: ListedItem[] }>();
   let activeIssueKey: string | null = null;
   const visibleCols: Record<string, boolean> = {
     category: true,
@@ -410,7 +421,9 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       const overdue = isOverdue(i.due_date, i.is_closed);
       const isExpanded = expandedParents.has(i.id);
       const hasChildren = Number(i.child_count || 0) > 0;
+      const hasItems = !isChildRow && hasChecklistItems(i);
       const doneChildren = Number(i.child_closed_count || 0);
+      const expandTitle = hasItems ? (hasChildren ? '子課題とチェックリストを展開' : 'チェックリストを展開') : '子課題を展開';
       return `
         <tr class="${selectedIds.has(i.id) ? 'row-selected' : ''} ${isChildRow ? 'child-expanded-row' : ''}" data-row-key="${esc(i.issue_key)}">
           ${
@@ -422,8 +435,8 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           }
           <td style="width:24px;padding-right:0;text-align:center;" data-stop-row-click>
             ${
-              hasChildren && !isChildRow
-                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="子課題を展開">${isExpanded ? '⌄' : '›'}</button>`
+              (hasChildren || hasItems) && !isChildRow
+                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="${expandTitle}">${isExpanded ? '⌄' : '›'}</button>`
                 : isChildRow
                   ? '<span class="text-muted">↳</span>'
                   : ''
@@ -438,9 +451,10 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
               <a href="/view/${esc(i.issue_key)}" data-nav="/view/${esc(i.issue_key)}" style="color:#222;">${esc(i.summary)}</a>
             </div>
             ${
-              hasChildren || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
+              hasChildren || hasItems || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
                 ? `<div class="issue-people-meta-inline">
                     ${hasChildren ? `<span class="subtask-badge" style="margin:0;" title="子課題">${ICONS.subtask} ${doneChildren}/${i.child_count}</span>` : ''}
+                    ${hasItems ? checklistBadgeHtml(i, 'margin:0;') : ''}
                     ${renderBallMiniHtml(i)}
                     ${renderReviewerMiniHtml(i)}
                   </div>`
@@ -470,13 +484,33 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       `;
     };
 
+    // A checklist item under its issue: only its text, assignee and dates, and a click opens the issue.
+    const renderItemRow = (parent: ApiData, listed: ListedItem) => `
+        <tr class="child-expanded-row checklist-item-row" data-row-key="${esc(parent.issue_key)}">
+          ${bulkMode ? '<td style="width:30px;" data-stop-row-click></td>' : ''}
+          <td style="width:24px;padding-right:0;text-align:center;"><span class="text-muted">↳</span></td>
+          <td style="width:88px;"></td>
+          <td style="width:128px;"></td>
+          <td style="min-width:240px;">${itemSummaryHtml(listed)}</td>
+          <td style="width:150px;white-space:nowrap;">${itemAssigneeHtml(listed)}</td>
+          <td style="width:104px;"></td>
+          ${visibleCols.category ? '<td></td>' : ''}
+          ${visibleCols.priority ? '<td></td>' : ''}
+          ${visibleCols.milestone ? '<td></td>' : ''}
+          ${visibleCols.created ? '<td></td>' : ''}
+          ${visibleCols.start_date ? `<td class="text-xs text-muted" style="white-space:nowrap;">${itemStartHtml(listed)}</td>` : ''}
+          ${visibleCols.due_date ? `<td class="text-xs ${listed.overdue ? 'due-overdue' : 'text-muted'}" style="white-space:nowrap;">${itemDueHtml(listed)}</td>` : ''}
+          ${visibleCols.updated ? '<td></td>' : ''}
+        </tr>`;
+
     const tableRowsHtml = data.issues.length
       ? data.issues
           .map((i: ApiData) => {
             const parentHtml = renderIssueRow(i, false);
-            const children = expandedParents.get(i.id);
-            const childHtml = children ? children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
-            return parentHtml + childHtml;
+            const opened = expandedParents.get(i.id);
+            const childHtml = opened ? opened.children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
+            const itemHtml = opened ? opened.items.map((listed) => renderItemRow(i, listed)).join('') : '';
+            return parentHtml + childHtml + itemHtml;
           })
           .join('')
       : `<tr><td colspan="14"><div class="empty-state">条件に一致する課題はありません</div></td></tr>`;
@@ -818,7 +852,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           load();
         } else {
           const detail = await api(`/api/issues/${encodeURIComponent(btn.dataset.parentKey!)}`);
-          expandedParents.set(pid, detail.children || []);
+          expandedParents.set(pid, { children: detail.children || [], items: listedItems(detail.checklists, detail.issue?.is_closed) });
           load();
         }
       };
