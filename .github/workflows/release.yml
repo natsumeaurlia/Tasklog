@@ -3,6 +3,14 @@ name: Release
 on:
   push:
     branches: [main]
+  # Publishes a release that already exists to npm again, for when only that step failed.
+  # Release Please does not report the same release as created twice, so a re-run of the push cannot do it.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish to npm, such as v2.3.0
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -13,6 +21,7 @@ concurrency:
 
 jobs:
   release-please:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -21,6 +30,9 @@ jobs:
       pull-requests: write
       id-token: write
       attestations: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
@@ -63,3 +75,50 @@ jobs:
             "release-assets/tasklog-dist-$TAG.tar.gz" \
             release-assets/SHA256SUMS.txt \
             --clobber
+
+  # Publishes tasklog-cli with npm Trusted Publishing: npm trusts this workflow file through OIDC, so no token is stored.
+  npm-publish:
+    needs: release-please
+    if: always() && (needs.release-please.outputs.release_created == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+      - uses: ./.github/actions/setup
+      - run: bun run build:cli
+      - run: bun run check:cli-package
+      - name: Check the npm version
+        run: |
+          NPM_VERSION=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$NPM_VERSION" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm $NPM_VERSION is older than 11.5.1, which Trusted Publishing needs"
+            exit 1
+          fi
+      - name: Check that the version matches the tag
+        run: |
+          VERSION=$(node -p "require('./cli/package.json').version")
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::cli/package.json is $VERSION, but the tag is $TAG"
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      # Only an exact match counts as published: npm answers a version it does not have with no output.
+      - name: Skip a version npm already has
+        id: published
+        run: |
+          PUBLISHED=$(npm view "tasklog-cli@$VERSION" version 2>/dev/null || true)
+          if [ "$PUBLISHED" = "$VERSION" ]; then
+            echo "tasklog-cli@$VERSION is already published"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish to npm
+        if: steps.published.outputs.skip != 'true'
+        working-directory: cli
+        run: npm publish --provenance --access public
