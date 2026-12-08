@@ -228,3 +228,74 @@ export interface ImportFinishRequest {
 
 /** Largest file sent in one request; a larger one goes in parts of this size. */
 export const SINGLE_UPLOAD_LIMIT = 32 * 1024 * 1024;
+
+/** Limits of one `POST .../issues` request. */
+export const ISSUE_REQUEST_LIMITS = { issues: 50, comments: 200, bytes: 900 * 1024 } as const;
+
+const encoder = new TextEncoder();
+const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(value)).length;
+
+/**
+ * An issue as one or more pieces that each fit in a request: an issue with too many comments, or too large with them,
+ * is sent again with the next comments. The server adds the comments of an issue it already has.
+ */
+export function issuePieces(issue: BundleIssue, limits = ISSUE_REQUEST_LIMITS): BundleIssue[] {
+  if (issue.comments.length <= limits.comments && jsonBytes(issue) <= limits.bytes) return [issue];
+  const pieces: BundleIssue[] = [];
+  let comments: BundleComment[] = [];
+  let bytes = jsonBytes({ ...issue, comments: [] });
+  for (const comment of issue.comments) {
+    const size = jsonBytes(comment) + 1;
+    if (comments.length > 0 && (comments.length >= limits.comments || bytes + size > limits.bytes)) {
+      pieces.push({ ...issue, comments });
+      comments = [];
+      bytes = jsonBytes({ ...issue, comments: [] });
+    }
+    comments.push(comment);
+    bytes += size;
+  }
+  pieces.push({ ...issue, comments });
+  return pieces;
+}
+
+/**
+ * The next request's worth of pieces from `start`: at most `size` pieces, 200 comments and 900KB, and never two pieces
+ * of one issue (the second relies on the first being in). The first piece is always taken.
+ */
+export function nextIssueRequest(
+  pieces: readonly BundleIssue[],
+  start: number,
+  size: number,
+  limits = ISSUE_REQUEST_LIMITS
+): BundleIssue[] {
+  const taken: BundleIssue[] = [];
+  const keys = new Set<string | undefined>();
+  let comments = 0;
+  let bytes = jsonBytes({ issues: [] });
+  for (const piece of pieces.slice(start, start + size)) {
+    const pieceBytes = jsonBytes(piece) + 1;
+    const fits = comments + piece.comments.length <= limits.comments && bytes + pieceBytes <= limits.bytes && !keys.has(piece.source_key);
+    if (taken.length > 0 && !fits) break;
+    taken.push(piece);
+    keys.add(piece.source_key);
+    comments += piece.comments.length;
+    bytes += pieceBytes;
+  }
+  return taken;
+}
+
+/**
+ * What is left to send of an import already under way: issues not imported yet in full, and of the imported ones only
+ * those with comments not imported yet, carrying just those comments.
+ */
+export function issuesToSend(
+  issues: readonly BundleIssue[],
+  importedIssues: ReadonlySet<string>,
+  importedComments: ReadonlySet<string>
+): BundleIssue[] {
+  return issues.flatMap((issue) => {
+    if (issue.source_key === undefined || !importedIssues.has(issue.source_key)) return [issue];
+    const comments = issue.comments.filter((comment) => comment.source_key === undefined || !importedComments.has(comment.source_key));
+    return comments.length > 0 ? [{ ...issue, comments }] : [];
+  });
+}
