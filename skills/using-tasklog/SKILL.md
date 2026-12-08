@@ -64,6 +64,9 @@ tasklog file download 15 -o report.pdf
 # 横断検索、自分のダッシュボード
 tasklog search "決済"
 tasklog dashboard --json
+
+# Jooto のエクスポート（組織情報の ZIP か CSV）を取り込む。plan は書き込まない
+tasklog import jooto plan jooto_export.zip
 ```
 
 ## GitHub 連携
