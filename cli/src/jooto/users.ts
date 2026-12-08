@@ -51,7 +51,9 @@ export function readUserMap(file: string | undefined): UserMap {
     throw new UsageError('--user-map は JSON のオブジェクトにしてください');
   for (const [key, value] of Object.entries(map)) {
     const valid =
-      value === null || (typeof value === 'number' && Number.isInteger(value)) || (typeof value === 'string' && value.includes('@'));
+      value === null ||
+      (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) ||
+      (typeof value === 'string' && EMAIL.test(value.trim().toLowerCase()));
     if (!valid) throw new UsageError(`--user-map の「${key}」の値は、メールアドレス、ユーザー ID（数値）、null のどれかにしてください`);
   }
   return map as UserMap;
@@ -82,6 +84,7 @@ export function decideUsers(
   active: readonly TasklogUser[]
 ): UserDecision[] {
   const byEmail = new Map(active.map((user) => [user.email.toLowerCase(), user]));
+  const activeIds = new Set(active.map((user) => user.id));
   // Unique trimmed display name -> user; null marks a shared name so display-name linking stays unambiguous.
   const byUniqueName = new Map<string, TasklogUser | null>();
   if (importer.isAdmin) {
@@ -101,7 +104,9 @@ export function decideUsers(
     });
     const value = map[userMapKey(user, map) ?? ''];
     if (value === null) return decision('none', 'map', null, null);
-    if (typeof value === 'number') return decision('existing', 'map', value, value);
+    // Only an id of an active user is taken: the server would drop one it does not have, and the author's name with it.
+    if (typeof value === 'number')
+      return activeIds.has(value) ? decision('existing', 'map', value, value) : decision('none', 'map', null, null);
     const email = (typeof value === 'string' ? value : user.email).trim().toLowerCase();
     const by = typeof value === 'string' ? 'map' : 'email';
     if (EMAIL.test(email)) {
@@ -129,6 +134,12 @@ export function linksFor(users: readonly Pick<BundleUser, 'ref'>[], decisions: R
 
 const RESULTS = { existing: '既存のユーザー', invite: '招待', none: '結び付けなし' } as const;
 const BASES = { map: '対応表', email: 'メールアドレス', name: '表示名' } as const;
+
+/** The ids of the user map that are not an active user of the server, which link no one. */
+export function unknownMappedIds(map: UserMap, active: readonly TasklogUser[]): [key: string, id: number][] {
+  const activeIds = new Set(active.map((user) => user.id));
+  return Object.entries(map).flatMap(([key, value]) => (typeof value === 'number' && !activeIds.has(value) ? [[key, value]] : []));
+}
 
 /** The table of §7.4: the Jooto name, what they become, and what decided it. */
 export function decisionRows(decisions: readonly UserDecision[]): { name: string; result: string; by: string }[] {

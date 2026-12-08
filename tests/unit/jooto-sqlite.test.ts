@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { importJooto } from '../../cli/src/import-jooto.ts';
 import { shapeOf } from '../../cli/src/jooto/inspect.ts';
 import { ExportError, openExportSource, sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import type { JBoard, JTask } from '../../importers/jooto/model.ts';
@@ -194,6 +195,40 @@ describe('openExportSource', () => {
     assert.deepEqual(source.meta.warnings, []);
   });
 
+  it('takes the creator of a task from all its activities, on any project, and the times from the project only', async () => {
+    const { task } = await firstBoard(zipFile({ sql: ["INSERT INTO activities VALUES (800, 2, 108, 1, 'move', '2026-01-01 00:00:00')"] }));
+    assert.equal(task('t108').creator_key, 'u1');
+    assert.equal(task('t108').created_at, '2026-01-05 00:00:00');
+    assert.equal(task('t108').updated_at, '2026-01-06 00:00:00');
+  });
+
+  it('finds a file whose name the ZIP keeps decomposed, and reports two that compose to the same name', async () => {
+    const decomposed = FIXTURE_FILES[303].name.normalize('NFD');
+    assert.notEqual(decomposed, FIXTURE_FILES[303].name);
+    const { task } = await firstBoard(zipFile({ fileNames: { 303: decomposed } }));
+    const found = task('t102').attachments[0];
+    assert.equal(found.locator, `attachment/303/${decomposed}`);
+    assert.equal(found.size, FIXTURE_FILES[303].data.length);
+
+    // U+0327 and U+0301 in either order compose to one name, which neither path is as it stands.
+    const composed = 'ȩ́.txt'.normalize('NFC');
+    const source = await open(
+      zipFile({
+        sql: [`UPDATE attachments SET name = '${composed}' WHERE id = 302`],
+        fileNames: { 302: 'ȩ́.txt' },
+        extraFiles: [{ name: 'attachment/302/ȩ́.txt', data: 'other' }],
+      })
+    );
+    const board = await source.readBoard('b1');
+    const twice = board.tasks.find((t) => t.key === 't103')!.attachments.find((a) => a.key === 'a302')!;
+    assert.equal(twice.locator, null);
+    assert.ok(
+      source.meta.warnings.some((w) => /文字の表し方（NFC と NFD）違いで複数あり/.test(w)),
+      source.meta.warnings.join('\n')
+    );
+    await source.close();
+  });
+
   it('reads nothing from a database of another shape and names what is missing', async () => {
     await assert.rejects(open(zipFile({ dropColumn: { table: 'items', column: 'checked' } })), (err: Error) => {
       assert.ok(err instanceof ExportError);
@@ -203,6 +238,34 @@ describe('openExportSource', () => {
       return true;
     });
     await assert.rejects(open(zipFile({ dropTable: 'comments' })), /テーブル: comments/);
+  });
+
+  it('points at an inspect command that runs as it is written', async () => {
+    const input = zipFile({ dropTable: 'comments' });
+    const message = await open(input).then(
+      () => '',
+      (err: Error) => err.message
+    );
+    const guided = /^tasklog import jooto (".*") --inspect の出力を添えて/m.exec(message);
+    assert.ok(guided, message);
+    assert.equal(JSON.parse(guided[1]), input);
+    assert.match(message, /README の本文はそのまま出る/);
+    const out: string[] = [];
+    const code = await importJooto([JSON.parse(guided[1]) as string, '--inspect'], {
+      env: {},
+      out: (text) => void out.push(text),
+      err: () => {},
+      interactive: false,
+      readInput: () => Promise.resolve(''),
+      inputLines: async function* () {},
+      ask: () => Promise.resolve(''),
+      connect: () => {
+        throw new Error('no server');
+      },
+      fetch: () => Promise.reject(new Error('no server')),
+    });
+    assert.equal(code, 0);
+    assert.match(out.join('\n'), /合うプロファイル: なし/);
   });
 
   it('asks for Node.js 22.13 when node:sqlite cannot be loaded', async () => {

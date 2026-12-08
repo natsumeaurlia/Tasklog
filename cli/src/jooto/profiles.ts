@@ -124,14 +124,16 @@ const assumedV0: SqliteProfile = {
                  WHERE t.board_id = ? ORDER BY cm.created_at, cm.id`,
     attachments: `SELECT id, task_id, comment_id, owner_id, name AS file_name, content_type, size, uploaded_at
                     FROM attachments WHERE board_id = ? ORDER BY id`,
-    taskTimes: `SELECT task_id, created_at, updated_at, creator_id FROM (
-                  SELECT task_id,
-                         MIN(created_at) OVER (PARTITION BY task_id) AS created_at,
-                         MAX(created_at) OVER (PARTITION BY task_id) AS updated_at,
-                         sender_id AS creator_id,
+    // The times come from the project's activities; the creator is the first sender among every activity of the task,
+    // on whatever project it was. Each is one pass with window functions, as activities may have no index on task_id.
+    taskTimes: `SELECT t.task_id, t.created_at, t.updated_at, c.creator_id FROM (
+                  SELECT task_id, MIN(created_at) AS created_at, MAX(created_at) AS updated_at
+                    FROM activities WHERE board_id = ?1 AND task_id IS NOT NULL GROUP BY task_id
+                ) t LEFT JOIN (
+                  SELECT task_id, sender_id AS creator_id,
                          ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at, id) AS rn
-                    FROM activities WHERE board_id = ? AND task_id IS NOT NULL
-                ) WHERE rn = 1`,
+                    FROM activities WHERE task_id IN (SELECT task_id FROM activities WHERE board_id = ?1)
+                ) c ON c.task_id = t.task_id AND c.rn = 1`,
   },
   isTimed: (value) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value),
   attachmentPaths: ({ id, file_name }) => [`${id}/${file_name}`, `${id}_${file_name}`, file_name],

@@ -254,6 +254,33 @@ describe('tasklog import jooto: sending', () => {
     assert.match(byEmail.out, /利用者B\s+既存のユーザー（ID \d+）\s+対応表/);
   });
 
+  it('links no one for a user map id the server does not have, and keeps the author name in the comment', async () => {
+    const { run, sqlite } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_無いID.csv', BOARD);
+    const map = path.join(scratch, 'unknown-id.json');
+    fs.writeFileSync(map, JSON.stringify({ 'name:山田 太郎': 99999 }));
+    const dry = await run([csv, '--target-key', 'NOID', '--user-map', map, '--dry-run']);
+    assert.match(dry.out, /山田 太郎\s+結び付けなし\s+対応表/);
+    assert.match(dry.err, /--user-map の「name:山田 太郎」のユーザー ID 99999 は Tasklog の有効なユーザーにいないため、結び付けません/);
+
+    const result = await run([csv, '--target-key', 'NOID', '--user-map', map]);
+    assert.equal(result.code, 0, result.err);
+    const first = sqlite
+      .prepare(
+        "SELECT c.content FROM issue_comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id WHERE p.project_key = 'NOID' ORDER BY c.id LIMIT 1"
+      )
+      .get() as { content: string };
+    assert.equal(first.content, '**山田 太郎**（Jooto での投稿者）\n\n了解');
+
+    for (const bad of [0, -1, 1.5, 'someone@', 'a b@example.com']) {
+      fs.writeFileSync(map, JSON.stringify({ 'name:山田 太郎': bad }));
+      await assert.rejects(
+        run([csv, '--target-key', 'NOID2', '--user-map', map, '--dry-run']),
+        /メールアドレス、ユーザー ID（数値）、null のどれか/
+      );
+    }
+  });
+
   it('stops a guest before anything is read or sent', async () => {
     const { run, sqlite, seen } = await tasklog();
     sqlite.prepare("UPDATE users SET role = 'guest' WHERE user_id = 'tanaka'").run();

@@ -8,7 +8,7 @@ import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import { UsageError } from '../../spec/client.ts';
-import { buildJootoExportZip } from '../helpers/jooto-export-fixture.ts';
+import { buildJootoExportZip, exportFiles } from '../helpers/jooto-export-fixture.ts';
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-jooto-cli-'));
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -62,6 +62,8 @@ describe('tasklog import jooto: options', () => {
     await usage([zipFile, '--all-projects', '--target-key', 'SITE'], /単一プロジェクト時のみ/);
     await usage([zipFile, '-p', '開発 Alpha', '-p', '営業チーム', '--target-name', 'x'], /単一プロジェクト時のみ/);
     await usage([csvFile, '--target-key', 'a'], /--target-key は 2〜20 文字/);
+    await usage([csvFile, '--target-key', '9999'], /--target-key を数字だけにはできません/);
+    await usage([zipFile, '--all-projects', '--project-key', '開発 Alpha=2026'], /プロジェクトキーを数字だけにはできません.*: 2026/);
     await usage([zipFile, '--list-projects', '-p', '開発 Alpha'], /--list-projects には/);
     await usage([zipFile, '--inspect', '--dry-run'], /--inspect には --json 以外/);
     await usage([csvFile, '--bogus'], /不明なオプション/);
@@ -71,6 +73,42 @@ describe('tasklog import jooto: options', () => {
     await usage([zipFile, '--dry-run'], /プロジェクトが 3 個あります/);
     await usage([zipFile, '-p', 'ありません', '--dry-run'], /-p のプロジェクトがありません: ありません/);
     await usage([csvFile, '-p', 'サンプル', '--dry-run'], /組織情報のエクスポート ZIP にだけ/);
+  });
+
+  it('stops before writing when one name given with -p belongs to several projects', async () => {
+    const twins = path.join(scratch, 'twins.zip');
+    fs.writeFileSync(twins, buildJootoExportZip({ sql: ["UPDATE boards SET title = '開発 Alpha' WHERE id = 2"] }));
+    const out = path.join(scratch, 'twins.json');
+    await usage([twins, '-p', '開発 Alpha', '-o', out], /同じ名前のプロジェクトが複数あるため、-p では 1 つに決められません: 開発 Alpha/);
+    assert.equal(fs.existsSync(out), false);
+  });
+
+  it('stops before writing when the output is an input, by a relative path, a link or inside an unpacked folder', async () => {
+    const original = fs.readFileSync(csvFile);
+    const relative = path.relative(process.cwd(), csvFile);
+    await usage([csvFile, '-o', relative], /出力先が入力のファイルと同じです/);
+    const link = path.join(scratch, 'link-to-input.csv');
+    fs.symlinkSync(csvFile, link);
+    await usage([csvFile, '-o', link], /出力先が入力のファイルと同じです/);
+    assert.deepEqual(fs.readFileSync(csvFile), original);
+
+    const folder = path.join(scratch, 'unpacked');
+    fs.mkdirSync(folder);
+    for (const file of exportFiles()) {
+      if (typeof file.name !== 'string') continue;
+      const target = path.join(folder, file.name);
+      if (file.data === undefined) fs.mkdirSync(target, { recursive: true });
+      else {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, file.data);
+      }
+    }
+    const database = fs.readFileSync(path.join(folder, 'export.sqlite'));
+    await usage([folder, '-p', '開発 Alpha', '-o', path.join(folder, 'export.sqlite')], /出力先が入力のファイルと同じです/);
+    assert.deepEqual(fs.readFileSync(path.join(folder, 'export.sqlite')), database);
+    const beside = path.join(folder, 'out.json');
+    assert.equal((await run([folder, '-p', '開発 Alpha', '-o', beside])).code, 0);
+    assert.equal(readJson(beside).format, 'tasklog-export-v1');
   });
 
   it('is reached through tasklog import, which lists it', async () => {
@@ -162,6 +200,13 @@ describe('tasklog import jooto: without a connection', () => {
     assert.equal(result.code, 0);
     assert.match(result.out, /合うプロファイル: /);
     assert.doesNotMatch(result.out, /admin@example\.com|開発 Alpha/);
+    const lines = result.out.trimEnd().split('\n');
+    assert.deepEqual(lines.slice(-2), [
+      'データベースの値（タスクの内容・氏名・メールアドレスなど）は含めていません。',
+      'ただし「入力」のファイル名、「最上位」のファイル名とフォルダ名、README の本文はそのまま表示しています。共有する前に、氏名やメールアドレスが含まれていないか確かめてください。',
+    ]);
+    const json = JSON.parse((await run([zipFile, '--inspect', '--json'])).out) as { verbatim: string[] };
+    assert.deepEqual(json.verbatim, ['input', 'top_level', 'readme']);
   });
 
   it('writes single-project -o identically to JSON.stringify(bundle, null, 2) across many issues and matches dry-run bytes', async () => {

@@ -7,8 +7,9 @@ import type { LoadSqlite } from './sqlite-source.ts';
 import { openExport } from './zip.ts';
 
 /**
- * What an organisation export holds, without any of its values: names of files, tables and columns, row counts, and
- * the shape of date-like values with every digit as `9` and every other character as `a`. It can be shared as it is.
+ * What an organisation export holds, without the values of its database: names of files, tables and columns, row
+ * counts, and the shape of date-like values with every digit as `9` and every other character as `a`. The input's file
+ * name, its top-level names and its README are shown as they are, as `verbatim` says.
  */
 export interface InspectReport {
   input: string;
@@ -21,6 +22,8 @@ export interface InspectReport {
   profile: string | null;
   /** What each profile lacks, when none fits. */
   missing: Record<string, ReturnType<typeof missingFor>>;
+  /** The fields that hold names and text of the input as they are, not values of the database. */
+  verbatim: ['input', 'top_level', 'readme'];
 }
 
 const SHAPES = 3;
@@ -82,6 +85,7 @@ export async function inspectExport(input: string, loadSqlite: LoadSqlite): Prom
         tables: tablesOf(db, schema),
         profile: profile?.id ?? null,
         missing: profile ? {} : Object.fromEntries(PROFILES.map((candidate) => [candidate.id, missingFor(candidate, schema)])),
+        verbatim: ['input', 'top_level', 'readme'],
       };
     } finally {
       db.close();

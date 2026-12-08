@@ -82,7 +82,8 @@ export function mismatchMessage(schema: Schema, input: string): string {
   lines.push('export.sqlite にあるテーブルと列:');
   for (const [table, columns] of schema) lines.push(`  ${table}: ${columns.map((column) => column.name).join(', ')}`);
   lines.push(
-    `tasklog import jooto inspect ${JSON.stringify(input)} の出力（値は含みません）を添えて、Tasklog の開発元に知らせてください。`
+    `tasklog import jooto ${JSON.stringify(input)} --inspect の出力を添えて、Tasklog の開発元に知らせてください。`,
+    'その出力は、データベースの値を含みません。入力のファイル名、最上位のファイル名とフォルダ名、README の本文はそのまま出るので、共有する前に氏名やメールアドレスが無いか確かめてください。'
   );
   return lines.join('\n');
 }
@@ -289,12 +290,38 @@ class SqliteSource implements JootoSource {
     return named;
   }
 
-  private locate(attachment: { id: string; file_name: string }): ExportEntry | undefined {
-    for (const folder of this.attachmentFolders)
-      for (const candidate of this.profile.attachmentPaths(attachment)) {
-        const entry = this.attachmentEntries.get(`${folder}${candidate}`);
-        if (entry) return entry;
+  /** The attachment files by their path in composed form, built the first time a path is not found as it is. */
+  private composedEntries: Map<string, ExportEntry[]> | null = null;
+
+  /**
+   * The file of an attachment: by its path as it is, else by the path in composed form (NFC), as an archiver may write
+   * names decomposed. Two files that are one name in composed form cannot be told apart, and are reported.
+   */
+  private locate(attachment: { id: string; file_name: string }, problems: Problems): ExportEntry | undefined {
+    const paths = this.attachmentFolders.flatMap((folder) =>
+      this.profile.attachmentPaths(attachment).map((candidate) => `${folder}${candidate}`)
+    );
+    for (const candidate of paths) {
+      const entry = this.attachmentEntries.get(candidate);
+      if (entry) return entry;
+    }
+    if (this.composedEntries === null) {
+      this.composedEntries = new Map();
+      for (const [entryPath, entry] of this.attachmentEntries) {
+        const key = entryPath.normalize('NFC');
+        const list = this.composedEntries.get(key);
+        if (list) list.push(entry);
+        else this.composedEntries.set(key, [entry]);
       }
+    }
+    for (const candidate of paths) {
+      const found = this.composedEntries.get(candidate.normalize('NFC'));
+      if (found?.length === 1) return found[0];
+      if (found && found.length > 1) {
+        problems.add('同じ名前のファイルが文字の表し方（NFC と NFD）違いで複数あり、どれか決められない添付をファイルが無いものとしました');
+        return undefined;
+      }
+    }
     return undefined;
   }
 
@@ -385,7 +412,7 @@ class SqliteSource implements JootoSource {
       }
       const attachment = { id: text(row.id), file_name: text(row.file_name) };
       // An attachment whose file the export lacks stays, so the import can name it among what it could not move.
-      const entry = this.locate(attachment);
+      const entry = this.locate(attachment, problems);
       const commentKey = isBlank(row.comment_id) ? null : `cm${text(row.comment_id)}`;
       const found: JAttachment = {
         key: `a${attachment.id}`,

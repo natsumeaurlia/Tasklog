@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
 import type { Transport } from '../../spec/client.ts';
@@ -27,7 +27,7 @@ import { openCsv } from './jooto/source.ts';
 import type { JootoSource } from './jooto/source.ts';
 import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
-import { decideUsers, decisionRows, linksFor, readUserMap, userMapKey, withMappedEmails } from './jooto/users.ts';
+import { decideUsers, decisionRows, linksFor, readUserMap, unknownMappedIds, userMapKey, withMappedEmails } from './jooto/users.ts';
 import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
 import { ZipError } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
@@ -155,6 +155,34 @@ function checkWritable(out: string): void {
   }
 }
 
+/** Every file an input reads: the file itself, or each file under an exported folder, `export.sqlite` among them. */
+function* inputFiles(inputs: readonly string[]): Generator<string> {
+  for (const input of inputs) {
+    if (!isDirectory(input)) {
+      yield input;
+      continue;
+    }
+    for (const entry of readdirSync(input, { recursive: true, withFileTypes: true }))
+      if (!entry.isDirectory()) yield path.join(entry.parentPath, entry.name);
+  }
+}
+
+/** Stops before anything is written when the output is one of the input files, by any path that leads to it. */
+function checkNotInput(out: string, inputs: readonly string[]): void {
+  const target = statSync(out, { throwIfNoEntry: false });
+  if (!target) return;
+  const real = realpathSync(out);
+  for (const file of inputFiles(inputs)) {
+    const input = statSync(file, { throwIfNoEntry: false });
+    if (!input) continue;
+    if ((input.dev === target.dev && input.ino === target.ino) || realpathSync(file) === real)
+      throw new UsageError(`出力先が入力のファイルと同じです: ${out}（${file}）。別のファイル名を指定してください`);
+  }
+}
+
+/** A key of digits only is read by Tasklog as a project id in a URL, so the project could not be found again by its key. */
+const DIGITS_ONLY = /^\d+$/;
+
 function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
   const on = (name: string) => flagOn(parsed, name);
   const [allProjects, includeArchived, allowPartial, dryRun, push, json] = [
@@ -177,6 +205,7 @@ function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
       throw new UsageError(`--project-key は "<プロジェクト名>=<キー>" の形で指定してください: ${pair}`);
     const key = pair.slice(at + 1).trim();
     if (!/^[A-Za-z0-9_]{2,20}$/.test(key)) throw new UsageError(`プロジェクトキーは英数字と _ の 2〜20 文字にしてください: ${key}`);
+    if (DIGITS_ONLY.test(key)) throw new UsageError(`プロジェクトキーを数字だけにはできません（英字か _ を含めてください）: ${key}`);
     projectKeys.set(pair.slice(0, at).trim(), key);
   }
   for (const list of [...all(parsed, 'closed-list'), ...all(parsed, 'open-list')])
@@ -194,6 +223,10 @@ function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
     [
       targetKey !== undefined && !/^[A-Z0-9_]{2,20}$/.test(targetKey),
       '--target-key は 2〜20 文字の英大文字・数字・アンダースコア（例: PROJ_NEW）で指定してください',
+    ],
+    [
+      targetKey !== undefined && DIGITS_ONLY.test(targetKey),
+      '--target-key を数字だけにはできません（英字か _ を含めてください。例: PROJ_2026）',
     ],
     [targetName !== undefined && targetName === '', '--target-name に空の名前は指定できません'],
     [
@@ -276,6 +309,11 @@ function selectBoards(source: JootoSource, options: Options): BoardSummary[] {
   const missing = options.projects.filter((name) => !titles.includes(name));
   if (missing.length > 0)
     throw new UsageError(`-p のプロジェクトがありません: ${missing.join('、')}（一覧は --list-projects で確認できます）`);
+  const shared = options.projects.filter((name) => titles.filter((title) => title === name).length > 1);
+  if (shared.length > 0)
+    throw new UsageError(
+      `同じ名前のプロジェクトが複数あるため、-p では 1 つに決められません: ${shared.join('、')}。全部を取り込むなら --all-projects、1 つだけなら Jooto で名前を変えてからエクスポートし直してください`
+    );
   if (options.projects.length > 0) return source.boards.filter((board) => options.projects.includes(board.title));
   if (options.allProjects) {
     const picked = source.boards.filter((board) => options.includeArchived || !board.archived);
@@ -566,6 +604,12 @@ async function listProjects(source: JootoSource, io: Io, json: boolean): Promise
   return 0;
 }
 
+/** What `--inspect` shows as it is, said at the end of its output and wherever it is asked for. */
+export const VERBATIM_NOTE = [
+  'データベースの値（タスクの内容・氏名・メールアドレスなど）は含めていません。',
+  'ただし「入力」のファイル名、「最上位」のファイル名とフォルダ名、README の本文はそのまま表示しています。共有する前に、氏名やメールアドレスが含まれていないか確かめてください。',
+];
+
 function inspectLines(report: InspectReport): string[] {
   const lines = [
     `入力: ${report.input}（ファイル ${report.entries} 個、合計 ${formatBytes(report.total_bytes)}）`,
@@ -591,7 +635,7 @@ function inspectLines(report: InspectReport): string[] {
     if (missing.tables.length > 0) lines.push(`    テーブル: ${missing.tables.join(', ')}`);
     for (const [table, columns] of Object.entries(missing.columns)) lines.push(`    ${table} の列: ${columns.join(', ')}`);
   }
-  lines.push('', 'この出力に、タスクの内容・氏名・メールアドレスなどの値は含まれていません。');
+  lines.push('', ...VERBATIM_NOTE);
   return lines;
 }
 
@@ -784,7 +828,10 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     if (parsed.positionals.length === 0) throw new UsageError('一覧を表示する ZIP か CSV を指定してください');
   }
   const options = flagOn(parsed, 'list-projects') ? undefined : readOptions(parsed, deps);
-  if (options?.out !== undefined && options.out !== '-') checkWritable(options.out);
+  if (options?.out !== undefined && options.out !== '-') {
+    checkWritable(options.out);
+    checkNotInput(options.out, parsed.positionals);
+  }
   const connection = options ? connectionFor(options, io.env) : undefined;
   const transport = connection ? io.connect(connection, { sameOriginOnly: true }) : undefined;
   const importer = transport ? await whoImports(transport) : undefined;
@@ -796,8 +843,14 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     const run: Run = { io, deps, source, options, boards, keys: askedKeys(boards, options) };
     const allSourceUsers = sourceUsers(source);
     let decisions: UserDecision[] = [];
+    const mapWarnings: string[] = [];
     if (transport && importer) {
-      decisions = decideUsers(allSourceUsers, options.userMap, importer, await activeUsers(transport));
+      const active = await activeUsers(transport);
+      for (const [key, id] of unknownMappedIds(options.userMap, active))
+        mapWarnings.push(
+          `--user-map の「${key}」のユーザー ID ${id} は Tasklog の有効なユーザーにいないため、結び付けません（元の名前を本文に残します）`
+        );
+      decisions = decideUsers(allSourceUsers, options.userMap, importer, active);
       run.people = {
         importer,
         decisions: new Map(decisions.map((decision) => [decision.ref, decision])),
@@ -821,7 +874,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
       ...prepared.flatMap((p) => p.project.warnings.map((warning) => `${p.project.name}: ${warning}`)),
     ];
     const unused = Object.keys(options.userMap).filter((key) => !allSourceUsers.some((user) => userMapKey(user, options.userMap) === key));
-    warnings.push(...unused.map((key) => `--user-map の「${key}」に当たる Jooto のユーザーがいません`));
+    warnings.push(...unused.map((key) => `--user-map の「${key}」に当たる Jooto のユーザーがいません`), ...mapWarnings);
     const notes = [...source.notes];
     if (options.mode === 'file' && Object.values(options.userMap).some((value) => typeof value !== 'string'))
       notes.push('--user-map のユーザー ID と null は、-o で書き出した JSON には入りません（画面から取り込むときに選んでください）');

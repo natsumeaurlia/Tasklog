@@ -180,8 +180,14 @@ export interface ExportFixtureOptions {
   dropTable?: string;
   /** Attachments whose file the ZIP leaves out, by id. */
   omitFiles?: number[];
-  /** More attachments, each the same file as attachment `of` on the same task, under the new id. */
-  copies?: { id: number; of: number }[];
+  /** More attachments, each a copy of attachment `of` on the same task under the new id, with `data` as its bytes if given. */
+  copies?: { id: number; of: number; data?: Uint8Array }[];
+  /** The name an attachment's file has in the ZIP, by id, where it differs from the name in the database. */
+  fileNames?: Record<number, string>;
+  /** More files in the ZIP, by their path in it. */
+  extraFiles?: ZipFile[];
+  /** Statements run on the database once its rows are in. */
+  sql?: string[];
 }
 
 /** The bytes of a made-up `export.sqlite`. */
@@ -203,6 +209,7 @@ export function buildExportSqlite(options: ExportFixtureOptions = {}): Uint8Arra
       'INSERT INTO attachments SELECT ?, board_id, task_id, comment_id, owner_id, name, content_type, size, uploaded_at FROM attachments WHERE id = ?'
     );
     for (const { id, of } of options.copies ?? []) copy.run(id, of);
+    for (const statement of options.sql ?? []) db.exec(statement);
     if (options.dropColumn) db.exec(`ALTER TABLE ${options.dropColumn.table} DROP COLUMN ${options.dropColumn.column}`);
     if (options.dropTable) db.exec(`DROP TABLE ${options.dropTable}`);
     db.close();
@@ -221,8 +228,12 @@ export function exportFiles(options: ExportFixtureOptions = {}): ZipFile[] {
     { name: `${folder}/` },
     ...Object.entries(FIXTURE_FILES)
       .filter(([id]) => !options.omitFiles?.includes(Number(id)))
-      .map(([id, file]) => ({ name: `${folder}/${id}/${file.name}`, data: file.data })),
-    ...(options.copies ?? []).map(({ id, of }) => ({ name: `${folder}/${id}/${FIXTURE_FILES[of].name}`, data: FIXTURE_FILES[of].data })),
+      .map(([id, file]) => ({ name: `${folder}/${id}/${options.fileNames?.[Number(id)] ?? file.name}`, data: file.data })),
+    ...(options.copies ?? []).map(({ id, of, data }) => ({
+      name: `${folder}/${id}/${FIXTURE_FILES[of].name}`,
+      data: data ?? FIXTURE_FILES[of].data,
+    })),
+    ...(options.extraFiles ?? []),
   ];
 }
 
