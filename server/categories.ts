@@ -13,7 +13,7 @@ export interface IssueCategoryHydration {
   category_ids: number[];
 }
 
-type CategoryHydrationRow = IssueCategory & { issue_id: number };
+export type CategoryHydrationRow = IssueCategory & { issue_id: number };
 
 /**
  * The category ids a request body sets, or undefined when it names none. `category_ids` wins over `category_id`;
@@ -50,12 +50,15 @@ export const ANY_CATEGORY_SQL =
 
 /** Statements that replace the category list of an issue with `ids`. The caller writes `ids[0]` to `issues.category_id`. */
 export function buildCategorySyncStatements(db: D1Database, issueId: number, ids: readonly number[]): D1PreparedStatement[] {
-  return [
-    db.prepare('DELETE FROM issue_categories WHERE issue_id = ?').bind(issueId),
-    db
-      .prepare('INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT ?, value FROM json_each(?)')
-      .bind(issueId, JSON.stringify(ids)),
-  ];
+  const stmts: D1PreparedStatement[] = [db.prepare('DELETE FROM issue_categories WHERE issue_id = ?').bind(issueId)];
+  if (ids.length > 0) {
+    stmts.push(
+      db
+        .prepare('INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT ?, value FROM json_each(?)')
+        .bind(issueId, JSON.stringify(ids))
+    );
+  }
+  return stmts;
 }
 
 /** For code that inserts issues with one `category_id` directly: adds that category to the list of each issue in `issueIds`. */
@@ -94,9 +97,12 @@ export function attachCategories<T extends { id: number; category_id?: number | 
 ): (T & IssueCategoryHydration)[] {
   const byIssue = new Map<number, IssueCategory[]>();
   for (const row of rows) {
-    const list = byIssue.get(row.issue_id) ?? [];
+    let list = byIssue.get(row.issue_id);
+    if (!list) {
+      list = [];
+      byIssue.set(row.issue_id, list);
+    }
     if (!list.some((c) => c.id === row.id)) list.push({ id: row.id, name: row.name, color: row.color });
-    byIssue.set(row.issue_id, list);
   }
   return issues.map((issue) => {
     const list = byIssue.get(issue.id) ?? [];

@@ -40,7 +40,14 @@ type ExportedComment = Pick<IssueCommentRow, 'content' | 'change_log_json' | 'cr
 /** The values of `rows` grouped by the issue each belongs to, in the order of the rows. */
 function byIssue<R extends { issue_key: string }, T>(rows: R[], value: (row: R) => T): Map<string, T[]> {
   const out = new Map<string, T[]>();
-  for (const row of rows) out.set(row.issue_key, [...(out.get(row.issue_key) ?? []), value(row)]);
+  for (const row of rows) {
+    let bucket = out.get(row.issue_key);
+    if (!bucket) {
+      bucket = [];
+      out.set(row.issue_key, bucket);
+    }
+    bucket.push(value(row));
+  }
   return out;
 }
 
@@ -151,7 +158,8 @@ export const GET = defineHandler(async (c) => {
     start_time: string;
     due_time: string;
   };
-  for (const row of [...issueAssignees.results, ...issueWatchers.results] as ExportedPerson[]) userIdSet.add(row.user_id);
+  for (const row of issueAssignees.results as ExportedPerson[]) userIdSet.add(row.user_id);
+  for (const row of issueWatchers.results as ExportedPerson[]) userIdSet.add(row.user_id);
   for (const item of checklistItems.results as ExportedItem[]) if (item.assignee_id !== null) userIdSet.add(item.assignee_id);
   const users =
     userIdSet.size === 0
@@ -184,7 +192,12 @@ export const GET = defineHandler(async (c) => {
   const watcherRefs = byIssue(issueWatchers.results as ExportedPerson[], (r) => String(r.user_id));
   const itemsByChecklist = new Map<number, ExportedItem[]>();
   for (const item of checklistItems.results as ExportedItem[]) {
-    itemsByChecklist.set(item.checklist_id, [...(itemsByChecklist.get(item.checklist_id) ?? []), item]);
+    let bucket = itemsByChecklist.get(item.checklist_id);
+    if (!bucket) {
+      bucket = [];
+      itemsByChecklist.set(item.checklist_id, bucket);
+    }
+    bucket.push(item);
   }
   const checklistsByIssue = byIssue(checklists.results as { issue_key: string; id: number; title: string }[], (cl) => ({
     title: cl.title,

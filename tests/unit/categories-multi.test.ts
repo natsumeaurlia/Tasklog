@@ -114,6 +114,8 @@ describe('multiple categories per issue', () => {
     assert.equal(cleared.status, 200);
     assert.equal(cleared.data.issue.category_id, null);
     assert.deepEqual(cleared.data.issue.category_ids, []);
+    const bad = await app.request(`/api/issues/${key}`, { method: 'PATCH', headers: admin, body: { category_ids: ['bad'] } });
+    assert.equal(bad.status, 400);
   });
 
   it('logs a single category change in the place and wording it always had', async () => {

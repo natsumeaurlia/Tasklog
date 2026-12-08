@@ -50,9 +50,10 @@ async function workspace() {
       }
     }
   };
+  const queries = () => (DB as unknown as { _queries: () => number })._queries();
   const gantt = async (query: string, who = 'admin') =>
     (await app.request(`/api/gantt?${query}`, { headers: { 'X-API-Key': seededApiKey(sqlite, who) } })).data;
-  return { sqlite, app, admin, create, checklist, gantt };
+  return { sqlite, app, admin, create, checklist, gantt, queries };
 }
 
 describe('checklist progress in the lists', () => {
@@ -168,5 +169,21 @@ describe('checklist items in the gantt', () => {
     const res = await gantt('projects=TASK&checklistItems=true');
     assert.equal(res.checklistItems.length, 1000);
     assert.equal(res.checklistItemsTruncated, true);
+  });
+
+  it('hydrates gantt issues, child counts and checklist items in two route D1 batches', async () => {
+    const { create, checklist, gantt, queries } = await workspace();
+    const key = await create('クエリ数の確認', dated('2026-12-01'));
+    await checklist(key, '準備', [['項目', false, dated('2026-12-02')]]);
+
+    const beforePlain = queries();
+    await gantt('projects=TASK');
+    assert.equal(queries() - beforePlain, 4);
+
+    const beforeWithItems = queries();
+    const withItems = await gantt('projects=TASK&checklistItems=true');
+    assert.equal(queries() - beforeWithItems, 4);
+    assert.ok(withItems.checklistItems.some((item: { content: string }) => item.content === '項目'));
+    assert.equal('assignee_handle' in withItems.issues[0], false);
   });
 });

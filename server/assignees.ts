@@ -1,5 +1,5 @@
 import { attachCategories, categoryHydrationStatement } from './categories.ts';
-import type { IssueCategoryHydration } from './categories.ts';
+import type { CategoryHydrationRow, IssueCategoryHydration } from './categories.ts';
 import { recordActivity, notifyUsersAndEmail } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { nowSql } from './http.ts';
@@ -138,12 +138,20 @@ function orderWithPrimary<T>(items: T[], primaryId: number | null | undefined, g
   return [items[idx], ...items.slice(0, idx), ...items.slice(idx + 1)];
 }
 
-/** Reads the current assignees, reviewers, and ball holder for one issue in a single D1 batch. */
-export async function readCurrentIssuePeople(db: D1Database, issue: Pick<IssueRow, 'id' | 'assignee_id'>): Promise<CurrentIssuePeople> {
-  const [roleRes, ballRes] = await db.batch([
-    db.prepare('SELECT user_id, role FROM issue_assignees WHERE issue_id = ? ORDER BY rowid ASC').bind(issue.id),
-    db.prepare('SELECT user_id FROM issue_ball_holders WHERE issue_id = ?').bind(issue.id),
-  ]);
+/** Statements that read the current assignees, reviewers, and ball holder for one issue. */
+export function currentIssuePeopleStatements(db: D1Database, issueId: number): [D1PreparedStatement, D1PreparedStatement] {
+  return [
+    db.prepare('SELECT user_id, role FROM issue_assignees WHERE issue_id = ? ORDER BY rowid ASC').bind(issueId),
+    db.prepare('SELECT user_id FROM issue_ball_holders WHERE issue_id = ?').bind(issueId),
+  ];
+}
+
+/** Parses the results of `currentIssuePeopleStatements` for one issue. */
+export function parseCurrentIssuePeople(
+  issue: Pick<IssueRow, 'id' | 'assignee_id'>,
+  roleRes: D1Result,
+  ballRes: D1Result
+): CurrentIssuePeople {
   const roleRows = roleRes.results as { user_id: number; role: IssueAssigneeRole }[];
   const rawAssignees = roleRows.filter((r) => r.role === 'assignee').map((r) => r.user_id);
   const assigneeIds =
@@ -155,6 +163,12 @@ export async function readCurrentIssuePeople(db: D1Database, issue: Pick<IssueRo
   const reviewerIds = roleRows.filter((r) => r.role === 'reviewer').map((r) => r.user_id);
   const ballRow = ballRes.results[0] as { user_id: number | null } | undefined;
   return { assigneeIds, reviewerIds, ballHolderId: ballRow?.user_id ?? null };
+}
+
+/** Reads the current assignees, reviewers, and ball holder for one issue in a single D1 batch. */
+export async function readCurrentIssuePeople(db: D1Database, issue: Pick<IssueRow, 'id' | 'assignee_id'>): Promise<CurrentIssuePeople> {
+  const [roleRes, ballRes] = await db.batch(currentIssuePeopleStatements(db, issue.id));
+  return parseCurrentIssuePeople(issue, roleRes, ballRes);
 }
 
 /**
@@ -251,16 +265,12 @@ export function sameIdList(a: number[], b: number[]): boolean {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);
 }
 
-/**
- * Hydrates assignees, reviewers, ball holder and categories onto an array of issues using batched D1 queries (no N+1).
- * Falls back cleanly to `issue.assignee_id` when a row exists in `issues` without a matching `issue_assignees` row.
- */
-export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1Database, issues: T[]): Promise<HydratedIssue<T>[]> {
-  if (issues.length === 0) return [];
-  const issueIds = [...new Set(issues.map((i) => i.id))];
-  const idsJson = JSON.stringify(issueIds);
-
-  const [roleRes, ballRes, categoryRes] = await db.batch([
+/** Statements that read assignees, reviewers, ball holders, and categories for a JSON array of issue ids. */
+export function peopleHydrationStatements(
+  db: D1Database,
+  idsJson: string
+): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
+  return [
     db
       .prepare(
         `SELECT ia.issue_id, ia.role, u.id, u.user_id, u.name, u.avatar_color
@@ -280,8 +290,16 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
       )
       .bind(idsJson),
     categoryHydrationStatement(db, idsJson),
-  ]);
+  ];
+}
 
+/** Applies the results of `peopleHydrationStatements` onto `issues`, falling back to `issue.assignee_id` when needed. */
+export async function applyPeopleHydration<T extends HydratableIssue>(
+  db: D1Database,
+  issues: T[],
+  [roleRes, ballRes, categoryRes]: [D1Result, D1Result, D1Result]
+): Promise<HydratedIssue<T>[]> {
+  if (issues.length === 0) return [];
   const assigneesMap = new Map<number, IssuePerson[]>();
   const reviewersMap = new Map<number, IssuePerson[]>();
   for (const row of roleRes.results as AssigneeQueryRow[]) {
@@ -315,7 +333,7 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
     for (const u of results) fallbackUsers.set(u.id, u);
   }
 
-  return attachCategories(issues, categoryRes.results as Parameters<typeof attachCategories>[1]).map((issue) => {
+  return attachCategories(issues, categoryRes.results as CategoryHydrationRow[]).map((issue) => {
     let rawAssignees = assigneesMap.get(issue.id) ?? [];
     if (rawAssignees.length === 0 && issue.assignee_id) {
       const fromRow =
@@ -343,6 +361,17 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
       ball_holder_color: ball?.avatar_color ?? null,
     };
   });
+}
+
+/**
+ * Hydrates assignees, reviewers, ball holder and categories onto an array of issues using batched D1 queries (no N+1).
+ * Falls back cleanly to `issue.assignee_id` when a row exists in `issues` without a matching `issue_assignees` row.
+ */
+export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1Database, issues: T[]): Promise<HydratedIssue<T>[]> {
+  if (issues.length === 0) return [];
+  const idsJson = JSON.stringify([...new Set(issues.map((i) => i.id))]);
+  const [roleRes, ballRes, categoryRes] = await db.batch(peopleHydrationStatements(db, idsJson));
+  return applyPeopleHydration(db, issues, [roleRes, ballRes, categoryRes]);
 }
 
 export type PassBallResult =

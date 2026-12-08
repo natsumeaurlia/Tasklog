@@ -1,17 +1,25 @@
 import type { CloudContext } from 'void';
 import {
   buildPeopleSyncStatements,
+  currentIssuePeopleStatements,
   formatUserNames,
   hydrateIssuesWithPeople,
   loadUserNameMap,
+  parseCurrentIssuePeople,
   parsePeopleInput,
-  readCurrentIssuePeople,
   sameIdList,
   validatePeopleMembership,
 } from './assignees.ts';
 import type { CurrentIssuePeople, HydratedIssue, ParsedPeopleInput } from './assignees.ts';
 import { requireAuth } from './auth.ts';
-import { buildCategorySyncStatements, parseCategoryIds, readIssueCategoryIds, sameCategories } from './categories.ts';
+import {
+  attachCategories,
+  buildCategorySyncStatements,
+  categoryHydrationStatement,
+  parseCategoryIds,
+  sameCategories,
+} from './categories.ts';
+import type { CategoryHydrationRow } from './categories.ts';
 import { apiContext, rawParam } from './context.ts';
 import { CONFLICT_MESSAGE, conflict, error, extractMentions, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from './http.ts';
 import { recordActivity, notifyUsersAndEmail, PRIORITIES, RESOLUTIONS } from './db.ts';
@@ -388,11 +396,16 @@ export async function applyIssueUpdate(
   const parsedPeople = parsePeopleInput(body);
   if (parsedPeople.error !== null) return { error: parsedPeople.error, issue: null, changeLog: null, commentId: null };
   const people = parsedPeople.value;
-  const currentPeople = await readCurrentIssuePeople(env.DB, issue);
   const parsedCategories = parseCategoryIds(body);
   if (parsedCategories.error !== null) return { error: parsedCategories.error, issue: null, changeLog: null, commentId: null };
   const nextCategoryIds = parsedCategories.ids;
-  const currentCategoryIds = nextCategoryIds === undefined ? [] : await readIssueCategoryIds(env.DB, issue);
+  const peopleStmts = currentIssuePeopleStatements(env.DB, issue.id);
+  const currentRes = await env.DB.batch(
+    nextCategoryIds === undefined ? peopleStmts : [...peopleStmts, categoryHydrationStatement(env.DB, JSON.stringify([issue.id]))]
+  );
+  const currentPeople = parseCurrentIssuePeople(issue, currentRes[0], currentRes[1]);
+  const currentCategoryIds =
+    nextCategoryIds === undefined ? [] : attachCategories([issue], currentRes[2].results as CategoryHydrationRow[])[0].category_ids;
 
   const referenceError = await issueReferenceError(
     env.DB,

@@ -31,12 +31,13 @@ async function workspace() {
   const as = (handle: string) => ({ 'X-API-Key': seededApiKey(sqlite, handle) });
   const userId = (handle: string) => (sqlite.prepare('SELECT id FROM users WHERE user_id = ?').get(handle) as { id: number }).id;
   const admin = as('admin');
+  const queries = () => (DB as unknown as { _queries: () => number })._queries();
   const newIssue = async (summary: string, project = 'TASK') => {
     const res = await app.request(`/api/projects/${project}/issues`, { method: 'POST', headers: admin, body: { summary } });
     assert.equal(res.status, 201);
     return res.data.issue as { id: number; issue_key: string; updated_at: string };
   };
-  return { sqlite, app, as, admin, userId, newIssue };
+  return { sqlite, app, as, admin, userId, queries, newIssue };
 }
 
 describe('issue checklists', () => {
@@ -202,5 +203,71 @@ describe('issue checklists', () => {
     const removed = await app.request(base, { method: 'DELETE', headers: admin });
     assert.equal(removed.status, 200, JSON.stringify(removed.data));
     assert.deepEqual([count('issue_checklists'), count('issue_checklist_items')], [0, 0]);
+  });
+
+  it('preserves 404 and 400 precedence on combined date/assignee item patches and batches write with read-back', async () => {
+    const { app, admin, userId, queries, newIssue } = await workspace();
+    const issue = await newIssue('同時更新の確認', 'WEB');
+    const base = `/api/issues/${issue.issue_key}`;
+
+    const beforeCreate = queries();
+    const list = await app.request(`${base}/checklists`, { method: 'POST', headers: admin, body: { title: '一覧' } });
+    assert.equal(list.status, 201);
+    assert.equal(queries() - beforeCreate, 5);
+
+    const added = await app.request(`${base}/checklists/${list.data.checklist.id}/items`, {
+      method: 'POST',
+      headers: admin,
+      body: { content: '項目' },
+    });
+    const itemId = added.data.item.id as number;
+    const outsider = userId('suzuki');
+    const member = userId('sato');
+
+    // Missing item returns 404 even when the assignee is not a member of the project.
+    const missing = await app.request(`${base}/checklist-items/999999`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { due_date: '2026-12-20', due_time: '18:00', assignee_id: outsider },
+    });
+    assert.equal(missing.status, 404);
+
+    // Time-without-date error takes precedence over assignee membership error.
+    const badTime = await app.request(`${base}/checklist-items/${itemId}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { due_time: '18:00', assignee_id: outsider },
+    });
+    assert.equal(badTime.status, 400);
+    assert.equal(badTime.data.error.code, 'TIME_WITHOUT_DATE');
+
+    // Valid date/time with an outsider assignee returns 400.
+    const badAssignee = await app.request(`${base}/checklist-items/${itemId}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { due_date: '2026-12-20', due_time: '18:00', assignee_id: outsider },
+    });
+    assert.equal(badAssignee.status, 400);
+
+    // Combined date/time + valid member update uses 1 validation batch + 1 write/read batch.
+    const beforeCombined = queries();
+    const ok = await app.request(`${base}/checklist-items/${itemId}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { due_date: '2026-12-20', due_time: '18:00', assignee_id: member },
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    assert.deepEqual([ok.data.item.due_date, ok.data.item.due_time, ok.data.item.assignee_id], ['2026-12-20', '18:00', member]);
+    assert.equal(queries() - beforeCombined, 6);
+
+    // Simple tick uses 1 batched write + read-back on top of auth and issue lookup.
+    const beforeTick = queries();
+    const ticked = await app.request(`${base}/checklist-items/${itemId}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { checked: true },
+    });
+    assert.equal(ticked.status, 200);
+    assert.equal(queries() - beforeTick, 5);
   });
 });

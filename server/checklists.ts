@@ -87,6 +87,11 @@ export function groupChecklists(rows: readonly ChecklistJoinRow[]): Checklist[] 
   return [...lists.values()];
 }
 
+/** Folds the rows of a `checklistsStatement` D1 result into checklists, each holding its items in order. */
+export function checklistsFromResult(res: D1Result): Checklist[] {
+  return groupChecklists(res.results as ChecklistJoinRow[]);
+}
+
 export async function readChecklists(db: D1Database, issueId: number): Promise<Checklist[]> {
   const { results } = await checklistsStatement(db, issueId).all<ChecklistJoinRow>();
   return groupChecklists(results);
@@ -187,15 +192,19 @@ export function parseChecklistItemFields(
   return { error: null, value: { set, assigneeId } };
 }
 
-/** Whether `userId` may be named on an item of the project: a member of it, or a space admin, as for issue assignees. */
-export async function isAssignableUser(db: D1Database, projectId: number, userId: number): Promise<boolean> {
-  const row = await db
+/** Statement checking whether `userId` may be named on an item of the project: a member of it, or a space admin. */
+export function isAssignableUserStatement(db: D1Database, projectId: number, userId: number): D1PreparedStatement {
+  return db
     .prepare(
       `SELECT 1 AS ok FROM users u
        WHERE u.id = ? AND (u.role = 'admin' OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ? AND pm.user_id = u.id))`
     )
-    .bind(userId, projectId)
-    .first<{ ok: number }>();
+    .bind(userId, projectId);
+}
+
+/** Whether `userId` may be named on an item of the project: a member of it, or a space admin, as for issue assignees. */
+export async function isAssignableUser(db: D1Database, projectId: number, userId: number): Promise<boolean> {
+  const row = await isAssignableUserStatement(db, projectId, userId).first<{ ok: number }>();
   return row !== null;
 }
 

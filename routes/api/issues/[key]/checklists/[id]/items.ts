@@ -1,5 +1,5 @@
 import { defineHandler } from 'void';
-import { isAssignableUser, parseChecklistItemFields, readChecklists } from '#server/checklists.ts';
+import { checklistsFromResult, checklistsStatement, isAssignableUser, parseChecklistItemFields } from '#server/checklists.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
@@ -22,12 +22,12 @@ export const POST = defineHandler(async (c) => {
   if (assigneeId && !(await isAssignableUser(env.DB, issue.project_id, assigneeId))) {
     return error('担当者にはこのプロジェクトのメンバーを指定してください', 400);
   }
-  const created = await env.DB.prepare(
-    `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
-     SELECT cl.id, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(position) + 1 FROM issue_checklist_items WHERE checklist_id = cl.id), 0)
-     FROM issue_checklists cl WHERE cl.id = ? AND cl.issue_id = ?`
-  )
-    .bind(
+  const [created, listRes] = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
+       SELECT cl.id, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(position) + 1 FROM issue_checklist_items WHERE checklist_id = cl.id), 0)
+       FROM issue_checklists cl WHERE cl.id = ? AND cl.issue_id = ?`
+    ).bind(
       set.content,
       set.checked ?? 0,
       assigneeId ?? null,
@@ -37,10 +37,11 @@ export const POST = defineHandler(async (c) => {
       times.value.due_time ?? '',
       Number(id),
       issue.id
-    )
-    .run();
+    ),
+    checklistsStatement(env.DB, issue.id),
+  ]);
   if (created.meta.changes === 0) return apiNotFound(c);
-  const checklists = await readChecklists(env.DB, issue.id);
+  const checklists = checklistsFromResult(listRes);
   const item = checklists.flatMap((list) => list.items).find((it) => it.id === created.meta.last_row_id) ?? null;
   return json({ item, checklists }, 201);
 });
