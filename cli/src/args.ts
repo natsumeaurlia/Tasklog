@@ -15,14 +15,32 @@ export interface Parsed {
   positionals: string[];
 }
 
+function splitFlag(written: string, specs: readonly FlagSpec[]): { spec?: FlagSpec; negated?: FlagSpec } {
+  const long = written.startsWith('--') ? written.slice(2).replaceAll('_', '-') : null;
+  const spec = specs.find((candidate) => (long === null ? candidate.short === written.slice(1) : candidate.name === long));
+  if (spec) return { spec };
+  const negated = long?.startsWith('no-') ? specs.find((candidate) => candidate.boolean && candidate.name === long.slice(3)) : undefined;
+  return { negated };
+}
+
+function isKnownOptionToken(token: string, specs: readonly FlagSpec[]): boolean {
+  if (token === '--') return true;
+  if (!token.startsWith('-') || token === '-') return false;
+  const equals = token.indexOf('=');
+  const written = equals === -1 ? token : token.slice(0, equals);
+  const { spec, negated } = splitFlag(written, specs);
+  return Boolean(spec || negated);
+}
+
 /**
  * Splits command-line arguments into flags and positionals. A flag is written `--name value`,
  * `--name=value` or `-n value`, and `_` in a name reads as `-`. Everything after `--` is positional.
  */
-export function parseArgs(argv: readonly string[], specs: readonly FlagSpec[]): Parsed {
+export function parseArgs(argv: readonly string[], specs: readonly FlagSpec[], options?: { strict?: boolean }): Parsed {
   const flags = new Map<string, (string | boolean)[]>();
   const positionals: string[] = [];
   const add = (name: string, value: string | boolean) => flags.set(name, [...(flags.get(name) ?? []), value]);
+  const strict = Boolean(options?.strict);
 
   for (let index = 0; index < argv.length; index++) {
     const token = argv[index];
@@ -38,21 +56,26 @@ export function parseArgs(argv: readonly string[], specs: readonly FlagSpec[]): 
     const equals = token.indexOf('=');
     const written = equals === -1 ? token : token.slice(0, equals);
     const inline = equals === -1 ? undefined : token.slice(equals + 1);
-    const long = written.startsWith('--') ? written.slice(2).replaceAll('_', '-') : null;
-    const spec = specs.find((candidate) => (long === null ? candidate.short === written.slice(1) : candidate.name === long));
+    const { spec, negated } = splitFlag(written, specs);
     if (!spec) {
-      const negated = long?.startsWith('no-')
-        ? specs.find((candidate) => candidate.boolean && candidate.name === long.slice(3))
-        : undefined;
       if (!negated || inline !== undefined) throw new UsageError(`不明なオプションです: ${written}`);
       add(negated.name, false);
       continue;
     }
     if (spec.boolean) {
-      add(spec.name, inline ?? true);
+      if (!strict || inline === undefined) {
+        add(spec.name, inline ?? true);
+      } else {
+        const normalized = inline.trim().toLowerCase();
+        if (normalized === 'true' || normalized === '1') add(spec.name, true);
+        else if (normalized === 'false' || normalized === '0') add(spec.name, false);
+        else throw new UsageError(`${written} には true または false を指定してください`);
+      }
       continue;
     }
-    if (inline === undefined && index + 1 >= argv.length) throw new UsageError(`${written} には値が必要です`);
+    if (inline === undefined && (index + 1 >= argv.length || (strict && isKnownOptionToken(argv[index + 1], specs)))) {
+      throw new UsageError(`${written} には値が必要です`);
+    }
     add(spec.name, inline ?? argv[++index]);
   }
   return { flags, positionals };

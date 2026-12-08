@@ -40,6 +40,53 @@ async function ask(question: string, hidden = false): Promise<string> {
   }
 }
 
+/** Writes one line to a stream and waits for drain and flush before resolving. */
+export function writeStreamLine(stream: NodeJS.WritableStream, text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let drained = false;
+    let flushed = false;
+    const cleanup = () => {
+      stream.removeListener('error', onError);
+      stream.removeListener('drain', onDrain);
+      stream.removeListener('close', onClose);
+    };
+    const finish = (err?: Error | null) => {
+      if (done) return;
+      if (err) {
+        done = true;
+        cleanup();
+        if ((err as NodeJS.ErrnoException).code === 'EPIPE') resolve();
+        else reject(err);
+        return;
+      }
+      if (drained && flushed) {
+        done = true;
+        cleanup();
+        resolve();
+      }
+    };
+    const onError = (err: Error) => finish(err);
+    const onDrain = () => {
+      drained = true;
+      finish();
+    };
+    const onClose = () => {
+      done = true;
+      cleanup();
+      resolve();
+    };
+    stream.on('error', onError);
+    stream.on('close', onClose);
+    const ok = stream.write(`${text}\n`, 'utf8', (err) => {
+      flushed = true;
+      finish(err);
+    });
+    if (ok) drained = true;
+    else stream.once('drain', onDrain);
+  });
+}
+
 /** The real terminal, file system and network. */
 export function terminalIo(): Io {
   // A reader that stops early, such as `head`, closes the pipe: that ends the output, not the command, in error.
@@ -50,8 +97,10 @@ export function terminalIo(): Io {
   return {
     env: process.env,
     out: (text) => void process.stdout.write(`${text}\n`),
+    writeLine: (text) => writeStreamLine(process.stdout, text),
     err: (text) => void process.stderr.write(`${text}\n`),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    canPrompt: Boolean(process.stdin.isTTY && (process.stdout.isTTY || process.stderr.isTTY)),
     async readInput() {
       let text = '';
       process.stdin.setEncoding('utf8');

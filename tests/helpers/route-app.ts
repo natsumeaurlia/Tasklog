@@ -15,13 +15,7 @@ export interface RouteResponse {
 
 export interface RouteApp {
   /** Sends a request and waits for the background work it scheduled before returning. */
-  /** `body` goes as JSON; `raw` goes as it is, for a file or a body that is not JSON. */
-  request(
-    path: string,
-    options?: { method?: string; body?: unknown; raw?: string | Uint8Array; headers?: Record<string, string> }
-  ): Promise<RouteResponse>;
-  /** Answers a request as it came, for serving the routes over HTTP. Waits for the background work like `request`. */
-  fetch(request: Request): Promise<Response>;
+  request(path: string, options?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<RouteResponse>;
 }
 
 /**
@@ -46,11 +40,8 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
   return {
     async request(path, options = {}) {
       const headers = { ...options.headers };
-      let body: string | Uint8Array | undefined;
-      if (options.raw !== undefined) {
-        body = options.raw;
-        headers['Content-Length'] ??= String(typeof body === 'string' ? new TextEncoder().encode(body).byteLength : body.byteLength);
-      } else if (options.body !== undefined) {
+      let body: string | undefined;
+      if (options.body !== undefined) {
         headers['Content-Type'] ??= 'application/json';
         body = JSON.stringify(options.body);
       }
@@ -58,11 +49,6 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
       await background.flush();
       const isJson = (res.headers.get('Content-Type') ?? '').includes('application/json');
       return { status: res.status, headers: res.headers, data: isJson ? await res.json() : await res.text() };
-    },
-    async fetch(request) {
-      const res = await app.fetch(request, env, executionCtx);
-      await background.flush();
-      return res;
     },
   };
 }

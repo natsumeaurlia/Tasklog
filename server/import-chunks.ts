@@ -256,7 +256,10 @@ export async function createImportedProject(
   };
 }
 
-/** Makes each linked bundle user a member of the project, an admin when the bundle says so, a guest account a member. */
+/**
+ * Makes each linked bundle user a member of the project, with the project role the bundle gives (admin, guest, else
+ * member). A guest account becomes a member, as everywhere else.
+ */
 function memberStatements(
   db: D1Database,
   projectId: number,
@@ -273,7 +276,7 @@ function memberStatements(
           `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
              SELECT ?, id, CASE WHEN role = 'guest' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
         )
-        .bind(projectId, u.project_role === 'admin' ? 'admin' : 'member', memberId),
+        .bind(projectId, u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member', memberId),
     ];
   });
 }
@@ -396,6 +399,13 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
   return rows;
 }
 
+/** A comment with an author ref is by that user or the importer; only one without a ref is matched by the author's name. */
+function commentAuthor(cm: RequestBody, people: People): number {
+  const hasRef = cm.author_ref !== null && cm.author_ref !== undefined && String(cm.author_ref).trim() !== '';
+  const id = hasRef ? people.author(cm.author_ref) : cm.author ? people.byName.get(String(cm.author)) : undefined;
+  return id ?? people.importerId;
+}
+
 /** The comments of `item` worth keeping: those with text or a change log, by the author the import may record. */
 export function commentRows(k: number, item: RequestBody, people: People, now: string): CommentRow[] {
   return (list(item.comments) as (RequestBody | null)[]).flatMap((cm) => {
@@ -408,7 +418,7 @@ export function commentRows(k: number, item: RequestBody, people: People, now: s
         k,
         c: String(cm.content || ''),
         l: JSON.stringify(changeLog),
-        a: people.author(cm.author_ref) ?? (cm.author ? people.byName.get(String(cm.author)) : undefined) ?? people.importerId,
+        a: commentAuthor(cm, people),
         at,
       },
     ];
