@@ -482,7 +482,7 @@ function openHelpShortcutsModal() {
             <li><code>@ユーザーID</code> で通知メンション</li>
             <li><code>TASK-12</code> で課題へ自動リンク</li>
             <li>GitHubコミット/PRに <code>fixes TASK-12</code> で自動完了</li>
-            <li>Backlogからの移行は「プロジェクト設定 → Backlog移行・出力」またはChrome拡張から実行できます</li>
+            <li>プロジェクトJSONの入出力と課題CSVの取り込みは「プロジェクト設定 → インポート・エクスポート」から実行できます（課題CSVの出力は課題一覧・課題検索から）</li>
           </ul>
         </div>
       </div>

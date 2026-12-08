@@ -42,7 +42,7 @@ function addUser(sqlite: DatabaseSync, handle: string, email: string, name: stri
   return Number(
     sqlite
       .prepare(
-        "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES (?, ?, ?, '', 'member', ?, '#4488C5')"
+        "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES (?, ?, ?, '', 'member', ?, '#3E63DD')"
       )
       .run(handle, email, name, status).lastInsertRowid
   );

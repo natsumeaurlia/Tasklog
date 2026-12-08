@@ -30,7 +30,7 @@ function addDaysDate(dt: Date, n: number): Date {
   return new Date(dt.getTime() + n * 86400000);
 }
 function hexToSoftBg(hex: string | null | undefined, alpha = 0.42): string {
-  if (!hex || !hex.startsWith('#') || (hex.length !== 7 && hex.length !== 4)) return 'rgba(68,136,197,0.42)';
+  if (!hex || !hex.startsWith('#') || (hex.length !== 7 && hex.length !== 4)) return `rgba(62,99,221,${alpha})`;
   const full = hex.length === 4 ? '#' + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3] : hex;
   const r = parseInt(full.slice(1, 3), 16);
   const g = parseInt(full.slice(3, 5), 16);

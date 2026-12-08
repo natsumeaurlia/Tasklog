@@ -43,7 +43,7 @@
 }
 
 .draft-status-indicator svg {
-  color: #2c9a7a;
+  color: #30a46c;
 }
 
 .draft-dock-badge {
@@ -192,7 +192,7 @@ dialog.tasklog-dialog.conflict-dialog {
 
 .conflict-diff-line.is-local-diff {
   background: #e6f6ec;
-  border-left: 3px solid #2c9a7a;
+  border-left: 3px solid #30a46c;
   padding-left: 7px;
 }
 

@@ -376,10 +376,10 @@ export async function seedDemoDataIfEmpty(env: { DB: D1Database }): Promise<bool
         '# Cloudflare Workers デプロイ手順\n\n月額$5のWorkers Paidプランで運用できます。\n\n```bash\nnpx wrangler d1 create tasklog-db\nnpx wrangler r2 bucket create tasklog-storage\nnpm run db:migrate:remote\nnpm run deploy\n```\n',
     },
     {
-      name: 'Backlogからの移行ガイド',
-      tags: ['移行', 'ガイド'],
+      name: 'データのインポート・エクスポート',
+      tags: ['運用', 'ガイド'],
       content:
-        '# Backlogからの移行ガイド\n\nTasklogでは3つの移行方法を用意しています。\n\n1. **Backlog API v2 直接移行**\n2. **Chrome拡張機能**\n3. **CSVインポート**\n',
+        '# データのインポート・エクスポート\n\nプロジェクト設定の「インポート・エクスポート」から次の入出力を利用できます。\n\n1. **プロジェクトJSON入出力（tasklog-export-v1）**\n2. **課題CSVインポート（UTF-8 / Shift_JIS 対応）**\n3. **REST API / tasklog CLI による一括操作**\n',
     },
   ];
   for (const wp of wikiPages) {

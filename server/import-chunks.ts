@@ -1,7 +1,7 @@
 import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, sanitizeProjectKey } from './http.ts';
 import type { BundleUser, UserLinks } from './import-export.ts';
-import { DEFAULT_THEME } from './themes.ts';
+import { DEFAULT_THEME, isThemeId } from './themes.ts';
 import { importedTime } from './time-of-day.ts';
 import type { AuthUser, RequestBody } from './types.ts';
 
@@ -205,7 +205,7 @@ export async function createImportedProject(
       name,
       String(p.description || ''),
       /^#[0-9a-fA-F]{6}$/.test(String(p.icon_color)) ? p.icon_color : '#4655C4',
-      typeof p.theme === 'string' && p.theme ? p.theme : DEFAULT_THEME,
+      isThemeId(p.theme) ? p.theme : DEFAULT_THEME,
       flag(p.chart_enabled),
       flag(p.subtasking_enabled),
       flag(p.wiki_enabled),

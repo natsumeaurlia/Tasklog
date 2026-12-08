@@ -64,8 +64,8 @@ export const state: AppState = {
   ],
   themes: [
     { id: 'indigo', name: 'インディゴ', sidebar: '#4655c4', accent: '#3341a8', header: '#eef0fa' },
-    { id: 'fresh-green', name: 'フレッシュグリーン', sidebar: '#4caf93', accent: '#00836b', header: '#edf4f0' },
-    { id: 'classic', name: 'クラシックグリーン', sidebar: '#2c9a7a', accent: '#2c9a7a', header: '#edf4f0' },
+    { id: 'teal', name: 'ティール', sidebar: '#0d9488', accent: '#0f766e', header: '#eef8f6' },
+    { id: 'emerald', name: 'エメラルド', sidebar: '#059669', accent: '#047857', header: '#ecfdf5' },
     { id: 'charcoal', name: 'チャコール', sidebar: '#393939', accent: '#393939', header: '#f0f0f0' },
     { id: 'rose', name: 'ローズ', sidebar: '#c97279', accent: '#b0565d' },
     { id: 'navy', name: 'ネイビー', sidebar: '#3f5f82', accent: '#2d4b6c' },

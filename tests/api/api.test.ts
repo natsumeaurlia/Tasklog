@@ -447,7 +447,7 @@ describe('Tasklog API', () => {
   it('links imported issues and comments to users by email, and adds the rest as invite-pending accounts', async () => {
     const bundle = {
       format: 'tasklog-export-v1',
-      project: { project_key: 'BKL', name: 'Backlog移行' },
+      project: { project_key: 'IMP', name: 'JSONインポート検証' },
       users: [
         { ref: '101', name: '佐藤 花子', email: 'SATO@tasklog.example', role: 'member' },
         { ref: '102', name: '田中 次郎', email: 'tanaka@example.com', role: 'member' },
@@ -471,14 +471,14 @@ describe('Tasklog API', () => {
     assert.equal(imp.status, 201);
     assert.deepEqual(imp.data.users, { linked: 2, invited: 1 });
 
-    const issue = await req('/api/issues/BKL-1');
+    const issue = await req('/api/issues/IMP-1');
     assert.equal(issue.data.issue.assignee_name, '田中 次郎');
     assert.equal(issue.data.issue.creator_name, '佐藤 花子');
     assert.deepEqual(
       issue.data.comments.map((cm: { user_name: string }) => cm.user_name),
       ['佐藤 花子', '管理者 太郎']
     );
-    const unlinked = await req('/api/issues/BKL-2');
+    const unlinked = await req('/api/issues/IMP-2');
     assert.equal(unlinked.data.issue.assignee_name, null);
     assert.equal(unlinked.data.issue.creator_name, '管理者 太郎');
 
@@ -487,7 +487,7 @@ describe('Tasklog API', () => {
       cookie: null,
       body: { email: 'sato@tasklog.example', password: PASSWORD },
     });
-    assert.equal((await req('/api/issues/BKL-1', { cookie: sessionCookie(satoLogin) })).status, 200);
+    assert.equal((await req('/api/issues/IMP-1', { cookie: sessionCookie(satoLogin) })).status, 200);
 
     const invited = await req('/api/users?status=invited');
     const tanaka = invited.data.users.find((u: { email: string }) => u.email === 'tanaka@example.com');
@@ -510,7 +510,7 @@ describe('Tasklog API', () => {
     assert.equal(tooShort.status, 400);
     const accepted = await req('/api/auth/invite', { method: 'POST', cookie: null, body: { token, password: credentials.password } });
     assert.equal(accepted.status, 200);
-    assert.equal((await req('/api/issues/BKL-1', { cookie: sessionCookie(accepted) })).status, 200);
+    assert.equal((await req('/api/issues/IMP-1', { cookie: sessionCookie(accepted) })).status, 200);
     const reused = await req('/api/auth/invite', { method: 'POST', cookie: null, body: { token, password: 'another-pass' } });
     assert.equal(reused.status, 404);
     assert.equal((await req('/api/auth/login', { method: 'POST', cookie: null, body: credentials })).status, 200);
@@ -577,7 +577,7 @@ describe('Tasklog API', () => {
     assert.equal((await req('/api/issues/BARE-1')).data.issue.creator_name, '管理者 太郎');
   });
 
-  it('CSV import adds issues from Backlog CSV format', async () => {
+  it('CSV import adds issues from standard CSV columns', async () => {
     const csvData = '件名,詳細,種別,状態,優先度,開始日,期限日\nCSV課題1,詳細1,バグ,処理中,高,2026-12-01,2026-12-05';
     const r = await req('/api/projects/TESTP/import/csv', {
       method: 'POST',
@@ -591,6 +591,9 @@ describe('Tasklog API', () => {
     const th = await req('/api/projects/TESTP', { method: 'PATCH', body: { theme: 'charcoal' } });
     assert.equal(th.status, 200);
     assert.equal(th.data.project.theme, 'charcoal');
+    const badTheme = await req('/api/projects/TESTP', { method: 'PATCH', body: { theme: 'unknown-theme' } });
+    assert.equal(badTheme.status, 400);
+    assert.equal(badTheme.data.error.code, 'INVALID_SETTING');
 
     const doc1 = await req('/api/projects/TESTP/documents', {
       method: 'POST',
@@ -1156,13 +1159,8 @@ describe('Tasklog API', () => {
     });
   });
 
-  it('gives CORS headers to the Chrome extension and to no web page', async () => {
-    const extension = await req('/api/health', {
-      cookie: null,
-      headers: { Origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop' },
-    });
-    assert.equal(extension.headers.get('Access-Control-Allow-Origin'), 'chrome-extension://abcdefghijklmnopabcdefghijklmnop');
-    for (const origin of ['https://example.backlog.com', 'https://backlog.com.attacker.example', 'https://attacker.example']) {
+  it('gives CORS headers to no external or extension origin', async () => {
+    for (const origin of ['https://external.example', 'https://attacker.example', 'chrome-extension://abcdefghijklmnopabcdefghijklmnop']) {
       const page = await req('/api/health', { cookie: null, headers: { Origin: origin } });
       assert.equal(page.status, 200, origin);
       assert.equal(page.headers.get('Access-Control-Allow-Origin'), null, origin);

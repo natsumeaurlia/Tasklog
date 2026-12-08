@@ -134,7 +134,7 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
             <span class="share-portal-badge">外部共有ポータル</span>
           </div>
           <div class="flex items-center gap-2">
-            <span class="pill pill-status" style="background:${safeColor(issue.status_color, '#ed8077')}">${esc(issue.status_name || '未対応')}</span>
+            <span class="pill pill-status" style="background:${safeColor(issue.status_color, '#E5484D')}">${esc(issue.status_name || '未対応')}</span>
             ${approvalBadgeHtml(share.approval_status)}
           </div>
         </header>
@@ -143,7 +143,7 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
           <section class="share-portal-card">
             <div class="share-portal-issue-top">
               <div class="flex items-center gap-2">
-                ${issue.issue_type_name ? `<span class="pill pill-type" style="background:${safeColor(issue.issue_type_color, '#7ea800')}">${esc(issue.issue_type_name)}</span>` : ''}
+                ${issue.issue_type_name ? `<span class="pill pill-type" style="background:${safeColor(issue.issue_type_color, '#1C7ED6')}">${esc(issue.issue_type_name)}</span>` : ''}
                 <strong style="font-size:14px;color:#334155;">${esc(issue.issue_key)}</strong>
               </div>
               <span class="text-xs text-muted">更新日: ${esc(formatDateTime(issue.updated_at))}</span>

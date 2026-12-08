@@ -92,14 +92,14 @@ function buildPayload(
 
   if (format === 'discord') {
     const colorMap: Record<string, number> = {
-      'issue.created': 0x4caf93,
-      'issue.updated': 0x4488c5,
-      'issue.commented': 0x5eb5a6,
+      'issue.created': 0x30a46c,
+      'issue.updated': 0x3e63dd,
+      'issue.commented': 0x0d9488,
       'issue.deleted': 0xd9383a,
       'wiki.created': 0x7b639b,
       'wiki.updated': 0x7b639b,
       'file.uploaded': 0xd48244,
-      'webhook.test': 0x4caf93,
+      'webhook.test': 0x4655c4,
     };
     return {
       content: `[${project?.project_key || 'TASKLOG'}] ${actorName} が${label}`,

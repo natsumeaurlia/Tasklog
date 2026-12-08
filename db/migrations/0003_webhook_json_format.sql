@@ -1,8 +1,6 @@
 -- void:allow-destructive
--- Outgoing webhooks store their generic JSON payload format as 'json'. Databases made before 2.0.0 stored it as
--- 'backlog', and their CHECK constraint accepts only that name. SQLite cannot change a CHECK, so project_webhooks is
--- rebuilt with the same rows and ids. The delivery log is set aside first: dropping project_webhooks would otherwise
--- delete it through ON DELETE CASCADE.
+-- Rebuilds project_webhooks so payload_format is constrained to ('json', 'slack', 'discord'), normalizing any other
+-- stored format name to 'json' while preserving row ids and setting webhook_deliveries aside across DROP TABLE.
 CREATE TABLE webhook_deliveries_kept AS SELECT * FROM webhook_deliveries;
 --> statement-breakpoint
 DROP TABLE webhook_deliveries;
@@ -24,7 +22,7 @@ CREATE TABLE project_webhooks_next (
 );
 --> statement-breakpoint
 INSERT INTO project_webhooks_next (id, project_id, name, url, secret, payload_format, events_json, active, last_status, last_error, last_triggered_at, created_by, created_at)
-SELECT id, project_id, name, url, secret, CASE payload_format WHEN 'backlog' THEN 'json' ELSE payload_format END, events_json, active, last_status, last_error, last_triggered_at, created_by, created_at
+SELECT id, project_id, name, url, secret, CASE WHEN payload_format IN ('slack', 'discord') THEN payload_format ELSE 'json' END, events_json, active, last_status, last_error, last_triggered_at, created_by, created_at
 FROM project_webhooks;
 --> statement-breakpoint
 DROP TABLE project_webhooks;

@@ -98,18 +98,18 @@
   --brand-primary-hover: #3b49b3;
   --selected-bg: #3341a8;
 }
-[data-project-theme='fresh-green'] {
-  --sidebar-bg: #4caf93;
-  --sidebar-active-fg: #00836b;
-  --brand-primary: #4caf93;
-  --brand-primary-hover: #3d9a7f;
-  --selected-bg: #2c9a7a;
+[data-project-theme='teal'] {
+  --sidebar-bg: #0d9488;
+  --sidebar-active-fg: #0f766e;
+  --brand-primary: #0d9488;
+  --brand-primary-hover: #0f766e;
+  --selected-bg: #0f766e;
 }
-[data-project-theme='classic'] {
-  --sidebar-bg: #2c9a7a;
-  --sidebar-active-fg: #2c9a7a;
-  --brand-primary: #2c9a7a;
-  --brand-primary-hover: #227d62;
+[data-project-theme='emerald'] {
+  --sidebar-bg: #059669;
+  --sidebar-active-fg: #047857;
+  --brand-primary: #059669;
+  --brand-primary-hover: #047857;
 }
 [data-project-theme='charcoal'] {
   --sidebar-bg: #393939;

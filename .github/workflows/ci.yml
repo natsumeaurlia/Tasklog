@@ -46,7 +46,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
       - run: bun run build
-      - run: bun run build:extension
 
   test:
     runs-on: ubuntu-latest
@@ -77,7 +76,7 @@ jobs:
           # the toolchain) reaches tests without an import, and such a change runs every test.
           affected=()
           if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
-            git diff --quiet HEAD^1 -- . ':!*.md' ':!LICENSE' ':!.oxlintrc.json' ':!chrome-extension' ':!scripts' ':!tests/unit'; then
+            git diff --quiet HEAD^1 -- . ':!*.md' ':!LICENSE' ':!.oxlintrc.json' ':!scripts' ':!tests/unit'; then
             affected=(--changed=HEAD^1)
           fi
           # The shards are balanced by test-timings.json. shard-timings.json receives what this shard measured.

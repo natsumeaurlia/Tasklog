@@ -4,6 +4,7 @@ import { deleteStoredFiles } from '#server/files.ts';
 import { error, isValidHexColor, json, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { deleteProjectSearchIndex } from '#server/jp-search.ts';
 import { requireProject, requireProjectAdmin } from '#server/projects.ts';
+import { isThemeId } from '#server/themes.ts';
 import type {
   CategoryRow,
   CustomFieldRow,
@@ -80,8 +81,11 @@ export const PATCH = defineHandler(async (c) => {
       if (col === 'icon_color' && !isValidHexColor(val)) {
         return error('アイコン色は #RRGGBB 形式で指定してください', 400);
       }
+      if (col === 'theme' && !isThemeId(val)) {
+        return error(`テーマ ${val} はありません`, 400, 'INVALID_SETTING');
+      }
       fields.push(`${col} = ?`);
-      vals.push(col === 'icon_color' ? val : String(body[col]));
+      vals.push(col === 'icon_color' || col === 'theme' ? val : String(body[col]));
     }
   }
   for (const col of ['chart_enabled', 'subtasking_enabled', 'wiki_enabled', 'files_enabled', 'git_enabled', 'archived']) {

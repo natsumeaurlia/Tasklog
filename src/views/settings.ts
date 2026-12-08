@@ -16,6 +16,7 @@ import {
   optionsHtml,
 } from '../api.ts';
 import type { ApiData } from '../api.ts';
+import { decodeCsvBytes } from '../csv-encoding.ts';
 import { CUSTOM_FIELD_TYPE_LABELS } from './custom-fields.ts';
 import { renderRecurringIssuesPanel } from './recurring-issues.ts';
 import { bindSettingsLists, categorySettingsHtml, statusTableHtml } from './settings-lists.ts';
@@ -49,7 +50,7 @@ export async function renderProjectSettings(
     { id: 'recurring', label: '繰り返しタスク' },
     { id: 'custom', label: 'カスタム属性' },
     { id: 'integrations', label: 'インテグレーション / Webhook' },
-    { id: 'migration', label: 'Backlog移行・出力' },
+    { id: 'migration', label: 'インポート・エクスポート' },
   ];
 
   async function load() {
@@ -424,46 +425,32 @@ export async function renderProjectSettings(
       `;
     } else if (tab === 'migration') {
       bodyHtml = `
-        <h2 style="margin:0 0 14px;font-size:17px;">Backlogからのデータ移行・エクスポート</h2>
+        <h2 style="margin:0 0 14px;font-size:17px;">データのインポート・エクスポート</h2>
         <div class="flex" style="flex-direction:column;gap:16px;max-width:780px;">
           <div class="card">
-            <div class="card-header"><span>1. 同梱 Chrome拡張機能「Tasklog Backlog Exporter」で移行（推奨）</span></div>
+            <div class="card-header"><span>1. プロジェクトJSONのエクスポート・インポート</span></div>
             <div class="card-body">
-              <p class="text-sm text-muted" style="margin-top:0;">リポジトリ内の <code>chrome-extension/</code> をChromeに読み込むと、ログイン中のBacklog画面から<strong>1クリックで全プロジェクト・全課題・全コメント・全Wikiをエクスポート＆Tasklogへ直接送信</strong>できます。</p>
+              <p class="text-sm text-muted" style="margin-top:0;">このプロジェクトを <code>tasklog-export-v1</code> 形式の JSON として書き出せます。取り込みは単体プロジェクト形式（<code>tasklog-export-v1</code>）と複数プロジェクト形式（<code>tasklog-space-export-v1</code>）の両方に対応しています。</p>
               <div class="flex gap-2 items-center" style="flex-wrap:wrap;">
-                <a href="/space-settings?tab=api" data-nav="/space-settings?tab=api" class="btn btn-sm">${ICONS.key} Tasklog の API キーを発行・確認</a>
+                <a class="btn btn-sm" href="/api/projects/${encodeURIComponent(projectKey)}/export/json">${ICONS.upload} このプロジェクトをJSONエクスポート</a>
                 <label class="btn btn-primary btn-sm" style="cursor:pointer;">
-                  ${ICONS.download} エクスポートJSONを取り込む（単体 / 複数プロジェクト対応）
+                  ${ICONS.download} JSONからインポート（単体 / 複数プロジェクト対応）
                   <input type="file" id="mig-json-file" accept=".json" style="display:none;" />
                 </label>
+                <a href="/space-settings?tab=api" data-nav="/space-settings?tab=api" class="btn btn-sm">${ICONS.key} APIキーを確認・発行</a>
               </div>
+              <p class="text-xs text-muted" style="margin:10px 0 0;">JSONには課題・コメント（変更履歴を含む）・Wiki・種別・状態・カテゴリー・マイルストーン・カスタム属性・関連課題・メンバーが入ります。ファイル・ドキュメント・テンプレート・Webhook・Git連携は含みません。</p>
             </div>
           </div>
 
           <div class="card">
-            <div class="card-header"><span>2. Backlog API v2 から直接インポート</span></div>
-            <div class="card-body">
-              <p class="text-sm text-muted" style="margin-top:0;">BacklogのドメインとAPIキーから、種別・状態・カテゴリー・マイルストーン・課題（最大500件）・Wiki（最大50ページ）を新しいプロジェクトに移行します。課題のコメントと添付ファイルは移行されません。コメントも移すには 1. のChrome拡張機能を使ってください。</p>
-              <form id="mig-api-form">
-                <div class="flex gap-2 mb-2" style="flex-wrap:wrap;">
-                  <input class="form-control" name="domain" placeholder="example.backlog.com" style="max-width:220px;" required />
-                  <input class="form-control" name="apiKey" type="password" placeholder="Backlog APIキー" style="max-width:240px;" required />
-                  <input class="form-control" name="projectKey" placeholder="プロジェクトキー (例: PROJ)" style="max-width:190px;" required />
-                </div>
-                <button type="submit" class="btn btn-primary btn-sm">Backlog APIから新プロジェクトとして移行開始</button>
-              </form>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header"><span>3. CSVインポート / プロジェクトJSONバックアップ</span></div>
+            <div class="card-header"><span>2. 課題CSVの取り込み（UTF-8 / Shift_JIS 対応）</span></div>
             <div class="card-body flex gap-3 items-center" style="flex-wrap:wrap;">
               <label class="btn btn-sm" style="cursor:pointer;">
-                ${ICONS.file} 課題CSVを取り込む（このプロジェクトに追加 / Backlog・Tasklog形式）
+                ${ICONS.file} 課題CSVを取り込む（このプロジェクトに追加）
                 <input type="file" id="mig-csv-file" accept=".csv" style="display:none;" />
               </label>
-              <a class="btn btn-sm" href="/api/projects/${encodeURIComponent(projectKey)}/export/json">${ICONS.upload} このプロジェクトをJSONエクスポート</a>
-              <p class="text-xs text-muted" style="margin:0;flex-basis:100%;">JSONには課題・コメント（変更履歴を含む）・Wiki・種別・状態・カテゴリー・マイルストーン・カスタム属性・関連課題・メンバーが入ります。ファイル・ドキュメント・テンプレート・Webhook・Git連携は含みません。</p>
+              <p class="text-xs text-muted" style="margin:0;flex-basis:100%;"><code>件名</code>（または <code>Summary</code>）列が必須です。詳細・種別・状態・優先度・完了理由・担当者・カテゴリー・マイルストーン・開始日・期限日・予定時間・実績時間・親課題・カスタム属性の列を自動で対応付けます。</p>
             </div>
           </div>
         </div>
@@ -673,29 +660,6 @@ export async function renderProjectSettings(
     bindDel('del-wh', `/api/projects/${encodeURIComponent(projectKey)}/webhooks`);
 
     // Migration handlers
-    const migApiForm = container.querySelector<HTMLFormElement>('#mig-api-form');
-    if (migApiForm) {
-      migApiForm.onsubmit = async (e: SubmitEvent) => {
-        e.preventDefault();
-        const body: Record<string, unknown> = Object.fromEntries(new FormData(migApiForm).entries());
-        try {
-          toast('Backlog APIから移行を実行中...');
-          const res = await api('/api/migration/backlog-api/import', { method: 'POST', body });
-          toast(`移行しました: ${res.project.project_key} (課題 ${res.counts.issues}件 / Wiki ${res.counts.wikis}件${invitedNote(res)})`);
-          navigate(`/projects/${res.project.project_key}`);
-          const notes: string[] = res.warnings;
-          if (notes.length > 0) {
-            openModal(
-              'Backlogからの移行結果',
-              `<ul class="text-sm" style="margin:0;padding-left:20px;">${notes.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>`
-            );
-          }
-        } catch (err) {
-          toast((err as Error).message, 'error');
-        }
-      };
-    }
-
     const jsonInput = container.querySelector<HTMLInputElement>('#mig-json-file');
     if (jsonInput) {
       jsonInput.onchange = async (e: Event) => {
@@ -729,7 +693,7 @@ export async function renderProjectSettings(
         const file = (e.target as HTMLInputElement).files?.[0];
         if (!file) return;
         try {
-          const csv = await file.text();
+          const csv = decodeCsvBytes(await file.arrayBuffer());
           const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/import/csv`, { method: 'POST', body: { csv } });
           toast(`CSVから ${res.imported} 件の課題を取り込みました${res.skipped ? `（${res.skipped}件は取り込めませんでした）` : ''}`);
           navigate(`/projects/${projectKey}/issues`);
@@ -1063,7 +1027,7 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
             <span>担当割当・@メンション・コメント時にメール通知を受け取る</span>
           </label>
         </div>
-        <p class="text-sm text-muted mb-3">APIキーを使うと、REST API・<code>tasklog</code> CLI・AIエージェント（MCP）・<strong>Tasklog Chrome拡張機能</strong>からTasklogを操作できます。リクエストの <code>X-API-Key</code> または Bearer トークンとして送ってください。エンドポイントURL: <code>${esc(location.origin)}</code></p>
+        <p class="text-sm text-muted mb-3">APIキーを使うと、REST API・<code>tasklog</code> CLI・AIエージェント（MCP）からTasklogを操作できます。リクエストの <code>X-API-Key</code> または Bearer トークンとして送ってください。エンドポイントURL: <code>${esc(location.origin)}</code></p>
         <section class="apikeys-section">
           <h3 class="apikeys-heading">新しいAPIキーを発行</h3>
           <form id="api-key-form" class="apikeys-form">
@@ -1277,7 +1241,7 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
     container.querySelectorAll<HTMLElement>('[data-del-api-key]').forEach((b) => {
       b.onclick = async () => {
         const label = b.dataset.memo ? `「${b.dataset.memo}」` : '';
-        if (!confirm(`APIキー${label}を削除しますか？このキーを使っている拡張機能やスクリプトは使えなくなります。`)) return;
+        if (!confirm(`APIキー${label}を削除しますか？このキーを使っているクライアントやスクリプトは使えなくなります。`)) return;
         try {
           await api(`/api/users/me/api-keys/${b.dataset.delApiKey}`, { method: 'DELETE' });
           toast('APIキーを削除しました');

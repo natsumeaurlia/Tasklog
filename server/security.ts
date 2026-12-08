@@ -81,7 +81,6 @@ function hasNonCookieAuth(request: Request): boolean {
 }
 
 function isTrustedOrigin(origin: string, requestUrl: string): boolean {
-  if (origin.startsWith('chrome-extension://')) return true;
   return origin === new URL(requestUrl).origin;
 }
 
@@ -127,11 +126,10 @@ async function enforceCsrf(c: Context, next: () => Promise<unknown>): Promise<Re
   const secFetchSite = request.headers.get('Sec-Fetch-Site');
 
   // Direct non-browser clients (CLI, tests) omit both Origin and Sec-Fetch-Site; browsers always attach at least one on mutations.
-  const isExtensionOrigin = origin !== null && origin.startsWith('chrome-extension://');
   if (origin !== null && !isTrustedOrigin(origin, request.url)) {
     return error('クロスサイトからの不正なリクエストは拒否されました', 403, 'CSRF_REJECTED');
   }
-  if (!isExtensionOrigin && secFetchSite !== null && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+  if (secFetchSite !== null && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
     return error('クロスサイトからの不正なリクエストは拒否されました', 403, 'CSRF_REJECTED');
   }
 

@@ -307,7 +307,7 @@ export async function renderRecurringIssuesPanel(container: HTMLElement, project
                         <div class="recurring-meta-row">
                           <span class="recurring-schedule-text">${ICONS.clock} ${esc(formatScheduleLabel(r))}</span>
                           ${r.due_offset_days !== null && r.due_offset_days !== undefined ? `<span class="recurring-due-tag">期限 +${esc(r.due_offset_days)}日</span>` : ''}
-                          ${r.issue_type_name ? `<span class="pill pill-type" style="background:${safeColor(r.issue_type_color, '#7EA800')}">${esc(r.issue_type_name)}</span>` : ''}
+                          ${r.issue_type_name ? `<span class="pill pill-type" style="background:${safeColor(r.issue_type_color, '#1C7ED6')}">${esc(r.issue_type_name)}</span>` : ''}
                           <span class="text-xs text-muted">優先度: ${esc(priorityLabel(Number(r.priority_id) || 3))}</span>
                           ${r.assignee_name ? `<span class="flex items-center gap-1 text-xs">${avatarHtml(r.assignee_name, r.assignee_color || '#4655C4', 'avatar-xs')} ${esc(r.assignee_name)}</span>` : ''}
                         </div>

@@ -5,17 +5,6 @@ import { apiNotFound } from '#server/context.ts';
 import { error } from '#server/http.ts';
 import { applyEdgeSecurity } from '#server/security.ts';
 
-/** The Chrome extension calls the API from its service worker, whose origin is `chrome-extension://<id>`. No web page gets CORS headers. */
-function withExtensionCors(request: Request, response: Response): Response {
-  const origin = request.headers.get('Origin') || '';
-  if (!origin.startsWith('chrome-extension://')) return response;
-  const headers = new Headers(response.headers);
-  headers.set('Access-Control-Allow-Origin', origin);
-  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-API-Key');
-  headers.set('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
-
 /** Over https every cookie the API sets is Secure, so a browser never sends a session or sign-in state over plain http. */
 function withSecureCookies(url: URL, response: Response): Response {
   const cookies = response.headers.getSetCookie();
@@ -41,7 +30,7 @@ export default defineMiddleware(async (c, next) => {
     const auditBody = captureAuditBody(c);
 
     if (request.method === 'OPTIONS') {
-      return withExtensionCors(request, new Response(null, { status: 204 }));
+      return new Response(null, { status: 204 });
     }
 
     if (url.pathname !== '/api/health') {
@@ -49,25 +38,22 @@ export default defineMiddleware(async (c, next) => {
         // Enforce Organization IP Access Restriction (exempting GitHub inbound webhooks), auth, and forced-MFA gate in 1 D1 call.
         const gate = await resolveRequestGate(request, c.env, { checkIp: url.pathname !== '/api/webhooks/github' });
         if (!gate.ipCheck.allowed) {
-          return withExtensionCors(
-            request,
-            error(`接続元IPアドレス (${gate.ipCheck.clientIp}) は組織のアクセス制限により許可されていません`, 403, 'IP_NOT_ALLOWED')
-          );
+          return error(`接続元IPアドレス (${gate.ipCheck.clientIp}) は組織のアクセス制限により許可されていません`, 403, 'IP_NOT_ALLOWED');
         }
         c.set('currentUser', gate.user);
         c.set('mfaSetupRequired', gate.mfaSetupRequired);
         // A password session without the two-step verification the organization requires reaches only sign-in and enrolment.
         if (gate.user && !MFA_SETUP_ALLOWED.test(url.pathname) && gate.mfaSetupRequired) {
-          return withExtensionCors(request, error('組織の設定により、2段階認証の設定が必要です。', 403, 'MFA_SETUP_REQUIRED'));
+          return error('組織の設定により、2段階認証の設定が必要です。', 403, 'MFA_SETUP_REQUIRED');
         }
       } catch (err) {
-        return withExtensionCors(request, internalError(err));
+        return internalError(err);
       }
 
       // The router answers HEAD from GET handlers and serves the SPA for a bare `/api/`;
       // the API itself defines neither, so both get the same 404 as any unknown endpoint.
       if (request.method === 'HEAD' || url.pathname === '/api/') {
-        return withExtensionCors(request, apiNotFound(c));
+        return apiNotFound(c);
       }
     }
 
@@ -78,6 +64,6 @@ export default defineMiddleware(async (c, next) => {
     // A handler that throws surfaces here as `c.error` with a plain-text 500 already in `c.res`.
     const response = c.error ? internalError(c.error) : c.res;
     c.res = undefined;
-    c.res = withSecureCookies(url, withExtensionCors(request, response));
+    c.res = withSecureCookies(url, response);
   });
 });

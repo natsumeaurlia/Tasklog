@@ -120,7 +120,7 @@ describe('importing a Tasklog JSON bundle', () => {
       wikis.map((w) => w.name),
       ['Home', '手順']
     );
-    assert.equal(wikis[0].content, '# 固定化の確認\n\nBacklogから移行されたプロジェクトです。');
+    assert.equal(wikis[0].content, '# 固定化の確認\n\nインポートされたプロジェクトです。');
     const revisions = sqlite
       .prepare('SELECT COUNT(*) AS c FROM wiki_revisions r JOIN wikis w ON w.id = r.wiki_id WHERE w.project_id = ?')
       .get(projectId) as Row;

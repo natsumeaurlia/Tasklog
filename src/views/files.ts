@@ -8,9 +8,9 @@ function fileBadgeHtml(filename: string | null | undefined, isFolder: boolean): 
   const ext = (filename || '').split('.').pop()!.toLowerCase();
   const map: Partial<Record<string, { bg: string; lbl: string }>> = {
     pdf: { bg: '#d9383a', lbl: 'PDF' },
-    xlsx: { bg: '#2c9a7a', lbl: 'XLS' },
-    xls: { bg: '#2c9a7a', lbl: 'XLS' },
-    csv: { bg: '#2c9a7a', lbl: 'CSV' },
+    xlsx: { bg: '#15803d', lbl: 'XLS' },
+    xls: { bg: '#15803d', lbl: 'XLS' },
+    csv: { bg: '#15803d', lbl: 'CSV' },
     docx: { bg: '#3b82f6', lbl: 'DOC' },
     doc: { bg: '#3b82f6', lbl: 'DOC' },
     png: { bg: '#8b5cf6', lbl: 'IMG' },

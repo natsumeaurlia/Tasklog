@@ -2,7 +2,6 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
-import * as backlogImportRoute from '../../routes/api/migration/backlog-api/import.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as exportRoute from '../../routes/api/projects/[key]/export/json.ts';
 import * as csvImportRoute from '../../routes/api/projects/[key]/import/csv.ts';
@@ -10,6 +9,7 @@ import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as webhookRoute from '../../routes/api/projects/[key]/webhooks/[id]/index.ts';
 import * as webhooksRoute from '../../routes/api/projects/[key]/webhooks/index.ts';
 import type { Env } from '../../server/types.ts';
+import { decodeCsvBytes } from '../../src/csv-encoding.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -18,7 +18,6 @@ async function workspace() {
   await seedDemoDataIfEmpty({ DB });
   const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, {
     '/api/issues/:key': issueRoute,
-    '/api/migration/backlog-api/import': backlogImportRoute,
     '/api/migration/json/import': jsonImportRoute,
     '/api/projects/:key/export/json': exportRoute,
     '/api/projects/:key/import/csv': csvImportRoute,
@@ -40,7 +39,7 @@ describe('project JSON export and import', () => {
     const { app, sqlite, as } = await workspace();
     const pack = one<{ id: number }>(sqlite, "SELECT id FROM projects WHERE project_key = 'TASK'");
     sqlite
-      .prepare("UPDATE projects SET icon_color = '#123456', theme = 'ocean', wiki_enabled = 0, git_enabled = 0 WHERE id = ?")
+      .prepare("UPDATE projects SET icon_color = '#123456', theme = 'emerald', wiki_enabled = 0, git_enabled = 0 WHERE id = ?")
       .run(pack.id);
     const field = sqlite
       .prepare("INSERT INTO custom_fields (project_id, name, field_type, options_json, required) VALUES (?, '顧客', 'select', ?, 0)")
@@ -75,7 +74,7 @@ describe('project JSON export and import', () => {
     const copy = one<Record<string, unknown>>(sqlite, 'SELECT * FROM projects WHERE project_key = ?', imported.data.project.project_key);
 
     assert.equal(copy.icon_color, '#123456');
-    assert.equal(copy.theme, 'ocean');
+    assert.equal(copy.theme, 'emerald');
     assert.equal(copy.wiki_enabled, 0);
     assert.equal(copy.git_enabled, 0);
     assert.equal(copy.chart_enabled, 1);
@@ -120,6 +119,19 @@ describe('project JSON export and import', () => {
 
     const role = one<{ role: string }>(sqlite, 'SELECT role FROM project_members WHERE project_id = ? AND user_id = ?', copy.id, suzuki.id);
     assert.equal(role.role, 'admin');
+
+    const fallbackImport = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { ...bundle, project: { ...bundle.project, project_key: 'FALLBACK', theme: 'unknown-theme' } },
+    });
+    assert.equal(fallbackImport.status, 201);
+    const fallbackProject = one<{ theme: string }>(
+      sqlite,
+      'SELECT theme FROM projects WHERE project_key = ?',
+      fallbackImport.data.project.project_key
+    );
+    assert.equal(fallbackProject.theme, 'indigo');
   });
 });
 
@@ -229,75 +241,21 @@ describe('project webhooks', () => {
   });
 });
 
-/** A Backlog API v2 that answers from memory; a path it does not know is a 403, as Backlog answers a disabled feature. */
-function fakeBacklog(issueCount: number) {
-  const issues = Array.from({ length: issueCount }, (_, n) => ({
-    id: 1000 + n,
-    keyId: n + 1,
-    issueKey: `OLD-${n + 1}`,
-    summary: `Backlog課題 ${n + 1}`,
-    issueType: { name: 'タスク' },
-    status: { name: '完了' },
-    priority: { id: 2 },
-    resolution: n === 0 ? { id: 3 } : null,
-    milestone: [],
-    versions: [{ name: 'v1.0' }],
-    category: [],
-    created: '2024-01-02T03:04:05Z',
-  }));
-  const routes: Record<string, unknown> = {
-    '/projects/OLD': { id: 77, name: '旧プロジェクト' },
-    '/projects/OLD/issueTypes': [{ name: 'タスク', color: '#7EA800' }],
-    '/projects/OLD/statuses': [
-      { id: 1, name: '未対応' },
-      { id: 4, name: '完了' },
-    ],
-    '/projects/OLD/categories': [],
-    '/projects/OLD/versions': [{ name: 'v1.0' }],
-    '/projects/OLD/users': [],
-    '/issues/count': { count: issueCount + 150 },
-  };
-  return (async (input: string | URL | Request) => {
-    const url = new URL(String(input));
-    const path = url.pathname.replace('/api/v2', '');
-    if (path === '/issues') {
-      const offset = Number(url.searchParams.get('offset'));
-      return Response.json(issues.slice(offset, offset + Number(url.searchParams.get('count'))));
-    }
-    if (path in routes) return Response.json(routes[path]);
-    return new Response('{"errors":[{"message":"No permission."}]}', { status: 403 });
-  }) as unknown as typeof fetch;
-}
+describe('CSV encoding detection', () => {
+  it('decodes UTF-8, UTF-8 with BOM, valid UTF-8 containing U+FFFD, and Shift_JIS payloads', () => {
+    const utf8Bytes = new TextEncoder().encode('件名,状態\nテスト課題,未対応');
+    assert.equal(decodeCsvBytes(utf8Bytes), '件名,状態\nテスト課題,未対応');
 
-describe('Backlog API import', () => {
-  it('says what it left out: the wiki it could not read, the issues past the limit and the comments', async () => {
-    const { app, sqlite, as } = await workspace();
-    const realFetch = globalThis.fetch;
-    globalThis.fetch = fakeBacklog(500);
-    try {
-      const res = await app.request('/api/migration/backlog-api/import', {
-        method: 'POST',
-        headers: as('admin'),
-        body: { domain: 'example.backlog.test', apiKey: 'k', projectKey: 'OLD' },
-      });
-      assert.equal(res.status, 201, JSON.stringify(res.data));
-      assert.equal(res.data.counts.issues, 500);
-      const warnings: string[] = res.data.warnings;
-      assert.ok(warnings.some((w) => w.includes('Wikiの一覧を取得できなかった') && w.includes('403')));
-      assert.ok(warnings.some((w) => w.includes('500件だけ移行') && w.includes('650件')));
-      assert.ok(warnings.some((w) => w.includes('コメント')));
+    const bomBytes = new TextEncoder().encode('\uFEFF件名,状態\n課題A,未対応');
+    assert.equal(decodeCsvBytes(bomBytes), '件名,状態\n課題A,未対応');
 
-      const first = one<{ milestone_id: number | null; resolution_id: number | null; created_at: string }>(
-        sqlite,
-        'SELECT milestone_id, resolution_id, created_at FROM issues WHERE project_id = ? AND key_id = 1',
-        res.data.project.id
-      );
-      // 発生バージョン is not the milestone.
-      assert.equal(first.milestone_id, null);
-      assert.equal(first.resolution_id, 3);
-      assert.equal(first.created_at, '2024-01-02 03:04:05');
-    } finally {
-      globalThis.fetch = realFetch;
-    }
+    const fffdBytes = new TextEncoder().encode('件名,状態\n文字\uFFFD課題,未対応');
+    assert.equal(decodeCsvBytes(fffdBytes), '件名,状態\n文字\uFFFD課題,未対応');
+
+    const sjisBytes = new Uint8Array([
+      0x8c, 0x8f, 0x96, 0xbc, 0x2c, 0x8f, 0xf3, 0x91, 0xd4, 0x0a, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x89, 0xdb, 0x91, 0xe8, 0x2c, 0x96,
+      0xa2, 0x91, 0xce, 0x89, 0x9e,
+    ]);
+    assert.equal(decodeCsvBytes(sjisBytes), '件名,状態\nテスト課題,未対応');
   });
 });

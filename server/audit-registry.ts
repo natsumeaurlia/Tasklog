@@ -267,7 +267,6 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
     action: 'CSVから課題をインポート',
     target: (s) => inProject(s, `${text(s.result?.imported)}件`),
   },
-  'POST /api/migration/backlog-api/import': { category: 'import', action: 'Backlogからプロジェクトを移行', target: importedProjects },
   'POST /api/migration/json/import': { category: 'import', action: 'JSONからプロジェクトをインポート', target: importedProjects },
 
   'POST /api/teams': { category: 'team', action: 'チームを作成', target: (s) => text(s.result?.team?.name) },
@@ -316,7 +315,6 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'DELETE /api/filters/:id': 'personal bookkeeping: a saved search only its owner sees',
   'POST /api/ai/prompts': 'personal bookkeeping: a saved prompt only its owner sees',
   'DELETE /api/ai/prompts/:id': 'personal bookkeeping: a saved prompt only its owner sees',
-  'POST /api/migration/backlog-api/test': 'connection test: reads from Backlog and changes nothing',
   'POST /api/projects/:key/webhooks/:id/test': 'connection test: sends a sample delivery',
   'POST /api/org/email-test': 'connection test: sends a test mail',
   'POST /api/mcp': 'in-process MCP router; each mutating tool invokes the underlying route handler which records its own audit log',

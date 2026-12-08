@@ -143,7 +143,7 @@ describe('Layer 1 security headers and edge defense', () => {
     assert.equal(nullByte.data.error.code, 'NOT_FOUND');
   });
 
-  it('rejects cross-site CSRF mutations while allowing same-origin, chrome-extension, and API key callers', async () => {
+  it('rejects cross-site CSRF mutations while allowing same-origin and API key callers', async () => {
     const { app, sqlite } = await createSecurityHarness('https://tasklog.example.com');
     const loginRes = await app.request('/api/auth/login', {
       method: 'POST',
@@ -195,8 +195,8 @@ describe('Layer 1 security headers and edge defense', () => {
       headers: { Cookie: cookie, Origin: 'chrome-extension://abcdefghijklmnop', 'Sec-Fetch-Site': 'cross-site' },
       body: { summary: 'extension issue' },
     });
-    assert.equal(extRes.status, 201);
-    assert.equal(extRes.headers.get('Access-Control-Allow-Origin'), 'chrome-extension://abcdefghijklmnop');
+    assert.equal(extRes.status, 403);
+    assert.equal(extRes.data.error.code, 'CSRF_REJECTED');
 
     const apiKey = seededApiKey(sqlite, 'admin');
     const keyRes = await app.request('/api/projects/TASK/issues', {

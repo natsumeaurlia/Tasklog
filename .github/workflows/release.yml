@@ -35,19 +35,16 @@ jobs:
           TAG: ${{ steps.release.outputs.tag_name }}
         run: |
           bun run build
-          bun run build:extension
           bun run build:cli
           mkdir -p release-assets
-          (cd chrome-extension && zip -r "../release-assets/tasklog-chrome-extension-$TAG.zip" manifest.json popup.html popup.css icons dist)
           cp cli/dist/tasklog.mjs release-assets/tasklog.mjs
           tar -czf "release-assets/tasklog-dist-$TAG.tar.gz" -C dist client ssr
-          (cd release-assets && sha256sum "tasklog-chrome-extension-$TAG.zip" tasklog.mjs "tasklog-dist-$TAG.tar.gz" > SHA256SUMS.txt)
+          (cd release-assets && sha256sum tasklog.mjs "tasklog-dist-$TAG.tar.gz" > SHA256SUMS.txt)
       - name: Attest build provenance
         if: steps.release.outputs.release_created == 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            release-assets/tasklog-chrome-extension-${{ steps.release.outputs.tag_name }}.zip
             release-assets/tasklog.mjs
             release-assets/tasklog-dist-${{ steps.release.outputs.tag_name }}.tar.gz
             release-assets/SHA256SUMS.txt
@@ -58,7 +55,6 @@ jobs:
           TAG: ${{ steps.release.outputs.tag_name }}
         run: |
           gh release upload "$TAG" \
-            "release-assets/tasklog-chrome-extension-$TAG.zip" \
             release-assets/tasklog.mjs \
             "release-assets/tasklog-dist-$TAG.tar.gz" \
             release-assets/SHA256SUMS.txt \

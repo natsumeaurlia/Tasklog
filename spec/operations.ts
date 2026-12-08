@@ -15,7 +15,7 @@ const lk = (type: FieldType, d: string, lookup: Lookup, arg?: string, extra?: Pa
 const id = (what: string, lookup?: Lookup): Field => reqInt(`${what}のID`, lookup ? { lookup } : undefined);
 
 const ROLES = ['admin', 'member', 'guest'] as const;
-const THEMES = ['indigo', 'fresh-green', 'classic', 'charcoal', 'rose', 'navy', 'sky', 'forest', 'lavender', 'warm-orange'] as const;
+const THEMES = ['indigo', 'teal', 'emerald', 'charcoal', 'rose', 'navy', 'sky', 'forest', 'lavender', 'warm-orange'] as const;
 const ACTIVITY_FILTERS = ['all', 'issue', 'comment', 'wiki', 'file', 'git'] as const;
 const WEBHOOK_FORMATS = ['json', 'slack', 'discord'] as const;
 const WEBHOOK_EVENTS =
@@ -1090,28 +1090,30 @@ const SECTIONS = [
     del('scim.deleteUser', SCIM_U, 'SCIM 2.0: ユーザーを削除する', { access: 'token', params: US }),
   ]),
 
-  section('migration', 'データ移行', 'Backlog からの移行と、Tasklog 形式の入出力。', [
-    post('migration.backlogTest', '/api/migration/backlog-api/test', 'Backlog への接続を確認し、移行できるプロジェクトを取得する', {
-      body: { domain: reqStr('Backlog のドメイン（例: example.backlog.com）'), apiKey: reqStr('Backlog の API キー') },
-    }),
-    post('migration.backlogImport', '/api/migration/backlog-api/import', 'Backlog API v2 からプロジェクトを直接移行する', {
-      body: {
-        domain: reqStr('Backlog のドメイン'),
-        apiKey: reqStr('Backlog の API キー'),
-        projectKey: reqStr('移行元のプロジェクトキー'),
-        targetProjectKey: str('移行先のプロジェクトキー。省略時は移行元と同じ'),
-        targetProjectName: str('移行先のプロジェクト名'),
-      },
-    }),
+  section('migration', 'データ移行', 'プロジェクトの JSON 入出力と CSV からの課題取り込み。', [
     post('migration.jsonImport', '/api/migration/json/import', 'エクスポートした JSON からプロジェクトを取り込む', {
       description:
-        'リクエストボディには、GET /api/projects/{project}/export/json の出力、同梱の Chrome 拡張機能や scripts/export-backlog.ts の出力をそのまま送る。プロジェクトキーが重複するときは _2 のように連番が付く。',
+        'リクエストボディには、GET /api/projects/{project}/export/json の出力（tasklog-export-v1）、または複数プロジェクトを束ねた tasklog-space-export-v1 の JSON をそのまま送る。プロジェクトキーが重複するときは _2 のように連番が付く。',
+      body: {
+        format: str('バンドル形式（tasklog-export-v1 または tasklog-space-export-v1）'),
+        project: obj('単体インポート時のプロジェクト定義'),
+        projects: f('object[]', '複数プロジェクト一括インポート時のバンドル配列'),
+        users: f('object[]', 'エクスポート元ユーザーの一覧'),
+        user_links: obj('エクスポート元ユーザー ref から Tasklog ユーザー ID（または null）への対応表'),
+        issueTypes: f('object[]', '種別の一覧'),
+        statuses: f('object[]', '状態の一覧'),
+        categories: f('object[]', 'カテゴリーの一覧'),
+        milestones: f('object[]', 'マイルストーンの一覧'),
+        customFields: f('object[]', 'カスタム属性の一覧'),
+        issues: f('object[]', '課題とコメントの一覧'),
+        wikis: f('object[]', 'Wiki ページの一覧'),
+      },
     }),
     pj('GET', 'migration.exportJson', '/export/json', 'プロジェクトを JSON（tasklog-export-v1）でエクスポートする', {
       description: '種別・状態・カテゴリー・マイルストーン・課題・コメント・Wiki を含む。',
       cli: 'project export',
     }),
-    pj('POST', 'migration.importCsv', '/import/csv', 'Backlog の課題一覧 CSV から課題を追加する', {
+    pj('POST', 'migration.importCsv', '/import/csv', 'CSV から課題を追加する', {
       description: '「件名」列が必須。詳細・種別・状態・優先度・開始日・期限日の列があれば取り込む。',
       body: { csv: reqStr('CSV のテキスト') },
     }),

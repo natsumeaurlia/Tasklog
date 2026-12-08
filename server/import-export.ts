@@ -13,9 +13,6 @@ import { nowSql } from './http.ts';
 import type { AuthUser, RequestBody, UserRole, UserRow } from './types.ts';
 import { AVATAR_COLORS, validEmail } from './users.ts';
 
-/** Backlog API v2 payloads; only the fields read by the importer are relied on. */
-export type BacklogJson = any;
-
 export interface ImportedProject {
   project: { id: number; project_key: string; name: string };
   counts: { issues: number; comments: number; wikis: number };
@@ -35,16 +32,6 @@ export interface BundleUser {
 export interface UserLinks {
   byRef: Map<string, number>;
   invited: number;
-}
-
-/** A Backlog API v2 user as a bundle user. Backlog's guest roles (5 and 6) become Tasklog guests. */
-export function backlogBundleUser(u: BacklogJson): BundleUser {
-  return {
-    ref: String(u.id),
-    name: u.name || u.userId || String(u.id),
-    email: String(u.mailAddress || '').toLowerCase(),
-    role: u.roleType === 5 || u.roleType === 6 ? 'guest' : 'member',
-  };
 }
 
 /** Reads the `users` of one project bundle. Entries without a ref are dropped. */
@@ -183,25 +170,6 @@ async function usersByUniqueName(db: D1Database): Promise<Map<string, number>> {
   return byName;
 }
 
-export function normalizeBacklogDomain(raw: unknown): string {
-  let d = String(raw || '')
-    .trim()
-    .replace(/^https?:\/\//, '')
-    .replace(/\/.*$/, '');
-  if (!d) return '';
-  return d;
-}
-
-export async function backlogGet(domain: string, path: string, apiKey: string): Promise<BacklogJson> {
-  const sep = path.includes('?') ? '&' : '?';
-  const url = `https://${domain}/api/v2${path}${sep}apiKey=${encodeURIComponent(apiKey)}`;
-  const res = await fetch(url, { headers: { 'User-Agent': 'Tasklog-Migrator/1.0' } });
-  if (!res.ok) {
-    throw new Error(`Backlog API Error (${res.status}): ${(await res.text()).slice(0, 200)}`);
-  }
-  return res.json();
-}
-
 /**
  * Imports one project of a Tasklog or Backlog bundle as a new project. The issues, their comments, parents and relations
  * go in one batch of a few statements per table; the import keeps no record of the source, so importing the same bundle
@@ -293,7 +261,7 @@ export async function importTasklogBundle(
         .prepare(
           "INSERT OR IGNORE INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, 'Home', ?, '[]', 1, ?, ?)"
         )
-        .bind(projectId, `# ${projName}\n\nBacklogから移行されたプロジェクトです。`, userId, userId)
+        .bind(projectId, `# ${projName}\n\nインポートされたプロジェクトです。`, userId, userId)
     );
   }
   if (followUpStmts.length > 0) await db.batch(followUpStmts);

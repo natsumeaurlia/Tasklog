@@ -117,26 +117,18 @@ export async function initProjectDefaults(
     );
   }
   await db.batch(stmts);
-  const welcomeContent = `# ${projectName} のWikiへようこそ！
+  const welcomeContent = `# ${projectName}
 
-Wikiを利用することで複数のユーザーでドキュメントを編集し、記録を残していくことができます。
-プロジェクトの概要や必要な情報をWikiの最初のページにまとめておけば、新しいメンバーがスムーズにプロジェクトに参加できるようになるでしょう。
+このプロジェクトの目的、進行ルール、よく使うリンクをまとめるトップページです。\`[[ページ名]]\` と書くと同じプロジェクト内の別ページへリンクできます。
 
-## このプロジェクトの概要
+## 目的・ゴール
 
-プロジェクトの簡単な説明を記載します。
+取り組む内容と完了条件を記入します。
 
-## 期間
+## リンク・参照先
 
-おおまかなスケジュールや重要なイベント、最終的な期限を記載します。
-
-## 事前準備
-
-このプロジェクトに参加する方は、以下の事前準備を行ってください。
-
-- GitHubリポジトリのアクセス権確認
-- 開発環境のセットアップ
-- 関連する課題の確認
+- リポジトリや設計ドキュメント
+- 定例メモ・運用手順
 `;
   const wikiRes = await db
     .prepare('INSERT INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, ?, ?, ?, 1, ?, ?)')

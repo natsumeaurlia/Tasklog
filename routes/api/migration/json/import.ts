@@ -6,7 +6,7 @@ import { importTasklogBundle, linkBundleUsers, parseBundleUsers } from '#server/
 import type { ImportedProject } from '#server/import-export.ts';
 import type { RequestBody } from '#server/types.ts';
 
-// Import portable JSON bundle (single project OR multi-project space bundle from Chrome Extension / CLI).
+// Import portable JSON bundle (single project or multi-project space bundle).
 // `user_links` maps a bundle user's ref to the Tasklog user id the importer picked, or null for no link.
 export const POST = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
@@ -16,7 +16,7 @@ export const POST = defineHandler(async (c) => {
   const body = ((await parseBody(request)) as RequestBody | null) ?? {};
   const multiProject = Array.isArray(body.projects) && body.projects.length > 0;
   const bundles: RequestBody[] = multiProject ? body.projects : body.project ? [body] : [];
-  if (bundles.length === 0) return error('有効なTasklog/BacklogエクスポートJSONを指定してください', 400);
+  if (bundles.length === 0) return error('有効なTasklogエクスポートJSONを指定してください', 400);
   const choices = body.user_links && typeof body.user_links === 'object' ? body.user_links : {};
   try {
     const links = await linkBundleUsers(
