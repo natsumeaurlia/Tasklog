@@ -10,6 +10,7 @@
     "build": "vite build",
     "build:extension": "tsc -p chrome-extension",
     "build:cli": "bun build cli/tasklog.ts --target=node --outfile=cli/dist/tasklog.mjs",
+    "check:cli-package": "node scripts/check-cli-package.ts",
     "preview": "vite preview",
     "seed": "node scripts/seed.ts",
     "cli": "node cli/tasklog.ts",

@@ -47,6 +47,8 @@ jobs:
       - uses: ./.github/actions/setup
       - run: bun run build
       - run: bun run build:extension
+      - run: bun run build:cli
+      - run: bun run check:cli-package
 
   test:
     runs-on: ubuntu-latest
