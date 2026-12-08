@@ -375,4 +375,20 @@ describe('GET /api/org/audit-logs', () => {
       `2026-12-06 00:00:00,セキュリティ,'=1+2,'+mail@example.com,CLIのログインを拒否,"'=HYPERLINK(""https://example.com"",""x"")",'-1,'@SUM(A1),'\tTokyo`
     );
   });
+
+  it('exports as text a cell that starts with a line feed or a full-width formula sign', async () => {
+    const { list, sqlite } = await appWithLog();
+    sqlite.exec('DELETE FROM audit_logs');
+    // In Japanese spreadsheets a full-width ＝ ＋ － ＠ starts a formula just as the ASCII sign does.
+    sqlite
+      .prepare(
+        'INSERT INTO audit_logs (actor_name, actor_email, action, category, target, ip_address, user_agent, location, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run('＝1+2', '＋mail@example.com', 'CLIのログインを拒否', 'security', '－1', '＠SUM(A1)', '\n=1+2', '東京', '2026-12-06 00:00:00');
+    const lines = ((await list('format=csv')).data as string).replace(/^\uFEFF/, '').split('\r\n');
+    assert.equal(
+      lines[1],
+      `2026-12-06 00:00:00,セキュリティ,'＝1+2,'＋mail@example.com,CLIのログインを拒否,'－1,'＠SUM(A1),"'\n=1+2",東京`
+    );
+  });
 });

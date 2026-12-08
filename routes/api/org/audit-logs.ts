@@ -90,11 +90,12 @@ function parseAuditQuery(search: URLSearchParams): AuditQuery | string {
 
 /**
  * A cell as text a spreadsheet will not run: names, targets and browsers come from users and clients, and one that
- * starts like a formula gets a leading apostrophe, which spreadsheets take as "this is text".
+ * starts like a formula gets a leading apostrophe, which spreadsheets take as "this is text". The signs are those of
+ * the OWASP guidance on CSV injection, full-width ones included, which Japanese spreadsheets take for formulas too.
  */
 function textCell(value: unknown): string {
   const text = value == null ? '' : String(value);
-  return csvEscape(/^[=+\-@\t\r]/.test(text) ? `'${text}` : text);
+  return csvEscape(/^[=+\-@\t\r\n＝＋－＠]/.test(text) ? `'${text}` : text);
 }
 
 function csvResponse(logs: AuditLogRow[]): Response {
