@@ -149,6 +149,10 @@ async function readValue(value: MemoryValue): Promise<Uint8Array> {
  * option and every object reports its `size`, so routes that serve partial content see the
  * same slices R2 returns.
  */
+/** The error R2 throws for a multipart upload it does not hold, aborted, completed or expired. */
+const noSuchUpload = (action: string) =>
+  Object.assign(new Error(`${action}: The specified multipart upload does not exist. (10024)`), { name: 'R2Error', code: 10024, action });
+
 export function createMemoryBucket() {
   const objects = new Map<string, Uint8Array>();
   const meta = (key: string, size: number) => ({ key, size, httpMetadata: {}, writeHttpMetadata() {} });
@@ -160,13 +164,13 @@ export function createMemoryBucket() {
     uploadId,
     async uploadPart(partNumber: number, value: MemoryValue) {
       const upload = uploads.get(uploadId);
-      if (!upload) throw new Error(`No multipart upload ${uploadId}`);
+      if (!upload) throw noSuchUpload('uploadPart');
       upload.parts.set(partNumber, await readValue(value));
       return { partNumber, etag: `etag-${uploadId}-${partNumber}` };
     },
     async complete(parts: { partNumber: number; etag: string }[]) {
       const upload = uploads.get(uploadId);
-      if (!upload) throw new Error(`No multipart upload ${uploadId}`);
+      if (!upload) throw noSuchUpload('completeMultipartUpload');
       const chunks = parts.map((p) => {
         const chunk = upload.parts.get(p.partNumber);
         if (!chunk || p.etag !== `etag-${uploadId}-${p.partNumber}`) throw new Error(`Part ${p.partNumber} was not uploaded`);

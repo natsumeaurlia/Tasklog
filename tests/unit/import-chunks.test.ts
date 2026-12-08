@@ -1,6 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as projectIssuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as attachmentRoute from '../../routes/api/migration/imports/[id]/attachments/index.ts';
 import * as completeRoute from '../../routes/api/migration/imports/[id]/attachments/multipart/[upload]/complete.ts';
@@ -34,6 +35,7 @@ async function workspace() {
     '/api/migration/imports/:id/attachments/multipart': multipartRoute,
     '/api/migration/imports/:id/attachments/multipart/:upload/parts/:n': partRoute,
     '/api/migration/imports/:id/attachments/multipart/:upload/complete': completeRoute,
+    '/api/projects/:key': projectRoute,
     '/api/projects/:key/issues': projectIssuesRoute,
   });
   const as = (handle: string) => ({ 'X-API-Key': seededApiKey(sqlite, handle) });
@@ -339,6 +341,116 @@ describe('import API: writes against finishing, failures and limits', () => {
     }
     assert.equal((await sendIssues(id, [plain('t-max', 999_999_999)])).status, 200);
     assert.equal(all("SELECT issue_seq FROM projects WHERE project_key = 'BOARD'")[0].issue_seq, 999_999_999);
+  });
+});
+
+describe('import API: large attachments that come short or that R2 no longer holds', () => {
+  const startBody = { source_key: 'big-1', issue: 't-1', filename: 'video.mp4', content_type: 'video/mp4', size: PART_SIZE + 1 };
+  const base = (id: number) => `/api/migration/imports/${id}/attachments/multipart`;
+
+  it('takes a part only at its size, and a file only as long as it said', async () => {
+    const { app, admin, all, STORAGE, start, sendIssues } = await workspace();
+    const id = await start();
+    await sendIssues(id, [issue(1)]);
+    const started = await app.request(base(id), { method: 'POST', headers: admin, body: startBody });
+    const uploadId = started.data.upload_id as number;
+    const put = (n: number, bytes: number) =>
+      app.request(`${base(id)}/${uploadId}/parts/${n}`, { method: 'PUT', headers: admin, raw: new Uint8Array(bytes).fill(n) });
+
+    const short = await put(1, 5 * 1024 * 1024);
+    assert.deepEqual([short.status, short.data.error?.code], [400, 'VALIDATION_ERROR']);
+    assert.deepEqual([(await put(2, 2)).status, (await put(2, 1)).status], [400, 200]);
+    const early = await app.request(`${base(id)}/${uploadId}/complete`, { method: 'POST', headers: admin });
+    assert.deepEqual([early.status, early.data.error?.code], [400, 'IMPORT_PARTS_MISSING']);
+
+    // R2 joins fewer bytes than the parts said: nothing is recorded, and the next start begins a new upload.
+    assert.equal((await put(1, PART_SIZE)).status, 200);
+    for (const upload of STORAGE.uploads.values()) upload.parts.set(1, new Uint8Array(10));
+    const joined = await app.request(`${base(id)}/${uploadId}/complete`, { method: 'POST', headers: admin });
+    assert.deepEqual([joined.status, joined.data.error?.code], [400, 'IMPORT_UPLOAD_SIZE_MISMATCH']);
+    assert.deepEqual(
+      [all('SELECT * FROM attachments').length, all('SELECT * FROM import_uploads').length, STORAGE.objects.size],
+      [0, 0, 0]
+    );
+    const again = await app.request(base(id), { method: 'POST', headers: admin, body: startBody });
+    assert.deepEqual([again.status, again.data.uploaded_parts], [200, []]);
+    assert.notEqual(again.data.upload_id, uploadId);
+  });
+
+  it('starts a large attachment over when R2 no longer holds its upload, and keeps it on any other failure', async () => {
+    const { app, admin, all, STORAGE, start, sendIssues } = await workspace();
+    const id = await start();
+    await sendIssues(id, [issue(1)]);
+    const begin = () => app.request(base(id), { method: 'POST', headers: admin, body: startBody });
+    const put = (uploadId: number, n: number, bytes: number) =>
+      app.request(`${base(id)}/${uploadId}/parts/${n}`, { method: 'PUT', headers: admin, raw: new Uint8Array(bytes).fill(n) });
+    const complete = (uploadId: number) => app.request(`${base(id)}/${uploadId}/complete`, { method: 'POST', headers: admin });
+
+    // A part sent to an upload R2 has dropped.
+    const first = (await begin()).data.upload_id as number;
+    assert.equal((await put(first, 1, PART_SIZE)).status, 200);
+    STORAGE.uploads.clear();
+    const lost = await put(first, 2, 1);
+    assert.deepEqual([lost.status, lost.data.error?.code], [404, 'IMPORT_UPLOAD_NOT_FOUND']);
+    assert.equal(all('SELECT * FROM import_uploads').length, 0);
+
+    // Completing an upload R2 has dropped, with every part sent.
+    const second = await begin();
+    assert.deepEqual(second.data.uploaded_parts, []);
+    const secondId = second.data.upload_id as number;
+    assert.deepEqual([(await put(secondId, 1, PART_SIZE)).status, (await put(secondId, 2, 1)).status], [200, 200]);
+    STORAGE.uploads.clear();
+    const gone = await complete(secondId);
+    assert.deepEqual([gone.status, gone.data.error?.code], [404, 'IMPORT_UPLOAD_NOT_FOUND']);
+
+    // Another failure of R2 keeps the upload, so sending again carries on with it.
+    const third = (await begin()).data.upload_id as number;
+    const resume = STORAGE.resumeMultipartUpload.bind(STORAGE);
+    STORAGE.resumeMultipartUpload = (key: string, uploadId: string) => ({
+      ...resume(key, uploadId),
+      uploadPart: () => Promise.reject(new Error('uploadPart: We encountered an internal error. Please try again. (10001)')),
+    });
+    assert.equal((await put(third, 1, PART_SIZE)).status, 500);
+    STORAGE.resumeMultipartUpload = resume;
+    assert.equal(all('SELECT * FROM import_uploads').length, 1);
+    assert.deepEqual([(await put(third, 1, PART_SIZE)).status, (await put(third, 2, 1)).status], [200, 200]);
+    assert.equal((await complete(third)).status, 201);
+
+    // R2 completed an upload, but the answer was lost before the file was recorded: completing again records that file.
+    const big2 = { ...startBody, source_key: 'big-2' };
+    const fourth = (await app.request(base(id), { method: 'POST', headers: admin, body: big2 })).data.upload_id as number;
+    assert.deepEqual([(await put(fourth, 1, PART_SIZE)).status, (await put(fourth, 2, 1)).status], [200, 200]);
+    const [row] = all('SELECT r2_key, upload_id, parts_json FROM import_uploads WHERE id = ?', fourth);
+    await STORAGE.resumeMultipartUpload(String(row.r2_key), String(row.upload_id)).complete(JSON.parse(String(row.parts_json)));
+    const recorded = await complete(fourth);
+    assert.deepEqual([recorded.status, recorded.data.attachment?.size_bytes], [201, PART_SIZE + 1]);
+    assert.equal(all('SELECT * FROM import_uploads').length, 0);
+  });
+
+  it('forgets an unfinished upload only once R2 has aborted it, on finishing and on deleting the project', async () => {
+    const { app, admin, all, STORAGE, start, sendIssues } = await workspace();
+    const id = await start();
+    await sendIssues(id, [issue(1)]);
+    await app.request(base(id), { method: 'POST', headers: admin, body: startBody });
+    const resume = STORAGE.resumeMultipartUpload.bind(STORAGE);
+    STORAGE.resumeMultipartUpload = (key: string, uploadId: string) => ({
+      ...resume(key, uploadId),
+      abort: () => Promise.reject(new Error('abortMultipartUpload: We encountered an internal error. Please try again. (10001)')),
+    });
+    const finish = () => app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: admin, body: {} });
+    assert.equal((await finish()).status, 200);
+    assert.deepEqual([all('SELECT * FROM import_uploads').length, STORAGE.uploads.size], [1, 1]);
+    STORAGE.resumeMultipartUpload = resume;
+    assert.equal((await finish()).status, 200);
+    assert.deepEqual([all('SELECT * FROM import_uploads').length, STORAGE.uploads.size], [0, 0]);
+
+    const other = await start({ source_project_key: 'board-2' });
+    await sendIssues(other, [issue(1)]);
+    await app.request(base(other), { method: 'POST', headers: admin, body: startBody });
+    assert.equal(STORAGE.uploads.size, 1);
+    const [project] = all('SELECT p.project_key FROM import_sources s JOIN projects p ON p.id = s.project_id WHERE s.id = ?', other);
+    assert.equal((await app.request(`/api/projects/${String(project.project_key)}`, { method: 'DELETE', headers: admin })).status, 200);
+    assert.equal(STORAGE.uploads.size, 0);
   });
 });
 

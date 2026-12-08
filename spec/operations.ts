@@ -1159,7 +1159,7 @@ const SECTIONS = [
     }),
     post('migration.imports.issues', `${IMP}/issues`, '課題のまとまりを取り込む（課題 50 件、コメント 200 件、900KB まで）', {
       description:
-        '取り込み済みの課題は変えず、取り込んでいないコメントだけを足す。番号が使われている課題は次の空き番号で入れ、renumbered と warnings に出す。',
+        '取り込み済みの課題は変えず、取り込んでいないコメントだけを足す。番号が使われている課題は次の空き番号で入れ、renumbered と warnings に出す。source_key は 2000 文字まで、key_id は 999999999 まで。完了した取り込み（ID つきの取り込みを除く）には書かず 409 IMPORT_FINISHED。',
       params: P_IMPORT,
       body: { issues: f('object[]', 'エクスポートの課題。source_key と key_id が必須', { required: true }) },
     }),
@@ -1178,7 +1178,8 @@ const SECTIONS = [
       }
     ),
     put('migration.imports.multipartPart', `${IMP}/attachments/multipart/{upload}/parts/{n}`, '大きい添付ファイルのパートを 1 個送る', {
-      description: '本文はパートの中身（32MiB ずつ、最後のパートだけ短くてよい）。',
+      description:
+        '本文はパートの中身。最後のパートより前は 32MiB ちょうど、最後のパートは残りのバイト数で、違う大きさは 400。R2 がアップロードを持っていなければ 404 IMPORT_UPLOAD_NOT_FOUND を返し、開始からやり直せる。',
       params: { ...P_UPLOAD, n: reqInt('パート番号（1 から）') },
     }),
     post(
@@ -1186,11 +1187,14 @@ const SECTIONS = [
       `${IMP}/attachments/multipart/{upload}/complete`,
       '大きい添付ファイルのパートをつないで取り込む',
       {
+        description:
+          'つないだファイルが size と違えば登録せず 400 IMPORT_UPLOAD_SIZE_MISMATCH。R2 がアップロードを持っていなければ 404 IMPORT_UPLOAD_NOT_FOUND を返し、開始からやり直せる。',
         params: P_UPLOAD,
       }
     ),
     post('migration.imports.finish', `${IMP}/finish`, '取り込みを完了にする', {
-      description: '課題の番号を最大の番号の続きにし、Home の Wiki が無ければ入手元と件数を書いて作る。何度呼んでもよい。',
+      description:
+        '課題の番号を最大の番号の続きにし、Home の Wiki が無ければ入手元と件数を書いて作る。未完了のアップロードは中断し、中断できなかったものはもう一度呼ぶと中断し直す。何度呼んでもよい。',
       params: P_IMPORT,
       body: { notes: list('取り込まなかったものの説明。Home の Wiki に書く') },
     }),

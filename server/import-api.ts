@@ -941,15 +941,56 @@ export async function startMultipart(env: Pick<Env, 'DB' | 'STORAGE'>, record: I
   return other ? uploadAnswer(other) : error('アップロードを始められませんでした', 409, 'IMPORT_UPLOAD_CONFLICT');
 }
 
+/** R2's error code for a multipart upload it no longer holds: aborted, completed, or expired. */
+const NO_SUCH_UPLOAD = 10024;
+const isUploadGone = (err: unknown) => typeof err === 'object' && err !== null && (err as { code?: unknown }).code === NO_SUCH_UPLOAD;
+const uploadNotFound = () => error('アップロードが見つかりません', 404, 'IMPORT_UPLOAD_NOT_FOUND');
+
+/**
+ * Forgets an upload R2 no longer holds, with any file a completion whose answer was lost left behind, so the next start
+ * of the same attachment begins a new upload.
+ */
+async function forgetGoneUpload(env: Pick<Env, 'DB' | 'STORAGE'>, upload: Pick<UploadRow, 'id' | 'r2_key'>): Promise<Response> {
+  await env.STORAGE.delete(upload.r2_key);
+  await env.DB.prepare('DELETE FROM import_uploads WHERE id = ?').bind(upload.id).run();
+  return uploadNotFound();
+}
+
+/**
+ * Aborts the unfinished uploads `where` picks, and forgets each once R2 has aborted it or holds it no more. One R2 fails
+ * to abort is kept, so finishing again tries it again; R2 also aborts what is left unfinished by itself after 7 days.
+ */
+export async function abortUploads(env: Pick<Env, 'DB' | 'STORAGE'>, where: string, ...binds: unknown[]): Promise<void> {
+  const { results } = await env.DB.prepare(`SELECT id, r2_key, upload_id FROM import_uploads WHERE ${where}`)
+    .bind(...binds)
+    .all<Pick<UploadRow, 'id' | 'r2_key' | 'upload_id'>>();
+  const aborted: number[] = [];
+  for (const u of results) {
+    try {
+      await env.STORAGE.resumeMultipartUpload(u.r2_key, u.upload_id).abort();
+      aborted.push(u.id);
+    } catch (err) {
+      if (isUploadGone(err)) aborted.push(u.id);
+      else console.error('Failed to abort an unfinished import upload:', err);
+    }
+  }
+  if (aborted.length > 0) {
+    await env.DB.prepare('DELETE FROM import_uploads WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(aborted)).run();
+  }
+}
+
 async function findUpload(db: D1Database, record: ImportRecord, rawId: string | null): Promise<UploadRow | Response> {
   const row =
     rawId === null
       ? null
       : await db.prepare('SELECT * FROM import_uploads WHERE id = ? AND import_id = ?').bind(Number(rawId), record.id).first<UploadRow>();
-  return row ?? error('アップロードが見つかりません', 404, 'IMPORT_UPLOAD_NOT_FOUND');
+  return row ?? uploadNotFound();
 }
 
-/** Stores one part of a large attachment. Sending a part again replaces it. */
+/**
+ * Stores one part of a large attachment. Every part but the last is `PART_SIZE` long and the last holds the rest, as R2
+ * joins them. Sending a part again replaces it.
+ */
 export async function uploadPart(
   env: Pick<Env, 'DB' | 'STORAGE'>,
   record: ImportRecord,
@@ -966,10 +1007,18 @@ export async function uploadPart(
   }
   const size = declaredLength(request, PART_SIZE);
   if (size instanceof Response) return size;
-  const part = await env.STORAGE.resumeMultipartUpload(upload.r2_key, upload.upload_id).uploadPart(
-    partNumber,
-    request.body ?? new Uint8Array(0)
-  );
+  const expected = partNumber < partCount ? PART_SIZE : upload.size_bytes - PART_SIZE * (partCount - 1);
+  if (size !== expected) return error(`パート ${partNumber} は ${expected} バイトで送ってください`, 400, 'VALIDATION_ERROR');
+  let part: R2UploadedPart;
+  try {
+    part = await env.STORAGE.resumeMultipartUpload(upload.r2_key, upload.upload_id).uploadPart(
+      partNumber,
+      request.body ?? new Uint8Array(0)
+    );
+  } catch (err) {
+    if (isUploadGone(err)) return forgetGoneUpload(env, upload);
+    throw err;
+  }
   await env.DB.prepare(
     `UPDATE import_uploads SET parts_json = (
        SELECT json_group_array(json(value)) FROM (
@@ -1005,11 +1054,24 @@ export async function completeMultipart(
   const forget = env.DB.prepare('DELETE FROM import_uploads WHERE id = ?').bind(upload.id);
   const { target } = await attachmentTarget(env.DB, record, input);
   if ('skip' in target || 'missing' in target) {
-    await r2Upload.abort();
-    await forget.run();
+    await abortUploads(env, 'id = ?', upload.id);
     return 'skip' in target ? skipped() : issueMissing();
   }
-  const object = await r2Upload.complete(parts);
+  let object: R2Object;
+  try {
+    object = await r2Upload.complete(parts);
+  } catch (err) {
+    if (!isUploadGone(err)) throw err;
+    // A completion whose answer was lost leaves the whole file in place, and it is recorded as that completion would be.
+    const held = await env.STORAGE.head(upload.r2_key);
+    if (held?.size !== upload.size_bytes) return forgetGoneUpload(env, upload);
+    object = held;
+  }
+  if (object.size !== upload.size_bytes) {
+    await env.STORAGE.delete(upload.r2_key);
+    await forget.run();
+    return error(`ファイルが ${upload.size_bytes} バイトではありませんでした`, 400, 'IMPORT_UPLOAD_SIZE_MISMATCH');
+  }
   return recordAttachment(
     env.DB,
     importer,
@@ -1029,7 +1091,7 @@ export async function completeMultipart(
 
 /**
  * Finishes an import: issue numbers carry on after the largest one, the project gets a Home page that says where it came
- * from, and uploads left unfinished are dropped. Calling it again changes nothing more.
+ * from, and uploads left unfinished are aborted. Calling it again changes nothing more, but for an abort that failed.
  */
 export async function finishImport(
   env: Pick<Env, 'DB' | 'STORAGE'>,
@@ -1038,17 +1100,7 @@ export async function finishImport(
   body: RequestBody
 ): Promise<Response> {
   const db = env.DB;
-  const { results: leftovers } = await db
-    .prepare('SELECT r2_key, upload_id FROM import_uploads WHERE import_id = ?')
-    .bind(record.id)
-    .all<Pick<UploadRow, 'r2_key' | 'upload_id'>>();
-  for (const u of leftovers) {
-    try {
-      await env.STORAGE.resumeMultipartUpload(u.r2_key, u.upload_id).abort();
-    } catch (err) {
-      console.error('Failed to abort an unfinished import upload:', err);
-    }
-  }
+  await abortUploads(env, 'import_id = ?', record.id);
 
   const notes = list(body.notes)
     .map((n) => text(n).replace(/\s+/g, ' ').trim())
@@ -1094,7 +1146,6 @@ export async function finishImport(
         [' 件', ...(notes.length > 0 ? ['', '## 取り込まなかったもの', '', ...notes.map((n) => `- ${n}`)] : [])].join('\n'),
         importer.id
       ),
-    db.prepare('DELETE FROM import_uploads WHERE import_id = ?').bind(record.id),
   ]);
   const summary = safeJsonParse((closed.results[0] as { summary_json: string }).summary_json, {});
   return json({ import_id: record.id, status: 'done', project: projectOf(record), summary });
