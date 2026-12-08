@@ -1448,7 +1448,12 @@ async function route() {
   }
   if (location.pathname === '/') {
     const target = takeReturnTo();
-    if (target) history.replaceState(null, '', target);
+    if (target) {
+      // Load the approval page as its own document, so that the headers it is served with keep its code out of
+      // Referer headers and caches, as when its link is opened directly.
+      location.replace(target);
+      return;
+    }
   }
   if (location.pathname === '/cli-auth') {
     takeReturnTo();
