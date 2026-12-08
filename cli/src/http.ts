@@ -2,7 +2,7 @@ import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
 
-/** The server could not be reached, or sent the request on to somewhere else. */
+/** The server could not be reached, or sent the request on to another origin. */
 export class ConnectionError extends Error {
   constructor(message: string) {
     super(message);
@@ -15,21 +15,12 @@ function unreachable(url: string, cause: unknown): ConnectionError {
   return new ConnectionError(`サーバーに接続できません: ${url}（${reason}）`);
 }
 
-/**
- * Where a redirect points, or null when the response is no redirect. Only a 3xx is one: a 201 names in Location what
- * it created, and is the answer itself.
- */
-function redirectTarget(response: Response, from: URL): string | null {
-  const location = response.headers.get('Location');
-  if (location === null || response.status < 300 || response.status > 399) return null;
-  try {
-    // Only where it leads: credentials, a query or a fragment in it may be secrets, and the message ends up in logs.
-    const target = new URL(location, from);
-    return target.protocol === 'http:' || target.protocol === 'https:' ? `${target.origin}${target.pathname}` : target.protocol;
-  } catch {
-    return '（URL として読めない転送先）';
-  }
-}
+/** The statuses fetch follows. Any other 3xx, as one without a Location, is the answer itself, as it was to tasklog 2.2. */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/** As many redirects as fetch follows before it gives up. */
+const MAX_REDIRECTS = 20;
+/** The headers that describe a body, dropped with the body when a redirect turns the request into a GET. */
+const BODY_HEADERS = new Set(['content-encoding', 'content-language', 'content-location', 'content-type']);
 
 function headersFor(connection: Connection): Record<string, string> {
   const headers: Record<string, string> = { 'User-Agent': `tasklog-cli/${VERSION}` };
@@ -45,28 +36,59 @@ function retryAfterOf(response: Response): number | undefined {
   return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
 }
 
+/** The request to send on after a redirect with `status`: as fetch does, a POST after 301 or 302, and anything but GET or HEAD after 303, become a GET without a body. */
+function redirectedRequest(status: number, init: RequestInit): RequestInit {
+  const method = (init.method ?? 'GET').toUpperCase();
+  if (!(((status === 301 || status === 302) && method === 'POST') || (status === 303 && method !== 'GET' && method !== 'HEAD')))
+    return init;
+  const headers = Object.fromEntries(
+    Object.entries(init.headers as Record<string, string>).filter(([name]) => !BODY_HEADERS.has(name.toLowerCase()))
+  );
+  return { ...init, method: 'GET', body: undefined, headers };
+}
+
+/** Refuses a redirect to another origin, naming only the origin it leads to: the rest of it may hold secrets, and the message ends up in logs. */
+function toAnotherOrigin(from: URL, to: URL): ConnectionError {
+  const where = to.protocol === 'http:' || to.protocol === 'https:' ? to.origin : to.protocol;
+  return new ConnectionError(
+    `${from.origin} から別の origin（${where}）へ転送されました。API キーや認証コードを別の場所へ送らないよう、別の origin への転送には従いません。転送先が正しい Tasklog なら、TASKLOG_URL / --url を転送先の URL（例: http から https）に直してください`
+  );
+}
+
 /**
- * Sends a request to the server as it is and returns the response as it is. A redirect is not followed: fetch would
- * send the API key header and a device code in the body on to wherever it points, which may be another server.
+ * Sends a request to the server and returns its response. A redirect on the same origin is followed as fetch follows it,
+ * headers and all, as tasklog 2.2 did. A redirect to another origin is not: fetch would send the API key header and a
+ * device code in the body on to it.
  */
 export async function fetchFrom(connection: Connection, path: string, init: RequestInit = {}): Promise<Response> {
-  const target = new URL(path, connection.url);
-  let response: Response;
-  try {
-    response = await fetch(target, {
-      ...init,
-      redirect: 'manual',
-      headers: { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) },
-    });
-  } catch (err) {
-    throw unreachable(target.origin, err);
+  const start = new URL(path, connection.url);
+  let target = start;
+  let request: RequestInit = {
+    ...init,
+    redirect: 'manual',
+    headers: { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) },
+  };
+  for (let redirects = 0; ; redirects++) {
+    let response: Response;
+    try {
+      response = await fetch(target, request);
+    } catch (err) {
+      throw unreachable(start.origin, err);
+    }
+    const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get('Location') : null;
+    if (location === null) return response;
+    await response.body?.cancel();
+    let next: URL;
+    try {
+      next = new URL(location, target);
+    } catch (err) {
+      throw unreachable(start.origin, err);
+    }
+    if (next.origin !== start.origin) throw toAnotherOrigin(start, next);
+    if (redirects === MAX_REDIRECTS) throw unreachable(start.origin, new Error('redirect count exceeded'));
+    request = redirectedRequest(response.status, request);
+    target = next;
   }
-  const redirect = redirectTarget(response, target);
-  if (redirect === null) return response;
-  await response.body?.cancel();
-  throw new ConnectionError(
-    `${target.origin} から ${redirect} へ転送されました。API キーや認証コードを別の場所へ送らないよう、転送には従いません。転送先が正しい Tasklog なら、その URL で tasklog auth login をやり直してください`
-  );
 }
 
 /** Calls the API of a Tasklog server over HTTP with an API key. */

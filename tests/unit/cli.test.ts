@@ -781,13 +781,14 @@ describe('tasklog CLI: HTTP', () => {
     }
   });
 
-  it('names where a redirect leads without its credentials, query or fragment', async () => {
+  it('names only the origin a redirect to another origin leads to, and how to point at it', async () => {
     const server = await listen(() => ({ status: 302, headers: { Location: 'https://user:pw@tasklog.example/next?sig=secret#part' } }));
     try {
       const sent = httpTransport({ url: server.url, apiKey: 'pk_test' })({ method: 'GET', path: '/api/auth/me', query: {} });
       await assert.rejects(sent, (err: Error) => {
-        assert.match(err.message, /https:\/\/tasklog\.example\/next へ転送されました/);
-        assert.ok(!/pw|secret|part/.test(err.message), err.message);
+        assert.match(err.message, /別の origin（https:\/\/tasklog\.example）へ転送されました/);
+        assert.match(err.message, /TASKLOG_URL \/ --url を転送先の URL（例: http から https）に直してください/);
+        assert.ok(!/pw|secret|part|next/.test(err.message), err.message);
         return true;
       });
     } finally {
@@ -795,7 +796,64 @@ describe('tasklog CLI: HTTP', () => {
     }
   });
 
-  it('does not follow a redirect, so neither the key nor the device code reaches another server', async () => {
+  it('follows a redirect on the same origin as fetch does, key and all, as tasklog 2.2 did', async () => {
+    const elsewhere = await listen(() => ({ status: 200 }));
+    const server = await listen((seen) => {
+      const [path, query] = seen.url.split('?');
+      if (path === '/moved') return { status: Number(query), headers: { Location: '/landed' } };
+      if (path === '/away') return { status: 302, headers: { Location: `${elsewhere.url}/landed` } };
+      if (path === '/loop') return { status: 302, headers: { Location: '/loop' } };
+      if (path === '/choices')
+        return { status: 300, headers: { Location: '/landed' }, body: JSON.stringify({ error: { code: 'CHOICES', message: 'どれか' } }) };
+      return { status: 200, body: JSON.stringify({ method: seen.method, body: seen.body, type: seen.headers['content-type'] ?? null }) };
+    });
+    const send = (method: 'GET' | 'POST' | 'PUT', path: string, body?: Record<string, unknown>) =>
+      httpTransport({ url: server.url, apiKey: 'pk_test' })({ method, path, query: {}, body });
+    const landed = () => server.seen.at(-1)!;
+    try {
+      for (const status of [301, 302, 303, 307, 308]) {
+        const got = await send('GET', `/moved?${status}`);
+        assert.deepEqual([got.status, got.data], [200, { method: 'GET', body: '', type: null }], `GET after ${status}`);
+        assert.equal(landed().headers['x-api-key'], 'pk_test', `GET after ${status}`);
+      }
+      // A POST stays a POST with its body after 307 and 308, and becomes a GET without one after 301, 302 and 303.
+      for (const [status, method] of [
+        [301, 'GET'],
+        [302, 'GET'],
+        [303, 'GET'],
+        [307, 'POST'],
+        [308, 'POST'],
+      ] as const) {
+        const got = await send('POST', `/moved?${status}`, { device_code: 'x' });
+        const kept = method === 'POST';
+        assert.deepEqual(
+          got.data,
+          { method, body: kept ? '{"device_code":"x"}' : '', type: kept ? 'application/json' : null },
+          `POST after ${status}`
+        );
+        assert.equal(landed().headers['x-api-key'], 'pk_test', `POST after ${status}`);
+      }
+      // Only POST turns into a GET after 301 and 302; after 303 anything but GET and HEAD does.
+      assert.equal(((await send('PUT', '/moved?302', { a: 1 })).data as { method: string }).method, 'PUT');
+      assert.equal(((await send('PUT', '/moved?303', { a: 1 })).data as { method: string }).method, 'GET');
+
+      // Another 3xx is the answer itself.
+      assert.equal((await send('GET', '/choices')).status, 300);
+
+      // The same origin first, and then another, is still refused before anything reaches the other one.
+      await assert.rejects(send('GET', '/away'), /別の origin/);
+      assert.deepEqual(elsewhere.seen, []);
+
+      // As fetch does, the 21st redirect in a row is given up on.
+      const before = server.seen.length;
+      await assert.rejects(send('GET', '/loop'), /サーバーに接続できません: http:\/\/127\.0\.0\.1:\d+（redirect count exceeded）/);
+      assert.equal(server.seen.length - before, 21);
+    } finally {
+      await Promise.all([server.close(), elsewhere.close()]);
+    }
+  });
+
+  it('does not follow a redirect to another origin, so neither the key nor the device code reaches it', async () => {
     const elsewhere = await listen(() => ({ status: 200, body: JSON.stringify({ user: { user_id: 'x', name: 'x', role: 'admin' } }) }));
     // Another port is another origin, as a proxy that sends the client to another host would be.
     const front = await listen((seen) => ({ status: 307, headers: { Location: `${elsewhere.url}${seen.url}` } }));
@@ -817,7 +875,7 @@ describe('tasklog CLI: HTTP', () => {
       const errors: string[] = [];
       const login = await main(['auth', 'login', '--url', front.url, '--with-token'], { ...io, err: (text) => void errors.push(text) });
       assert.equal(login, 1);
-      assert.match(errors.join('\n'), new RegExp(`${elsewhere.url}/api/auth/me`));
+      assert.ok(errors.join('\n').includes(`別の origin（${elsewhere.url}）へ転送されました`), errors.join('\n'));
 
       const poll = httpTransport({ url: front.url })({
         method: 'POST',
