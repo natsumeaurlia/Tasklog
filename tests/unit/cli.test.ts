@@ -873,15 +873,23 @@ updateConfig(process.env, (config) => { ${body} });
     assert.deepEqual(unknown.requests, []);
     assert.equal(fs.existsSync(names.TASKLOG_CONFIG), false);
 
-    // The host of an IPv6 URL, without its brackets, is a name that --profile takes as well.
-    assert.equal((await run(['auth', 'login', 'http://[::1]:8787', '--with-token'], { env: names, input: 'pk_v6' })).code, 0);
+    // Without its brackets, the host of an IPv6 URL cannot tell the address from the port: [::1]:1234 and [::1:1234]
+    // would share one name, and the second login would take the place of the first. Such a URL needs --profile.
+    const ported = await run(['auth', 'login', 'http://[::1]:1234', '--with-token'], { env: names, input: 'pk_ported' });
+    const bare = await run(['auth', 'login', 'http://[::1:1234]', '--with-token'], { env: names, input: 'pk_bare' });
+    assert.deepEqual([ported.code, bare.code], [2, 2]);
+    assert.match(ported.err, /--profile/);
+    assert.deepEqual([...ported.requests, ...bare.requests], []);
+    for (const [url, name] of [
+      ['http://[::1]:1234', 'v6-ported'],
+      ['http://[::1:1234]', 'v6-bare'],
+    ]) {
+      const named = await run(['auth', 'login', url, '--with-token', '--profile', name], { env: names, input: `pk_${name}` });
+      assert.equal(named.code, 0, named.err);
+    }
     const saved = JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8'));
-    assert.deepEqual(Object.keys(saved.profiles), ['::1:8787']);
-    const again = await run(['auth', 'login', 'http://[::1]:8787', '--with-token', '--profile', saved.current], {
-      env: names,
-      input: 'pk_v6b',
-    });
-    assert.equal(again.code, 0, again.err);
+    assert.deepEqual(saved.profiles['v6-ported'].url, 'http://[::1]:1234');
+    assert.deepEqual(saved.profiles['v6-bare'].url, 'http://[::1:1234]');
 
     const longHost = await run(['auth', 'login', `https://${'a'.repeat(60)}.example.com`, '--with-token'], {
       env: names,
@@ -890,7 +898,7 @@ updateConfig(process.env, (config) => { ${body} });
     assert.equal(longHost.code, 2);
     assert.match(longHost.err, /--profile/);
     assert.deepEqual(longHost.requests, []);
-    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8')).profiles), ['::1:8787']);
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8')).profiles).sort(), ['v6-bare', 'v6-ported']);
   });
 
   it('saves a file that tasklog 2.2 and earlier still read as the profile in use', async () => {
@@ -955,9 +963,9 @@ updateConfig(process.env, (config) => { ${body} });
     assert.ok(status.out.includes('既定のプロジェクト: TASK'));
     assert.equal(fs.readFileSync(legacy.TASKLOG_CONFIG, 'utf8'), text);
 
-    // One for an IPv6 server reads the same way, under a name TASKLOG_PROFILE can give.
+    // One for an IPv6 server, whose host makes no name, reads the same way under the name default.
     fs.writeFileSync(legacy.TASKLOG_CONFIG, JSON.stringify({ url: 'http://[::1]:8787', apiKey: 'pk_v6' }), { mode: 0o600 });
-    const v6 = await run(['issue', 'list', '-p', 'TASK'], { env: { ...legacy, TASKLOG_PROFILE: '::1:8787' }, respond: listIssues });
+    const v6 = await run(['issue', 'list', '-p', 'TASK'], { env: { ...legacy, TASKLOG_PROFILE: 'default' }, respond: listIssues });
     assert.equal(v6.code, 0, v6.err);
     assert.deepEqual(v6.connections, [{ url: 'http://[::1]:8787', apiKey: 'pk_v6' }]);
   });

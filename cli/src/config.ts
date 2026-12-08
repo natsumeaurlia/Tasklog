@@ -54,14 +54,14 @@ export function configPath(env: Env): string {
 }
 
 /**
- * The name a profile gets when none is given: the host of its URL, with the port when it is not the default one,
- * and an IPv6 address without its brackets. Undefined when that is not a name `--profile` would take, such as a
- * host longer than a name may be.
+ * The name a profile gets when none is given: the host of its URL, with the port when it is not the default one.
+ * Undefined when that is not a name `--profile` would take: a host longer than a name may be, or an IPv6 address,
+ * whose brackets a name cannot hold and without which `[::1]:1234` and `[::1:1234]` would share one name.
  */
 export function profileNameFor(url: string): string | undefined {
   let host: string;
   try {
-    host = new URL(url).host.toLowerCase().replace(/[[\]]/g, '');
+    host = new URL(url).host.toLowerCase();
   } catch {
     return undefined;
   }
