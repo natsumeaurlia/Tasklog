@@ -762,6 +762,20 @@ describe('tasklog CLI: HTTP', () => {
     }
   });
 
+  it('names where a redirect leads without its credentials, query or fragment', async () => {
+    const server = await listen(() => ({ status: 302, headers: { Location: 'https://user:pw@tasklog.example/next?sig=secret#part' } }));
+    try {
+      const sent = httpTransport({ url: server.url, apiKey: 'pk_test' })({ method: 'GET', path: '/api/auth/me', query: {} });
+      await assert.rejects(sent, (err: Error) => {
+        assert.match(err.message, /https:\/\/tasklog\.example\/next へ転送されました/);
+        assert.ok(!/pw|secret|part/.test(err.message), err.message);
+        return true;
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
   it('does not follow a redirect, so neither the key nor the device code reaches another server', async () => {
     const elsewhere = await listen(() => ({ status: 200, body: JSON.stringify({ user: { user_id: 'x', name: 'x', role: 'admin' } }) }));
     // Another port is another origin, as a proxy that sends the client to another host would be.

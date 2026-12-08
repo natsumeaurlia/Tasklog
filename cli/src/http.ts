@@ -23,7 +23,9 @@ function redirectTarget(response: Response, from: URL): string | null {
   const location = response.headers.get('Location');
   if (location === null || response.status < 300 || response.status > 399) return null;
   try {
-    return new URL(location, from).href;
+    // Only where it leads: credentials, a query or a fragment in it may be secrets, and the message ends up in logs.
+    const target = new URL(location, from);
+    return target.protocol === 'http:' || target.protocol === 'https:' ? `${target.origin}${target.pathname}` : target.protocol;
   } catch {
     return '（URL として読めない転送先）';
   }
