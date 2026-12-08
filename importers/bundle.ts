@@ -129,7 +129,7 @@ export type UserLinkChoices = Record<string, number | null>;
 export interface ImportPlanRequest {
   source: string;
   has_ids: boolean;
-  users: BundleUser[];
+  users: Pick<BundleUser, 'ref' | 'name' | 'email' | 'role'>[];
   user_links: UserLinkChoices;
   projects: { source_project_key: string; name: string; project_key: string }[];
 }
@@ -149,7 +149,8 @@ export interface ImportPlanResponse {
     source_project_key: string;
     /** The key the project gets: the one asked for, with `_2`, `_3` added when it is taken. */
     project_key: string;
-    existing: { import_id: number; project_key: string; status: ImportStatus; has_ids: boolean } | null;
+    /** The import of the project that was started before, if any. */
+    existing?: { import_id: number; project_key: string; status: ImportStatus; has_ids: boolean } | null;
   }[];
   importer: { is_admin: boolean };
 }
@@ -174,6 +175,7 @@ export interface ImportCreateResponse {
 /** What a 409 `IMPORT_EXISTS` answer carries besides the error. */
 export interface ImportExistsBody {
   error: { code: 'IMPORT_EXISTS'; message: string };
+  import_id: number;
   project_key: string;
 }
 
@@ -195,6 +197,8 @@ export interface ImportIssuesResponse {
   inserted: { issues: number; comments: number; checklists: number; items: number };
   skipped: { issues: number; comments: number };
   warnings: string[];
+  /** Issues whose number was taken in Tasklog already, with the number they got instead. */
+  renumbered?: { source_key: string; key_id: number; issue_key: string }[];
 }
 
 /** The query of `PUT .../attachments`, and the body of `POST .../attachments/multipart` with `size` added. */
@@ -210,20 +214,25 @@ export interface ImportAttachmentMeta {
   owner_ref?: string;
 }
 
-export type ImportAttachmentResponse = { skipped: true } | { attachment: { id: number } };
+/** `{ skipped: true }` when the file was imported before or its issue was deleted since. */
+export type ImportAttachmentResponse =
+  { skipped: true } | { attachment: { id: number; filename: string; content_type: string; size_bytes: number }; comment_linked: boolean };
 
-export interface ImportMultipartStartResponse {
-  /** The id of the upload in the path of the part and complete requests. */
-  upload: number;
-  part_size: number;
-  /** The part numbers the server already holds. */
-  parts: number[];
-}
+/** `POST .../attachments/multipart`: the body is the attachment's query fields with `size` added. */
+export type ImportMultipartStartResponse =
+  | { skipped: true }
+  | {
+      /** The id of the upload in the path of the part and complete requests. */
+      upload_id: number;
+      part_size: number;
+      /** The part numbers (from 1) the server holds already, when the upload is resumed. */
+      uploaded_parts: number[];
+    };
 
 /** `POST /api/migration/imports/{import}/finish`. */
 export interface ImportFinishRequest {
   /** What the import left out, for the project's Home page. */
-  notes: string[];
+  notes?: string[];
 }
 
 /** Largest file sent in one request; a larger one goes in parts of this size. */

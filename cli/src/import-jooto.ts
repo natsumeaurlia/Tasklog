@@ -1,9 +1,10 @@
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
-import { UsageError } from '../../spec/client.ts';
+import { closeSync, openSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { ApiError, UsageError } from '../../spec/client.ts';
 import { issuePieces, issuesToSend, nextIssueRequest } from '../../importers/bundle.ts';
 import type { BundleUser, ImportCreateResponse, ImportPlanResponse, UserLinkChoices } from '../../importers/bundle.ts';
 import { addCounts, emptyCounts, estimateRows, freePlanNote } from '../../importers/jooto/estimate.ts';
 import type { ImportCounts } from '../../importers/jooto/estimate.ts';
+import { looksLikeZip } from '../../importers/jooto/detect.ts';
 import { DEFAULT_TIMEZONE, isTimeZone } from '../../importers/jooto/model.ts';
 import type { JBoard } from '../../importers/jooto/model.ts';
 import { boardToImport } from '../../importers/jooto/to-bundle.ts';
@@ -14,23 +15,34 @@ import { requireConnection } from './config.ts';
 import type { Io } from './io.ts';
 import { ImportClient, RetryExhaustedError } from './jooto/client.ts';
 import type { Sleep } from './jooto/client.ts';
+import { inspectExport } from './jooto/inspect.ts';
+import type { InspectReport } from './jooto/inspect.ts';
 import { openCsv } from './jooto/source.ts';
 import type { JootoSource } from './jooto/source.ts';
+import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
+import type { LoadSqlite } from './jooto/sqlite-source.ts';
+import { sendAttachments } from './jooto/upload.ts';
+import { ZipError } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
 
 const HELP = [
   'Jooto のデータを Tasklog に取り込みます。',
   '',
   '使い方:',
-  '  tasklog import jooto plan <CSV>... [オプション]   取り込む内容を表示する（書き込まない）',
-  '  tasklog import jooto run  <CSV>... [オプション]   取り込む',
+  '  tasklog import jooto inspect <ZIP>          エクスポートの構成を表示する（値は出さない。通信しない）',
+  '  tasklog import jooto plan <入力> [オプション]  取り込む内容を表示する（書き込まない）',
+  '  tasklog import jooto run  <入力> [オプション]  取り込む',
   '',
   '入力:',
+  '  組織情報のエクスポート ZIP（または展開したフォルダ）を 1 つ。Node.js 22.13 以降が必要です。',
   '  旧エクスポート CSV を 1 つ、または新エクスポート CSV（タスクの CSV と、必要ならコメントの CSV）。',
   '  同じ入力で何度実行しても重複しません。途中で止まったら、同じコマンドで続きから進みます。',
   '',
   'オプション:',
   '      --timezone <IANA 名>              時刻つきの日付を読む時刻帯（既定: Asia/Tokyo）',
+  '      --only <プロジェクト名>           ZIP: このプロジェクトだけを取り込む（繰り返し可）',
+  '      --skip-archived-projects          ZIP: アーカイブ済みのプロジェクトを飛ばす',
+  '      --skip-attachments                ZIP: 添付ファイルを送らない',
   '      --name <プロジェクト名>           CSV のプロジェクト名（既定: ファイル名から）',
   '      --project-key "<名前>=<キー>"     プロジェクトキーを指定する（繰り返し可）',
   '      --closed-list "<名前>/<リスト>"   完了扱いにするリスト（繰り返し可）',
@@ -45,6 +57,8 @@ const HELP = [
   '      --json                            JSON で出力する',
   '',
   '例:',
+  '  tasklog import jooto inspect jooto-export.zip',
+  '  tasklog import jooto plan jooto-export.zip --project-key "サイト改修=SITE"',
   '  tasklog import jooto plan 2026-12-08_120000_サイト改修.csv --project-key "サイト改修=SITE"',
   '  tasklog import jooto run 2026-12-08_120000_サイト改修.csv --project-key "サイト改修=SITE" --yes',
 ].join('\n');
@@ -71,10 +85,12 @@ const FLAGS: readonly FlagSpec[] = [
 /** What the command reaches besides the terminal and the server, so that a test can stand in for it. */
 export interface ImportDeps {
   sleep: Sleep;
+  loadSqlite: LoadSqlite;
 }
 
 const defaultDeps: ImportDeps = {
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  loadSqlite: sqliteLoader(),
 };
 
 const isHelp = (word: string | undefined): boolean => word === '--help' || word === '-h' || word === 'help';
@@ -174,10 +190,35 @@ function readOptions(parsed: Parsed): Options {
 }
 
 const isDirectory = (file: string): boolean => statSync(file, { throwIfNoEntry: false })?.isDirectory() ?? false;
-const isZipInput = (inputs: readonly string[]): boolean => inputs.length === 1 && (isDirectory(inputs[0]) || /\.zip$/i.test(inputs[0]));
 
-function openSource(inputs: readonly string[], options: Options): Promise<JootoSource> {
-  if (isZipInput(inputs)) throw new UsageError('組織情報のエクスポート ZIP の取り込みは、このバージョンではまだ使えません');
+/** Whether a file starts like a ZIP archive, whatever its name. */
+function startsLikeZip(file: string): boolean {
+  const head = new Uint8Array(4);
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch (err) {
+    throw new UsageError(`ファイルを読み込めません: ${file}（${(err as Error).message}）`);
+  }
+  try {
+    readSync(fd, head, 0, head.length, 0);
+  } finally {
+    closeSync(fd);
+  }
+  return looksLikeZip(head);
+}
+
+const isExportInput = (inputs: readonly string[]): boolean =>
+  inputs.length === 1 && (isDirectory(inputs[0]) || /\.zip$/i.test(inputs[0]) || startsLikeZip(inputs[0]));
+
+function requireInputs(inputs: readonly string[]): void {
+  const missing = inputs.find((file) => statSync(file, { throwIfNoEntry: false }) === undefined);
+  if (missing !== undefined) throw new UsageError(`ファイルが見つかりません: ${missing}`);
+}
+
+function openSource(inputs: readonly string[], options: Options, deps: ImportDeps): Promise<JootoSource> {
+  requireInputs(inputs);
+  if (isExportInput(inputs)) return openExportSource(inputs[0], { timeZone: options.timeZone, loadSqlite: deps.loadSqlite });
   if (inputs.some(isDirectory))
     throw new UsageError('フォルダを指定できるのは、組織情報のエクスポートを展開したものを 1 つだけ指定するときです');
   return Promise.resolve(openCsv(inputs, { timeZone: options.timeZone, name: options.name }));
@@ -363,7 +404,8 @@ class ImportRun {
       try {
         answer = await this.client.issues(importId, chunk);
       } catch (err) {
-        if (!(err instanceof RetryExhaustedError) || chunk.length <= 1) throw err;
+        const tooLarge = err instanceof ApiError && err.status === 413;
+        if (!(err instanceof RetryExhaustedError || tooLarge) || chunk.length <= 1) throw err;
         size = Math.ceil(chunk.length / 2);
         this.progress(`${prefix} 課題の送信に失敗したため、1 回の件数を ${size} 件に減らして送り直します`);
         continue;
@@ -375,7 +417,19 @@ class ImportRun {
       result.warnings.push(...answer.warnings);
       this.progress(`${prefix} 課題 ${sent}/${pieces.length}`);
     }
+    // What the import held already and was therefore not sent at all.
+    const commentsOf = (list: readonly { comments: readonly unknown[] }[]) => list.reduce((sum, issue) => sum + issue.comments.length, 0);
     result.skipped.issues += issues.length - new Set(pieces.map((piece) => piece.source_key)).size;
+    result.skipped.comments += commentsOf(issues) - commentsOf(pieces);
+
+    if (source.files && !options.skipAttachments && project.attachments.length > 0) {
+      const sent = await sendAttachments(this.client, importId, project.attachments, source.files, (text) =>
+        this.progress(`${prefix} ${text}`)
+      );
+      result.inserted.attachments += sent.sent;
+      result.skipped.attachments += sent.skipped;
+      if (sent.orphaned.length > 0) result.warnings.push(`課題が見つからないため送らなかった添付ファイル: ${sent.orphaned.join('、')}`);
+    }
 
     const notes = [...source.notes];
     if (project.excluded_viewers.length > 0) notes.push(`閲覧者 ${project.excluded_viewers.length} 人は招待していない`);
@@ -413,10 +467,10 @@ async function planOrRun(mode: 'plan' | 'run', argv: readonly string[], io: Io, 
     return 0;
   }
   if (parsed.positionals.length === 0)
-    throw new UsageError(`取り込む CSV を指定してください。使い方: tasklog import jooto ${mode} <CSV>...`);
+    throw new UsageError(`取り込む ZIP か CSV を指定してください。使い方: tasklog import jooto ${mode} <入力>...`);
   const options = readOptions(parsed);
   const connection = requireConnection(io.env);
-  const source = await openSource(parsed.positionals, options);
+  const source = await openSource(parsed.positionals, options, deps);
   try {
     const titles = new Set(source.boards.map((board) => board.title));
     const missing = options.only.filter((title) => !titles.has(title));
@@ -446,7 +500,7 @@ async function planOrRun(mode: 'plan' | 'run', argv: readonly string[], io: Io, 
     const plan = await client.plan({
       source: source.meta.source.id,
       has_ids: source.meta.source.has_ids,
-      users: mapped.users,
+      users: mapped.users.map(({ ref, name, email, role }) => ({ ref, name, email, role })),
       user_links: mapped.links,
       projects: planned.map((project) => ({
         source_project_key: project.source_project_key,
@@ -488,6 +542,56 @@ async function planOrRun(mode: 'plan' | 'run', argv: readonly string[], io: Io, 
   }
 }
 
+const INSPECT_FLAGS: readonly FlagSpec[] = [
+  { name: 'json', boolean: true },
+  { name: 'help', short: 'h', boolean: true },
+];
+
+function inspectLines(report: InspectReport): string[] {
+  const lines = [
+    `入力: ${report.input}（ファイル ${report.entries} 個、合計 ${formatBytes(report.total_bytes)}）`,
+    `最上位: ${report.top_level.join('、')}`,
+  ];
+  if (report.readme !== null)
+    lines.push(
+      'README:',
+      ...report.readme
+        .trimEnd()
+        .split(/\r?\n/)
+        .map((line) => `  | ${line}`)
+    );
+  lines.push('', `テーブル（${report.tables.length} 個）:`);
+  for (const table of report.tables) {
+    const columns = table.columns.map((column) => (column.type ? `${column.name} ${column.type}` : column.name));
+    lines.push(`  ${table.name}（${table.rows} 行）`, `    列: ${columns.join(', ')}`);
+    for (const [column, shapes] of Object.entries(table.shapes)) lines.push(`    ${column} の値の形: ${shapes.join(' / ')}`);
+  }
+  lines.push('', `合うプロファイル: ${report.profile ?? 'なし（このままでは取り込めません）'}`);
+  for (const [id, missing] of Object.entries(report.missing)) {
+    lines.push(`  ${id} に足りないもの:`);
+    if (missing.tables.length > 0) lines.push(`    テーブル: ${missing.tables.join(', ')}`);
+    for (const [table, columns] of Object.entries(missing.columns)) lines.push(`    ${table} の列: ${columns.join(', ')}`);
+  }
+  lines.push('', 'この出力に、タスクの内容・氏名・メールアドレスなどの値は含まれていません。');
+  return lines;
+}
+
+/** `inspect`: prints the outline of an export for a report, without its values and without the network. */
+async function inspect(argv: readonly string[], io: Io, deps: ImportDeps): Promise<number> {
+  const parsed = parseArgs(argv, INSPECT_FLAGS);
+  if (flagOn(parsed, 'help')) {
+    io.out(HELP);
+    return 0;
+  }
+  if (parsed.positionals.length !== 1)
+    throw new UsageError('点検する ZIP か展開したフォルダを 1 つ指定してください。使い方: tasklog import jooto inspect <ZIP>');
+  requireInputs(parsed.positionals);
+  const report = await inspectExport(parsed.positionals[0], deps.loadSqlite);
+  if (flagOn(parsed, 'json')) io.out(JSON.stringify(report, null, 2));
+  else inspectLines(report).forEach((line) => io.out(line));
+  return 0;
+}
+
 /** `tasklog import jooto ...`: reads a Jooto export and imports it through the chunked import API. */
 export async function importCommand(argv: readonly string[], io: Io, deps: ImportDeps = defaultDeps): Promise<number> {
   const tool = argv.at(0);
@@ -497,14 +601,19 @@ export async function importCommand(argv: readonly string[], io: Io, deps: Impor
     io.out(HELP);
     return 0;
   }
-  if (tool !== 'jooto') throw new UsageError(`取り込めるのは jooto だけです: ${tool}。使い方: tasklog import jooto <plan|run> ...`);
+  if (tool !== 'jooto') throw new UsageError(`取り込めるのは jooto だけです: ${tool}。使い方: tasklog import jooto <inspect|plan|run> ...`);
   try {
+    if (sub === 'inspect') return await inspect(rest, io, deps);
     if (sub === 'plan' || sub === 'run') return await planOrRun(sub, rest, io, deps);
   } catch (err) {
+    if (err instanceof ExportError || err instanceof ZipError) {
+      io.err(`エラー: ${err.message}`);
+      return 1;
+    }
     if (!(err instanceof RetryExhaustedError)) throw err;
     io.err(`エラー: ${err.message}`);
     io.err('同じコマンドをもう一度実行すると、取り込み済みのものを飛ばして続きから進みます');
     return 1;
   }
-  throw new UsageError(`不明なサブコマンドです: import jooto ${sub}。サブコマンド: plan / run`);
+  throw new UsageError(`不明なサブコマンドです: import jooto ${sub}。サブコマンド: inspect / plan / run`);
 }

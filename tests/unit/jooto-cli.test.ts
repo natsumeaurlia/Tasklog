@@ -4,10 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { importCommand } from '../../cli/src/import-jooto.ts';
+import type { ImportDeps } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
+import { ImportClient } from '../../cli/src/jooto/client.ts';
+import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
+import { sendAttachments } from '../../cli/src/jooto/upload.ts';
 import { main } from '../../cli/src/main.ts';
 import type { BundleIssue, BundleUser, ImportCreateRequest, ImportPlanRequest } from '../../importers/bundle.ts';
+import type { AttachmentToSend } from '../../importers/jooto/to-bundle.ts';
 import type { ApiRequest, ApiResponse } from '../../spec/client.ts';
+import { FIXTURE_FILES, buildJootoExportZip } from '../helpers/jooto-export-fixture.ts';
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-jooto-cli-'));
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -33,8 +39,12 @@ interface StoredImport {
   header: ImportCreateRequest;
   issues: Map<string, BundleIssue>;
   comments: Set<string>;
+  attachments: Map<string, { meta: Record<string, string>; bytes: Uint8Array }>;
+  uploads: Map<number, { meta: Record<string, string>; parts: Map<number, Uint8Array> }>;
   finished: unknown[];
 }
+
+const concat = (parts: Uint8Array[]): Uint8Array => new Uint8Array(Buffer.concat(parts));
 
 /** The chunked import API of a Tasklog server, held in memory, with failures a test can switch on. */
 class FakeServer {
@@ -42,8 +52,12 @@ class FakeServer {
   readonly requests: ApiRequest[] = [];
   /** Answers a request for issues with 500 when this says so. */
   failIssues: (issues: BundleIssue[], call: number) => boolean = () => false;
+  /** Answers a request for issues with 413 when this says so. */
+  tooLarge: (issues: BundleIssue[]) => boolean = () => false;
   isAdmin = true;
+  partSize = 33_554_432;
   private issueCalls = 0;
+  private uploadIds = 0;
 
   private byId(path: string): StoredImport {
     const id = Number(/\/imports\/(\d+)\//.exec(path)?.[1]);
@@ -86,7 +100,10 @@ class FakeServer {
       if (stored && !body.as_new) {
         if (stored.status === 'importing' && stored.fingerprint === body.fingerprint) return this.created(stored, 'resumed');
         if (stored.status === 'done' && stored.has_ids) return this.created(stored, 'incremental');
-        return { status: 409, data: { error: { code: 'IMPORT_EXISTS', message: '取り込み済みです' }, project_key: stored.project_key } };
+        return {
+          status: 409,
+          data: { error: { code: 'IMPORT_EXISTS', message: '取り込み済みです' }, import_id: stored.id, project_key: stored.project_key },
+        };
       }
       const fresh: StoredImport = {
         id: this.imports.size + 1,
@@ -97,6 +114,8 @@ class FakeServer {
         header: body,
         issues: new Map(),
         comments: new Set(),
+        attachments: new Map(),
+        uploads: new Map(),
         finished: [],
       };
       this.imports.set(body.as_new ? `${body.source_project_key}#${fresh.id}` : body.source_project_key, fresh);
@@ -104,8 +123,8 @@ class FakeServer {
     }
     if (route === 'GET /api/migration/imports/:id/refs') {
       const stored = this.byId(request.path);
-      const keys =
-        request.query.kind === 'issue' ? [...stored.issues.keys()] : request.query.kind === 'comment' ? [...stored.comments] : [];
+      const all = { issue: [...stored.issues.keys()], comment: [...stored.comments], attachment: [...stored.attachments.keys()] };
+      const keys = all[request.query.kind as keyof typeof all];
       const sorted = keys.sort();
       const after = 'after' in request.query ? request.query.after : '';
       const page = sorted.filter((key) => key > after).slice(0, 2);
@@ -118,6 +137,7 @@ class FakeServer {
       const issues = (request.body as { issues: BundleIssue[] }).issues;
       this.issueCalls++;
       if (this.failIssues(issues, this.issueCalls)) return { status: 500, data: { error: { code: 'INTERNAL', message: 'boom' } } };
+      if (this.tooLarge(issues)) return { status: 413, data: { error: { code: 'IMPORT_CHUNK_TOO_LARGE', message: 'too large' } } };
       const stored = this.byId(request.path);
       const inserted = { issues: 0, comments: 0, checklists: 0, items: 0 };
       const skipped = { issues: 0, comments: 0 };
@@ -127,6 +147,7 @@ class FakeServer {
           stored.issues.set(issue.source_key!, { ...issue, comments: [] });
           inserted.issues++;
           inserted.checklists += issue.checklists?.length ?? 0;
+          inserted.items += issue.checklists?.reduce((sum, checklist) => sum + checklist.items.length, 0) ?? 0;
         }
         for (const comment of issue.comments) {
           if (stored.comments.has(comment.source_key!)) skipped.comments++;
@@ -139,6 +160,24 @@ class FakeServer {
       }
       return { status: 200, data: { inserted, skipped, warnings: [] } };
     }
+    if (route === 'POST /api/migration/imports/:id/attachments/multipart') {
+      const stored = this.byId(request.path);
+      const meta = request.body as Record<string, string>;
+      if (stored.attachments.has(meta.source_key)) return { status: 200, data: { skipped: true } };
+      const open = [...stored.uploads].find(([, upload]) => upload.meta.source_key === meta.source_key);
+      const id = open ? open[0] : ++this.uploadIds;
+      if (!open) stored.uploads.set(id, { meta, parts: new Map() });
+      const parts = [...stored.uploads.get(id)!.parts.keys()].sort((a, b) => a - b);
+      return { status: 200, data: { upload_id: id, part_size: this.partSize, uploaded_parts: parts } };
+    }
+    if (/^POST \/api\/migration\/imports\/:id\/attachments\/multipart\/\d+\/complete$/.test(route)) {
+      const stored = this.byId(request.path);
+      const id = Number(/multipart\/(\d+)\//.exec(request.path)![1]);
+      const upload = stored.uploads.get(id)!;
+      const parts = [...upload.parts].sort(([a], [b]) => a - b).map(([, bytes]) => bytes);
+      stored.uploads.delete(id);
+      return this.attached(stored, upload.meta, concat(parts));
+    }
     if (route === 'POST /api/migration/imports/:id/finish') {
       const stored = this.byId(request.path);
       stored.status = 'done';
@@ -146,6 +185,28 @@ class FakeServer {
       return { status: 200, data: { status: 'done' } };
     }
     return { status: 404, data: { error: { code: 'NOT_FOUND', message: route } } };
+  }
+
+  /** `PUT` of a file or a part of one, which the CLI sends through `io.fetch`. */
+  handleBytes(method: string, target: string, bytes: Uint8Array): ApiResponse {
+    const url = new URL(target, 'https://tasklog.test');
+    this.requests.push({ method: method as ApiRequest['method'], path: url.pathname, query: Object.fromEntries(url.searchParams) });
+    const stored = this.byId(url.pathname);
+    const part = /multipart\/(\d+)\/parts\/(\d+)$/.exec(url.pathname);
+    if (part) {
+      stored.uploads.get(Number(part[1]))!.parts.set(Number(part[2]), bytes);
+      return { status: 200, data: { part: Number(part[2]), etag: 'e' } };
+    }
+    const meta = Object.fromEntries(url.searchParams);
+    if (stored.attachments.has(meta.source_key)) return { status: 200, data: { skipped: true } };
+    if (!stored.issues.has(meta.issue)) return { status: 404, data: { error: { code: 'IMPORT_ISSUE_NOT_FOUND', message: 'no issue' } } };
+    return this.attached(stored, meta, bytes);
+  }
+
+  private attached(stored: StoredImport, meta: Record<string, string>, bytes: Uint8Array): ApiResponse {
+    stored.attachments.set(meta.source_key, { meta, bytes });
+    const attachment = { id: stored.attachments.size, filename: meta.filename, content_type: meta.content_type, size_bytes: bytes.length };
+    return { status: 201, data: { attachment, comment_linked: 'comment' in meta } };
   }
 
   private created(stored: StoredImport, state: string): ApiResponse {
@@ -172,12 +233,9 @@ interface Run {
   sleeps: number[];
 }
 
-async function run(server: FakeServer, argv: string[], options: { interactive?: boolean; answers?: string[] } = {}): Promise<Run> {
-  const out: string[] = [];
-  const err: string[] = [];
-  const sleeps: number[] = [];
+function ioFor(server: FakeServer, out: string[], err: string[], options: { interactive?: boolean; answers?: string[] } = {}): Io {
   const answers = [...(options.answers ?? [])];
-  const io: Io = {
+  return {
     env: { TASKLOG_CONFIG: path.join(scratch, 'none.json'), TASKLOG_URL: 'https://tasklog.test', TASKLOG_API_KEY: 'pk_test' },
     out: (text) => void out.push(text),
     err: (text) => void err.push(text),
@@ -186,13 +244,28 @@ async function run(server: FakeServer, argv: string[], options: { interactive?: 
     inputLines: async function* () {},
     ask: () => Promise.resolve(answers.shift() ?? ''),
     connect: () => (request) => Promise.resolve(server.handle(structuredClone(request))),
-    fetch: () => Promise.reject(new Error('This test sends no files')),
+    fetch: async (_connection, target, init) => {
+      const bytes = new Uint8Array(init?.body as Uint8Array);
+      const answer = server.handleBytes(init?.method ?? 'GET', target, bytes);
+      return new Response(JSON.stringify(answer.data), { status: answer.status });
+    },
   };
-  const code = await importCommand(argv, io, {
+}
+
+async function run(
+  server: FakeServer,
+  argv: string[],
+  options: { interactive?: boolean; answers?: string[]; loadSqlite?: ImportDeps['loadSqlite'] } = {}
+): Promise<Run> {
+  const out: string[] = [];
+  const err: string[] = [];
+  const sleeps: number[] = [];
+  const code = await importCommand(argv, ioFor(server, out, err, options), {
     sleep: (ms) => {
       sleeps.push(ms);
       return Promise.resolve();
     },
+    loadSqlite: options.loadSqlite ?? sqliteLoader(),
   });
   return { code, out: out.join('\n'), err: err.join('\n'), sleeps };
 }
@@ -250,7 +323,8 @@ describe('tasklog import jooto: plan', () => {
     await assert.rejects(run(server, ['jooto', 'plan', csvFile, '--chunk-size', '51']), /--chunk-size/);
     await assert.rejects(run(server, ['jooto', 'plan', csvFile, '--project-key', 'サンプル=ア']), /英数字/);
     await assert.rejects(run(server, ['jooto', 'plan', csvFile, '--only', '無い']), /--only/);
-    await assert.rejects(run(server, ['jooto', 'plan']), /CSV を指定/);
+    await assert.rejects(run(server, ['jooto', 'plan']), /ZIP か CSV を指定/);
+    await assert.rejects(run(server, ['jooto', 'plan', path.join(scratch, 'none.zip')]), /ファイルが見つかりません/);
     await assert.rejects(run(server, ['backlog']), /jooto だけ/);
     assert.equal(server.requests.length, 0);
   });
@@ -370,6 +444,209 @@ describe('tasklog import jooto: run', () => {
       .map((request) => (request.body as { issues: unknown[] }).issues.length);
     assert.deepEqual(sizes, [4, 4, 4, 4, 2, 2, 2, 2, 1, 1, 1, 1]);
     assert.equal(server.imports.get('サンプル')!.issues.size, 4);
+  });
+});
+
+const zipFile = path.join(scratch, 'jooto-export.zip');
+fs.writeFileSync(zipFile, buildJootoExportZip());
+const otherShape = path.join(scratch, 'other-shape.zip');
+fs.writeFileSync(otherShape, buildJootoExportZip({ dropColumn: { table: 'tasks', column: 'start_date_time' }, dropTable: 'activities' }));
+const ATTACHMENT_ROUTE = 'PUT /api/migration/imports/:id/attachments';
+
+describe('tasklog import jooto: organisation export ZIP', () => {
+  it('plans every project with its lists, counts and the people', async () => {
+    const server = new FakeServer();
+    const result = await run(server, ['jooto', 'plan', zipFile]);
+    assert.equal(result.code, 0, result.err);
+    const plan = server.requests[0].body as unknown as ImportPlanRequest;
+    assert.equal(plan.source, 'jooto:org:100');
+    assert.equal(plan.has_ids, true);
+    assert.deepEqual(
+      plan.projects.map((project) => [project.source_project_key, project.project_key]),
+      [
+        ['b1', 'ALPHA'],
+        ['b2', 'JOOTO'],
+        ['b3', 'OLDARCHIVE'],
+      ]
+    );
+    assert.deepEqual(Object.keys(plan.users[0]).sort(), ['email', 'name', 'ref', 'role']);
+    assert.match(result.out, /組織情報のエクスポート ZIP、時刻帯 Asia\/Tokyo/);
+    assert.match(result.out, /完了\s+完了\s+完了扱い（自動ステータス）\s+1 件/);
+    assert.match(result.out, /旧リスト\s+状態「アーカイブ」（ボードに出さない）\s+2 件/);
+    assert.match(result.out, /課題 12、コメント 5、チェックリスト 2（アイテム 3）、添付 3 個（52 B）/);
+    assert.match(result.out, /完了・中止なのに未完了のリスト 1 件/);
+    assert.match(result.out, /招待しない閲覧者: 1 人（閲覧 次郎）/);
+    assert.match(result.out, /アクティビティ（履歴）/);
+  });
+
+  it('imports the issues and attachments, and adds nothing when run again', async () => {
+    const server = new FakeServer();
+    const first = await run(server, ['jooto', 'run', zipFile, '--yes', '--only', '開発 Alpha']);
+    assert.equal(first.code, 0, first.err);
+    const stored = server.imports.get('b1')!;
+    assert.equal(stored.issues.size, 12);
+    assert.equal(stored.comments.size, 5);
+    assert.deepEqual([...stored.attachments.keys()].sort(), ['a301', 'a302', 'a303']);
+    const screen = stored.attachments.get('a301')!;
+    assert.deepEqual(screen.bytes, FIXTURE_FILES[301].data);
+    assert.deepEqual(screen.meta, {
+      source_key: 'a301',
+      issue: 't106',
+      comment: 'cm703',
+      filename: 'screen.png',
+      content_type: 'image/png',
+      uploaded_at: '2026-03-02 03:00:00',
+      owner_ref: 'u2',
+    });
+    assert.deepEqual(stored.attachments.get('a302')!.bytes, FIXTURE_FILES[302].data);
+    assert.equal(stored.issues.get('t101')!.start_date, '2026-03-15');
+    assert.match(first.out, /開発 Alpha → ALPHA: 課題 12、コメント 5、チェックリスト 2（アイテム 3）、添付 3 を追加/);
+    assert.match((stored.finished[0] as { notes: string[] }).notes.join('\n'), /閲覧者 1 人は招待していない/);
+
+    server.requests.length = 0;
+    const again = await run(server, ['jooto', 'run', zipFile, '--yes', '--only', '開発 Alpha']);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.out, /追い取り込み/);
+    assert.match(again.out, /取り込み済みで飛ばしたもの: 課題 12、コメント 5、添付 3/);
+    const routes = server.routes();
+    assert.ok(!routes.includes('POST /api/migration/imports/:id/issues'), routes.join('\n'));
+    assert.ok(!routes.includes(ATTACHMENT_ROUTE), routes.join('\n'));
+    assert.equal(stored.issues.size, 12);
+  });
+
+  it('leaves the attachments with --skip-attachments and the archived projects with --skip-archived-projects', async () => {
+    const server = new FakeServer();
+    const result = await run(server, ['jooto', 'run', zipFile, '--yes', '--skip-attachments', '--skip-archived-projects']);
+    assert.equal(result.code, 0, result.err);
+    assert.deepEqual([...server.imports.keys()], ['b1', 'b2']);
+    assert.ok(!server.routes().includes(ATTACHMENT_ROUTE));
+    assert.match((server.imports.get('b1')!.finished[0] as { notes: string[] }).notes.join('\n'), /添付ファイル 3 個は送っていない/);
+  });
+
+  it('stops on a database of another shape, lists its tables and writes nothing', async () => {
+    const server = new FakeServer();
+    const result = await run(server, ['jooto', 'plan', otherShape]);
+    assert.equal(result.code, 1);
+    assert.match(result.err, /どの形とも合いません。何も取り込んでいません/);
+    assert.match(result.err, /テーブル: activities/);
+    assert.match(result.err, /tasks の列: start_date_time/);
+    assert.match(result.err, /export\.sqlite にあるテーブルと列:\n {2}attachments: id, board_id/);
+    assert.match(result.err, /tasklog import jooto inspect/);
+    assert.equal(server.requests.length, 0);
+  });
+
+  it('needs node:sqlite for a ZIP only; a CSV is read without it', async () => {
+    const missing = sqliteLoader(() => Promise.reject(new Error('No such built-in module: node:sqlite')));
+    const server = new FakeServer();
+    const zip = await run(server, ['jooto', 'plan', zipFile], { loadSqlite: missing });
+    assert.equal(zip.code, 1);
+    assert.match(zip.err, /Node\.js 22\.13 以降が必要です/);
+    assert.equal(server.requests.length, 0);
+    const csv = await run(server, ['jooto', 'plan', csvFile], { loadSqlite: missing });
+    assert.equal(csv.code, 0, csv.err);
+  });
+
+  it('halves the request when the server says it is too large', async () => {
+    const server = new FakeServer();
+    server.tooLarge = (issues) => issues.length > 2;
+    const result = await run(server, ['jooto', 'run', csvFile, '--yes']);
+    assert.equal(result.code, 0, result.err);
+    const sizes = server.requests
+      .filter((request) => request.path.endsWith('/issues'))
+      .map((request) => (request.body as { issues: unknown[] }).issues.length);
+    assert.deepEqual(sizes, [4, 2, 2]);
+    assert.deepEqual(result.sleeps, []);
+  });
+});
+
+describe('tasklog import jooto: inspect', () => {
+  it('prints the files, tables, columns and the shape of dates, but no values', async () => {
+    const server = new FakeServer();
+    const result = await run(server, ['jooto', 'inspect', zipFile]);
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.out, /最上位: README\.txt、attachment\/、export\.sqlite/);
+    assert.match(result.out, /tasks（15 行）/);
+    assert.match(result.out, /start_date_time の値の形: 9999-99-99 99:99:99 \/ 9999-99-99/);
+    assert.match(result.out, /合うプロファイル: assumed-v0/);
+    for (const value of ['山田', 'example.com', '朝の打ち合わせ', 'サンプル組織', '確認しました', 'screen.png'])
+      assert.ok(!result.out.includes(value), value);
+    assert.equal(server.requests.length, 0);
+  });
+
+  it('names what is missing when no profile fits, and prints JSON with --json', async () => {
+    const result = await run(new FakeServer(), ['jooto', 'inspect', otherShape, '--json']);
+    assert.equal(result.code, 0, result.err);
+    const report = JSON.parse(result.out) as {
+      profile: string | null;
+      missing: Record<string, { tables: string[]; columns: Record<string, string[]> }>;
+    };
+    assert.equal(report.profile, null);
+    assert.deepEqual(report.missing['assumed-v0'], { tables: ['activities'], columns: { tasks: ['start_date_time'] } });
+  });
+});
+
+describe('sending attachments', () => {
+  const setup = async () => {
+    const server = new FakeServer();
+    const result = await run(server, ['jooto', 'run', zipFile, '--yes', '--only', '開発 Alpha', '--skip-attachments']);
+    assert.equal(result.code, 0, result.err);
+    const stored = server.imports.get('b1')!;
+    const client = new ImportClient(ioFor(server, [], []), { url: 'https://tasklog.test', apiKey: 'pk_test' }, () => Promise.resolve());
+    const files = {
+      read: (locator: string) => Promise.resolve(FIXTURE_FILES[Number(locator.split('/')[1])].data),
+      async *pieces(locator: string, size: number) {
+        const data = FIXTURE_FILES[Number(locator.split('/')[1])].data;
+        for (let start = 0; start < data.length; start += size) yield data.subarray(start, start + size);
+      },
+    };
+    const attachment = (id: number, issue: string): AttachmentToSend => ({
+      source_key: `a${id}`,
+      issue,
+      filename: FIXTURE_FILES[id].name,
+      content_type: 'application/octet-stream',
+      size: FIXTURE_FILES[id].data.length,
+      locator: `attachment/${id}/${FIXTURE_FILES[id].name}`,
+    });
+    return { server, stored, client, files, attachment };
+  };
+
+  it('sends a large file in parts and leaves out the parts the server holds', async () => {
+    const { server, stored, client, files, attachment } = await setup();
+    server.partSize = 4;
+    stored.uploads.set(50, { meta: { source_key: 'a301' }, parts: new Map([[1, FIXTURE_FILES[301].data.subarray(0, 4)]]) });
+    server.requests.length = 0;
+    const progress: string[] = [];
+    const result = await sendAttachments(
+      client,
+      stored.id,
+      [attachment(301, 't106'), attachment(303, 't102')],
+      files,
+      (text) => void progress.push(text),
+      {
+        limit: 5,
+      }
+    );
+    assert.deepEqual(result, { sent: 2, skipped: 0, orphaned: [] });
+    assert.deepEqual(stored.attachments.get('a301')!.bytes, FIXTURE_FILES[301].data);
+    assert.deepEqual(stored.attachments.get('a303')!.bytes, FIXTURE_FILES[303].data);
+    const parts = server.requests
+      .filter((request) => request.path.includes('/parts/'))
+      .map((request) => request.path.replace(/.*multipart\//, ''));
+    assert.deepEqual(
+      parts.filter((part) => part.startsWith('50/')),
+      ['50/parts/2', '50/parts/3']
+    );
+    assert.equal(parts.filter((part) => !part.startsWith('50/')).length, 5);
+    assert.deepEqual(progress, ['添付 1/2', '添付 2/2']);
+
+    const again = await sendAttachments(client, stored.id, [attachment(301, 't106')], files, () => {}, { limit: 5 });
+    assert.deepEqual(again, { sent: 0, skipped: 1, orphaned: [] });
+  });
+
+  it('passes over a file whose issue the import does not hold', async () => {
+    const { stored, client, files, attachment } = await setup();
+    const result = await sendAttachments(client, stored.id, [attachment(302, 't999'), attachment(303, 't102')], files, () => {});
+    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: ['手順.txt'] });
   });
 });
 
