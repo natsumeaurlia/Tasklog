@@ -28,6 +28,9 @@ export const DEFAULT_CLI_KEY_LIFETIME = 90;
 // Consonants only, so that a code never spells a word and no two letters are easily confused.
 const USER_CODE_ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ';
 const USER_CODE_LENGTH = 8;
+const USER_CODE_PATTERN = new RegExp(`^[${USER_CODE_ALPHABET}]{${USER_CODE_LENGTH}}$`);
+/** A device code is 32 random bytes in lowercase hex, as randomHex writes them. */
+const DEVICE_CODE_PATTERN = /^[0-9a-f]{64}$/;
 const CREATE_ATTEMPTS = 3;
 const CLIENT_NAME_MAX_LENGTH = 60;
 const CLIENT_VERSION_MAX_LENGTH = 32;
@@ -92,8 +95,9 @@ function isBody(body: unknown): body is Body {
 const notAnObject = (): Response => error('リクエストの本文は JSON のオブジェクトにしてください', 400);
 
 /**
- * Counts a miss in `rule` unless a request has `hash` in `column`, and returns the count when it does. Batched with
- * the lookup it answers for, so lookups that arrive together are counted one after another and the count decides.
+ * Counts a miss in `rule` unless a request has `hash` in `column` or the misses are already spent, and returns the
+ * count when it does. Batched with the lookup it answers for, so lookups that arrive together are counted one after
+ * another and the count decides; a lookup refused for the spent limit is not counted.
  */
 function countMissUnlessFound(
   db: D1Database,
@@ -108,12 +112,13 @@ function countMissUnlessFound(
     .prepare(
       `INSERT INTO rate_limits (bucket_key, count, reset_at)
        SELECT ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM cli_auth_requests WHERE ${column} = ?)
+         AND NOT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = ? AND reset_at > ? AND count >= ?)
        ON CONFLICT(bucket_key) DO UPDATE SET
          count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
          reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
        RETURNING count, reset_at`
     )
-    .bind(rule.key, nextReset, hash, now, now, nextReset);
+    .bind(rule.key, nextReset, hash, rule.key, now, rule.limit, now, now, nextReset);
 }
 
 /** The answer to a lookup that found nothing: a 404 while the misses counted are within `rule`, else a 429. */
@@ -169,6 +174,8 @@ export async function pollCliAuth(db: D1Database, request: Request, body: unknow
   if (!isBody(body)) return notAnObject();
   const deviceCode = typeof body.device_code === 'string' ? body.device_code : '';
   if (deviceCode === '') return error('device_code を指定してください', 400);
+  // Only a code as startCliAuth issues it can name a request: anything else is not looked up, nor hashed.
+  if (!DEVICE_CODE_PATTERN.test(deviceCode)) return notFound();
   const ip = clientRateKey(request);
   const nowMs = Date.now();
   const missRule = { key: `cliauth:miss:${ip}`, ...MISS_LIMIT };
@@ -260,8 +267,11 @@ async function findByUserCode(
   code: string,
   nowMs: number
 ): Promise<{ row: UserCodeRequestRow | null; limited: Response | null }> {
+  const normalized = normalizeUserCode(code);
+  // A code that could not have been issued names no request, and is not looked up, hashed or counted.
+  if (!USER_CODE_PATTERN.test(normalized)) return { row: null, limited: null };
   const rule = { key: `cliauth:code:${user.id}`, ...CODE_MISS_LIMIT };
-  const hash = await sha256Hex(normalizeUserCode(code));
+  const hash = await sha256Hex(normalized);
   const [limitRes, reqRes, missCountRes] = await db.batch([
     rateLimitReadStmt(db, rule.key, nowMs),
     db

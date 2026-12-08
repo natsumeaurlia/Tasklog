@@ -330,6 +330,9 @@ describe('CLI sign-in through the browser', () => {
       polls.map((res) => res.status).sort((a, b) => a - b),
       [404, 429, 429, 429, 429]
     );
+    const countOf = (key: string) =>
+      (h.sqlite.prepare('SELECT count FROM rate_limits WHERE bucket_key = ?').get(key) as { count: number }).count;
+    assert.equal(countOf('cliauth:miss:203.0.113.30'), 30, 'a miss refused once the limit is spent is not counted');
 
     const admin = h.sqlite
       .prepare("SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE user_id = 'admin'")
@@ -342,6 +345,7 @@ describe('CLI sign-in through the browser', () => {
       guesses.map((res) => res.status).sort((a, b) => a - b),
       [404, 429, 429, 429]
     );
+    assert.equal(countOf(`cliauth:code:${admin.id}`), 30, 'a guess refused once the limit is spent is not counted');
   });
 
   it('answers 400 to a body that is not a JSON object', async () => {
@@ -450,9 +454,20 @@ describe('CLI sign-in through the browser', () => {
     const empty = await pollCliAuth(countedDb, req, { device_code: '' });
     assert.equal(empty.status, 400);
 
+    // A code the server could not have issued is turned away without hashing it or asking D1.
+    for (const malformed of ['not-a-device-code', 'D'.repeat(64), 'd'.repeat(65)]) {
+      trips = 0;
+      const bad = await pollCliAuth(countedDb, req, { device_code: malformed });
+      assert.deepEqual([bad.status, trips], [404, 0], malformed);
+    }
+    for (const malformed of ['NOPE', 'AAAA-AAAA', 'BBBB-BBBBB']) {
+      trips = 0;
+      const bad = await showCliAuthRequest(countedDb, admin, malformed);
+      assert.deepEqual([bad.status, trips], [404, 0], malformed);
+    }
     for (let i = 0; i < 30; i++) {
-      const bad = await pollCliAuth(countedDb, req, { device_code: 'not-a-device-code' });
-      assert.equal(bad.status, 404);
+      const unknown = await pollCliAuth(countedDb, req, { device_code: i.toString(16).padStart(64, '0') });
+      assert.equal(unknown.status, 404);
     }
     const pollBefore = (
       sqlite.prepare("SELECT count FROM rate_limits WHERE bucket_key = 'cliauth:poll:203.0.113.20'").get() as { count: number }
