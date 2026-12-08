@@ -13,12 +13,11 @@ export default defineScheduled(async (controller, env, ctx) => {
     origin: env.APP_URL || '',
   });
   const nowMs = scheduledAt.getTime();
-  // Each cleanup stands alone: one that fails, such as on a schema a deploy with --skip-migrations left behind,
-  // neither stops the other nor fails the tick.
-  const pruned = await Promise.allSettled([pruneExpiredRateLimits(env.DB, nowMs), pruneCliAuthRequests(env.DB, nowMs)]);
-  for (const outcome of pruned) {
-    if (outcome.status === 'rejected') console.error('Hourly cleanup failed:', outcome.reason);
-  }
+  // Both cleanups run to the end. The one of CLI sign-ins only logs its failure, as its table is missing on a schema a
+  // deploy with --skip-migrations left behind; the rate limit one fails the tick, as it always did.
+  const [rateLimits, cliAuth] = await Promise.allSettled([pruneExpiredRateLimits(env.DB, nowMs), pruneCliAuthRequests(env.DB, nowMs)]);
+  if (cliAuth.status === 'rejected') console.error('Cleaning up CLI sign-in requests failed:', cliAuth.reason);
+  if (rateLimits.status === 'rejected') throw rateLimits.reason;
   if (result.failed > 0) {
     console.error(`Recurring issues cron completed with ${result.failed} failure(s), created ${result.created}`);
   }

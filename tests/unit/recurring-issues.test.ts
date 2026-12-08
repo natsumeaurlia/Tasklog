@@ -428,4 +428,27 @@ describe('manual run and scheduled cron execution', () => {
     }
     assert.equal((w.sqlite.prepare("SELECT COUNT(*) AS n FROM rate_limits WHERE bucket_key = 'old'").get() as { n: number }).n, 0);
   });
+
+  it('fails its hourly run when the rate limit cleanup fails, as it always did, after the CLI cleanup ran too', async () => {
+    const w = await setupWorkspace();
+    w.sqlite.exec('DROP TABLE rate_limits');
+    w.sqlite
+      .prepare("INSERT INTO cli_auth_requests (device_code_hash, user_code_hash, expires_at) VALUES ('d', 'u', '2000-01-01 00:00:00')")
+      .run();
+    const logged = console.error;
+    console.error = () => {};
+    try {
+      await assert.rejects(
+        scheduledRecurringCron({ cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} }, w.env, {
+          waitUntil() {},
+          passThroughOnException() {},
+          props: {},
+        } as unknown as ExecutionContext),
+        /rate_limits/
+      );
+    } finally {
+      console.error = logged;
+    }
+    assert.equal((w.sqlite.prepare('SELECT COUNT(*) AS n FROM cli_auth_requests').get() as { n: number }).n, 0);
+  });
 });
