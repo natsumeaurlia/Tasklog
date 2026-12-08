@@ -9,6 +9,10 @@ export interface SqliteHandle {
 
 /** D1 refuses a statement with more bound parameters than this. SQLite itself takes thousands, so the wrapper enforces it. */
 const D1_MAX_BOUND_PARAMETERS = 100;
+const D1_MAX_SQL_BYTES = 100_000;
+const D1_MAX_VALUE_BYTES = 2_000_000;
+
+const utf8Bytes = (value: string) => new TextEncoder().encode(value).byteLength;
 
 const RETURNS_ROWS = /^\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b|\bRETURNING\b/i;
 
@@ -37,31 +41,44 @@ export function sqliteAsD1(sqlite: SqliteHandle): D1Database {
         if (params.length > D1_MAX_BOUND_PARAMETERS) {
           throw new Error(`D1_ERROR: too many SQL variables: ${params.length} bound, D1 allows ${D1_MAX_BOUND_PARAMETERS}`);
         }
+        for (const p of params) {
+          if (typeof p === 'string' && p.length * 3 > D1_MAX_VALUE_BYTES && utf8Bytes(p) > D1_MAX_VALUE_BYTES) {
+            throw new Error(`D1_ERROR: string or blob too big: a bound value is over ${D1_MAX_VALUE_BYTES} bytes`);
+          }
+        }
         return wrapStatement(
           sql,
           params.map((p) => (p === undefined ? null : p))
         );
       },
       async first(colName?: string) {
+        queries += 1;
         const row = sqlite.prepare(sql).get(...boundParams) as Record<string, unknown> | undefined;
         if (!row) return null;
         return colName ? row[colName] : { ...row };
       },
       async all() {
+        queries += 1;
         return { results: cloneRows(sqlite.prepare(sql).all(...boundParams)), success: true };
       },
       async run() {
+        queries += 1;
         return { success: true, meta: metaOf(sqlite.prepare(sql).run(...boundParams)) };
       },
       _execSync: () => runSync(sql, boundParams),
     };
   }
 
+  /** How many queries D1 would count: one per `first`/`all`/`run`, and one per `batch`. */
+  let queries = 0;
   const d1 = {
     prepare(sql: string) {
+      if (utf8Bytes(sql) > D1_MAX_SQL_BYTES) throw new Error(`D1_ERROR: statement too long: over ${D1_MAX_SQL_BYTES} bytes`);
       return wrapStatement(sql, []);
     },
+    _queries: () => queries,
     async batch(statements: Array<{ _execSync?: () => unknown }>) {
+      queries += 1;
       sqlite.prepare('BEGIN').run();
       try {
         const out = statements.map((s) => {
