@@ -116,6 +116,29 @@ describe('multiple categories per issue', () => {
     assert.deepEqual(cleared.data.issue.category_ids, []);
   });
 
+  it('logs a single category change in the place and wording it always had', async () => {
+    const { sqlite, app, admin, addCategory } = await workspace();
+    const a = await addCategory('順序A');
+    const created = await app.request('/api/projects/TASK/issues', { method: 'POST', headers: admin, body: { summary: '順序の確認' } });
+    const ids = (sql: string) => (sqlite.prepare(sql).get() as { id: number }).id;
+    const statusId = ids(
+      "SELECT s.id FROM statuses s JOIN projects p ON p.id = s.project_id WHERE p.project_key = 'TASK' AND s.name = '処理中'"
+    );
+    const milestoneId = ids("SELECT m.id FROM milestones m JOIN projects p ON p.id = m.project_id WHERE p.project_key = 'TASK' LIMIT 1");
+    const res = await app.request(`/api/issues/${created.data.issue.issue_key}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { summary: '順序の確認（改）', status_id: statusId, category_id: a, milestone_id: milestoneId, priority_id: 2 },
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(
+      res.data.changeLog.map((e: { field: string }) => e.field),
+      ['summary', 'status_id', 'category_id', 'milestone_id', 'priority_id']
+    );
+    const entry = res.data.changeLog.find((e: { field: string }) => e.field === 'category_id');
+    assert.deepEqual([entry.label, entry.old, entry.new], ['カテゴリー', '未設定', '順序A']);
+  });
+
   it('finds an issue by any of its categories and keeps 未設定 for issues without one', async () => {
     const { app, admin, addCategory } = await workspace();
     const a = await addCategory('検索A');

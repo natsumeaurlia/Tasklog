@@ -339,6 +339,8 @@ const TEXT_FIELD_SPECS: { field: keyof IssueRow; label: string }[] = [
   { field: 'due_date', label: '期限日' },
 ];
 
+const FIELDS_BEFORE_CATEGORY = new Set<keyof IssueRow>([...TEXT_FIELD_SPECS.map((spec) => spec.field), 'status_id', 'issue_type_id']);
+
 const NULLABLE_NUM_FIELDS: { field: keyof IssueRow; label: string; format?: (v: unknown) => unknown }[] = [
   { field: 'resolution_id', label: '完了理由', format: (v) => (v == null ? '未設定' : RESOLUTION_MAP[v as number] || String(v)) },
   { field: 'estimated_hours', label: '予定時間' },
@@ -552,26 +554,23 @@ export async function applyIssueUpdate(
 
   const resolveFk = (table: LookupTable, v: unknown) => (v ? (nameMap.get(`${table}:${String(v)}`) ?? String(v)) : '未設定');
   const categoryNames = (ids: readonly number[]) => (ids.length ? ids.map((id) => resolveFk('categories', id)).join('、') : '未設定');
-  const changeLog: ChangeLogEntry[] = [
-    ...pendingChanges.map((ch) => ({
-      field: ch.field,
-      label: ch.label,
-      old: ch.table ? resolveFk(ch.table, ch.oldVal) : ch.format ? ch.format(ch.oldVal) : (ch.oldVal ?? '未設定'),
-      new: ch.table ? resolveFk(ch.table, ch.newVal) : ch.format ? ch.format(ch.newVal) : (ch.newVal ?? '未設定'),
-    })),
-    ...(categoriesChanged
-      ? [
-          {
-            field: 'category_id' as const,
-            label: 'カテゴリー',
-            old: categoryNames(currentCategoryIds),
-            new: categoryNames(nextCategoryIds),
-          },
-        ]
-      : []),
-    ...peopleChangeLogs,
-    ...extraCustomLogs,
-  ];
+  const fieldChangeLogs: ChangeLogEntry[] = pendingChanges.map((ch) => ({
+    field: ch.field,
+    label: ch.label,
+    old: ch.table ? resolveFk(ch.table, ch.oldVal) : ch.format ? ch.format(ch.oldVal) : (ch.oldVal ?? '未設定'),
+    new: ch.table ? resolveFk(ch.table, ch.newVal) : ch.format ? ch.format(ch.newVal) : (ch.newVal ?? '未設定'),
+  }));
+  if (categoriesChanged) {
+    // The category entry keeps its place among the fields: after the text fields, the status and the type.
+    const at = pendingChanges.filter((ch) => FIELDS_BEFORE_CATEGORY.has(ch.field)).length;
+    fieldChangeLogs.splice(at, 0, {
+      field: 'category_id',
+      label: 'カテゴリー',
+      old: categoryNames(currentCategoryIds),
+      new: categoryNames(nextCategoryIds),
+    });
+  }
+  const changeLog: ChangeLogEntry[] = [...fieldChangeLogs, ...peopleChangeLogs, ...extraCustomLogs];
 
   const now = nextUpdatedAt(issue.updated_at);
   let updated: IssueRow = issue;
