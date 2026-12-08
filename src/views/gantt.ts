@@ -177,8 +177,9 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
       }
       bucket.push(item);
     }
-    // An issue without dates is drawn when it has dated checklist items.
-    const datedIssues = allIssues.filter((i: ApiData) => i.start_date || i.due_date || itemsByIssue.has(i.id));
+    // The API returns the dated issues, with items also those dated by an item. The 1,000 items it sends may leave out
+    // an issue's items, so the rows come from its issues, not from the items received.
+    const datedIssues = allIssues;
     const undatedIssues = data.undatedIssues || [];
     const milestones = data.milestones || [];
 

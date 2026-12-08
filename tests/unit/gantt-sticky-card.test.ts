@@ -516,4 +516,53 @@ describe('Gantt view markup and row click behavior', () => {
       else (globalThis as Record<string, unknown>).document = prevDoc;
     }
   });
+
+  it('draws every issue the API returns with items, also one whose dated items fall past the 1,000 sent', async () => {
+    const issue = (id: number, key: string, dated: boolean) => ({
+      id,
+      issue_key: key,
+      summary: `課題 ${key}`,
+      start_date: dated ? '2026-12-01' : '',
+      due_date: dated ? '2026-12-10' : '',
+      status_name: '処理中',
+      status_color: '#4488C5',
+      assignee_name: null,
+      assignee_color: null,
+      is_closed: 0,
+      child_count: 0,
+      parent_issue_id: null,
+    });
+    const fakeFetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const url = String(input);
+      if (!url.startsWith('/api/gantt')) throw new Error(`Unexpected fetch: ${url}`);
+      return jsonResponse({
+        issues: [issue(10, 'DEMO-1', true), issue(11, 'DEMO-2', false)],
+        undatedIssues: [],
+        undatedCount: 0,
+        milestones: [],
+        truncated: false,
+        checklistItems: [],
+        checklistItemsTruncated: true,
+      });
+    };
+    const globals = globalThis as Record<string, unknown>;
+    const prevWindow = globals.window;
+    const prevDoc = globals.document;
+    globals.window = { addEventListener() {}, removeEventListener() {} };
+    globals.document = { getElementById: () => null };
+    try {
+      await withTestBrowserShims(fakeFetch, async () => {
+        const { renderGantt } = await import(ganttModulePath);
+        const harness = createFakeGanttContainer();
+        await renderGantt(harness.container, 'DEMO');
+        assert.match(harness.container.innerHTML, /課題 DEMO-1/);
+        assert.match(harness.container.innerHTML, /課題 DEMO-2/);
+      });
+    } finally {
+      if (prevWindow === undefined) delete globals.window;
+      else globals.window = prevWindow;
+      if (prevDoc === undefined) delete globals.document;
+      else globals.document = prevDoc;
+    }
+  });
 });
