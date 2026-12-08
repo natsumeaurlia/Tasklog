@@ -11,6 +11,8 @@ import type { Env } from '../../server/types.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
+type Row = Record<string, unknown>;
+
 const ORIGIN = 'https://tasklog.example.net';
 
 async function workspace() {
@@ -276,5 +278,52 @@ describe('multiple categories per issue', () => {
       body: { summary: 'x', category_ids: [0] },
     });
     assert.equal(strict.status, 400);
+  });
+
+  it('keeps the issue, its categories and its assignees as they were when saving the edit fails or meets a newer edit', async () => {
+    const { sqlite, app, admin, addCategory } = await workspace();
+    const a = await addCategory('前の分類');
+    const b = await addCategory('次の分類');
+    const userId = (handle: string) => (sqlite.prepare('SELECT id FROM users WHERE user_id = ?').get(handle) as { id: number }).id;
+    const created = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: admin,
+      body: { summary: '保存の失敗', category_ids: [a], assignee_ids: [userId('sato')] },
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const { id, issue_key: key } = created.data.issue as { id: number; issue_key: string };
+    const state = () => ({
+      issue: { ...(sqlite.prepare('SELECT category_id, assignee_id, summary, updated_at FROM issues WHERE id = ?').get(id) as Row) },
+      categories: (sqlite.prepare('SELECT category_id FROM issue_categories WHERE issue_id = ? ORDER BY category_id').all(id) as Row[]).map(
+        (r) => r.category_id
+      ),
+      assignees: (
+        sqlite.prepare("SELECT user_id FROM issue_assignees WHERE issue_id = ? AND role = 'assignee' ORDER BY user_id").all(id) as Row[]
+      ).map((r) => r.user_id),
+    });
+    const before = state();
+    const edit = { summary: '書き換え', category_ids: [b], assignee_ids: [userId('tanaka')] };
+
+    sqlite.exec("CREATE TRIGGER fail_category_list BEFORE INSERT ON issue_categories BEGIN SELECT RAISE(ABORT, 'injected'); END");
+    const failed = await app.request(`/api/issues/${key}`, { method: 'PATCH', headers: admin, body: edit });
+    assert.equal(failed.status, 500);
+    assert.deepEqual(state(), before);
+    sqlite.exec('DROP TRIGGER fail_category_list');
+
+    const stale = await app.request(`/api/issues/${key}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { ...edit, expected_updated_at: '2000-01-01 00:00:00' },
+    });
+    assert.equal(stale.status, 409, JSON.stringify(stale.data));
+    assert.deepEqual(state(), before);
+
+    const saved = await app.request(`/api/issues/${key}`, {
+      method: 'PATCH',
+      headers: admin,
+      body: { ...edit, expected_updated_at: before.issue.updated_at },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+    assert.deepEqual([state().issue.category_id, state().categories, state().assignees], [b, [b], [userId('tanaka')]]);
   });
 });

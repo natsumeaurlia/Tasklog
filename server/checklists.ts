@@ -209,7 +209,11 @@ export async function isAssignableUser(db: D1Database, projectId: number, userId
 }
 
 /** `col = ?` pairs and their values for an UPDATE, in the order of `set`. */
-export function assignments(set: Record<string, string | number | null>): { sql: string; values: (string | number | null)[] } {
+export function assignments(
+  set: Record<string, string | number | null>,
+  /** A SET clause with one `?` for a column whose value is not written as it is. */
+  clauses: Partial<Record<string, string>> = {}
+): { sql: string; values: (string | number | null)[] } {
   const cols = Object.keys(set);
-  return { sql: cols.map((col) => `${col} = ?`).join(', '), values: cols.map((col) => set[col]) };
+  return { sql: cols.map((col) => clauses[col] ?? `${col} = ?`).join(', '), values: cols.map((col) => set[col]) };
 }

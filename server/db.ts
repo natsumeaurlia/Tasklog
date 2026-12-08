@@ -55,6 +55,14 @@ export type NotificationEmailOutcome = { userId: number } & EmailSendResult;
 /** Anything that can keep background work alive past the response. */
 export type BackgroundContext = Pick<ExecutionContext, 'waitUntil'> | null | undefined;
 
+/** A SQL condition and its bound values, which the statements of one write all carry so they apply together or not at all. */
+export interface WriteGuard {
+  sql: string;
+  binds: (string | number)[];
+}
+
+export const UNGUARDED: WriteGuard = { sql: '1', binds: [] };
+
 export const DEFAULT_ISSUE_TYPES = [
   { name: 'タスク', color: '#1C7ED6', display_order: 1 },
   { name: 'バグ', color: '#CE2C31', display_order: 2 },

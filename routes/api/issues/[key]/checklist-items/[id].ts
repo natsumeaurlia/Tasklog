@@ -10,7 +10,7 @@ import {
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
-import { DATE_TIME_PAIRS, resolveTimes } from '#server/time-of-day.ts';
+import { DATE_TIME_PAIRS, resolveTimes, timeSetSql } from '#server/time-of-day.ts';
 import type { IssueChecklistItemRow } from '#server/types.ts';
 
 /** Limits an item statement to the items of the issue in the path, so an item id of another issue reads as missing. */
@@ -52,14 +52,18 @@ export const PATCH = defineHandler(async (c) => {
   }
   if (touchesDates) {
     if (!current) return apiNotFound(c);
-    const times = resolveTimes(current, body);
+    // The times are checked against the dates as they are stored, so a blank date is no date.
+    const times = resolveTimes(current, { ...body, start_date: set.start_date, due_date: set.due_date });
     if (times.error !== null) return error(times.error.message, 400, times.error.code);
     Object.assign(set, times.value);
   }
   if (!assignable) {
     return error('担当者にはこのプロジェクトのメンバーを指定してください', 400);
   }
-  const { sql, values } = assignments({ ...set, updated_at: nowSql() });
+  const { sql, values } = assignments(
+    { ...set, updated_at: nowSql() },
+    Object.fromEntries(DATE_TIME_PAIRS.map(({ date, time }) => [time, timeSetSql(time, date in set)]))
+  );
   const [res, listRes] = await env.DB.batch([
     env.DB.prepare(`UPDATE issue_checklist_items SET ${sql} WHERE ${OF_ISSUE}`).bind(...values, Number(id), issue.id),
     checklistsStatement(env.DB, issue.id),

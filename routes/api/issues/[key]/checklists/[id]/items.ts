@@ -16,9 +16,10 @@ export const POST = defineHandler(async (c) => {
   const body = await parseBody(request);
   const fields = parseChecklistItemFields(body, true);
   if (fields.error !== null) return error(fields.error, 400);
-  const times = resolveTimes({}, body);
-  if (times.error !== null) return error(times.error.message, 400, times.error.code);
   const { set, assigneeId } = fields.value;
+  // The times are checked against the dates as they are stored, so a blank date is no date.
+  const times = resolveTimes({}, { ...body, start_date: set.start_date, due_date: set.due_date });
+  if (times.error !== null) return error(times.error.message, 400, times.error.code);
   if (assigneeId && !(await isAssignableUser(env.DB, issue.project_id, assigneeId))) {
     return error('担当者にはこのプロジェクトのメンバーを指定してください', 400);
   }

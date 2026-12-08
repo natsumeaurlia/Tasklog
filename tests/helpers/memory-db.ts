@@ -24,6 +24,50 @@ export function seededApiKey(sqlite: DatabaseSync, handle: string): string {
   return (row as { api_key: string }).api_key;
 }
 
+// The shim's statement methods read only their closure, never `this`.
+type Statement = {
+  bind(this: void, ...params: unknown[]): Statement;
+  first(this: void, ...args: unknown[]): Promise<unknown>;
+  all(this: void): Promise<unknown>;
+  run(this: void): Promise<unknown>;
+};
+
+/**
+ * Holds the first query or batch whose SQL matches `pattern` until `release()`, so a test can run another request
+ * between one request's reads and its write. `parked` resolves once that query is waiting.
+ */
+export function holdNextWrite(DB: D1Database, pattern: RegExp): { parked: Promise<void>; release(): void } {
+  const db = DB as unknown as { prepare(this: void, sql: string): Statement; batch(this: void, statements: Statement[]): Promise<unknown> };
+  const sqlOf = new WeakMap<object, string>();
+  let armed = true;
+  let release = () => {};
+  let markParked = () => {};
+  const parked = new Promise<void>((resolve) => (markParked = resolve));
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const wait = async (sql: string[]) => {
+    if (!armed || !sql.some((text) => pattern.test(text))) return;
+    armed = false;
+    markParked();
+    await gate;
+  };
+  const tag = (stmt: Statement, sql: string): Statement => {
+    sqlOf.set(stmt, sql);
+    const { bind, first, all, run } = stmt;
+    stmt.bind = (...params) => tag(bind(...params), sql);
+    stmt.first = async (...args) => (await wait([sql]), first(...args));
+    stmt.all = async () => (await wait([sql]), all());
+    stmt.run = async () => (await wait([sql]), run());
+    return stmt;
+  };
+  const { prepare, batch } = db;
+  db.prepare = (sql) => tag(prepare(sql), sql);
+  db.batch = async (statements) => {
+    await wait(statements.map((stmt) => sqlOf.get(stmt) ?? ''));
+    return batch(statements);
+  };
+  return { parked, release: () => release() };
+}
+
 let issuedKeys = 0;
 
 /** A personal API key for a user, written straight to the database, for tests that call routes as that user. */

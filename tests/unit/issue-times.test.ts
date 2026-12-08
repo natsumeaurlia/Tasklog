@@ -14,7 +14,7 @@ import * as batchRoute from '../../routes/api/projects/[key]/issues/batch.ts';
 import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as searchRoute from '../../routes/api/search/issues.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryDb, holdNextWrite, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 const ORIGIN = 'https://tasklog.example.net';
@@ -54,7 +54,7 @@ async function workspace() {
     >),
   });
   const changes = (res: { data: { changeLog: Change[] } }) => res.data.changeLog.map((c) => [c.label, c.old, c.new]);
-  return { sqlite, app, admin, create, patch, stored, changes };
+  return { DB, sqlite, app, admin, create, patch, stored, changes };
 }
 
 describe('issue times', () => {
@@ -172,6 +172,57 @@ describe('issue times', () => {
       Object.keys(detail.data.checklists[0].items[0]).filter((k) => k.endsWith('_time')),
       ['start_time', 'due_time']
     );
+  });
+
+  it('leaves no time on a date another edit emptied while a time-only edit was under way', async () => {
+    const { DB, app, admin, create, patch, stored } = await workspace();
+    const { issue_key: key } = (await create({ due_date: '2026-12-12' })).data.issue;
+    const hold = holdNextWrite(DB, /UPDATE issues SET/);
+    const timeOnly = patch(key, { due_time: '09:00' });
+    await hold.parked;
+    assert.equal((await patch(key, { due_date: '' })).status, 200);
+    hold.release();
+    assert.equal((await timeOnly).status, 200);
+    assert.deepEqual([stored(key).due_date, stored(key).due_time], ['', '']);
+
+    const list = await app.request(`/api/issues/${key}/checklists`, { method: 'POST', headers: admin, body: { title: '準備' } });
+    const added = await app.request(`/api/issues/${key}/checklists/${list.data.checklist.id}/items`, {
+      method: 'POST',
+      headers: admin,
+      body: { content: '会議室を取る', start_date: '2026-12-10' },
+    });
+    const item = `/api/issues/${key}/checklist-items/${added.data.item.id}`;
+    const itemHold = holdNextWrite(DB, /UPDATE issue_checklist_items SET/);
+    const itemTimeOnly = app.request(item, { method: 'PATCH', headers: admin, body: { start_time: '09:00' } });
+    await itemHold.parked;
+    assert.equal((await app.request(item, { method: 'PATCH', headers: admin, body: { start_date: '' } })).status, 200);
+    itemHold.release();
+    const last = await itemTimeOnly;
+    assert.equal(last.status, 200);
+    assert.deepEqual([last.data.item.start_date, last.data.item.start_time], ['', '']);
+  });
+
+  it('checks the time of a checklist item against the date as it is stored, blanks taken as no date', async () => {
+    const { app, admin, create } = await workspace();
+    const { issue_key: key } = (await create({})).data.issue;
+    const list = await app.request(`/api/issues/${key}/checklists`, { method: 'POST', headers: admin, body: { title: '準備' } });
+    const items = `/api/issues/${key}/checklists/${list.data.checklist.id}/items`;
+    const blank = await app.request(items, {
+      method: 'POST',
+      headers: admin,
+      body: { content: '空白の日付', due_date: '  ', due_time: '09:00' },
+    });
+    assert.deepEqual([blank.status, blank.data.error?.code], [400, 'TIME_WITHOUT_DATE']);
+    const added = await app.request(items, {
+      method: 'POST',
+      headers: admin,
+      body: { content: '日付あり', due_date: '2026-12-10', due_time: '09:00' },
+    });
+    const item = `/api/issues/${key}/checklist-items/${added.data.item.id}`;
+    const blanked = await app.request(item, { method: 'PATCH', headers: admin, body: { due_date: ' ', due_time: '10:00' } });
+    assert.deepEqual([blanked.status, blanked.data.error?.code], [400, 'TIME_WITHOUT_DATE']);
+    const cleared = await app.request(item, { method: 'PATCH', headers: admin, body: { due_date: ' ' } });
+    assert.deepEqual([cleared.status, cleared.data.item.due_date, cleared.data.item.due_time], [200, '', '']);
   });
 
   it('orders a day by its times: a start without a time first, a due date without a time last', async () => {

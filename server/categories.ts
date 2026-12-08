@@ -1,3 +1,4 @@
+import { UNGUARDED, type WriteGuard } from './db.ts';
 import type { RequestBody } from './types.ts';
 
 /** One category of an issue, as the issue payloads carry it. `color` is empty for a category without one. */
@@ -49,14 +50,24 @@ export function parseCategoryIds(body: RequestBody): { ids: number[] | undefined
 export const ANY_CATEGORY_SQL =
   '(i.category_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM issue_categories ic WHERE ic.issue_id = i.id AND ic.category_id IN (SELECT value FROM json_each(?))))';
 
-/** Statements that replace the category list of an issue with `ids`. The caller writes `ids[0]` to `issues.category_id`. */
-export function buildCategorySyncStatements(db: D1Database, issueId: number, ids: readonly number[]): D1PreparedStatement[] {
-  const stmts: D1PreparedStatement[] = [db.prepare('DELETE FROM issue_categories WHERE issue_id = ?').bind(issueId)];
+/**
+ * Statements that replace the category list of an issue with `ids`, applied only under `guard`. The caller writes
+ * `ids[0]` to `issues.category_id`.
+ */
+export function buildCategorySyncStatements(
+  db: D1Database,
+  issueId: number,
+  ids: readonly number[],
+  guard: WriteGuard = UNGUARDED
+): D1PreparedStatement[] {
+  const stmts: D1PreparedStatement[] = [
+    db.prepare(`DELETE FROM issue_categories WHERE issue_id = ? AND ${guard.sql}`).bind(issueId, ...guard.binds),
+  ];
   if (ids.length > 0) {
     stmts.push(
       db
-        .prepare('INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT ?, value FROM json_each(?)')
-        .bind(issueId, JSON.stringify(ids))
+        .prepare(`INSERT OR IGNORE INTO issue_categories (issue_id, category_id) SELECT ?, value FROM json_each(?) WHERE ${guard.sql}`)
+        .bind(issueId, JSON.stringify(ids), ...guard.binds)
     );
   }
   return stmts;

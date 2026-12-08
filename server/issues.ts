@@ -23,12 +23,12 @@ import type { CategoryHydrationRow } from './categories.ts';
 import { apiContext, rawParam } from './context.ts';
 import { CONFLICT_MESSAGE, conflict, error, extractMentions, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from './http.ts';
 import { recordActivity, notifyUsersAndEmail, PRIORITIES, RESOLUTIONS } from './db.ts';
-import type { BackgroundContext } from './db.ts';
+import type { BackgroundContext, WriteGuard } from './db.ts';
 import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
-import { resolveTimes } from './time-of-day.ts';
+import { resolveTimes, timeSetSql } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type {
@@ -439,14 +439,15 @@ export async function applyIssueUpdate(
     label: string,
     newVal: unknown,
     storeVal: unknown,
-    opts?: { table?: LookupTable; format?: (v: unknown) => unknown }
+    opts?: { table?: LookupTable; format?: (v: unknown) => unknown },
+    setSql = `${field} = ?`
   ) => {
     if (newVal === undefined) return;
     const rawOld = issue[field];
     const normNew = newVal === '' ? null : newVal;
     const normOld = rawOld === '' ? null : rawOld;
     if (String(normNew ?? '') !== String(normOld ?? '')) {
-      updates.push(`${field} = ?`);
+      updates.push(setSql);
       vals.push(storeVal);
       pendingChanges.push({ field, label, oldVal: normOld, newVal: normNew, ...opts });
     }
@@ -459,7 +460,12 @@ export async function applyIssueUpdate(
   }
   const textBody: RequestBody = { ...body, ...times.value };
   for (const { field, label } of TEXT_FIELD_SPECS) {
-    if (textBody[field] !== undefined) stageChange(field, label, textBody[field], String(textBody[field] || ''));
+    if (textBody[field] === undefined) continue;
+    const setSql =
+      field === 'start_time' || field === 'due_time'
+        ? timeSetSql(field, body[field === 'start_time' ? 'start_date' : 'due_date'] !== undefined)
+        : undefined;
+    stageChange(field, label, textBody[field], String(textBody[field] || ''), undefined, setSql);
   }
   for (const { field, label, table } of FK_FIELD_SPECS) {
     if (body[field] !== undefined) {
@@ -602,15 +608,13 @@ export async function applyIssueUpdate(
     vals.push(user.id, now, issue.id);
     const whereClause = expectedUpdatedAt !== null ? 'WHERE id = ? AND updated_at = ?' : 'WHERE id = ?';
     if (expectedUpdatedAt !== null) vals.push(expectedUpdatedAt);
-    const saved = await env.DB.prepare(`UPDATE issues SET ${updates.join(', ')} ${whereClause} RETURNING *`)
-      .bind(...vals)
-      .first<IssueRow>();
-    if (!saved) {
-      const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
-      return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
-    }
-    updated = saved;
-    const peopleStmts = buildPeopleSyncStatements(
+    // The lists go first, each under the condition the row is updated on, and the row last: in one batch they all
+    // apply, or none do when the issue changed in the meantime or a statement fails.
+    const guard: WriteGuard =
+      expectedUpdatedAt !== null
+        ? { sql: 'EXISTS (SELECT 1 FROM issues WHERE id = ? AND updated_at = ?)', binds: [issue.id, expectedUpdatedAt] }
+        : { sql: 'EXISTS (SELECT 1 FROM issues WHERE id = ?)', binds: [issue.id] };
+    const listStmts = buildPeopleSyncStatements(
       env.DB,
       issue.id,
       {
@@ -618,10 +622,20 @@ export async function applyIssueUpdate(
         reviewerIds: reviewersChanged ? nextReviewerIds : undefined,
         ballHolderId: ballChanged ? nextBallHolderId : undefined,
       },
-      now
+      now,
+      guard
     );
-    if (categoriesChanged) peopleStmts.push(...buildCategorySyncStatements(env.DB, issue.id, nextCategoryIds));
-    if (peopleStmts.length > 0) await env.DB.batch(peopleStmts);
+    if (categoriesChanged) listStmts.push(...buildCategorySyncStatements(env.DB, issue.id, nextCategoryIds, guard));
+    const written = await env.DB.batch([
+      ...listStmts,
+      env.DB.prepare(`UPDATE issues SET ${updates.join(', ')} ${whereClause} RETURNING *`).bind(...vals),
+    ]);
+    const saved = (written[written.length - 1].results[0] as IssueRow | undefined) ?? null;
+    if (!saved) {
+      const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
+      return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
+    }
+    updated = saved;
   }
   if (body.description !== undefined) {
     await claimInlineAttachments(env.DB, {
