@@ -47,7 +47,7 @@ tasklog auth status                                  # 接続先と profile の�
 tasklog auth logout --profile staging                # profile を 1 つ削除する
 ```
 
-この版で保存した設定ファイルは、古い版の tasklog では読み込めません。
+IPv6 アドレスの URL では profile の名前を決められないので、`--profile` で名前を付けてください。古い版（2.2 以前）の tasklog は、使用中の profile の URL と API キーを読み込みます。
 
 ## MCP サーバー
 

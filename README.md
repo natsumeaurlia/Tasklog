@@ -138,7 +138,7 @@ curl -X POST -H "X-API-Key: $TASKLOG_API_KEY" -H "Content-Type: application/json
 
 ### tasklog CLI
 
-依存パッケージのない Node.js（22 以降）製のコマンドです。npm で [`tasklog-cli`](https://www.npmjs.com/package/tasklog-cli) として公開しています。
+依存パッケージのない Node.js（20 以降）製のコマンドです。npm に [`tasklog-cli`](https://www.npmjs.com/package/tasklog-cli) として公開した版は、次のように入れられます。
 
 ```bash
 npm install -g tasklog-cli                         # tasklog コマンドとして登録（npx tasklog-cli でも実行できます）
@@ -146,11 +146,11 @@ npm install -g tasklog-cli                         # tasklog コマンドとし�
 tasklog auth login https://<your-tasklog-domain>   # ブラウザで許可すると API キーを発行して保存（~/.config/tasklog/config.json）
 ```
 
-リポジトリからビルドする場合は、`bun run build:cli` で `cli/dist/tasklog.mjs` を生成します（Releases に添付した `tasklog.mjs` も使えます）。
+リポジトリからビルドする場合は、今までどおり `bun run build:cli` で `cli/dist/tasklog.mjs` を生成し、`npm install -g ./cli` で登録します（Releases に添付した `tasklog.mjs` も使えます）。
 
 - `tasklog auth login` はブラウザを開き、ターミナルと同じ確認コードが表示された画面で「この CLI を許可」を押すと、有効期限つきの API キーを発行して保存します。SSH 先などでは、表示された URL を手元のブラウザで開いて許可します。
 - API キーを自分で用意する場合は `tasklog auth login <URL> --with-token < key.txt` で標準入力から渡します。端末以外から実行するときは `--with-token` が必要です。
-- 複数の Tasklog に接続する場合は、`--profile <名前>` を付けてログインし、`tasklog auth switch <名前>` または環境変数 `TASKLOG_PROFILE` で切り替えます。この形式で保存した設定ファイルは、2.2 以前の tasklog では読み込めません。
+- 複数の Tasklog に接続する場合は、`--profile <名前>` を付けてログインし、`tasklog auth switch <名前>` または環境変数 `TASKLOG_PROFILE` で切り替えます。2.2 以前の tasklog は、このとき使っているプロファイル（`tasklog auth switch` で選んだもの）の URL と API キーを読み込みます。
 
 `tasklog auth login` の代わりに、環境変数 `TASKLOG_URL` / `TASKLOG_API_KEY` / `TASKLOG_PROJECT` でも設定できます（CI や AI エージェント向け。環境変数が優先されます）。
 
