@@ -20,6 +20,8 @@ export interface RouteApp {
     path: string,
     options?: { method?: string; body?: unknown; raw?: string | Uint8Array; headers?: Record<string, string> }
   ): Promise<RouteResponse>;
+  /** Answers a request as it came, for serving the routes over HTTP. Waits for the background work like `request`. */
+  fetch(request: Request): Promise<Response>;
 }
 
 /**
@@ -56,6 +58,11 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
       await background.flush();
       const isJson = (res.headers.get('Content-Type') ?? '').includes('application/json');
       return { status: res.status, headers: res.headers, data: isJson ? await res.json() : await res.text() };
+    },
+    async fetch(request) {
+      const res = await app.fetch(request, env, executionCtx);
+      await background.flush();
+      return res;
     },
   };
 }

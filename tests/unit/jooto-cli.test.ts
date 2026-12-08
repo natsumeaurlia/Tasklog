@@ -55,6 +55,8 @@ class FakeServer {
   failIssues: (issues: BundleIssue[], call: number) => boolean = () => false;
   /** Answers a request for issues with 413 when this says so. */
   tooLarge: (issues: BundleIssue[]) => boolean = () => false;
+  /** The code of that 413: the import route's own, or the body limit's in front of every route. */
+  tooLargeCode = 'IMPORT_CHUNK_TOO_LARGE';
   isAdmin = true;
   partSize = 33_554_432;
   /** Drops the connection on this many file requests before answering. */
@@ -140,7 +142,7 @@ class FakeServer {
       const issues = (request.body as { issues: BundleIssue[] }).issues;
       this.issueCalls++;
       if (this.failIssues(issues, this.issueCalls)) return { status: 500, data: { error: { code: 'INTERNAL', message: 'boom' } } };
-      if (this.tooLarge(issues)) return { status: 413, data: { error: { code: 'IMPORT_CHUNK_TOO_LARGE', message: 'too large' } } };
+      if (this.tooLarge(issues)) return { status: 413, data: { error: { code: this.tooLargeCode, message: 'too large' } } };
       const stored = this.byId(request.path);
       const inserted = { issues: 0, comments: 0, checklists: 0, items: 0 };
       const skipped = { issues: 0, comments: 0 };
@@ -565,6 +567,15 @@ describe('tasklog import jooto: organisation export ZIP', () => {
     assert.deepEqual(sizes, [4, 2, 2]);
     assert.deepEqual(result.sleeps, []);
   });
+
+  it('halves the request on the 413 of the body limit as well', async () => {
+    const server = new FakeServer();
+    server.tooLarge = (issues) => issues.length > 2;
+    server.tooLargeCode = 'PAYLOAD_TOO_LARGE';
+    const result = await run(server, ['jooto', 'run', csvFile, '--yes']);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(server.imports.get('サンプル')!.issues.size, 4);
+  });
 });
 
 describe('tasklog import jooto: inspect', () => {
@@ -638,7 +649,7 @@ describe('sending attachments', () => {
         limit: 5,
       }
     );
-    assert.deepEqual(result, { sent: 2, skipped: 0, orphaned: [] });
+    assert.deepEqual(result, { sent: 2, skipped: 0, orphaned: [], tooLarge: [] });
     assert.deepEqual(stored.attachments.get('a301')!.bytes, FIXTURE_FILES[301].data);
     assert.deepEqual(stored.attachments.get('a303')!.bytes, FIXTURE_FILES[303].data);
     const parts = server.requests
@@ -652,14 +663,14 @@ describe('sending attachments', () => {
     assert.deepEqual(progress, ['添付 1/2', '添付 2/2']);
 
     const again = await sendAttachments(client, stored.id, [attachment(301, 't106')], files, () => {}, { limit: 5 });
-    assert.deepEqual(again, { sent: 0, skipped: 1, orphaned: [] });
+    assert.deepEqual(again, { sent: 0, skipped: 1, orphaned: [], tooLarge: [] });
   });
 
   it('sends a file again after the connection drops', async () => {
     const { server, stored, client, files, attachment, sleeps } = await setup();
     server.dropUploads = 2;
     const result = await sendAttachments(client, stored.id, [attachment(303, 't102')], files, () => {});
-    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: [] });
+    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: [], tooLarge: [] });
     assert.deepEqual(sleeps, [1000, 4000]);
     assert.deepEqual(stored.attachments.get('a303')!.bytes, FIXTURE_FILES[303].data);
   });
@@ -667,7 +678,7 @@ describe('sending attachments', () => {
   it('passes over a file whose issue the import does not hold', async () => {
     const { stored, client, files, attachment } = await setup();
     const result = await sendAttachments(client, stored.id, [attachment(302, 't999'), attachment(303, 't102')], files, () => {});
-    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: ['手順.txt'] });
+    assert.deepEqual(result, { sent: 1, skipped: 0, orphaned: ['手順.txt'], tooLarge: [] });
   });
 });
 

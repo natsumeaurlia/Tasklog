@@ -429,6 +429,7 @@ class ImportRun {
       result.inserted.attachments += sent.sent;
       result.skipped.attachments += sent.skipped;
       if (sent.orphaned.length > 0) result.warnings.push(`課題が見つからないため送らなかった添付ファイル: ${sent.orphaned.join('、')}`);
+      if (sent.tooLarge.length > 0) result.warnings.push(`大きすぎて送れなかった添付ファイル（5GiB まで）: ${sent.tooLarge.join('、')}`);
     }
 
     const notes = [...source.notes];
