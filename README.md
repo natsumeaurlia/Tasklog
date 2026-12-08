@@ -260,7 +260,7 @@ bun run build:cli  # tasklog CLI を 1 ファイルにビルド（開発中は b
 - main のコミットメッセージ（`feat:`・`fix:`・`perf:` などの Conventional Commits）から、次の版番号と `CHANGELOG.md` を書いたリリース用プルリクエストを作り、更新し続けます。`feat:` は 2 つ目、`fix:` と `perf:` は 3 つ目の数字を上げ、`feat!:` のような破壊的変更は 1 つ目の数字を上げます。
 - リリース用プルリクエストをマージすると、タグ `vX.Y.Z` と GitHub のリリースができます。リリースには Chrome 拡張機能の zip、CLI の `tasklog.mjs`、本番ビルドアーカイブ `tasklog-dist-vX.Y.Z.tar.gz`、および `SHA256SUMS.txt` を添付し、`actions/attest-build-provenance` でビルド来歴証明（GitHub Artifact Attestations）を付与します。
 - 同じリリースで、CLI を npm に `tasklog-cli` として公開します（`npm-publish` ジョブ）。npm の [Trusted Publishing](https://docs.npmjs.com/trusted-publishers)（OIDC）を使うので、リポジトリに npm のトークンは置きません。公開した版には provenance（来歴証明）が付きます。公開の前に `bun run check:cli-package` で、パッケージの中身が `LICENSE`・`README.md`・`dist/tasklog.mjs`・`package.json` の 4 つだけであることと、版番号がタグと一致することを確かめます。
-- npm への公開だけが失敗したときは、Actions の「Release」を `tag`（例: `v2.3.0`）を指定して手動で実行すると、公開をやり直せます。npm に既にある版は「公開済み」として何もせずに終わります。
+- npm への公開だけが失敗したときは、リリースのタグを指定して「Release」を手動で実行すると、公開をやり直せます（`gh workflow run release.yml --ref v2.3.0`、または Actions の画面の「Use workflow from」でタグを選ぶ）。npm は実行したコミットを来歴として記録するので、ジョブはタグのコミットと実行したコミットが一致し、そのタグの GitHub リリースがあることを確かめてから、そのコミットをビルドします。ブランチで実行した場合は何もせずに失敗します。`npm-publish` ジョブを含まない古いタグでは実行できません。npm に既にある版は「公開済み」として何もせずに終わります。
 - 版番号は `package.json` と `cli/package.json` で揃えます。Chrome 拡張機能の版番号は、拡張機能を変えたときに `manifest.json` で上げます。
 - main へのマージは squash だけなので、プルリクエストのタイトルがそのまま main のコミットメッセージになります。タイトルは Conventional Commits の形式で書きます。
 - リリース用プルリクエストは GitHub Actions の標準の権限で作られるため、GitHub は CI を起動しません。変更は `CHANGELOG.md` と版番号だけなので、リポジトリ管理者が必須チェックを回避してマージします。
