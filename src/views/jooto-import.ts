@@ -143,7 +143,7 @@ function confirmHtml(csv: CsvRead, files: CsvFile[], project: ProjectImport, pla
 }
 
 /** Shows what the import would do and resolves to the person's choices, or null when they close it. */
-function confirm(csv: CsvRead, files: CsvFile[], project: ProjectImport, plan: ImportPlanResponse): Promise<Choices | null> {
+function confirmImport(csv: CsvRead, files: CsvFile[], project: ProjectImport, plan: ImportPlanResponse): Promise<Choices | null> {
   return new Promise((resolve) => {
     let chosen = false;
     openModal('Jooto から取り込む内容の確認', confirmHtml(csv, files, project, plan), (dlg, close) => {
@@ -242,12 +242,18 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
     throw err;
   }
   const first = await mapped(files, csv, null);
-  const choices = await confirm(csv, files, first, await planFor(csv, first));
+  const choices = await confirmImport(csv, files, first, await planFor(csv, first));
   if (!choices) return;
 
   // Planned again with the choices: the name and key may differ, and the plan says whom the server would link.
   const chosen = await mapped(files, csv, choices);
   const plan = await planFor(csv, chosen);
+  // A new name can be one imported before: ask again, as the dialog asked about the name it opened with.
+  const again = choices.asNew ? null : existingText(plan.projects[0].existing);
+  if (again?.needsNew) {
+    if (!window.confirm(`${again.text}\n別のプロジェクトとして取り込みますか？`)) return;
+    choices.asNew = true;
+  }
   const preselected = new Map(plan.users.flatMap((user) => (user.user_id === null ? [] : [[user.ref, user.user_id] as const])));
   const people = chosen.bundle.users.map((user) => ({ ref: user.ref, name: user.name, email: user.email.toLowerCase() }));
   const links = people.length > 0 ? await chooseUserLinks(people, preselected) : {};
