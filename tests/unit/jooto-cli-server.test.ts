@@ -354,12 +354,23 @@ describe('tasklog import jooto: when a send was cut off', () => {
     await assert.rejects(run([csv, '--target-key', 'OTHER']), /プロジェクトキー OTHER は別の人が作ったプロジェクトに使われています/);
   });
 
-  it('stops without marking done when the project it made has no Home page, as when the Wiki failed', async () => {
-    const { run, csv, sqlite, seen, status } = await cutOff('NOHOME');
-    sqlite.prepare("DELETE FROM wikis WHERE project_id = (SELECT id FROM projects WHERE project_key = 'NOHOME')").run();
+  it('stops without marking done when the import saved the issues but not the Wiki', async () => {
+    const { run, sqlite, seen, recordFiles } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_NOWIKI.csv', BOARD);
+    sqlite.exec("CREATE TRIGGER wiki_down BEFORE INSERT ON wikis BEGIN SELECT RAISE(ABORT, 'wiki down'); END");
+    await assert.rejects(run([csv, '--target-key', 'NOWIKI']));
+    assert.deepEqual(
+      seen.filter((request) => request.method === 'POST').map((request) => request.status),
+      [400]
+    );
+    sqlite.exec('DROP TRIGGER wiki_down');
+    const [file] = recordFiles();
+    const status = () => Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).imports as Record<string, { status: string }>)[0].status;
+    assert.equal(status(), 'sending');
+
     await assert.rejects(
-      run([csv, '--target-key', 'NOHOME']),
-      /前回の送信で作られたプロジェクト NOHOME に Wiki の Home がありません（取り込みが最後まで終わっていません）。Tasklog で NOHOME を削除してから/
+      run([csv, '--target-key', 'NOWIKI']),
+      /前回の送信で作られたプロジェクト NOWIKI に Wiki の Home がありません（取り込みが最後まで終わっていません）。Tasklog で NOWIKI を削除してから/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal(status(), 'sending');

@@ -8,7 +8,7 @@ import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import { UsageError } from '../../spec/client.ts';
-import { buildJootoExportZip, exportFiles } from '../helpers/jooto-export-fixture.ts';
+import { buildJootoExportZip, exportFiles, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-jooto-cli-'));
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
@@ -182,6 +182,13 @@ describe('tasklog import jooto: without a connection', () => {
     const [alpha] = report.exported;
     assert.deepEqual([alpha.name, alpha.project_key, alpha.issues, alpha.attachments.send], ['開発 Alpha', 'ALPHA', 12, 3]);
     assert.ok(alpha.bytes > 0 && alpha.rows > 0);
+  });
+
+  it('dry-runs a file whose name the ZIP keeps decomposed as one that will be sent', async () => {
+    const decomposed = path.join(scratch, 'decomposed.zip');
+    fs.writeFileSync(decomposed, buildJootoExportZip({ fileNames: { 303: FIXTURE_FILES[303].name.normalize('NFD') } }));
+    const report = JSON.parse((await run([decomposed, '-p', '開発 Alpha', '--dry-run', '--json'])).out);
+    assert.deepEqual([report.ok, report.partial, report.exported[0].attachments], [true, false, { send: 3, skipped: [] }]);
   });
 
   it('lists the projects of an input', async () => {
