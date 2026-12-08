@@ -19,6 +19,7 @@ import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as uploadRoute from '../../routes/api/projects/[key]/files/upload.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
+import * as wikisRoute from '../../routes/api/projects/[key]/wikis/index.ts';
 import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
@@ -46,6 +47,7 @@ const ROUTES = {
   '/api/projects': projectsRoute,
   '/api/projects/:key': projectRoute,
   '/api/projects/:key/issues': issuesRoute,
+  '/api/projects/:key/wikis': wikisRoute,
   '/api/projects/:key/files/upload': uploadRoute,
   '/api/issues/:key': issueRoute,
   '/api/attachments/:id/download': downloadRoute,
@@ -351,6 +353,72 @@ describe('tasklog import jooto: when a send was cut off', () => {
     sqlite.prepare("UPDATE projects SET created_by = (SELECT id FROM users WHERE user_id = 'sato') WHERE project_key = 'OTHER'").run();
     await assert.rejects(run([csv, '--target-key', 'OTHER']), /プロジェクトキー OTHER は別の人が作ったプロジェクトに使われています/);
   });
+
+  it('stops without marking done when the project it made has no Home page, as when the Wiki failed', async () => {
+    const { run, csv, sqlite, seen, status } = await cutOff('NOHOME');
+    sqlite.prepare("DELETE FROM wikis WHERE project_id = (SELECT id FROM projects WHERE project_key = 'NOHOME')").run();
+    await assert.rejects(
+      run([csv, '--target-key', 'NOHOME']),
+      /前回の送信で作られたプロジェクト NOHOME に Wiki の Home がありません（取り込みが最後まで終わっていません）。Tasklog で NOHOME を削除してから/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(status(), 'sending');
+  });
+
+  /** A project with `key` that the member `tanaka` cannot see, then a cut-off import by tanaka asking for that key. */
+  async function hiddenKey(key: string) {
+    const server = await tasklog();
+    const csv = writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
+    server.sqlite
+      .prepare(
+        "INSERT INTO projects (project_key, name, created_by) VALUES (?, '見えない', (SELECT id FROM users WHERE user_id = 'admin'))"
+      )
+      .run(key);
+    let drop = true;
+    server.setTap(async (request, forward) => {
+      const response = await forward();
+      if (drop && request.method === 'POST') {
+        drop = false;
+        return new Response('upstream went away', { status: 502 });
+      }
+      return response;
+    });
+    await assert.rejects(server.run([csv, '--target-key', key], 'tanaka'));
+    server.setTap((_request, forward) => forward());
+    return { ...server, csv };
+  }
+
+  it('finds the project a cut-off send made under the next key when the key asked for is one it cannot see', async () => {
+    const { run, csv, count, seen } = await hiddenKey('SECRET');
+    const result = await run([csv, '--target-key', 'SECRET'], 'tanaka');
+    assert.equal(result.code, 0, result.err);
+    assert.match(
+      result.err,
+      /SECRET_2: 前回の送信で作られていたプロジェクトを使います\n警告: プロジェクトキー SECRET は使われていたため、SECRET_2 として取り込みました/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'SECRET%'"), 2);
+    assert.equal(issuesOf(count, 'SECRET_2'), 2);
+  });
+
+  it('stops without sending when more than one project the cut-off send may have made is there', async () => {
+    const { run, csv, sqlite, seen } = await hiddenKey('TWO');
+    sqlite
+      .prepare(
+        "INSERT INTO projects (project_key, name, created_by) SELECT 'TWO_3', name, created_by FROM projects WHERE project_key = 'TWO_2'"
+      )
+      .run();
+    sqlite
+      .prepare(
+        "INSERT INTO project_members (project_id, user_id, role) SELECT id, created_by, 'admin' FROM projects WHERE project_key = 'TWO_3'"
+      )
+      .run();
+    await assert.rejects(
+      run([csv, '--target-key', 'TWO'], 'tanaka'),
+      /前回の送信で作られたかもしれないプロジェクトが複数あります（TWO_2、TWO_3）/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+  });
 });
 
 describe('tasklog import jooto: attachments', () => {
@@ -521,6 +589,67 @@ describe('tasklog import jooto: attachments', () => {
     assert.equal(uploads(seen).length, 1);
     assert.equal(screens().length, 2);
     assert.equal(filesOf(sqlite, 'TWICE').length, 4);
+  });
+
+  it('sends the file whose bytes are not on the issue when two files share a name and a size', async () => {
+    const { run, sqlite, seen, recordFiles, download } = await tasklog();
+    const other = Uint8Array.from(FIXTURE_FILES[301].data, (byte) => byte ^ 0xff);
+    const zip = writeZip('same-name.zip', { copies: [{ id: 305, of: 301, data: other }] });
+    assert.equal((await run([zip, '-p', '開発 Alpha', '--target-key', 'SAMEN'])).code, 0);
+    const screens = () => filesOf(sqlite, 'SAMEN').filter((file) => file.filename === 'screen.png');
+    const original = screens().find((file) => file.id === Math.min(...screens().map((f) => f.id)))!;
+
+    // As if the answer for both files was lost and only the copy with other bytes had arrived.
+    const file = recordFiles()[0];
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { imports: Record<string, object> };
+    for (const entry of Object.values(raw.imports)) Object.assign(entry, { status: 'imported', attachments: {} });
+    fs.writeFileSync(file, JSON.stringify(raw));
+    sqlite.prepare('DELETE FROM attachments WHERE id = ?').run(original.id);
+
+    const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'SAMEN']);
+    assert.equal(result.code, 0, result.err);
+    assert.equal(uploads(seen).length, 1);
+    const contents = await Promise.all(screens().map((f) => download(f.id)));
+    const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
+    assert.equal(contents.length, 2);
+    assert.deepEqual(new Set(contents.map(hex)), new Set([FIXTURE_FILES[301].data, other].map(hex)));
+  });
+
+  it('lets one run of an input to a server send at a time, and takes over a lock left by a run that stopped', async () => {
+    const server = await tasklog();
+    const { run, count } = server;
+    const csv = writeCsv('2026-12-08_120000_同時.csv', BOARD);
+    const dir = path.join(server.home, 'imports');
+    const locks = () => (fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith('.lock')) : []);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    let parked = () => {};
+    const waiting = new Promise<void>((resolve) => (parked = resolve));
+    server.setTap(async (request, forward) => {
+      if (request.method === 'GET' && new URL(request.url).pathname === '/api/projects/BOTH') {
+        parked();
+        await held;
+      }
+      return forward();
+    });
+    const first = run([csv, '--target-key', 'BOTH']);
+    await waiting;
+    const [lock] = locks();
+    assert.ok(lock, 'the first run holds a lock next to its record');
+    await assert.rejects(run([csv, '--target-key', 'BOTH']), /同じ入力を同じ Tasklog へ取り込む別の実行が動いています（プロセス \d+）/);
+    release();
+    assert.equal((await first).code, 0);
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'BOTH%'"), 1);
+    assert.deepEqual(locks(), []);
+
+    const ended = Bun.spawn(['true']);
+    await ended.exited;
+    fs.writeFileSync(path.join(dir, lock), `${ended.pid}\n`);
+    server.setTap((_request, forward) => forward());
+    const again = await run([csv, '--target-key', 'BOTH']);
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /取り込み済みのため飛ばしました（BOTH。/);
+    assert.deepEqual(locks(), []);
   });
 
   it('imports multiple projects in one run without holding every bundle at once, and skips already-imported ones on re-run', async () => {

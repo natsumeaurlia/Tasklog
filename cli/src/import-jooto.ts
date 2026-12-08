@@ -762,7 +762,12 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
     }
     record.set(entry, { ...started, status: 'imported', project });
   } else if (action.confirmed) {
-    io.err(`${prepared.key}: 前回の送信で作られていたプロジェクトを使います`);
+    io.err(`${action.project.project_key}: 前回の送信で作られていたプロジェクトを使います`);
+    if (action.project.project_key !== prepared.key) {
+      const warning = `プロジェクトキー ${prepared.key} は使われていたため、${action.project.project_key} として取り込みました`;
+      io.err(`警告: ${warning}`);
+      warnings.push(warning);
+    }
     record.set(entry, { ...record.get(entry)!, status: 'imported', project: action.project });
   }
   // Free issue payloads before uploading attachments.
@@ -837,6 +842,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
   const importer = transport ? await whoImports(transport) : undefined;
 
   const source = await openSource(parsed.positionals, options?.timeZone ?? DEFAULT_TIMEZONE, deps);
+  let record: ImportRecord | undefined;
   try {
     if (!options) return await listProjects(source, io, flagOn(parsed, 'json'));
     const boards = selectBoards(source, options);
@@ -902,15 +908,27 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     }
 
     // GET requests only: what each project needs, from the record of earlier runs and from the server.
-    const record =
+    const sends = options.mode === 'push' || options.mode === 'file+push';
+    record =
       transport && connection
-        ? ImportRecord.open(io.env, new URL(connection.url).origin, { kind: `jooto:${kind}`, fingerprint: source.meta.source.fingerprint })
+        ? ImportRecord.open(
+            io.env,
+            new URL(connection.url).origin,
+            { kind: `jooto:${kind}`, fingerprint: source.meta.source.fingerprint },
+            { lock: sends }
+          )
         : undefined;
     const actions: (ProjectAction | null)[] = [];
     for (const p of prepared)
       actions.push(
         transport && importer && record
-          ? await decideProject(transport, record, ImportRecord.entryKey(p.project.source_project_key, p.key), p.key, importer)
+          ? await decideProject(
+              transport,
+              record,
+              ImportRecord.entryKey(p.project.source_project_key, p.key),
+              { key: p.key, name: p.project.bundle.project.name },
+              importer
+            )
           : null
       );
     const pending = prepared.filter((_, i) => actions[i]?.action !== 'skip');
@@ -981,6 +999,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     if (!imported) for (const warning of warnings) io.err(`警告: ${warning}`);
     return 0;
   } finally {
+    record?.release();
     await source.close();
   }
 }

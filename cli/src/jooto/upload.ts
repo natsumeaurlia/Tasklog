@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ApiError, send } from '../../../spec/client.ts';
 import type { Transport } from '../../../spec/client.ts';
 import type { AttachmentToSend } from '../../../importers/jooto/to-bundle.ts';
@@ -60,6 +61,62 @@ async function issueFiles(target: Target, keyId: number): Promise<{ id: number; 
   return { id: data.issue.id, files };
 }
 
+const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
+
+/** The SHA-256 of an attachment on the server, downloaded from the server the import goes to. */
+async function serverHash(target: Target, id: number): Promise<string> {
+  const res = await target.io.fetch(
+    target.connection,
+    `/api/attachments/${id}/download?download=1`,
+    { method: 'GET' },
+    { sameOriginOnly: true }
+  );
+  if (!res.ok)
+    throw new ApiError(res.status, 'ERROR', `添付ファイル ${id} を確かめるためのダウンロードに失敗しました（HTTP ${res.status}）`);
+  return sha256(new Uint8Array(await res.arrayBuffer()));
+}
+
+/**
+ * Pairs the files waiting for one issue with the files already on it of the same name and size. A name and size that
+ * one file waits for and one file holds is a match. When either side has more, the contents are compared, so a file
+ * with other bytes under the same name is sent rather than taken as sent.
+ */
+async function matchOnIssue(
+  target: Target,
+  waiting: readonly AttachmentToSend[],
+  onServer: ReadonlyMap<string, number[]>,
+  taken: Set<number>
+): Promise<Map<AttachmentToSend, number>> {
+  const matched = new Map<AttachmentToSend, number>();
+  const groups = new Map<string, AttachmentToSend[]>();
+  for (const attachment of waiting) {
+    const key = nameKey(attachment.filename, attachment.size ?? -1);
+    const group = groups.get(key);
+    if (group) group.push(attachment);
+    else groups.set(key, [attachment]);
+  }
+  for (const [key, group] of groups) {
+    const ids = (onServer.get(key) ?? []).filter((id) => !taken.has(id));
+    if (ids.length === 0) continue;
+    if (group.length === 1 && ids.length === 1) {
+      matched.set(group[0], ids[0]);
+      taken.add(ids[0]);
+      continue;
+    }
+    const hashes = new Map<number, string>();
+    for (const id of ids) hashes.set(id, await serverHash(target, id));
+    for (const attachment of group) {
+      const bytes = await target.files.read(attachment.locator!, 0, target.maxBytes + 1);
+      const hash = sha256(bytes);
+      const id = ids.find((candidate) => !taken.has(candidate) && hashes.get(candidate) === hash);
+      if (id === undefined) continue;
+      matched.set(attachment, id);
+      taken.add(id);
+    }
+  }
+  return matched;
+}
+
 async function upload(target: Target, issueId: number, attachment: AttachmentToSend, bytes: Uint8Array): Promise<number> {
   const form = new FormData();
   form.append('file', new File([bytes], attachment.filename, { type: attachment.content_type }));
@@ -88,7 +145,8 @@ async function upload(target: Target, issueId: number, attachment: AttachmentToS
 /**
  * Sends the attachments of one project that are not on it yet, two at a time, and records each one as its answer
  * comes, so a run that stops is picked up by the same command. Before sending to an issue, the files already on it
- * are counted by name and size: one the record missed is recorded instead of sent again.
+ * are matched by name and size, and by content when that is not enough: one the record missed is recorded instead of
+ * sent again.
  */
 export async function sendAttachments(
   target: Target,
@@ -117,10 +175,10 @@ export async function sendAttachments(
   const jobs: { issueId: number; attachment: AttachmentToSend }[] = [];
   for (const [keyId, list] of byIssue) {
     const issue = await issueFiles(target, keyId);
+    const matched = await matchOnIssue(target, list, issue.files, taken);
     for (const attachment of list) {
-      const existingId = issue.files.get(nameKey(attachment.filename, attachment.size ?? -1))?.find((id) => !taken.has(id));
+      const existingId = matched.get(attachment);
       if (existingId !== undefined) {
-        taken.add(existingId);
         foundPairs.push([attachment.source_key, existingId]);
         result.found++;
       } else {

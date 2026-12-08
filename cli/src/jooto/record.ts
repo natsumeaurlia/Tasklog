@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../../spec/client.ts';
 import { configPath } from '../config.ts';
@@ -32,20 +32,86 @@ interface RecordFile {
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
+/** Whether a process is running. A process of another user answers EPERM, and is running. */
+function running(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * Takes the lock of a record file: a file next to it, made only if it is not there, holding the process id. A lock
+ * whose process is no longer running was left by a run that stopped, and is taken over.
+ */
+function takeLock(file: string): string {
+  const lock = `${file}.lock`;
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try {
+        writeSync(fd, `${process.pid}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      return lock;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    let pid = Number.NaN;
+    try {
+      pid = Number.parseInt(readFileSync(lock, 'utf8'), 10);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw err;
+    }
+    if (Number.isSafeInteger(pid) && pid > 0 && running(pid))
+      throw new UsageError(
+        `同じ入力を同じ Tasklog へ取り込む別の実行が動いています（プロセス ${pid}）。終わってからもう一度実行してください。動いていない場合は ${lock} を消してください`
+      );
+    rmSync(lock, { force: true });
+  }
+  throw new UsageError(`取り込みの記録をロックできません: ${lock}`);
+}
+
 /** The record of one input sent to one server. Every change is written to disk at once. */
 export class ImportRecord {
   readonly file: string;
   private readonly data: RecordFile;
+  private lock: string | null = null;
 
   private constructor(file: string, data: RecordFile) {
     this.file = file;
     this.data = data;
   }
 
-  /** The record for `fingerprint` sent to `server`, empty when there is none yet. */
-  static open(env: Io['env'], server: string, source: { kind: string; fingerprint: string }): ImportRecord {
+  /**
+   * The record for `fingerprint` sent to `server`, empty when there is none yet. With `lock`, it is read once no other
+   * run holds it, and held until `release()`, so two runs of one input to one server do not both send.
+   */
+  static open(
+    env: Io['env'],
+    server: string,
+    source: { kind: string; fingerprint: string },
+    options: { lock?: boolean } = {}
+  ): ImportRecord {
     const id = sha256(`${server}\n${source.fingerprint}`).slice(0, 16);
     const file = path.join(path.dirname(configPath(env)), 'imports', `jooto-${id}.json`);
+    const lock = options.lock ? takeLock(file) : null;
+    try {
+      const record = ImportRecord.read(file, server, source);
+      record.lock = lock;
+      return record;
+    } catch (err) {
+      if (lock) rmSync(lock, { force: true });
+      throw err;
+    }
+  }
+
+  private static read(file: string, server: string, source: { kind: string; fingerprint: string }): ImportRecord {
     let text: string | null = null;
     try {
       text = readFileSync(file, 'utf8');
@@ -92,6 +158,12 @@ export class ImportRecord {
     if (!current) return;
     for (const [sourceKey, id] of pairs) current.attachments[sourceKey] = { id };
     this.save();
+  }
+
+  /** Lets other runs take the record again. */
+  release(): void {
+    if (this.lock) rmSync(this.lock, { force: true });
+    this.lock = null;
   }
 
   delete(entry: string): void {
