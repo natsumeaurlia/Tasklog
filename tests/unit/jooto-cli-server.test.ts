@@ -115,6 +115,8 @@ export async function tasklog(deps: Partial<JootoImportDeps> = {}) {
   return { sqlite, STORAGE, seen, run, count, home, recordFiles, download, setTap: (next: Tap) => void (tap = next) };
 }
 
+type Row = Record<string, unknown>;
+
 const HEADER = 'リスト,タスク番号,タスク名,説明,ラベル,担当者,開始日,締切日,チェックリスト,チェックリスト項目,コメント';
 const row = (cells: string[]) => cells.map((cell) => (/[",\n]/.test(cell) ? `"${cell.replaceAll('"', '""')}"` : cell)).join(',');
 
@@ -259,7 +261,7 @@ describe('tasklog import jooto: sending', () => {
     fs.writeFileSync(map, JSON.stringify({ 'name:山田 太郎': 99999 }));
     const dry = await run([csv, '--target-key', 'NOID', '--user-map', map, '--dry-run']);
     assert.match(dry.out, /山田 太郎\s+結び付けなし\s+対応表/);
-    assert.match(dry.err, /--user-map の「name:山田 太郎」のユーザー ID 99999 は Tasklog の有効なユーザーにいないため、結び付けません/);
+    assert.match(dry.err, /--user-map の「name:山田 太郎」のユーザー ID 99999 は Tasklog にいないため、結び付けません/);
 
     const result = await run([csv, '--target-key', 'NOID', '--user-map', map]);
     assert.equal(result.code, 0, result.err);
@@ -277,6 +279,48 @@ describe('tasklog import jooto: sending', () => {
         /メールアドレス、ユーザー ID（数値）、null のどれか/
       );
     }
+  });
+
+  it('links a user map id of an invited account for an administrator, and sends it as it is for a member', async () => {
+    const { run, sqlite } = await tasklog();
+    const csv = writeCsv('2026-12-08_120000_招待中.csv', BOARD);
+    const invited = Number(
+      sqlite
+        .prepare(
+          "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES ('waiting', 'waiting@example.com', '招待中', '', 'member', 'invited', '#4655C4')"
+        )
+        .run().lastInsertRowid
+    );
+    const map = path.join(scratch, 'invited.json');
+    fs.writeFileSync(map, JSON.stringify({ 'name:山田 太郎': invited }));
+    const people = (key: string) => ({
+      ...(sqlite
+        .prepare(
+          'SELECT u.user_id AS assignee FROM issues i JOIN projects p ON p.id = i.project_id LEFT JOIN users u ON u.id = i.assignee_id WHERE p.project_key = ? AND i.key_id = 1'
+        )
+        .get(key) as Row),
+      ...(sqlite
+        .prepare(
+          `SELECT u.user_id AS author, c.content FROM issue_comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id
+             JOIN users u ON u.id = c.created_by WHERE p.project_key = ? ORDER BY c.id LIMIT 1`
+        )
+        .get(key) as Row),
+    });
+
+    const dry = await run([csv, '--target-key', 'INVADM', '--user-map', map, '--dry-run']);
+    assert.match(dry.out, new RegExp(`山田 太郎\\s+既存のユーザー（ID ${invited}）\\s+対応表`));
+    assert.equal((await run([csv, '--target-key', 'INVADM', '--user-map', map])).code, 0);
+    assert.deepEqual(people('INVADM'), { assignee: 'waiting', author: 'waiting', content: '了解' });
+
+    const member = await run([csv, '--target-key', 'INVMEM', '--user-map', map], 'sato');
+    assert.equal(member.code, 0, member.err);
+    assert.match(
+      member.err,
+      new RegExp(
+        `「name:山田 太郎」のユーザー ID ${invited} は Tasklog の有効なユーザーにいません。スペース管理者でないため招待中などのアカウントか確かめられず、ID のまま送ります`
+      )
+    );
+    assert.deepEqual(people('INVMEM'), { assignee: 'waiting', author: 'sato', content: '**山田 太郎**（Jooto での投稿者）\n\n了解' });
   });
 
   it('stops a guest before anything is read or sent', async () => {
@@ -889,7 +933,8 @@ describe('tasklog import jooto: attachments', () => {
         { id: 10, email: 'a@example.com', name: '一意 太郎' },
         { id: 11, email: 'b@example.com', name: '同名 花子' },
         { id: 12, email: 'c@example.com', name: '同名 花子' },
-      ]
+      ],
+      new Set([10, 11, 12])
     );
     assert.deepEqual(
       decisions.map((d) => [d.ref, d.result, d.user_id]),

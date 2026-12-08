@@ -16,8 +16,9 @@ export async function whoImports(transport: Transport): Promise<Importer> {
   return { id: me.user.id, isAdmin: me.user.role === 'admin' };
 }
 
-export async function activeUsers(transport: Transport): Promise<TasklogUser[]> {
-  const data = await get(transport, '/api/users');
+/** The users in one status; only an administrator can list those that are not active. */
+export async function usersIn(transport: Transport, status: 'active' | 'invited' | 'pending' | 'suspended'): Promise<TasklogUser[]> {
+  const data = await get(transport, '/api/users', status === 'active' ? {} : { status });
   const users = isRecord(data) && Array.isArray(data.users) ? data.users : [];
   return users.flatMap((user: unknown) =>
     isRecord(user) && typeof user.id === 'number'

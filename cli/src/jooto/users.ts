@@ -22,7 +22,8 @@ export interface TasklogUser {
 export interface UserDecision {
   ref: string;
   name: string;
-  result: 'existing' | 'invite' | 'none';
+  /** `unconfirmed`: a user map id the importer cannot look up, sent as it is. */
+  result: 'existing' | 'invite' | 'none' | 'unconfirmed';
   /** What decided it: the user map, the email address or the display name. */
   by: 'map' | 'email' | 'name' | null;
   user_id: number | null;
@@ -75,13 +76,15 @@ export function withMappedEmails(users: readonly BundleUser[], map: UserMap): Bu
 /**
  * Decides each Jooto user the way the server will, from the active users: the map's null or id, then the email address
  * (an invite for an administrator when no one has it), then for an administrator a display name exactly one active
- * user has. The server links by email itself; only the map and the display name go to it as `user_links`.
+ * user has. The server links by email itself; only the map and the display name go to it as `user_links`. `known`
+ * holds the id of every user in any status when the importer can list them, and is null when they cannot.
  */
 export function decideUsers(
   users: readonly Pick<BundleUser, 'ref' | 'name' | 'email'>[],
   map: UserMap,
   importer: Importer,
-  active: readonly TasklogUser[]
+  active: readonly TasklogUser[],
+  known: ReadonlySet<number> | null
 ): UserDecision[] {
   const byEmail = new Map(active.map((user) => [user.email.toLowerCase(), user]));
   const activeIds = new Set(active.map((user) => user.id));
@@ -104,9 +107,11 @@ export function decideUsers(
     });
     const value = map[userMapKey(user, map) ?? ''];
     if (value === null) return decision('none', 'map', null, null);
-    // Only an id of an active user is taken: the server would drop one it does not have, and the author's name with it.
-    if (typeof value === 'number')
-      return activeIds.has(value) ? decision('existing', 'map', value, value) : decision('none', 'map', null, null);
+    if (typeof value === 'number') {
+      if (activeIds.has(value) || known?.has(value)) return decision('existing', 'map', value, value);
+      // The server drops an id it does not have, and the author's name with it. One the importer cannot look up goes as it is.
+      return known ? decision('none', 'map', null, null) : decision('unconfirmed', 'map', value, value);
+    }
     const email = (typeof value === 'string' ? value : user.email).trim().toLowerCase();
     const by = typeof value === 'string' ? 'map' : 'email';
     if (EMAIL.test(email)) {
@@ -132,13 +137,12 @@ export function linksFor(users: readonly Pick<BundleUser, 'ref'>[], decisions: R
   return links;
 }
 
-const RESULTS = { existing: '既存のユーザー', invite: '招待', none: '結び付けなし' } as const;
+const RESULTS = { existing: '既存のユーザー', invite: '招待', none: '結び付けなし', unconfirmed: '確かめられない ID' } as const;
 const BASES = { map: '対応表', email: 'メールアドレス', name: '表示名' } as const;
 
-/** The ids of the user map that are not an active user of the server, which link no one. */
-export function unknownMappedIds(map: UserMap, active: readonly TasklogUser[]): [key: string, id: number][] {
-  const activeIds = new Set(active.map((user) => user.id));
-  return Object.entries(map).flatMap(([key, value]) => (typeof value === 'number' && !activeIds.has(value) ? [[key, value]] : []));
+/** The ids of the user map that are not among `ids`. */
+export function mappedIdsOutside(map: UserMap, ids: ReadonlySet<number>): [key: string, id: number][] {
+  return Object.entries(map).flatMap(([key, value]) => (typeof value === 'number' && !ids.has(value) ? [[key, value]] : []));
 }
 
 /** The table of §7.4: the Jooto name, what they become, and what decided it. */

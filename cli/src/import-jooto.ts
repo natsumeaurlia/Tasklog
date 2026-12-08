@@ -18,7 +18,7 @@ import { writeAtomicChunks } from './import-backlog.ts';
 import type { Connection, Io } from './io.ts';
 import { inspectExport } from './jooto/inspect.ts';
 import type { InspectReport } from './jooto/inspect.ts';
-import { activeUsers, decideProject, sendProject, whoImports, withImportId } from './jooto/push.ts';
+import { decideProject, sendProject, usersIn, whoImports, withImportId } from './jooto/push.ts';
 import type { ImportResult, ProjectAction } from './jooto/push.ts';
 import { ImportRecord } from './jooto/record.ts';
 import { sendAttachments } from './jooto/upload.ts';
@@ -27,7 +27,7 @@ import { openCsv } from './jooto/source.ts';
 import type { JootoSource } from './jooto/source.ts';
 import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
-import { decideUsers, decisionRows, linksFor, readUserMap, unknownMappedIds, userMapKey, withMappedEmails } from './jooto/users.ts';
+import { decideUsers, decisionRows, linksFor, mappedIdsOutside, readUserMap, userMapKey, withMappedEmails } from './jooto/users.ts';
 import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
 import { ZipError } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
@@ -696,7 +696,7 @@ function userSummary(decisions: readonly UserDecision[], importer: Importer): st
   const count = (result: UserDecision['result']) => decisions.filter((d) => d.result === result).length;
   const unlinked = decisions.filter((d) => d.result === 'none').map((d) => d.name);
   const lines = [
-    `ユーザーの結び付け: 既存のユーザー ${count('existing')} 人 / 招待 ${count('invite')} 人 / 結び付けなし ${count('none')} 人`,
+    `ユーザーの結び付け: 既存のユーザー ${count('existing')} 人 / 招待 ${count('invite')} 人 / 結び付けなし ${count('none')} 人${count('unconfirmed') > 0 ? ` / 確かめられない ID ${count('unconfirmed')} 人` : ''}`,
   ];
   if (unlinked.length > 0) lines.push(`  結び付かない人: ${unlinked.join('、')}（--user-map で変えられます。確認は --dry-run）`);
   if (!importer.isAdmin)
@@ -856,16 +856,29 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     let decisions: UserDecision[] = [];
     const mapWarnings: string[] = [];
     if (transport && importer) {
-      const active = await activeUsers(transport);
-      for (const [key, id] of unknownMappedIds(options.userMap, active))
+      const active = await usersIn(transport, 'active');
+      const activeIds = new Set(active.map((user) => user.id));
+      const outside = mappedIdsOutside(options.userMap, activeIds);
+      // A user map id that is not active may be an invited, pending or suspended account, which only an administrator can list.
+      let known: Set<number> | null = activeIds;
+      if (outside.length > 0 && importer.isAdmin) {
+        known = new Set(activeIds);
+        for (const status of ['invited', 'pending', 'suspended'] as const)
+          for (const user of await usersIn(transport, status)) known.add(user.id);
+      } else if (outside.length > 0) known = null;
+      for (const [key, id] of known ? mappedIdsOutside(options.userMap, known) : outside)
         mapWarnings.push(
-          `--user-map の「${key}」のユーザー ID ${id} は Tasklog の有効なユーザーにいないため、結び付けません（元の名前を本文に残します）`
+          known
+            ? `--user-map の「${key}」のユーザー ID ${id} は Tasklog にいないため、結び付けません（元の名前を本文に残します）`
+            : `--user-map の「${key}」のユーザー ID ${id} は Tasklog の有効なユーザーにいません。スペース管理者でないため招待中などのアカウントか確かめられず、ID のまま送ります（元の名前は本文に残します）`
         );
-      decisions = decideUsers(allSourceUsers, options.userMap, importer, active);
+      decisions = decideUsers(allSourceUsers, options.userMap, importer, active, known);
       run.people = {
         importer,
         decisions: new Map(decisions.map((decision) => [decision.ref, decision])),
-        linked: new Set(decisions.filter((decision) => decision.result !== 'none').map((decision) => decision.ref)),
+        linked: new Set(
+          decisions.filter((decision) => decision.result === 'existing' || decision.result === 'invite').map((decision) => decision.ref)
+        ),
       };
     }
 
