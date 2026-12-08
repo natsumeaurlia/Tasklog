@@ -93,10 +93,12 @@ async function tasklog() {
     fetch: fetchFrom,
   };
   const deps = { sleep: () => Promise.resolve(), loadSqlite: sqliteLoader() };
-  const run = async (argv: string[]) => {
+  /** Runs `tasklog import` as the seeded user `handle`. */
+  const run = async (argv: string[], handle = 'admin') => {
     out.length = 0;
     err.length = 0;
-    const code = await importCommand(argv, io, deps);
+    const env = { ...io.env, TASKLOG_API_KEY: seededApiKey(sqlite, handle) };
+    const code = await importCommand(argv, { ...io, env }, deps);
     return { code, out: out.join('\n'), err: err.join('\n') };
   };
   const count = (sql: string, ...params: (string | number)[]) => (sqlite.prepare(sql).get(...params) as { n: number }).n;
@@ -149,6 +151,24 @@ describe('tasklog import jooto against the import routes', () => {
     assert.equal(again.code, 0, again.err);
     assert.match(again.out, /取り込み済みのため飛ばした/);
     assert.equal(count("SELECT COUNT(*) AS n FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.project_key = 'SYNTH'"), 2);
+  });
+
+  it("says another person's import of the same board was there, without naming it", async () => {
+    const { run, count } = await tasklog();
+    const csv = writeCsv('2026-12-08_130000_共有ボード.csv', [['未着手', '1', '準備', '', '', '', '', '', '', '', '']]);
+    assert.equal((await run(['jooto', 'run', csv, '--yes', '--project-key', '共有ボード=SHARED'])).code, 0);
+
+    const plan = await run(['jooto', 'plan', csv, '--project-key', '共有ボード=SHARED'], 'sato');
+    assert.equal(plan.code, 0, plan.err);
+    assert.match(plan.out, /共有ボード → SHARED_2（ほかの人が取り込み済み（飛ばす。別に作るなら --as-new））/);
+    const skipped = await run(['jooto', 'run', csv, '--yes', '--project-key', '共有ボード=SHARED'], 'sato');
+    assert.equal(skipped.code, 0, skipped.err);
+    assert.match(skipped.out, /取り込み済みのため飛ばした（ほかの人の取り込み。別に作るなら --as-new）/);
+    assert.match(skipped.err, /取り込み済みのため飛ばしました（ほかの人の取り込み）/);
+    assert.doesNotMatch(skipped.out, /SHARED\b/);
+    const anew = await run(['jooto', 'run', csv, '--yes', '--as-new', '--project-key', '共有ボード=SHARED'], 'sato');
+    assert.equal(anew.code, 0, anew.err);
+    assert.equal(count("SELECT COUNT(*) AS n FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.project_key = 'SHARED_2'"), 1);
   });
 
   it('fills each request close to the byte limit the server takes, and sends the rest of a long thread to the issue', async () => {

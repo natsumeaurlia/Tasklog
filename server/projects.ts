@@ -16,9 +16,15 @@ export async function projectRole(db: D1Database, user: AuthUser, projectId: num
     .prepare('SELECT role FROM project_members WHERE project_id = ? AND user_id = ?')
     .bind(projectId, user.id)
     .first<{ role: UserRole }>();
-  if (!row) return null;
+  return roleFromMembership(user, row?.role ?? null);
+}
+
+/** `projectRole` for a caller that read the user's `project_members.role` (null without a row) along with other rows. */
+export function roleFromMembership(user: AuthUser, memberRole: UserRole | null): UserRole | null {
+  if (user.role === 'admin') return 'admin';
+  if (!memberRole) return null;
   // A stored `admin` can outlive the user's demotion to guest, or arrive with an import.
-  return user.role === 'guest' ? 'member' : row.role;
+  return user.role === 'guest' ? 'member' : memberRole;
 }
 
 /** Parses a boolean flag from JSON or form payloads (`true`, `1`, `'1'`, `'true'`). */

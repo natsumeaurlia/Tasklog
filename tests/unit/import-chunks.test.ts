@@ -716,3 +716,91 @@ describe('import API: attachments, finish and access', () => {
     assert.equal(guest.status, 403);
   });
 });
+
+describe('import API: who may use an import', () => {
+  it('follows the starter out of the project, and asks a project admin for new members and lists', async () => {
+    const { app, as, sqlite, all, userId, start, sendIssues } = await workspace();
+    const sato = as('sato');
+    const id = await start({ users: [] }, sato);
+    const [project] = all("SELECT id FROM projects WHERE project_key = 'BOARD'");
+    const projectId = project.id as number;
+    const setRole = (role: string | null) => {
+      sqlite.prepare('DELETE FROM project_members WHERE project_id = ? AND user_id = ?').run(projectId, userId('sato'));
+      if (role)
+        sqlite.prepare('INSERT INTO project_members (project_id, user_id, role) VALUES (?, ?, ?)').run(projectId, userId('sato'), role);
+    };
+    const resume = (overrides: Row = {}) =>
+      app.request('/api/migration/imports', { method: 'POST', headers: sato, body: header({ users: [], ...overrides }) });
+    const multipart = { source_key: 'a-1', issue: 't-1', filename: 'a.bin', size: PART_SIZE + 1 };
+
+    setRole(null);
+    const out = [
+      await app.request(`/api/migration/imports/${id}`, { headers: sato }),
+      await app.request(`/api/migration/imports/${id}/refs`, { headers: sato }),
+      await sendIssues(id, [issue(1)], sato),
+      await app.request(`/api/migration/imports/${id}/attachments/multipart`, { method: 'POST', headers: sato, body: multipart }),
+      await app.request(`/api/migration/imports/${id}/finish`, { method: 'POST', headers: sato, body: {} }),
+    ];
+    assert.deepEqual(
+      out.map((r) => [r.status, r.data.error?.code]),
+      Array.from({ length: 5 }, () => [404, 'IMPORT_NOT_FOUND'])
+    );
+    const refused = await resume();
+    assert.deepEqual(
+      [refused.status, refused.data.error.code, 'import_id' in refused.data, 'project_key' in refused.data],
+      [409, 'IMPORT_EXISTS', false, false]
+    );
+    assert.deepEqual(all('SELECT COUNT(*) AS n FROM issues WHERE project_id = ?', projectId)[0].n, 0);
+
+    // Back as a member: the import carries on, but new members and lists need a project admin.
+    setRole('member');
+    assert.equal((await sendIssues(id, [issue(1, { assignee_refs: [], watcher_refs: [] })], sato)).status, 200);
+    assert.equal((await resume()).status, 200);
+    const tanaka = { ref: 'u-t', name: '田中', email: 'TANAKA@tasklog.example', role: 'member' };
+    const members = () => all('SELECT user_id FROM project_members WHERE project_id = ? ORDER BY user_id', projectId).map((r) => r.user_id);
+    const before = members();
+    const withUser = await resume({ users: [tanaka] });
+    assert.deepEqual([withUser.status, withUser.data.error.code], [403, 'FORBIDDEN']);
+    const withStatus = await resume({ statuses: [{ name: '未着手' }, { name: '保留' }] });
+    assert.deepEqual([withStatus.status, withStatus.data.error.code], [403, 'FORBIDDEN']);
+    assert.deepEqual(members(), before);
+    assert.deepEqual(all("SELECT COUNT(*) AS n FROM statuses WHERE project_id = ? AND name = '保留'", projectId)[0].n, 0);
+    assert.equal(all('SELECT user_links_json FROM import_sources WHERE id = ?', id)[0].user_links_json, '{}');
+
+    setRole('admin');
+    const granted = await resume({ users: [tanaka] });
+    assert.equal(granted.status, 200, JSON.stringify(granted.data));
+    assert.ok(members().includes(userId('tanaka')));
+  });
+
+  it('shows nobody the key or id of an import they cannot open', async () => {
+    const { app, admin, as, start } = await workspace();
+    await start({ users: [] });
+    const suzuki = as('suzuki');
+    const plan = await app.request('/api/migration/imports/plan', {
+      method: 'POST',
+      headers: suzuki,
+      body: { source: 'jooto', users: [], projects: [{ source_project_key: 'board-1', project_key: 'BOARD' }] },
+    });
+    assert.equal(plan.status, 200);
+    assert.deepEqual(plan.data.projects, [
+      { source_project_key: 'board-1', project_key: 'BOARD_2', existing: null, existing_hidden: true },
+    ]);
+    const own = await app.request('/api/migration/imports/plan', {
+      method: 'POST',
+      headers: admin,
+      body: { source: 'jooto', users: [], projects: [{ source_project_key: 'board-1', project_key: 'BOARD' }] },
+    });
+    assert.equal(own.data.projects[0].existing.project_key, 'BOARD');
+    assert.equal('existing_hidden' in own.data.projects[0], false);
+
+    const refused = await app.request('/api/migration/imports', { method: 'POST', headers: suzuki, body: header({ users: [] }) });
+    assert.deepEqual([refused.status, refused.data.error.code, Object.keys(refused.data)], [409, 'IMPORT_EXISTS', ['error']]);
+    const anew = await app.request('/api/migration/imports', {
+      method: 'POST',
+      headers: suzuki,
+      body: header({ users: [], as_new: true }),
+    });
+    assert.deepEqual([anew.status, anew.data.project.project_key], [201, 'BOARD_2']);
+  });
+});

@@ -159,6 +159,8 @@ export interface ImportPlanResponse {
     project_key: string;
     /** The import of the project that was started before, if any. */
     existing?: { import_id: number; project_key: string; status: ImportStatus; has_ids: boolean } | null;
+    /** Someone else imported the project, in an import this user may not open: going on needs `as_new`. */
+    existing_hidden?: true;
   }[];
   importer: { is_admin: boolean };
 }
@@ -183,8 +185,9 @@ export interface ImportCreateResponse {
 /** What a 409 `IMPORT_EXISTS` answer carries besides the error. */
 export interface ImportExistsBody {
   error: { code: 'IMPORT_EXISTS'; message: string };
-  import_id: number;
-  project_key: string;
+  /** Left out when the import is someone else's that the user may not open. */
+  import_id?: number;
+  project_key?: string;
 }
 
 export type ImportRefKind = 'issue' | 'comment' | 'attachment';

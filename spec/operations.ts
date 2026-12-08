@@ -1119,7 +1119,8 @@ const SECTIONS = [
       body: { csv: reqStr('CSV のテキスト') },
     }),
     post('migration.imports.plan', '/api/migration/imports/plan', '取り込みでユーザーとプロジェクトがどうなるかを、書き込まずに確かめる', {
-      description: 'ユーザーごとの結び付け（linked / invite / none）、取り込み済みかどうか、作るときのプロジェクトキーを返す。',
+      description:
+        'ユーザーごとの結び付け（linked / invite / none）、取り込み済みかどうか、作るときのプロジェクトキーを返す。開けない取り込みは existing を null にし、existing_hidden: true を付ける。',
       body: {
         source: reqStr('入手元の種類（例: jooto）'),
         has_ids: bool('入手元のデータに変わらない ID があるか'),
@@ -1130,7 +1131,7 @@ const SECTIONS = [
     }),
     post('migration.imports.create', '/api/migration/imports', 'エクスポートの見出しからプロジェクトを作り、取り込みを始める', {
       description:
-        '同じ入手元のプロジェクトが取り込み中なら続きから再開し、ID のある入手元で完了済みなら追い取り込みにする。それ以外は 409 IMPORT_EXISTS。as_new を付けると別の取り込みとして作る。',
+        '同じ入手元のプロジェクトが取り込み中なら続きから再開し、ID のある入手元で完了済みなら追い取り込みにする。それ以外は 409 IMPORT_EXISTS。as_new を付けると別の取り込みとして作る。使えるのは開始した人かスペース管理者で、その時点でプロジェクトのメンバーである人。メンバーやリストが増える再開はプロジェクト管理者だけ（403）。開けない取り込みの 409 には import_id と project_key を付けない。',
       body: {
         source: reqStr('入手元の種類（例: jooto）'),
         source_project_key: reqStr('入手元でのプロジェクトのキー'),

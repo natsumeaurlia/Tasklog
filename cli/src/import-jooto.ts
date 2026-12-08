@@ -238,9 +238,12 @@ const STATE_LABELS = {
   resume: '再開（続きから進む）',
   incremental: '追い取り込み（新しいものだけ足す）',
   done: '取り込み済み（飛ばす。別に作るなら --as-new）',
+  others: 'ほかの人が取り込み済み（飛ばす。別に作るなら --as-new）',
 } as const;
 
-function stateOf(existing: ImportPlanResponse['projects'][number]['existing'] | undefined, asNew: boolean): string {
+function stateOf(planned: ImportPlanResponse['projects'][number] | undefined, asNew: boolean): string {
+  if (planned?.existing_hidden) return asNew ? STATE_LABELS.asNew : STATE_LABELS.others;
+  const existing = planned?.existing;
   if (!existing) return STATE_LABELS.new;
   if (asNew) return STATE_LABELS.asNew;
   if (existing.status === 'importing') return STATE_LABELS.resume;
@@ -279,7 +282,7 @@ function planLines({ source, options, projects, plan, warnings }: PlanView): str
     const server = plan.projects.find((entry) => entry.source_project_key === project.source_project_key);
     lines.push(
       '',
-      `[${i + 1}/${projects.length}] ${project.name} → ${server?.project_key ?? project.project_key}（${stateOf(server?.existing, options.asNew)}）${project.archived ? '［アーカイブ済み］' : ''}`
+      `[${i + 1}/${projects.length}] ${project.name} → ${server?.project_key ?? project.project_key}（${stateOf(server, options.asNew)}）${project.archived ? '［アーカイブ済み］' : ''}`
     );
     lines.push('  リスト → 状態:');
     lines.push(
@@ -386,7 +389,7 @@ class ImportRun {
       warnings: [],
     };
     if ('exists' in created) {
-      this.progress(`${label} ${project.name}: 取り込み済みのため飛ばしました（${result.project_key}）`);
+      this.progress(`${label} ${project.name}: 取り込み済みのため飛ばしました（${result.project_key || 'ほかの人の取り込み'}）`);
       return result;
     }
     const importId = created.import_id;
@@ -446,7 +449,8 @@ function resultLines(results: readonly ProjectResult[]): string[] {
   const lines = ['取り込みの結果:'];
   for (const result of results) {
     if (result.state === 'skipped') {
-      lines.push(`  ${result.name}: 取り込み済みのため飛ばした（既存のプロジェクト ${result.project_key}。別に作るなら --as-new）`);
+      const where = result.project_key ? `既存のプロジェクト ${result.project_key}` : 'ほかの人の取り込み';
+      lines.push(`  ${result.name}: 取り込み済みのため飛ばした（${where}。別に作るなら --as-new）`);
       continue;
     }
     const { inserted, skipped } = result;

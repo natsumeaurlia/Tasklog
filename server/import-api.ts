@@ -24,7 +24,8 @@ import {
 } from './import-chunks.ts';
 import { linkBundleUsers, parseBundleUsers, resolveBundleUsers, type BundleUser, type UserLinks } from './import-export.ts';
 import { upsertSearchIndexBatch, type SearchIndexEntry } from './jp-search.ts';
-import type { AuthUser, Env, RequestBody } from './types.ts';
+import { roleFromMembership } from './projects.ts';
+import type { AuthUser, Env, RequestBody, UserRole } from './types.ts';
 
 /**
  * The import API (`/api/migration/imports`): a client sends a project's header once, then its issues and attachments a
@@ -55,17 +56,32 @@ export interface ImportRecord {
   updated_at: string;
   project_key: string;
   project_name: string;
+  /** The `project_members.role` of the user who asked, or null without a row. */
+  member_role: UserRole | null;
 }
 
-const IMPORT_SELECT = 'SELECT s.*, p.project_key, p.name AS project_name FROM import_sources s JOIN projects p ON p.id = s.project_id';
+/** Imports with the role of the user bound first in their project, so one query answers whether that user may use them. */
+const importSelect = (where: string) =>
+  `SELECT s.*, p.project_key, p.name AS project_name, pm.role AS member_role FROM import_sources s JOIN projects p ON p.id = s.project_id
+     LEFT JOIN project_members pm ON pm.project_id = s.project_id AND pm.user_id = ? WHERE ${where}`;
+
+/**
+ * What `user` may do with an import: the user who started it or a space admin may use it while they can still work in
+ * its project, as an admin or a member of it. Null when they may not even see it.
+ */
+function importAccess(user: AuthUser, record: Pick<ImportRecord, 'started_by' | 'member_role'>): 'admin' | 'member' | null {
+  if (record.started_by !== user.id && user.role !== 'admin') return null;
+  const role = roleFromMembership(user, record.member_role);
+  return role === 'admin' || role === 'member' ? role : null;
+}
 
 const isObject = (value: unknown): value is RequestBody => typeof value === 'object' && value !== null && !Array.isArray(value);
 const keyOf = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value).trim().slice(0, 255) : '');
 const projectOf = (r: ImportRecord): ImportedProjectRef => ({ id: r.project_id, project_key: r.project_key, name: r.project_name });
 
 /**
- * The import `rawId` names, when `user` may use it: the user who started it or a space admin. A finished import takes
- * writes only when its source has ids, which is how a later export adds to it.
+ * The import `rawId` names, when `user` may use it (see `importAccess`). A finished import takes writes only when its
+ * source has ids, which is how a later export adds to it.
  */
 export async function findImport(
   db: D1Database,
@@ -74,8 +90,8 @@ export async function findImport(
   { write }: { write: boolean }
 ): Promise<{ denied: Response; record: null } | { denied: null; record: ImportRecord }> {
   const id = Number(rawId);
-  const record = rawId === null ? null : await db.prepare(`${IMPORT_SELECT} WHERE s.id = ?`).bind(id).first<ImportRecord>();
-  if (!record || (record.started_by !== user.id && user.role !== 'admin')) {
+  const record = rawId === null ? null : await db.prepare(importSelect('s.id = ?')).bind(user.id, id).first<ImportRecord>();
+  if (!record || importAccess(user, record) === null) {
     return { denied: error('取り込みが見つかりません', 404, 'IMPORT_NOT_FOUND'), record: null };
   }
   if (write && record.status === 'done' && !record.has_ids) {
@@ -120,13 +136,15 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
   const [existingRes, keysRes] = await db.batch([
     db
       .prepare(
-        `SELECT s.id, s.source_project_key, s.status, s.has_ids, p.project_key FROM import_sources s JOIN projects p ON p.id = s.project_id
+        `SELECT s.id, s.source_project_key, s.status, s.has_ids, s.started_by, p.project_key, pm.role AS member_role
+           FROM import_sources s JOIN projects p ON p.id = s.project_id
+           LEFT JOIN project_members pm ON pm.project_id = s.project_id AND pm.user_id = ?
           WHERE s.source = ? AND s.source_project_key IN (SELECT value FROM json_each(?))`
       )
-      .bind(source, JSON.stringify(projects.map((p) => p.sourceKey))),
+      .bind(importer.id, source, JSON.stringify(projects.map((p) => p.sourceKey))),
     db.prepare('SELECT UPPER(project_key) AS k FROM projects'),
   ]);
-  type Existing = { id: number; source_project_key: string; status: string; has_ids: number; project_key: string };
+  type Existing = Pick<ImportRecord, 'id' | 'source_project_key' | 'status' | 'has_ids' | 'started_by' | 'project_key' | 'member_role'>;
   const existing = new Map((existingRes.results as Existing[]).map((r) => [r.source_project_key, r]));
   // Projects planned here take their keys in turn, as creating them one after another would.
   const taken = new Set((keysRes.results as { k: string }[]).map((r) => r.k));
@@ -141,7 +159,7 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
     })),
     projects: projects.map(({ sourceKey, projectKey }) => {
       const found = existing.get(sourceKey);
-      if (found) {
+      if (found && importAccess(importer, found)) {
         return {
           source_project_key: sourceKey,
           project_key: found.project_key,
@@ -150,7 +168,10 @@ export async function planImport(db: D1Database, importer: AuthUser, body: Reque
       }
       const key = freeProjectKey(projectKey, taken);
       taken.add(key);
-      return { source_project_key: sourceKey, project_key: key, existing: null };
+      // Someone else's import of the same source: a new one must be asked for with `as_new`, and gets this key.
+      return found
+        ? { source_project_key: sourceKey, project_key: key, existing: null, existing_hidden: true }
+        : { source_project_key: sourceKey, project_key: key, existing: null };
     }),
     importer: { is_admin: importer.role === 'admin' },
   });
@@ -169,8 +190,8 @@ export async function startImport(db: D1Database, importer: AuthUser, body: Requ
   const users = parseBundleUsers(body.users);
 
   const existing = await db
-    .prepare(`${IMPORT_SELECT} WHERE s.source = ? AND s.source_project_key = ?`)
-    .bind(source, sourceKey)
+    .prepare(importSelect('s.source = ? AND s.source_project_key = ?'))
+    .bind(importer.id, source, sourceKey)
     .first<ImportRecord>();
   let recordKey = sourceKey;
   if (existing && truthy(body.as_new)) {
@@ -226,25 +247,23 @@ async function continueImport(
   let state: 'resumed' | 'incremental' | null = null;
   if (existing.status === 'importing' && (existing.fingerprint === fingerprint || existing.has_ids)) state = 'resumed';
   else if (existing.status === 'done' && existing.has_ids) state = 'incremental';
-  const own = existing.started_by === importer.id || importer.role === 'admin';
-  if (!state || !own) {
-    return json(
-      {
-        error: { code: 'IMPORT_EXISTS', message: 'このプロジェクトは取り込み済みです' },
-        import_id: existing.id,
-        project_key: existing.project_key,
-      },
-      409
-    );
-  }
+  const access = importAccess(importer, existing);
+  const exists = { code: 'IMPORT_EXISTS', message: 'このプロジェクトは取り込み済みです' };
+  // Only someone who may open the import learns which one it is.
+  if (!access) return json({ error: exists }, 409);
+  if (!state) return json({ error: exists, import_id: existing.id, project_key: existing.project_key }, 409);
 
-  // People and lists the later export names that the import has not seen yet.
+  // People and lists the later export names that the import has not seen yet. Only a space admin's linking invites
+  // anyone, so for a project member it writes nothing before the check below.
   const known = userLinksOf(existing);
   const fresh = users.filter((u) => !known.has(u.ref));
   const links: UserLinks =
     fresh.length > 0 ? await linkBundleUsers(db, importer, fresh, userChoices(body)) : { byRef: new Map(), invited: 0 };
   const merged = new Map([...known, ...links.byRef]);
   const extraLists = await missingListStatements(db, existing.project_id, body);
+  if (access !== 'admin' && (links.byRef.size > 0 || extraLists.length > 0)) {
+    return error('取り込みにメンバーやリストを足すには、プロジェクト管理者の権限が必要です', 403, 'FORBIDDEN');
+  }
   await db.batch([
     ...extraLists,
     ...memberStatements(db, existing.project_id, importer, links, fresh),

@@ -72,7 +72,11 @@ const countsText = (project: ProjectImport): string =>
   `課題 ${project.counts.issues}、コメント ${project.counts.comments}、チェックリスト ${project.counts.checklists}（アイテム ${project.counts.items}）`;
 
 /** The state of an import of the same files started before, and whether going on needs a new project. */
-function existingText(existing: ImportPlanResponse['projects'][number]['existing']): { text: string; needsNew: boolean } | null {
+function existingText(planned: ImportPlanResponse['projects'][number]): { text: string; needsNew: boolean } | null {
+  if (planned.existing_hidden) {
+    return { text: 'このファイルは、ほかの人が取り込み済みです。取り込むには、別のプロジェクトとして取り込みます。', needsNew: true };
+  }
+  const { existing } = planned;
   if (!existing) return null;
   if (existing.status === 'importing')
     return { text: `このファイルの取り込みが途中で止まっています（${existing.project_key}）。続きから進めます。`, needsNew: false };
@@ -84,7 +88,7 @@ function existingText(existing: ImportPlanResponse['projects'][number]['existing
 
 function confirmHtml(csv: CsvRead, files: CsvFile[], project: ProjectImport, plan: ImportPlanResponse): string {
   const planned = plan.projects[0];
-  const existing = existingText(planned.existing);
+  const existing = existingText(planned);
   const warnings = [...csv.snapshot.warnings, ...project.warnings];
   const rows = project.lists
     .filter((list) => !list.archived)
@@ -156,7 +160,7 @@ function confirmImport(csv: CsvRead, files: CsvFile[], project: ProjectImport, p
         e.preventDefault();
         const data = new FormData(form);
         const asNew = data.get('asNew') === 'on';
-        if (existingText(plan.projects[0].existing)?.needsNew && !asNew) {
+        if (existingText(plan.projects[0])?.needsNew && !asNew) {
           toast('取り込み済みのファイルです。別のプロジェクトとして取り込むときはチェックを付けてください', 'error');
           return;
         }
@@ -256,7 +260,7 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
   const chosen = mapBoard(activeCsv, choices);
   const plan = await planFor(activeCsv, chosen);
   // A new name can be one imported before: ask again, as the dialog asked about the name it opened with.
-  const again = choices.asNew ? null : existingText(plan.projects[0].existing);
+  const again = choices.asNew ? null : existingText(plan.projects[0]);
   if (again?.needsNew) {
     if (!window.confirm(`${again.text}\n別のプロジェクトとして取り込みますか？`)) return;
     choices.asNew = true;
