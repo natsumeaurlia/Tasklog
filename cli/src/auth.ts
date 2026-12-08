@@ -11,6 +11,7 @@ import {
   loadConfig,
   profileNameFor,
   profileNames,
+  removeConfig,
   resolveSettings,
   updateConfig,
 } from './config.ts';
@@ -309,10 +310,7 @@ function logout(argv: readonly string[], io: Io): number {
     throw new UsageError(`引数が多すぎます: ${parsed.positionals.join(' ')}（接続先を指定する場合は --profile を使ってください）`);
   }
   if (flagOn(parsed, 'all')) {
-    updateConfig(io.env, (config) => {
-      config.profiles = {};
-      config.current = undefined;
-    });
+    removeConfig(io.env);
     io.out('保存したすべての接続先と API キーを削除しました');
     return 0;
   }

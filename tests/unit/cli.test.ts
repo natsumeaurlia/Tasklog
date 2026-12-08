@@ -1,6 +1,7 @@
 import { afterAll, describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
@@ -419,6 +420,9 @@ describe('tasklog CLI: login', () => {
       version: 2,
       current: 'tasklog.test',
       profiles: { 'tasklog.test': { url: 'https://tasklog.test', apiKey: 'pk_saved', project: 'TASK' } },
+      url: 'https://tasklog.test',
+      apiKey: 'pk_saved',
+      project: 'TASK',
     });
     if (process.platform !== 'win32') assert.equal(fs.statSync(env.TASKLOG_CONFIG).mode & 0o777, 0o600);
 
@@ -722,17 +726,97 @@ describe('tasklog CLI: login', () => {
     );
   });
 
-  it('saves past a lock left by a command that crashed while saving', async () => {
-    const crashed = fresh('stale-lock');
-    fs.mkdirSync(path.dirname(crashed.TASKLOG_CONFIG), { recursive: true });
+  /**
+   * Starts another process that saves the settings file through `updateConfig`, with `body` as the change it makes,
+   * and answers once it has exited.
+   */
+  function otherProcess(file: string, body: string, args: string[] = []): Promise<number | null> {
+    const script = path.join(scratch, `other-${path.basename(file)}-${Math.random().toString(36).slice(2)}.ts`);
+    fs.writeFileSync(
+      script,
+      `import fs from 'node:fs';
+import { updateConfig } from ${JSON.stringify(path.resolve('cli/src/config.ts'))};
+const args = process.argv.slice(2);
+updateConfig(process.env, (config) => { ${body} });
+`
+    );
+    const child = spawn(process.execPath, [script, ...args], { env: { ...process.env, TASKLOG_CONFIG: file }, stdio: 'inherit' });
+    return new Promise((resolve) => child.on('exit', resolve));
+  }
+
+  async function waitForFile(file: string): Promise<void> {
+    for (let waited = 0; !fs.existsSync(file); waited += 20) {
+      if (waited > 10_000) throw new Error(`${file} never appeared`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  const profileNamesIn = (file: string) => Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).profiles).sort();
+
+  it('leaves the lock to a command still saving, however long it takes', async () => {
+    const shared = fresh('live-lock');
+    assert.equal((await run(['auth', 'login', 'https://old.test', '--with-token'], { env: shared, input: 'pk_old' })).code, 0);
+    const holding = `${shared.TASKLOG_CONFIG}.holding`;
+    const go = `${shared.TASKLOG_CONFIG}.go`;
+    // The other command has read the file and holds the lock, but stops before it writes, as a paused process would.
+    const other = otherProcess(
+      shared.TASKLOG_CONFIG,
+      `fs.writeFileSync(args[0], '');
+         while (!fs.existsSync(args[1])) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+         config.profiles['slow.test'] = { url: 'https://slow.test', apiKey: 'pk_slow' };
+         config.current = 'slow.test';`,
+      [holding, go]
+    );
+    const lock = `${shared.TASKLOG_CONFIG}.lock`;
+    let waiting: Run;
+    let meanwhile: string[];
+    try {
+      await waitForFile(holding);
+      const longAgo = new Date(Date.now() - 10 * 60 * 1000);
+      fs.utimesSync(lock, longAgo, longAgo);
+      waiting = await run(['auth', 'login', 'https://fast.test', '--with-token'], { env: shared, input: 'pk_fast' });
+      meanwhile = profileNamesIn(shared.TASKLOG_CONFIG);
+    } finally {
+      fs.writeFileSync(go, '');
+    }
+    assert.equal(await other, 0);
+
+    assert.equal(waiting.code, 2, waiting.err);
+    assert.match(waiting.err, /保存中/);
+    assert.deepEqual(meanwhile, ['old.test'], 'the waiting command changed nothing');
+    assert.deepEqual(profileNamesIn(shared.TASKLOG_CONFIG), ['old.test', 'slow.test']);
+    assert.equal(fs.existsSync(lock), false);
+  }, 20_000);
+
+  it('saves past a lock left by a command that died while saving', async () => {
+    const crashed = fresh('dead-lock');
+    assert.equal(await otherProcess(crashed.TASKLOG_CONFIG, 'process.exit(0);'), 0);
     const lock = `${crashed.TASKLOG_CONFIG}.lock`;
-    fs.writeFileSync(lock, '');
-    const longAgo = new Date(Date.now() - 10 * 60 * 1000);
-    fs.utimesSync(lock, longAgo, longAgo);
+    assert.ok(fs.existsSync(lock), 'the command that died left its lock');
     assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: crashed, input: 'pk_after' })).code, 0);
     assert.equal(JSON.parse(fs.readFileSync(crashed.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'].apiKey, 'pk_after');
     assert.equal(fs.existsSync(lock), false);
-  });
+  }, 20_000);
+
+  it('removes no file it did not make next to the settings file', async () => {
+    const beside = fresh('neighbours');
+    fs.mkdirSync(path.dirname(beside.TASKLOG_CONFIG), { recursive: true });
+    const temporary = `${beside.TASKLOG_CONFIG}.tmp`;
+    fs.writeFileSync(temporary, '{"version":2,"profiles":{"other":{"url":"https://other.test"}}}');
+    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: beside, input: 'pk_a' })).code, 0);
+    assert.equal(fs.readFileSync(temporary, 'utf8'), '{"version":2,"profiles":{"other":{"url":"https://other.test"}}}');
+
+    // A file in the place of the lock that some other program made, however old, is not a lock to take over.
+    const lock = `${beside.TASKLOG_CONFIG}.lock`;
+    fs.writeFileSync(lock, 'not a tasklog lock');
+    const longAgo = new Date(Date.now() - 10 * 60 * 1000);
+    fs.utimesSync(lock, longAgo, longAgo);
+    const blocked = await run(['auth', 'login', 'https://tasklog.test', '--with-token'], { env: beside, input: 'pk_b' });
+    assert.equal(blocked.code, 2);
+    assert.ok(blocked.err.includes(lock), blocked.err);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'not a tasklog lock');
+    assert.equal(JSON.parse(fs.readFileSync(beside.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'].apiKey, 'pk_a');
+  }, 20_000);
 
   it('refuses, before contacting the server, a profile it could not find again', async () => {
     const names = fresh('names');
@@ -763,6 +847,51 @@ describe('tasklog CLI: login', () => {
     assert.match(longHost.err, /--profile/);
     assert.deepEqual(longHost.requests, []);
     assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(names.TASKLOG_CONFIG, 'utf8')).profiles), ['::1:8787']);
+  });
+
+  it('saves a file that tasklog 2.2 and earlier still read as the profile in use', async () => {
+    const shared = fresh('older-cli');
+    // tasklog 2.2 reads the url, apiKey and project at the top level of the file, and nothing else.
+    const asOlderCliReads = () => {
+      const saved = JSON.parse(fs.readFileSync(shared.TASKLOG_CONFIG, 'utf8'));
+      return { url: saved.url, apiKey: saved.apiKey, project: saved.project };
+    };
+    assert.equal((await run(['auth', 'login', 'https://one.test', '--with-token', '-p', 'ONE'], { env: shared, input: 'pk_one' })).code, 0);
+    assert.equal((await run(['auth', 'login', 'https://two.test', '--with-token'], { env: shared, input: 'pk_two' })).code, 0);
+    assert.deepEqual(asOlderCliReads(), { url: 'https://two.test', apiKey: 'pk_two', project: undefined });
+    assert.equal((await run(['auth', 'switch', 'one.test'], { env: shared })).code, 0);
+    assert.deepEqual(asOlderCliReads(), { url: 'https://one.test', apiKey: 'pk_one', project: 'ONE' });
+    assert.equal((await run(['auth', 'logout'], { env: shared })).code, 0);
+    assert.deepEqual(asOlderCliReads(), { url: 'https://two.test', apiKey: 'pk_two', project: undefined });
+  });
+
+  it('keeps a settings file that is a symbolic link a link, and saves through it', async () => {
+    if (process.platform === 'win32') return;
+    const dir = path.join(scratch, 'browser', 'linked');
+    fs.mkdirSync(dir, { recursive: true });
+    const real = path.join(dir, 'dotfiles-config.json');
+    const link = path.join(dir, 'config.json');
+    fs.writeFileSync(real, JSON.stringify({ url: 'https://old.test', apiKey: 'pk_old' }), { mode: 0o600 });
+    fs.symlinkSync(real, link);
+    const linked = { ...env, TASKLOG_CONFIG: link };
+    assert.equal((await run(['auth', 'login', 'https://new.test', '--with-token'], { env: linked, input: 'pk_new' })).code, 0);
+    assert.ok(fs.lstatSync(link).isSymbolicLink(), 'the link is still a link');
+    assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(real, 'utf8')).profiles).sort(), ['new.test', 'old.test']);
+  });
+
+  it('removes the settings file on logout --all whatever it holds', async () => {
+    for (const [name, text] of [
+      ['broken', '{ not json'],
+      ['empty-v2', '{"version":2,"profiles":{}}'],
+    ]) {
+      const file = fresh(`all-${name}`);
+      fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
+      fs.writeFileSync(file.TASKLOG_CONFIG, text, { mode: 0o600 });
+      const logout = await run(['auth', 'logout', '--all'], { env: file });
+      assert.equal(logout.code, 0, `${name}: ${logout.err}`);
+      assert.equal(fs.existsSync(file.TASKLOG_CONFIG), false, name);
+    }
+    assert.equal((await run(['auth', 'logout', '--all'], { env: fresh('all-none') })).code, 0);
   });
 
   it('reads a settings file written before profiles, and leaves it as it is', async () => {

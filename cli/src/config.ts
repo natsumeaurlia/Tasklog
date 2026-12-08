@@ -1,5 +1,17 @@
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
 import type { Connection, Io } from './io.ts';
@@ -24,8 +36,6 @@ type Env = Io['env'];
 const PROFILE_NAME = /^[A-Za-z0-9._:-]{1,64}$/;
 /** How long a command waits for another one to finish saving. */
 const LOCK_WAIT_MS = 5000;
-/** A save takes milliseconds, so a lock this old was left by a command that stopped while saving. */
-const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_MS = 50;
 
 const emptyProfiles = (): Record<string, Profile> => Object.create(null) as Record<string, Profile>;
@@ -121,73 +131,189 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** Milliseconds since the lock was taken, or 0 when it is gone already. */
-function lockAge(lock: string): number {
+/** What a command writes into the lock it holds, so that another one can tell whether it is still running. */
+interface LockOwner {
+  pid: number;
+  host: string;
+  token: string;
+}
+
+function lockOwnerOf(text: string): LockOwner | undefined {
+  let value: unknown;
   try {
-    return Date.now() - statSync(lock).mtimeMs;
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  const owner = value as Partial<LockOwner> | null;
+  const valid =
+    typeof owner === 'object' &&
+    owner !== null &&
+    Number.isInteger(owner.pid) &&
+    (owner.pid as number) > 0 &&
+    typeof owner.host === 'string' &&
+    typeof owner.token === 'string';
+  return valid ? (owner as LockOwner) : undefined;
+}
+
+/**
+ * True only for a lock this CLI took on this computer for a process that has exited. Anything else, a file some
+ * other program put there or a lock from another computer, may still be in use, so it is never taken over.
+ */
+function abandoned(owner: LockOwner | undefined): boolean {
+  if (!owner || owner.host !== hostname() || owner.pid === process.pid) return false;
+  try {
+    process.kill(owner.pid, 0);
+    return false;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return 0;
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+function readLock(lock: string): string | undefined {
+  try {
+    return readFileSync(lock, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw err;
   }
 }
 
-/** Takes the lock next to the settings file, and answers how to release it. */
+/**
+ * Removes the lock of a command that died. Another waiter may have removed it already and taken the lock itself, so
+ * the lock is first moved to a name of this command's own and checked: one that changed hands goes back in place.
+ */
+function removeAbandoned(lock: string, seen: string): void {
+  const aside = `${lock}.${randomBytes(8).toString('hex')}`;
+  try {
+    renameSync(lock, aside);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  try {
+    if (readFileSync(aside, 'utf8') !== seen) linkSync(aside, lock);
+  } finally {
+    rmSync(aside, { force: true });
+  }
+}
+
+/**
+ * Takes the lock next to the settings file, and answers how to release it. A command that holds it is waited for and
+ * never displaced, however long it takes: after a while the waiting command stops and changes nothing.
+ */
 function lockConfig(file: string): () => void {
   const lock = `${file}.lock`;
+  const mine = JSON.stringify({ pid: process.pid, host: hostname(), token: randomBytes(16).toString('hex') });
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
+    let fd: number | undefined;
     try {
-      closeSync(openSync(lock, 'wx', 0o600));
-      return () => rmSync(lock, { force: true });
+      fd = openSync(lock, 'wx', 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
     }
-    if (lockAge(lock) > LOCK_STALE_MS) rmSync(lock, { force: true });
-    else if (Date.now() > deadline) {
+    if (fd !== undefined) {
+      try {
+        writeFileSync(fd, mine);
+      } catch (err) {
+        closeSync(fd);
+        rmSync(lock, { force: true });
+        throw err;
+      }
+      closeSync(fd);
+      return () => {
+        if (readLock(lock) === mine) rmSync(lock, { force: true });
+      };
+    }
+    const seen = readLock(lock);
+    if (seen === undefined) continue;
+    const owner = lockOwnerOf(seen);
+    if (abandoned(owner)) {
+      removeAbandoned(lock, seen);
+      continue;
+    }
+    if (Date.now() > deadline) {
       throw new UsageError(
-        `別の tasklog が設定ファイルを保存中です。しばらくしてからやり直してください（終わらない場合は ${lock} を削除してください）`
+        owner?.host === hostname()
+          ? `別の tasklog（PID ${owner.pid}）が設定ファイルを保存中です。終わってからもう一度実行してください。設定は変えていません`
+          : `${lock} があるため設定ファイルを保存できません。ほかに tasklog を実行していなければ、このファイルを削除してからもう一度実行してください。設定は変えていません`
       );
-    } else sleepSync(LOCK_RETRY_MS);
+    }
+    sleepSync(LOCK_RETRY_MS);
   }
 }
 
 /**
  * The file holds API keys, so only its owner may read it. It is written whole to a temporary file that then takes
- * its place, so that a command stopped halfway leaves the previous file. A config with no profile left removes it.
+ * its place, so that a command stopped halfway leaves the previous file. The profile in use is written at the top
+ * level as well, where tasklog 2.2 and earlier read their one login.
  */
 function writeConfig(file: string, config: Config): void {
-  if (Object.keys(config.profiles).length === 0) {
-    rmSync(file, { force: true });
-    return;
-  }
-  const ordered: Config = { version: 2, current: config.current, profiles: config.profiles };
-  // Only a command holding the lock writes here, so one name will do; `wx` refuses a file or link left in its place.
-  const temporary = `${file}.tmp`;
-  rmSync(temporary, { force: true });
+  const current = config.current !== undefined && hasProfile(config, config.current) ? config.profiles[config.current] : {};
+  const ordered = { version: 2, current: config.current, profiles: config.profiles, ...current };
+  // A name of this save's own, made only where nothing is: the cleanup below can only ever remove this save's file.
+  const temporary = `${file}.${randomBytes(8).toString('hex')}.tmp`;
+  const fd = openSync(temporary, 'wx', 0o600);
   try {
-    writeFileSync(temporary, `${JSON.stringify(ordered, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    try {
+      writeFileSync(fd, `${JSON.stringify(ordered, null, 2)}\n`);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(temporary, file);
-  } finally {
+  } catch (err) {
     rmSync(temporary, { force: true });
+    throw err;
+  }
+}
+
+/** Where the settings live: the file a symbolic link at the settings path points to, so that saving keeps the link. */
+function settingsFile(env: Env): string {
+  const file = configPath(env);
+  try {
+    return realpathSync(file);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return file;
+    throw err;
   }
 }
 
 /**
  * Changes the settings file: under a lock, reads it as it is now, applies `change` and writes the result. A login
  * waits minutes for the browser, so a command must not save what it read when it started: that would undo what
- * other commands saved meanwhile. `change` may throw to leave the file as it is.
+ * other commands saved meanwhile. `change` may throw to leave the file as it is. A config with no profile left
+ * removes the file.
  */
 export function updateConfig<T>(env: Env, change: (config: Config) => T): T {
-  const file = configPath(env);
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  mkdirSync(path.dirname(configPath(env)), { recursive: true, mode: 0o700 });
+  const file = settingsFile(env);
   const unlock = lockConfig(file);
   try {
     const config = loadConfig(env);
     const before = JSON.stringify(config);
     const result = change(config);
     // Nothing changed, such as a logout with nothing to forget: a file written before profiles stays as it is.
-    if (JSON.stringify(config) !== before) writeConfig(file, config);
+    if (JSON.stringify(config) === before) return result;
+    if (Object.keys(config.profiles).length === 0) rmSync(configPath(env), { force: true });
+    else writeConfig(file, config);
     return result;
+  } finally {
+    unlock();
+  }
+}
+
+/** Removes the settings file whatever it holds, as `logout --all` asks, without reading it first. */
+export function removeConfig(env: Env): void {
+  try {
+    lstatSync(configPath(env));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  const unlock = lockConfig(settingsFile(env));
+  try {
+    rmSync(configPath(env), { force: true });
   } finally {
     unlock();
   }
