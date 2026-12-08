@@ -1,3 +1,5 @@
+import { attachCategories, categoryHydrationStatement } from './categories.ts';
+import type { IssueCategoryHydration } from './categories.ts';
 import { recordActivity, notifyUsersAndEmail } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { nowSql } from './http.ts';
@@ -23,13 +25,14 @@ export interface IssuePeopleHydration {
 
 export type HydratableIssue = {
   id: number;
+  category_id?: number | null;
   assignee_id?: number | null;
   assignee_name?: string | null;
   assignee_handle?: string | null;
   assignee_color?: string | null;
 };
 
-export type HydratedIssue<T extends HydratableIssue> = T & IssuePeopleHydration;
+export type HydratedIssue<T extends HydratableIssue> = T & IssuePeopleHydration & IssueCategoryHydration;
 
 export interface ParsedPeopleInput {
   assigneeIds: number[] | undefined;
@@ -249,7 +252,7 @@ export function sameIdList(a: number[], b: number[]): boolean {
 }
 
 /**
- * Hydrates assignees, reviewers, and ball holder fields onto an array of issues using batched D1 queries (no N+1).
+ * Hydrates assignees, reviewers, ball holder and categories onto an array of issues using batched D1 queries (no N+1).
  * Falls back cleanly to `issue.assignee_id` when a row exists in `issues` without a matching `issue_assignees` row.
  */
 export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1Database, issues: T[]): Promise<HydratedIssue<T>[]> {
@@ -257,7 +260,7 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
   const issueIds = [...new Set(issues.map((i) => i.id))];
   const idsJson = JSON.stringify(issueIds);
 
-  const [roleRes, ballRes] = await db.batch([
+  const [roleRes, ballRes, categoryRes] = await db.batch([
     db
       .prepare(
         `SELECT ia.issue_id, ia.role, u.id, u.user_id, u.name, u.avatar_color
@@ -276,6 +279,7 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
             AND ib.user_id IS NOT NULL`
       )
       .bind(idsJson),
+    categoryHydrationStatement(db, idsJson),
   ]);
 
   const assigneesMap = new Map<number, IssuePerson[]>();
@@ -311,7 +315,7 @@ export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1D
     for (const u of results) fallbackUsers.set(u.id, u);
   }
 
-  return issues.map((issue) => {
+  return attachCategories(issues, categoryRes.results as Parameters<typeof attachCategories>[1]).map((issue) => {
     let rawAssignees = assigneesMap.get(issue.id) ?? [];
     if (rawAssignees.length === 0 && issue.assignee_id) {
       const fromRow =

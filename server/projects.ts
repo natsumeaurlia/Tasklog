@@ -126,6 +126,10 @@ export async function withProjectBody(
   return fn({ env: c.env, project: guard.project, user: guard.user, body: await parseBody(c.req.raw) });
 }
 
+/**
+ * Adds an issue type, status or category at the end of the project's order. An empty `defaultColor` lets the item
+ * have no colour, which only categories allow.
+ */
 export async function createColorOrderedResource(
   c: CloudContext,
   guard: ProjectGuard,
@@ -135,12 +139,12 @@ export async function createColorOrderedResource(
     emptyNameError,
     defaultColor,
     withClosed = false,
-  }: { table: 'issue_types' | 'statuses'; key: string; emptyNameError: string; defaultColor: string; withClosed?: boolean }
+  }: { table: 'issue_types' | 'statuses' | 'categories'; key: string; emptyNameError: string; defaultColor: string; withClosed?: boolean }
 ): Promise<Response> {
   return withProjectBody(c, guard, async ({ env, project, body }) => {
     if (!body.name) return error(emptyNameError, 400);
     const color = body.color === undefined || body.color === '' ? defaultColor : String(body.color).trim();
-    if (!isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
+    if (color !== '' && !isValidHexColor(color)) return error('色は #RRGGBB 形式で指定してください', 400);
     const orderSubquery = `(SELECT COALESCE(MAX(display_order), 0) + 1 FROM ${table} WHERE project_id = ?)`;
     const isClosed = body.is_closed ? 1 : 0;
     const sql = withClosed

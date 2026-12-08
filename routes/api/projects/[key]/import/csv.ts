@@ -1,4 +1,5 @@
 import { defineHandler } from 'void';
+import { mirrorPrimaryCategoryStatement } from '#server/categories.ts';
 import { apiContext } from '#server/context.ts';
 import { RESOLUTIONS } from '#server/db.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
@@ -254,6 +255,14 @@ export const POST = defineHandler(async (c) => {
     }
     parentUpdates.push(db.prepare('UPDATE issues SET parent_issue_id = ? WHERE id = ?').bind(parentId, row.id));
   }
+  // Each new issue lists the one category it took from the CSV.
+  if (prepared.length > 0)
+    parentUpdates.push(
+      mirrorPrimaryCategoryStatement(
+        db,
+        prepared.map((r) => r.id)
+      )
+    );
   if (parentUpdates.length > 0) await db.batch(parentUpdates);
 
   const read = new Set([...Object.values(col), ...fieldColumns.map((f) => f.at)]);

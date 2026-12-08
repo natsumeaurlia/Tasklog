@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
@@ -83,8 +84,9 @@ export const GET = defineHandler(async (c) => {
     params.push(Number(issueTypeId));
   }
   if (categoryId) {
-    where.push('i.category_id = ?');
-    params.push(Number(categoryId));
+    const ids = JSON.stringify([Number(categoryId)]);
+    where.push(ANY_CATEGORY_SQL);
+    params.push(ids, ids);
   }
   if (milestoneId) {
     where.push('i.milestone_id = ?');

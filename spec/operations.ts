@@ -51,6 +51,7 @@ const issueFields: Fields = {
   reviewer_ids: lk('integer[]', '確認者（複数指定可）', 'user', 'reviewers'),
   ball_holder_id: lk('integer', 'ボール持ち', 'user', 'ball_holder'),
   category_id: lk('integer', 'カテゴリー', 'category', 'category'),
+  category_ids: lk('integer[]', 'カテゴリー（複数指定可。先頭が主カテゴリー。category_id より優先）', 'category', 'categories'),
   milestone_id: lk('integer', 'マイルストーン', 'milestone', 'milestone'),
   parent_issue_id: lk('integer', '親課題', 'issue', 'parent_issue'),
   start_date: str('開始日（YYYY-MM-DD）'),
@@ -440,7 +441,7 @@ const SECTIONS = [
       cli: 'member remove',
     }),
     pj('POST', 'categories.create', '/categories', 'カテゴリーを追加する', {
-      body: { name: reqStr('カテゴリー名') },
+      body: { name: reqStr('カテゴリー名'), color: str('色（#RRGGBB）。省略時は色なし') },
       cli: 'category add',
       tool: 'add_category',
     }),

@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
@@ -208,10 +209,12 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (ids.some((v) => !/^\d+$/.test(v)) || (!allowsNone && ids.length < values.length)) {
       return { value: null, problem: `${param} には${allowsNone ? '数値か none' : '数値'}を指定してください` };
     }
-    const terms = ids.length ? [`${column} ${IN_JSON_LIST}`] : [];
+    // An issue matches a category when that category is any of its categories.
+    const isCategory = param === 'categoryId';
+    const terms = ids.length ? [isCategory ? ANY_CATEGORY_SQL : `${column} ${IN_JSON_LIST}`] : [];
     if (ids.length < values.length) terms.push(`${column} IS NULL`);
     where.push(`(${terms.join(' OR ')})`);
-    if (ids.length) params.push(JSON.stringify(ids.map(Number)));
+    if (ids.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(ids.map(Number))));
   }
 
   const assigneeValues = sp.getAll('assigneeId');

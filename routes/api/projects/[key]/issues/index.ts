@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL } from '#server/categories.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.ts';
 import { PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
@@ -59,12 +60,14 @@ export const GET = defineHandler(async (c) => {
     if (v) {
       const tokens = v.split(',');
       const nums = tokens.map(Number).filter(Boolean);
+      const isCategory = col === 'i.category_id';
+      // An issue matches a category when that category is any of its categories.
+      const terms = nums.length ? [isCategory ? ANY_CATEGORY_SQL : `${col} IN (SELECT value FROM json_each(?))`] : [];
       // `none` stands for 未設定, as in the cross-project search.
-      const terms = nums.length ? [`${col} IN (SELECT value FROM json_each(?))`] : [];
-      if (col === 'i.category_id' && tokens.includes('none')) terms.push(`${col} IS NULL`);
+      if (isCategory && tokens.includes('none')) terms.push(`${col} IS NULL`);
       if (terms.length) {
         where.push(`(${terms.join(' OR ')})`);
-        if (nums.length) params.push(JSON.stringify(nums));
+        if (nums.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(nums)));
       }
     }
   }

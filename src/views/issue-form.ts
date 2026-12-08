@@ -25,7 +25,7 @@ interface IssueFormDraft {
   assignee_ids?: number[];
   reviewer_ids?: number[];
   ball_holder_id?: string;
-  category_id?: string;
+  category_ids?: number[];
   milestone_id?: string;
   start_date?: string;
   due_date?: string;
@@ -45,6 +45,12 @@ function normalizeCustomFields(raw: Record<string, unknown> | null | undefined):
     if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
   }
   return out;
+}
+
+/** The category ids of an issue payload, the primary category first. */
+function issueCategoryIds(issue: ApiData): number[] {
+  if (Array.isArray(issue?.category_ids)) return issue.category_ids.map(Number);
+  return issue?.category_id != null ? [Number(issue.category_id)] : [];
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
@@ -68,7 +74,7 @@ function isIssueDraftDirty(current: Required<IssueFormDraft>, base: Required<Iss
     !sameNumberList(current.assignee_ids, base.assignee_ids) ||
     !sameNumberList(current.reviewer_ids, base.reviewer_ids) ||
     current.ball_holder_id !== base.ball_holder_id ||
-    current.category_id !== base.category_id ||
+    current.category_ids.join(',') !== base.category_ids.join(',') ||
     current.milestone_id !== base.milestone_id ||
     current.start_date !== base.start_date ||
     current.due_date !== base.due_date ||
@@ -122,7 +128,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       assignee_ids: baseAssigneeIds,
       reviewer_ids: baseReviewerIds,
       ball_holder_id: existing?.ball_holder_id != null ? String(existing.ball_holder_id) : '',
-      category_id: existing?.category_id != null ? String(existing.category_id) : '',
+      category_ids: existing ? issueCategoryIds(existing) : [],
       milestone_id: existing?.milestone_id != null ? String(existing.milestone_id) : '',
       start_date: String(existing?.start_date || ''),
       due_date: String(existing?.due_date || ''),
@@ -147,6 +153,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       ...savedDraft.data,
       assignee_ids: Array.isArray(savedDraft.data.assignee_ids) ? savedDraft.data.assignee_ids : baseValues.assignee_ids,
       reviewer_ids: Array.isArray(savedDraft.data.reviewer_ids) ? savedDraft.data.reviewer_ids : baseValues.reviewer_ids,
+      category_ids: Array.isArray(savedDraft.data.category_ids) ? savedDraft.data.category_ids : baseValues.category_ids,
       related_issue_keys: Array.isArray(savedDraft.data.related_issue_keys)
         ? savedDraft.data.related_issue_keys
         : baseValues.related_issue_keys,
@@ -169,6 +176,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
   let selectedParentLabel = initialValues.parent_label;
   let selectedAssigneeIds: number[] = [...initialValues.assignee_ids];
   let selectedReviewerIds: number[] = [...initialValues.reviewer_ids];
+  let selectedCategoryIds: number[] = [...initialValues.category_ids];
   let relatedIssueKeys: string[] = [...initialValues.related_issue_keys];
   const notifyUserIds = new Set<number>(initialValues.notify_user_ids);
 
@@ -201,8 +209,8 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       },
       {
         label: 'カテゴリー',
-        localValue: findName(meta.categories, payload.category_id),
-        serverValue: findName(meta.categories, current.category_id),
+        localValue: findNames(meta.categories, payload.category_ids),
+        serverValue: findNames(meta.categories, current.category_ids, current.category_id),
       },
       {
         label: 'マイルストーン',
@@ -229,9 +237,20 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     selectedParentLabel = initialValues.parent_label;
     selectedAssigneeIds = [...initialValues.assignee_ids];
     selectedReviewerIds = [...initialValues.reviewer_ids];
+    selectedCategoryIds = [...initialValues.category_ids];
     relatedIssueKeys = [];
     notifyUserIds.clear();
     draw();
+  }
+
+  function categoryChipsHtml(): string {
+    if (meta.categories.length === 0) return '<span class="text-xs text-muted">カテゴリーは未登録です</span>';
+    return meta.categories
+      .map((c: ApiData) => {
+        const on = selectedCategoryIds.includes(Number(c.id));
+        return `<button type="button" class="notify-chip ${on ? 'selected' : ''}" data-cat-id="${c.id}" aria-pressed="${on}">${c.color ? `<span class="status-dot" style="background:${safeColor(c.color)}"></span>` : ''}<span>${esc(c.name)}</span></button>`;
+      })
+      .join('');
   }
 
   function draw() {
@@ -370,11 +389,8 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
 
                 <div class="issue-meta-row">
                   <span class="issue-meta-label">カテゴリー</span>
-                  <div class="issue-meta-val">
-                    <select class="form-control" name="category_id" id="form-cat-sel">
-                      <option value=""></option>
-                      ${optionsHtml(meta.categories, initialValues.category_id)}
-                    </select>
+                  <div class="issue-meta-val" style="flex-wrap:wrap;">
+                    <div class="notify-chips" id="form-cat-chips" role="group" aria-label="カテゴリー（複数選択可）" style="flex:1;min-width:180px;">${categoryChipsHtml()}</div>
                     <button type="button" class="btn-circle" id="quick-add-cat" title="カテゴリーを追加">+</button>
                   </div>
                 </div>
@@ -463,7 +479,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         assignee_ids: [...selectedAssigneeIds],
         reviewer_ids: [...selectedReviewerIds],
         ball_holder_id: String(raw.ball_holder_id || ''),
-        category_id: String(raw.category_id || ''),
+        category_ids: [...selectedCategoryIds],
         milestone_id: String(raw.milestone_id || ''),
         start_date: String(raw.start_date || ''),
         due_date: String(raw.due_date || ''),
@@ -703,13 +719,30 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       session.schedule();
       toast(`マイルストーン「${name}」を追加しました`);
     };
+    // Categories: the first one chosen is the primary category.
+    const catChips = container.querySelector<HTMLElement>('#form-cat-chips')!;
+    const bindCategoryChips = () => {
+      catChips.querySelectorAll<HTMLElement>('[data-cat-id]').forEach((chip) => {
+        chip.onclick = () => {
+          const id = Number(chip.dataset.catId);
+          selectedCategoryIds = selectedCategoryIds.includes(id)
+            ? selectedCategoryIds.filter((v) => v !== id)
+            : [...selectedCategoryIds, id];
+          chip.classList.toggle('selected', selectedCategoryIds.includes(id));
+          chip.setAttribute('aria-pressed', String(selectedCategoryIds.includes(id)));
+          session.schedule();
+        };
+      });
+    };
+    bindCategoryChips();
     container.querySelector<HTMLElement>('#quick-add-cat')!.onclick = async () => {
       const name = prompt('新しいカテゴリー名');
       if (!name) return;
       const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/categories`, { method: 'POST', body: { name } });
       meta.categories.push(res.category);
-      const sel = container.querySelector<HTMLElement>('#form-cat-sel')!;
-      sel.insertAdjacentHTML('beforeend', `<option value="${res.category.id}" selected>${esc(res.category.name)}</option>`);
+      selectedCategoryIds = [...selectedCategoryIds, Number(res.category.id)];
+      catChips.innerHTML = categoryChipsHtml();
+      bindCategoryChips();
       session.schedule();
       toast(`カテゴリー「${name}」を追加しました`);
     };
@@ -722,6 +755,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       payload.assignee_ids = assigneePicker.getSelected();
       payload.reviewer_ids = reviewerPicker.getSelected();
       payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
+      payload.category_ids = [...selectedCategoryIds];
       payload.notify_user_ids = [...notifyUserIds];
       payload.custom_fields = takeCustomFieldValues(payload);
       const addRelations = async (issueKey: string) => {

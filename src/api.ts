@@ -330,6 +330,24 @@ export function priorityLabel(priorityId: number): string {
   return priorityId === 2 ? '高' : priorityId === 4 ? '低' : '中';
 }
 
+/**
+ * The category names of an issue, the primary first, written as plain text like the single category was. A category
+ * with a colour gets the status dot in front of its name. Empty when the issue has no category.
+ */
+export function categoryNamesHtml(issue: ApiData): string {
+  const list: ApiData[] = Array.isArray(issue?.categories)
+    ? issue.categories
+    : issue?.category_name
+      ? [{ name: issue.category_name, color: '' }]
+      : [];
+  return list
+    .map((c) => {
+      const dot = c.color ? `<span class="status-dot" style="width:8px;height:8px;background:${safeColor(c.color)}"></span>` : '';
+      return `<span class="items-center gap-1" style="display:inline-flex;white-space:nowrap;">${dot}${esc(c.name)}</span>`;
+    })
+    .join('<span class="text-muted">、</span>');
+}
+
 export function safeColor(color: unknown, fallback = '#4655C4'): string {
   const s = typeof color === 'string' ? color.trim() : '';
   return /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3}|[0-9a-fA-F]{5})?$/.test(s) ? s : fallback;
