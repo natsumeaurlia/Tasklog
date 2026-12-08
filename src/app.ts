@@ -13,7 +13,7 @@ import {
   icon,
   isOverdue,
   flameIconHtml,
-  formatDateShort,
+  formatDateWithTime,
   formatDateTime,
   formatRelativeTimeJa,
   isSpaceAdmin,
@@ -1009,7 +1009,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                       <span class="pill pill-status" style="min-width:60px;height:18px;font-size:10px;--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
                     </div>
                     <div style="font-size:12px;color:#222;">${esc(i.summary)}</div>
-                    ${i.due_date ? `<div class="text-xs ${isOverdue(i.due_date, i.is_closed) ? 'due-overdue' : 'text-muted'}">期限: ${esc(formatDateShort(i.due_date))}${isOverdue(i.due_date, i.is_closed) ? flameIconHtml() : ''}</div>` : ''}
+                    ${i.due_date ? `<div class="text-xs ${isOverdue(i.due_date, i.is_closed) ? 'due-overdue' : 'text-muted'}">期限: ${esc(formatDateWithTime(i.due_date, i.due_time))}${isOverdue(i.due_date, i.is_closed) ? flameIconHtml() : ''}</div>` : ''}
                   </a>
                 `
                   )

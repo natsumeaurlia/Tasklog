@@ -272,6 +272,12 @@ export function formatDateShort(str: unknown): string {
   return d ? `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}` : String(str).slice(0, 10).replace(/-/g, '/');
 }
 
+/** `2026/12/12`, or `2026/12/12 18:00` when the date has a time. */
+export function formatDateWithTime(date: unknown, time: unknown): string {
+  const day = formatDateShort(date);
+  return day && time ? `${day} ${String(time)}` : day;
+}
+
 export function formatMonthDayJa(str: string | null | undefined): string {
   if (!str) return '';
   const d = parseDateValue(str, true);

@@ -2367,6 +2367,19 @@ textarea.form-control {
   gap: 6px;
   min-width: 0;
 }
+.issue-time-input {
+  flex: 0 0 auto;
+  width: 104px;
+}
+/* Two dates with their times do not fit half the form: start on one line, due on the next, the columns as they were. */
+.issue-meta-row.has-times {
+  min-width: 0;
+}
+.issue-meta-row.has-times .issue-meta-val {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  row-gap: 6px;
+}
 
 .issue-subtasks-toggle {
   display: inline-flex;

@@ -1,4 +1,4 @@
-import { api, esc, formatDateShort, optionsHtml, toast, type ApiData } from '../api.ts';
+import { api, esc, formatDateWithTime, optionsHtml, toast, type ApiData } from '../api.ts';
 
 /**
  * The チェックリスト section of the issue detail: a card per issue with each checklist, its 完了数/全数 and its items.
@@ -35,11 +35,16 @@ export function mountIssueChecklists(host: HTMLElement, addHost: HTMLElement, is
             <option value="">担当者なし</option>${optionsHtml(members, it.assignee_id ?? '')}
           </select>
           <input class="form-control" type="date" name="due_date" value="${esc(it.due_date || '')}" style="width:auto;" aria-label="期限日" />
+          <input class="form-control issue-time-input" type="time" name="due_time" value="${esc(it.due_time || '')}" aria-label="期限時刻" ${it.due_time ? '' : 'hidden'} />
+          <button type="button" class="btn btn-xs" data-cl-time-toggle>${it.due_time ? '時刻を外す' : '時刻を設定'}</button>
           <button type="submit" class="btn btn-xs btn-primary">保存</button>
           <button type="button" class="btn btn-xs" data-cl-cancel>キャンセル</button>
         </form>`;
     }
-    const side = [it.assignee_name ? esc(it.assignee_name) : '', it.due_date ? `期限 ${esc(formatDateShort(it.due_date))}` : '']
+    const side = [
+      it.assignee_name ? esc(it.assignee_name) : '',
+      it.due_date ? `期限 ${esc(formatDateWithTime(it.due_date, it.due_time))}` : '',
+    ]
       .filter(Boolean)
       .join(' / ');
     return `<div class="flex justify-between items-center gap-2" style="padding:6px 16px;">
@@ -169,6 +174,16 @@ export function mountIssueChecklists(host: HTMLElement, addHost: HTMLElement, is
       };
     });
     host.querySelectorAll<HTMLFormElement>('[data-cl-item-edit-form]').forEach((form) => {
+      const time = form.querySelector<HTMLInputElement>('input[name="due_time"]')!;
+      const toggle = form.querySelector<HTMLButtonElement>('[data-cl-time-toggle]')!;
+      toggle.onclick = () => {
+        time.hidden = !time.hidden;
+        if (time.hidden) time.value = '';
+        toggle.textContent = time.hidden ? '時刻を設定' : '時刻を外す';
+      };
+      form.querySelector<HTMLInputElement>('input[name="due_date"]')!.addEventListener('change', (e) => {
+        if (!(e.target as HTMLInputElement).value) time.value = '';
+      });
       form.onsubmit = (e) => {
         e.preventDefault();
         const fd = new FormData(form);
@@ -177,6 +192,7 @@ export function mountIssueChecklists(host: HTMLElement, addHost: HTMLElement, is
           content: fd.get('content'),
           assignee_id: assignee ? Number(assignee) : null,
           due_date: fd.get('due_date') || '',
+          due_time: fd.get('due_time') || '',
         });
       };
     });
