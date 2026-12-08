@@ -22,6 +22,6 @@ export interface Io {
   /** Asks a question on the terminal. A hidden answer is not echoed. */
   ask(question: string, hidden?: boolean): Promise<string>;
   connect(connection: Connection): Transport;
-  /** Fetches a response as it is, for the downloads the JSON transport cannot carry. */
-  fetch(connection: Connection, path: string): Promise<Response>;
+  /** Fetches a response as it is, for the downloads and uploads the JSON transport cannot carry. */
+  fetch(connection: Connection, path: string, init?: RequestInit): Promise<Response>;
 }
