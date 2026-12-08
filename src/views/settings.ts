@@ -1110,7 +1110,7 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
           <div style="font-weight:700;margin-bottom:8px;">API・CLI・AIエージェント連携</div>
           <ul class="text-sm" style="margin:0 0 10px;padding-left:18px;line-height:1.9;">
             <li><a href="/api/docs" target="_blank" rel="noopener">APIリファレンス</a>（<a href="/api/openapi.json" target="_blank" rel="noopener">OpenAPI 3.1</a>）</li>
-            <li>CLI: 環境変数 <code>TASKLOG_URL</code> と <code>TASKLOG_API_KEY</code> を設定するか、<code>tasklog auth login</code> を実行します</li>
+            <li>CLI: <code>npm install -g tasklog-cli</code> でインストールし、<code>tasklog auth login ${esc(location.origin)}</code> を実行してブラウザで許可します（環境変数 <code>TASKLOG_URL</code> と <code>TASKLOG_API_KEY</code> でも設定できます）</li>
             <li>MCPサーバー: <code>${esc(location.origin)}/api/mcp</code>（Streamable HTTP、APIキーを Bearer トークンとして送ります）</li>
           </ul>
           <label class="form-label">Claude Code に MCP サーバーとして登録するコマンド</label>
