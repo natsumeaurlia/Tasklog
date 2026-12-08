@@ -515,6 +515,31 @@ describe('tasklog import jooto: when a send was cut off', () => {
     }
   });
 
+  it('finds the second of two boards given one key of 20 letters, which the CLI asks for with _2 and the server cuts back', async () => {
+    const key = 'ABCDEFGHIJKLMNOPQRST';
+    const server = await tasklog();
+    for (const taken of [key, `${key}_2`]) hide(server.sqlite, taken);
+    const zip = path.join(scratch, 'two-boards-one-key.zip');
+    fs.writeFileSync(zip, buildJootoExportZip());
+    const argv = [zip, '--all-projects', '--project-key', `開発 Alpha=${key}`, '--project-key', `営業チーム=${key}`, '--no-attachments'];
+    let posts = 0;
+    server.setTap(async (request, forward) => {
+      const response = await forward();
+      if (request.method === 'POST' && ++posts === 2) return new Response('upstream went away', { status: 502 });
+      return response;
+    });
+    await assert.rejects(server.run(argv, 'tanaka'));
+    server.setTap((_request, forward) => forward());
+    const projects = server.count('SELECT COUNT(*) AS n FROM projects');
+
+    const result = await server.run(argv, 'tanaka');
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, new RegExp(`開発 Alpha: 取り込み済みのため飛ばしました（${key}_3。`));
+    assert.match(result.err, new RegExp(`${key}_4: 前回の送信で作られていたプロジェクトを使います`));
+    assert.ok(server.seen.every((request) => request.method === 'GET'));
+    assert.equal(server.count('SELECT COUNT(*) AS n FROM projects'), projects);
+  });
+
   it('stops a member who finds nothing the send made, and sends again with --resend', async () => {
     const server = await tasklog();
     hide(server.sqlite, 'TWO');
