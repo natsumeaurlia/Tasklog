@@ -701,6 +701,13 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
       warnings.push(warning);
     }
   }
+  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
+    const files = prepared.skipped.filter((skip) => skip.reason === reason && isLost(reason)).map((skip) => skip.attachment.filename);
+    if (files.length === 0) continue;
+    const warning = `${target.project_key}: ${SKIP_TEXT[reason]} ${files.length} 個（${files.join('、')}）。Home の Wiki にも書きました`;
+    io.err(`警告: ${warning}`);
+    warnings.push(warning);
+  }
   record.set(entry, { ...record.get(entry)!, status: 'done' });
   return {
     name: prepared.project.name,

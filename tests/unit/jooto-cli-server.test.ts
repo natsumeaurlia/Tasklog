@@ -390,6 +390,7 @@ describe('tasklog import jooto: attachments', () => {
 
     const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'BIG', '--allow-partial', '--json']);
     assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /警告: BIG: 25MB を超えるため送らなかった添付 2 個（.*手順\.txt.*）。Home の Wiki にも書きました/);
     assert.deepEqual(uploads(seen), [201]);
     assert.deepEqual(
       filesOf(sqlite, 'BIG').map((file) => file.filename),
@@ -416,6 +417,7 @@ describe('tasklog import jooto: attachments', () => {
     await assert.rejects(run([zip, '-p', '開発 Alpha', '--target-key', 'LACK']), /移せない添付ファイルが 1 個あります/);
     const result = await run([zip, '-p', '開発 Alpha', '--target-key', 'LACK', '--allow-partial']);
     assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /警告: LACK: エクスポートにファイルが無い添付 1 個（デザイン仕様\.pdf）/);
     assert.deepEqual(uploads(seen), [201, 201]);
     assert.match(homeOf(sqlite, 'LACK'), /エクスポートにファイルが無い添付 1 個: デザイン仕様\.pdf/);
   });
