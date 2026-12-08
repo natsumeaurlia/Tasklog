@@ -14,8 +14,29 @@ import type { AuthUser, RequestBody } from './types.ts';
 /** A bound value stays under this many bytes; D1 refuses one over 2MB. */
 const MAX_JSON_BYTES = 900_000;
 
-const utf8Encoder = new TextEncoder();
-export const utf8Length = (text: string) => utf8Encoder.encode(text).byteLength;
+/** UTF-8 byte length of `text` without allocating a `Uint8Array`, matching `TextEncoder.encode(text).byteLength`. */
+export function utf8Length(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 /** `rows` as JSON arrays of at most `MAX_JSON_BYTES` each. */
 export function jsonChunks(rows: readonly unknown[]): string[] {
@@ -45,14 +66,15 @@ function rowStatements(
   rows: readonly unknown[],
   ...extra: unknown[]
 ): D1PreparedStatement[] {
-  return jsonChunks(rows).map((json) => db.prepare(sql).bind(projectId, json, ...extra));
+  if (rows.length === 0) return [];
+  const stmt = db.prepare(sql);
+  return jsonChunks(rows).map((json) => stmt.bind(projectId, json, ...extra));
 }
 
 export const text = (value: unknown): string => (value === null || value === undefined ? '' : String(value));
 
 export const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 export const truthy = (value: unknown) => value === true || value === 1 || value === '1' || value === 'true';
-const unique = <T>(items: T[]): T[] => [...new Set(items)];
 
 /** The ids of a project's lists by name, as bundle issues name them. */
 export interface ProjectLists {
@@ -267,18 +289,17 @@ function memberStatements(
   links: UserLinks,
   users: BundleUser[]
 ): D1PreparedStatement[] {
-  return users.flatMap((u) => {
+  const stmt = db.prepare(
+    `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
+       SELECT ?, id, CASE WHEN role = 'guest' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
+  );
+  const out: D1PreparedStatement[] = [];
+  for (const u of users) {
     const memberId = links.byRef.get(u.ref);
-    if (memberId === undefined || memberId === importer.id) return [];
-    return [
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
-             SELECT ?, id, CASE WHEN role = 'guest' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
-        )
-        .bind(projectId, u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member', memberId),
-    ];
-  });
+    if (memberId === undefined || memberId === importer.id) continue;
+    out.push(stmt.bind(projectId, u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member', memberId));
+  }
+  return out;
 }
 
 /** Who the people a bundle names are in Tasklog. */
@@ -333,20 +354,37 @@ export interface IssueRows {
 /** The rows of the issues themselves and of what hangs off them, comments aside. */
 export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists, people: People, now: string): IssueRows {
   const rows: IssueRows = { issues: [], assignees: [], categories: [], watchers: [], checklists: [], items: [] };
-  const customFieldValues = (raw: unknown) =>
-    JSON.stringify(
-      Object.fromEntries(
-        Object.entries(raw && typeof raw === 'object' ? raw : {})
-          .filter(([name]) => lists.customFields.has(name))
-          .map(([name, value]) => [String(lists.customFields.get(name)), value])
-      )
-    );
+  const hasCustomFields = lists.customFields.size > 0;
+  const customFieldValues = (raw: unknown): string => {
+    if (!hasCustomFields || !raw || typeof raw !== 'object') return '{}';
+    const mapped: Record<string, unknown> = {};
+    let count = 0;
+    for (const [name, value] of Object.entries(raw)) {
+      const id = lists.customFields.get(name);
+      if (id !== undefined) {
+        mapped[String(id)] = value;
+        count++;
+      }
+    }
+    return count === 0 ? '{}' : JSON.stringify(mapped);
+  };
+  const pushUnique = (target: number[], id: number | undefined) => {
+    if (id !== undefined && !target.includes(id)) target.push(id);
+  };
   for (const { item, keyId: k, issueKey } of keyed) {
     // The single field leads: a bundle exported before the lists carried it can hold it with an empty list.
-    const categoryNames = [item.category_name, ...list(item.category_names)];
-    const categoryIds = unique(categoryNames.flatMap((n) => (n ? (lists.categories.get(String(n)) ?? []) : [])));
-    const assigneeRefs = [item.assignee_ref, ...list(item.assignee_refs)];
-    const assigneeIds = unique(assigneeRefs.flatMap((ref) => people.linked(ref) ?? []));
+    const categoryIds: number[] = [];
+    if (item.category_name) pushUnique(categoryIds, lists.categories.get(String(item.category_name)));
+    if (Array.isArray(item.category_names)) {
+      for (const n of item.category_names) {
+        if (n) pushUnique(categoryIds, lists.categories.get(String(n)));
+      }
+    }
+    const assigneeIds: number[] = [];
+    pushUnique(assigneeIds, people.linked(item.assignee_ref));
+    if (Array.isArray(item.assignee_refs)) {
+      for (const ref of item.assignee_refs) pushUnique(assigneeIds, people.linked(ref));
+    }
     const creator = people.author(item.created_by_ref) ?? people.importerId;
     const startDate = String(item.start_date || '');
     const dueDate = String(item.due_date || '');
@@ -375,59 +413,79 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
     });
     for (const u of assigneeIds) rows.assignees.push({ k, u });
     for (const c of categoryIds) rows.categories.push({ k, c });
-    for (const u of unique(list(item.watcher_refs).flatMap((ref) => people.linked(ref) ?? []))) rows.watchers.push({ k, u });
-    (list(item.checklists) as (RequestBody | null)[]).forEach((checklist, p) => {
-      if (!checklist || typeof checklist !== 'object') return;
-      rows.checklists.push({ k, p, t: text(checklist.title) });
-      (list(checklist.items) as (RequestBody | null)[]).forEach((it, position) => {
-        if (!it || typeof it !== 'object') return;
-        rows.items.push({
-          k,
-          cp: p,
-          c: text(it.content),
-          x: truthy(it.checked) ? 1 : 0,
-          a: people.linked(it.assignee_ref) ?? null,
-          sd: text(it.start_date),
-          dd: text(it.due_date),
-          sh: importedTime(it.start_time, it.start_date),
-          dh: importedTime(it.due_time, it.due_date),
-          p: position,
-        });
-      });
-    });
+    if (Array.isArray(item.watcher_refs) && item.watcher_refs.length > 0) {
+      const watcherIds: number[] = [];
+      for (const ref of item.watcher_refs) pushUnique(watcherIds, people.linked(ref));
+      for (const u of watcherIds) rows.watchers.push({ k, u });
+    }
+    if (Array.isArray(item.checklists)) {
+      for (let p = 0; p < item.checklists.length; p++) {
+        const checklist = item.checklists[p] as RequestBody | null;
+        if (!checklist || typeof checklist !== 'object') continue;
+        rows.checklists.push({ k, p, t: text(checklist.title) });
+        if (!Array.isArray(checklist.items)) continue;
+        for (let position = 0; position < checklist.items.length; position++) {
+          const it = checklist.items[position] as RequestBody | null;
+          if (!it || typeof it !== 'object') continue;
+          rows.items.push({
+            k,
+            cp: p,
+            c: text(it.content),
+            x: truthy(it.checked) ? 1 : 0,
+            a: people.linked(it.assignee_ref) ?? null,
+            sd: text(it.start_date),
+            dd: text(it.due_date),
+            sh: importedTime(it.start_time, it.start_date),
+            dh: importedTime(it.due_time, it.due_date),
+            p: position,
+          });
+        }
+      }
+    }
   }
   return rows;
 }
 
+/** Whether a comment carries a non-empty `author_ref` (which takes precedence over `author` name lookup). */
+export function hasAuthorRef(cm: RequestBody): boolean {
+  return cm.author_ref !== null && cm.author_ref !== undefined && String(cm.author_ref).trim() !== '';
+}
+
 /** A comment with an author ref is by that user or the importer; only one without a ref is matched by the author's name. */
 function commentAuthor(cm: RequestBody, people: People): number {
-  const hasRef = cm.author_ref !== null && cm.author_ref !== undefined && String(cm.author_ref).trim() !== '';
-  const id = hasRef ? people.author(cm.author_ref) : cm.author ? people.byName.get(String(cm.author)) : undefined;
+  const id = hasAuthorRef(cm) ? people.author(cm.author_ref) : cm.author ? people.byName.get(String(cm.author)) : undefined;
   return id ?? people.importerId;
+}
+
+/** Appends the comments of `item` worth keeping onto `out`. */
+export function appendCommentRows(out: CommentRow[], k: number, item: RequestBody, people: People, now: string): void {
+  if (!Array.isArray(item.comments)) return;
+  for (const cm of item.comments as (RequestBody | null)[]) {
+    if (!cm || typeof cm !== 'object') continue;
+    const changeLog = list(cm.change_log);
+    if (!cm.content && changeLog.length === 0) continue;
+    const at = cm.created_at ? String(cm.created_at) : now;
+    out.push({
+      k,
+      c: String(cm.content || ''),
+      l: changeLog.length === 0 ? '[]' : JSON.stringify(changeLog),
+      a: commentAuthor(cm, people),
+      at,
+    });
+  }
 }
 
 /** The comments of `item` worth keeping: those with text or a change log, by the author the import may record. */
 export function commentRows(k: number, item: RequestBody, people: People, now: string): CommentRow[] {
-  return (list(item.comments) as (RequestBody | null)[]).flatMap((cm) => {
-    if (!cm || typeof cm !== 'object') return [];
-    const changeLog = list(cm.change_log);
-    if (!cm.content && changeLog.length === 0) return [];
-    const at = cm.created_at ? String(cm.created_at) : now;
-    return [
-      {
-        k,
-        c: String(cm.content || ''),
-        l: JSON.stringify(changeLog),
-        a: commentAuthor(cm, people),
-        at,
-      },
-    ];
-  });
+  const out: CommentRow[] = [];
+  appendCommentRows(out, k, item, people, now);
+  return out;
 }
 
 const VALUE = (field: string) => `json_extract(j.value, '$.${field}')`;
 // CROSS JOIN keeps the rows as the outer loop. Without it, the SQLite of D1 may scan the whole chunk once per issue of
-// the project, which grows with the square of the issues.
+// the project, which grows with the square of the issues. Because `json_each` walks a JSON array in index order and
+// every join is a 1-to-1 lookup pinned behind it, rows emit in array order without an extra `ORDER BY j.key` temp B-tree.
 const ISSUE_OF_ROW = `CROSS JOIN issues i ON i.project_id = ?1 AND i.key_id = ${VALUE('k')}`;
 
 const INSERT_ISSUES = `INSERT INTO issues (
@@ -436,7 +494,7 @@ const INSERT_ISSUES = `INSERT INTO issues (
     estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at, start_time, due_time
   )
   SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(VALUE).join(', ')}
-  FROM json_each(?2) j ORDER BY j.key`;
+  FROM json_each(?2) j`;
 
 /** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
 export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string): D1PreparedStatement[] {
@@ -445,7 +503,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ...rowStatements(
       db,
       `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
-       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('u')}, 'assignee', ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
       projectId,
       rows.assignees,
       now
@@ -466,7 +524,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
     ...rowStatements(
       db,
       `INSERT INTO issue_checklists (issue_id, title, position, created_at)
-       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
+       SELECT i.id, ${VALUE('t')}, ${VALUE('p')}, ?3 FROM json_each(?2) j ${ISSUE_OF_ROW}`,
       projectId,
       rows.checklists,
       now
@@ -476,8 +534,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
       `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position, created_at, updated_at)
        SELECT cl.id, ${['c', 'x', 'a', 'sd', 'dd', 'sh', 'dh', 'p'].map(VALUE).join(', ')}, ?3, ?3
        FROM json_each(?2) j ${ISSUE_OF_ROW}
-       JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}
-       ORDER BY j.key`,
+       CROSS JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${VALUE('cp')}`,
       projectId,
       rows.items,
       now
@@ -490,7 +547,7 @@ export function commentRowStatements(db: D1Database, projectId: number, comments
   return rowStatements(
     db,
     `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
-     SELECT i.id, ${['c', 'l', 'a', 'at', 'at'].map(VALUE).join(', ')} FROM json_each(?2) j ${ISSUE_OF_ROW} ORDER BY j.key`,
+     SELECT i.id, ${['c', 'l', 'a', 'at', 'at'].map(VALUE).join(', ')} FROM json_each(?2) j ${ISSUE_OF_ROW}`,
     projectId,
     comments
   );
@@ -498,10 +555,13 @@ export function commentRowStatements(db: D1Database, projectId: number, comments
 
 /** Sets parents, child key id to parent key id, within the project. */
 export function parentStatements(db: D1Database, projectId: number, links: readonly { c: number; p: number }[]): D1PreparedStatement[] {
+  if (links.length === 0) return [];
   // One statement per link: an UPDATE cannot keep JSON rows as its outer loop, so a chunked one reads the chunk per issue.
-  const sql = `UPDATE issues SET parent_issue_id = (SELECT p.id FROM issues p WHERE p.project_id = ?1 AND p.key_id = ?3)
-     WHERE project_id = ?1 AND key_id = ?2`;
-  return links.map(({ c, p }) => db.prepare(sql).bind(projectId, c, p));
+  const stmt = db.prepare(
+    `UPDATE issues SET parent_issue_id = (SELECT p.id FROM issues p WHERE p.project_id = ?1 AND p.key_id = ?3)
+     WHERE project_id = ?1 AND key_id = ?2`
+  );
+  return links.map(({ c, p }) => stmt.bind(projectId, c, p));
 }
 
 /** Relates issues by key id within the project. */

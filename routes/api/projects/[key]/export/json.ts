@@ -180,18 +180,13 @@ export const GET = defineHandler(async (c) => {
   const fieldNames = new Map((customFields.results as CustomFieldRow[]).map((f) => [String(f.id), f.name]));
 
   const ref = (id: number | null) => (id === null ? null : String(id));
-  const commentsByIssue: Partial<
-    Record<string, { content: string; change_log: unknown[]; author: string | null; author_ref: string | null; created_at: string }[]>
-  > = {};
-  for (const c of comments.results as ExportedComment[]) {
-    (commentsByIssue[c.issue_key] ??= []).push({
-      content: c.content,
-      change_log: safeJsonParse(c.change_log_json, []),
-      author: c.author_name,
-      author_ref: ref(c.created_by),
-      created_at: c.created_at,
-    });
-  }
+  const commentsByIssue = byIssue(comments.results as ExportedComment[], (c) => ({
+    content: c.content,
+    change_log: c.change_log_json === '[]' ? [] : safeJsonParse(c.change_log_json, []),
+    author: c.author_name,
+    author_ref: ref(c.created_by),
+    created_at: c.created_at,
+  }));
   const categoryNames = byIssue(issueCategories.results as { issue_key: string; name: string }[], (r) => r.name);
   const assigneeRefs = byIssue(issueAssignees.results as ExportedPerson[], (r) => String(r.user_id));
   const watcherRefs = byIssue(issueWatchers.results as ExportedPerson[], (r) => String(r.user_id));
@@ -256,14 +251,17 @@ export const GET = defineHandler(async (c) => {
       ({ assignee_id, created_by, custom_fields_json, updated_at, start_time, due_time, ...i }) => ({
         ...i,
         // Keyed by field name, since the field ids of the importing space differ.
-        custom_fields: Object.fromEntries(
-          Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
-            .filter(([id]) => fieldNames.has(id))
-            .map(([id, value]) => [fieldNames.get(id), value])
-        ),
+        custom_fields:
+          fieldNames.size === 0
+            ? {}
+            : Object.fromEntries(
+                Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
+                  .filter(([id]) => fieldNames.has(id))
+                  .map(([id, value]) => [fieldNames.get(id), value])
+              ),
         assignee_ref: ref(assignee_id),
         created_by_ref: ref(created_by),
-        comments: commentsByIssue[i.issue_key] || [],
+        comments: commentsByIssue.get(i.issue_key) ?? [],
         category_names: primaryFirst(i.category_name, categoryNames.get(i.issue_key)),
         assignee_refs: primaryFirst(ref(assignee_id), assigneeRefs.get(i.issue_key)),
         watcher_refs: watcherRefs.get(i.issue_key) ?? [],

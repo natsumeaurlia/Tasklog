@@ -1,6 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
-import { checklistsStatement, groupChecklists } from '#server/checklists.ts';
+import { checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
@@ -179,7 +179,7 @@ export const GET = defineHandler(async (c) => {
   const ghEvents = batchRes[6].results as GithubEventRow[];
   const relations = batchRes[7].results as RelationItem[];
   const isMuted = batchRes[muteIdx].results.length > 0;
-  const checklists = groupChecklists(batchRes[checklistIdx].results as Parameters<typeof groupChecklists>[0]);
+  const checklists = checklistsFromResult(batchRes[checklistIdx]);
   const parent =
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
 

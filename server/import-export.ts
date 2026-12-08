@@ -1,12 +1,14 @@
 import {
+  appendCommentRows,
   buildIssueRows,
   commentRowStatements,
-  commentRows,
   createImportedProject,
+  hasAuthorRef,
   issueRowStatements,
   parentStatements,
   peopleOf,
   relationStatements,
+  type CommentRow,
   type KeyedIssue,
 } from './import-chunks.ts';
 import { nowSql } from './http.ts';
@@ -170,6 +172,17 @@ async function usersByUniqueName(db: D1Database): Promise<Map<string, number>> {
   return byName;
 }
 
+/** Whether any comment of `issues` lacks `author_ref` and carries a display name to look up in `users`. */
+function needsAuthorNameLookup(issues: readonly RequestBody[]): boolean {
+  for (const item of issues) {
+    if (!Array.isArray(item.comments)) continue;
+    for (const cm of item.comments as (RequestBody | null)[]) {
+      if (cm && typeof cm === 'object' && !hasAuthorRef(cm) && Boolean(cm.author)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Imports one project of a Tasklog or Backlog bundle as a new project. The issues, their comments, parents and relations
  * go in one batch of a few statements per table; the import keeps no record of the source, so importing the same bundle
@@ -186,12 +199,13 @@ export async function importTasklogBundle(
   const projectId = project.id;
   const projectKey = project.project_key;
   const projName = project.name;
-  const people = peopleOf(importer, links.byRef, importer.role === 'admin' ? await usersByUniqueName(db) : undefined);
+  const issueItems: RequestBody[] = Array.isArray(bundle.issues) ? bundle.issues : [];
+  const byName = importer.role === 'admin' && needsAuthorNameLookup(issueItems) ? await usersByUniqueName(db) : undefined;
+  const people = peopleOf(importer, links.byRef, byName);
   const now = nowSql();
 
   // An issue keeps its number; one without takes the number after the largest so far.
   let maxKeyId = 0;
-  const issueItems: RequestBody[] = Array.isArray(bundle.issues) ? bundle.issues : [];
   const keyed: KeyedIssue[] = issueItems.map((item) => {
     const keyId = Number(item.key_id) || maxKeyId + 1;
     if (keyId > maxKeyId) maxKeyId = keyId;
@@ -203,19 +217,30 @@ export async function importTasklogBundle(
     if (item.issue_key) keyIdOf.set(String(item.issue_key), keyId);
     keyIdOf.set(issueKey, keyId);
   }
-  const comments = keyed.flatMap(({ item, keyId }) => commentRows(keyId, item, people, now));
-  const parents = keyed.flatMap(({ item, keyId }) => {
-    const parent = item.parent_issue_key ? keyIdOf.get(String(item.parent_issue_key)) : undefined;
-    return parent === undefined ? [] : [{ c: keyId, p: parent }];
-  });
-  const relations = (Array.isArray(bundle.relations) ? bundle.relations : []).flatMap((rel: RequestBody | null) => {
-    const a = keyIdOf.get(String(rel?.issue_key));
-    const b = keyIdOf.get(String(rel?.related_issue_key));
-    return a !== undefined && b !== undefined && a !== b ? [{ a, b }] : [];
-  });
+  const comments: CommentRow[] = [];
+  const parents: { c: number; p: number }[] = [];
+  for (const { item, keyId } of keyed) {
+    appendCommentRows(comments, keyId, item, people, now);
+    if (item.parent_issue_key) {
+      const parent = keyIdOf.get(String(item.parent_issue_key));
+      if (parent !== undefined) parents.push({ c: keyId, p: parent });
+    }
+  }
+  const relations: { a: number; b: number }[] = [];
+  if (Array.isArray(bundle.relations)) {
+    for (const rel of bundle.relations as (RequestBody | null)[]) {
+      const a = keyIdOf.get(String(rel?.issue_key));
+      const b = keyIdOf.get(String(rel?.related_issue_key));
+      if (a !== undefined && b !== undefined && a !== b) relations.push({ a, b });
+    }
+  }
+  const commentCount = comments.length;
+  const issueStmts = issueRowStatements(db, projectId, buildIssueRows(keyed, lists, people, now), now);
+  const commentStmts = commentRowStatements(db, projectId, comments);
+  comments.length = 0;
   await db.batch([
-    ...issueRowStatements(db, projectId, buildIssueRows(keyed, lists, people, now), now),
-    ...commentRowStatements(db, projectId, comments),
+    ...issueStmts,
+    ...commentStmts,
     ...parentStatements(db, projectId, parents),
     ...relationStatements(db, projectId, relations),
     db.prepare('UPDATE projects SET issue_seq = ? WHERE id = ?').bind(maxKeyId, projectId),
@@ -268,6 +293,6 @@ export async function importTasklogBundle(
 
   return {
     project: { id: projectId, project_key: projectKey, name: projName },
-    counts: { issues: issueItems.length, comments: comments.length, wikis: importedWikis },
+    counts: { issues: issueItems.length, comments: commentCount, wikis: importedWikis },
   };
 }
