@@ -186,7 +186,8 @@ describe('openExportSource', () => {
     assert.deepEqual(project.excluded_viewers, ['閲覧 次郎']);
     const morning = project.bundle.issues.find((issue) => issue.source_key === 't101')!;
     assert.equal(morning.start_date, '2026-03-15');
-    assert.equal(morning.custom_fields['開始時刻'], '08:00');
+    assert.equal(morning.start_time, '08:00');
+    assert.deepEqual(Object.keys(morning.custom_fields), ['Jooto ステータス']);
     const archived = project.bundle.issues.filter((issue) => issue.status_name === 'アーカイブ').map((issue) => issue.source_key);
     assert.deepEqual(archived, ['t110', 't111', 't112']);
     assert.equal(project.attachments.length, 3);

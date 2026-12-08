@@ -13,6 +13,7 @@ import {
   type ApiError,
 } from '../api.ts';
 import '../css/recurring.css';
+import { COMMON_TIMEZONES } from '../time-zones.ts';
 
 const WEEKDAYS = [
   { value: 0, label: '日曜日', short: '日' },
@@ -23,8 +24,6 @@ const WEEKDAYS = [
   { value: 5, label: '金曜日', short: '金' },
   { value: 6, label: '土曜日', short: '土' },
 ] as const;
-
-const COMMON_TIMEZONES = ['Asia/Tokyo', 'UTC', 'America/New_York', 'America/Los_Angeles', 'Europe/London', 'Asia/Singapore'] as const;
 
 const TEMPLATE_TOKENS = ['{{date}}', '{{year}}', '{{month}}', '{{day}}', '{{weekday}}'] as const;
 

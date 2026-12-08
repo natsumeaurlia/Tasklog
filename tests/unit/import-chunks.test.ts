@@ -347,6 +347,49 @@ describe('import API: issues', () => {
     assert.ok(queries() - from <= 15, `${queries() - from} D1 calls`);
   });
 
+  it('writes the times of issues and checklist items, and leaves out a time it cannot use', async () => {
+    const { all, start, sendIssues } = await workspace();
+    const id = await start();
+    const timed = issue(1, {
+      start_date: '2026-01-01',
+      start_time: '09:30',
+      due_date: '2026-01-05',
+      due_time: '18:00',
+      checklists: [
+        {
+          title: '準備',
+          items: [
+            { content: '時刻つき', checked: 0, start_date: '2026-01-02', start_time: '10:00', due_date: '2026-01-03', due_time: '17:00' },
+            { content: '形違いと日付なし', checked: 0, start_time: '10:00', due_date: '2026-01-03', due_time: '9:30' },
+          ],
+        },
+      ],
+    });
+    const res = await sendIssues(id, [timed, issue(2, { due_time: '18:00' })]);
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.deepEqual(
+      all("SELECT issue_key, start_time, due_time FROM issues WHERE issue_key IN ('BOARD-1', 'BOARD-2') ORDER BY key_id").map((r) => [
+        r.issue_key,
+        r.start_time,
+        r.due_time,
+      ]),
+      [
+        ['BOARD-1', '09:30', '18:00'],
+        ['BOARD-2', '', ''],
+      ]
+    );
+    assert.deepEqual(
+      all(
+        `SELECT it.content, it.start_time, it.due_time FROM issue_checklist_items it JOIN issue_checklists cl ON cl.id = it.checklist_id
+           JOIN issues i ON i.id = cl.issue_id WHERE i.issue_key = 'BOARD-1' ORDER BY it.position`
+      ).map((r) => [r.content, r.start_time, r.due_time]),
+      [
+        ['時刻つき', '10:00', '17:00'],
+        ['形違いと日付なし', '', ''],
+      ]
+    );
+  });
+
   it('imports an issue whose number is taken under the next free one, and only once', async () => {
     const { app, admin, all, start, sendIssues } = await workspace();
     const id = await start();

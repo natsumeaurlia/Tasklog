@@ -7,9 +7,7 @@ import type { JBoard, JList, JTask, JootoSnapshot } from '../../importers/jooto/
 import {
   ARCHIVE_STATUS,
   ATTACHMENT_ONLY_COMMENT,
-  FIELD_DEADLINE_TIME,
   FIELD_ORIGINAL_LIST,
-  FIELD_START_TIME,
   FIELD_STATUS,
   boardToImport,
   closedDecision,
@@ -201,8 +199,10 @@ describe('Jooto to Tasklog: tasks', () => {
     assert.equal(first.created_by_ref, 'u2');
     assert.equal(first.created_at, '2026-03-01 00:00:00');
     assert.equal(first.start_date, '2026-03-15');
+    assert.equal(first.start_time, '08:00');
     assert.equal(first.due_date, '2026-03-16');
-    assert.deepEqual(first.custom_fields, { [FIELD_STATUS]: '完了', [FIELD_START_TIME]: '08:00' });
+    assert.equal(first.due_time, '');
+    assert.deepEqual(first.custom_fields, { [FIELD_STATUS]: '完了' });
     assert.equal(project.bundle.issues[1].priority_id, 3);
   });
 
@@ -211,13 +211,11 @@ describe('Jooto to Tasklog: tasks', () => {
     assert.ok(project.warnings.some((warning) => warning.includes('5 番')));
   });
 
-  it('creates the custom fields only for what the project has', () => {
+  it('creates the custom fields only for what the project has, and none for the times', () => {
     assert.deepEqual(
       project.bundle.customFields.map((field) => [field.name, field.field_type, field.options]),
       [
         [FIELD_STATUS, 'select', ['未着手', '進行中', '完了', '中止', '保留']],
-        [FIELD_START_TIME, 'text', []],
-        [FIELD_DEADLINE_TIME, 'text', []],
         [FIELD_ORIGINAL_LIST, 'text', []],
       ]
     );
@@ -237,19 +235,21 @@ describe('Jooto to Tasklog: tasks', () => {
     ]);
   });
 
-  it('turns checklist items into rows with the main assignee and notes for the rest', () => {
+  it('turns checklist items into rows with the main assignee, their times, and notes for the other assignees', () => {
     assert.deepEqual(first.checklists, [
       {
         title: '手順',
         items: [
           {
-            content: '確認（ほかの担当: 管理 一郎、外部 三子）（開始 10:00 / 締切 17:00）',
+            content: '確認（ほかの担当: 管理 一郎、外部 三子）',
             checked: 1,
             assignee_ref: 'u2',
             start_date: '2026-03-02',
             due_date: '2026-03-03',
+            start_time: '10:00',
+            due_time: '17:00',
           },
-          { content: '連絡', checked: 0, assignee_ref: null, start_date: '', due_date: '' },
+          { content: '連絡', checked: 0, assignee_ref: null, start_date: '', due_date: '', start_time: '', due_time: '' },
         ],
       },
     ]);

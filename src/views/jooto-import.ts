@@ -14,6 +14,7 @@ import type { CsvFile, CsvRead } from '../../importers/jooto/csv-files.ts';
 import { DEFAULT_TIMEZONE } from '../../importers/jooto/model.ts';
 import { boardToImport } from '../../importers/jooto/to-bundle.ts';
 import type { MappingOptions, ProjectImport } from '../../importers/jooto/to-bundle.ts';
+import { COMMON_TIMEZONES } from '../time-zones.ts';
 
 /*
  * Imports one Jooto CSV export as a new project from the project settings, through the same import API and with the
@@ -37,6 +38,8 @@ interface Choices {
   /** The names of the lists to treat as closed; the others are open. */
   closed: Set<string>;
   asNew: boolean;
+  /** The zone the CSV's dates and times are read in, as `--timezone` is. */
+  timeZone: string;
 }
 
 /** The import of `csv` with the person's choices, as `tasklog import jooto` maps it. */
@@ -48,8 +51,8 @@ async function mapped(
 ): Promise<ProjectImport> {
   // The project's name is the board's name and so part of what tells this import from another, as `--name` is.
   const read =
-    choices && choices.name !== csv.snapshot.boards[0].title
-      ? await readJootoCsv(files, { timeZone: DEFAULT_TIMEZONE, name: choices.name })
+    choices && (choices.name !== csv.snapshot.boards[0].title || choices.timeZone !== DEFAULT_TIMEZONE)
+      ? await readJootoCsv(files, { timeZone: choices.timeZone, name: choices.name })
       : csv;
   const board = read.snapshot.boards[0];
   const lists = board.lists.filter((list) => !list.archived);
@@ -116,6 +119,13 @@ function confirmHtml(csv: CsvRead, files: CsvFile[], project: ProjectImport, pla
         <input class="form-control" name="projectKey" value="${esc(planned.project_key)}" required pattern="[A-Za-z][A-Za-z0-9_]{0,19}" />
         <div class="text-xs text-muted mt-2">使われているキーのときは、末尾に _2 などを付けます。</div>
       </div>
+      <div class="form-group">
+        <label class="form-label" for="jooto-timezone">時刻のタイムゾーン</label>
+        <select class="form-control" id="jooto-timezone" name="timeZone">
+          ${COMMON_TIMEZONES.map((tz) => `<option value="${tz}" ${tz === DEFAULT_TIMEZONE ? 'selected' : ''}>${tz}</option>`).join('')}
+        </select>
+        <div class="text-xs text-muted mt-2">CSV の日時を、この地域の日付と時刻として取り込みます。</div>
+      </div>
       <div style="max-height:40vh;overflow:auto;" class="mb-2">
         <table class="data-table">
           <thead><tr><th>リスト</th><th>状態</th><th>完了扱い</th><th class="text-right">課題</th></tr></thead>
@@ -171,6 +181,7 @@ function confirmImport(csv: CsvRead, files: CsvFile[], project: ProjectImport, p
           projectKey: String(data.get('projectKey')).trim().toUpperCase(),
           closed,
           asNew,
+          timeZone: String(data.get('timeZone') || DEFAULT_TIMEZONE),
         });
       };
     });

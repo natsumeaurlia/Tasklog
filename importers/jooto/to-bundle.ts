@@ -12,7 +12,7 @@ import type {
 import { emptyCounts } from './estimate.ts';
 import type { ImportCounts } from './estimate.ts';
 import { statusName, utcSql } from './model.ts';
-import type { JBoard, JChecklistItem, JDate, JList, JStatus, JTask, JUser, JootoSnapshot } from './model.ts';
+import type { JBoard, JDate, JList, JStatus, JTask, JUser, JootoSnapshot } from './model.ts';
 
 /** Choices the person importing makes, and what the server said about the people. */
 export interface MappingOptions {
@@ -76,8 +76,6 @@ export interface ProjectImport {
 export const ISSUE_TYPE = 'タスク';
 export const ARCHIVE_STATUS = 'アーカイブ';
 export const FIELD_STATUS = 'Jooto ステータス';
-export const FIELD_START_TIME = '開始時刻';
-export const FIELD_DEADLINE_TIME = '締切時刻';
 export const FIELD_ORIGINAL_LIST = '元のリスト';
 export const ATTACHMENT_ONLY_COMMENT = '（添付ファイルのみのコメント）';
 const ARCHIVE_COLOR = '#9E9E9E';
@@ -128,14 +126,7 @@ function uniqueNames(names: readonly string[], taken: ReadonlySet<string> = new 
 const isClosedStatus = (status: JStatus): boolean => status === 'done' || status === 'cancel';
 
 const sqlDate = (date: JDate): string => date?.date ?? '';
-
-/** The `（開始 10:00 / 締切 17:00）` note an item gets for the times Tasklog has no place for. */
-function timeNote(item: JChecklistItem): string {
-  const parts = [item.start?.time ? `開始 ${item.start.time}` : '', item.deadline?.time ? `締切 ${item.deadline.time}` : ''].filter(
-    Boolean
-  );
-  return parts.length > 0 ? `（${parts.join(' / ')}）` : '';
-}
+const sqlTime = (date: JDate): string => date?.time ?? '';
 
 /** The people of one project as bundle users, leaving out viewers unless they are asked for. */
 function projectUsers(
@@ -219,15 +210,8 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
   }));
 
   const hasStatus = board.tasks.some((task) => task.status !== null);
-  const hasTime = board.tasks.some((task) => Boolean(task.start?.time) || Boolean(task.deadline?.time));
   const customFields: BundleCustomField[] = [
     ...(hasStatus ? [{ name: FIELD_STATUS, field_type: 'select' as const, options: STATUS_ORDER.map(statusName) }] : []),
-    ...(hasTime
-      ? [
-          { name: FIELD_START_TIME, field_type: 'text' as const, options: [] },
-          { name: FIELD_DEADLINE_TIME, field_type: 'text' as const, options: [] },
-        ]
-      : []),
     ...(archiveStatus === null ? [] : [{ name: FIELD_ORIGINAL_LIST, field_type: 'text' as const, options: [] }]),
   ];
 
@@ -272,8 +256,6 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
     const watchers = refs(task.follower_keys);
     const customValues: Record<string, string> = {};
     if (task.status !== null) customValues[FIELD_STATUS] = statusName(task.status);
-    if (task.start?.time) customValues[FIELD_START_TIME] = task.start.time;
-    if (task.deadline?.time) customValues[FIELD_DEADLINE_TIME] = task.deadline.time;
     if (archived && list) customValues[FIELD_ORIGINAL_LIST] = list.name;
 
     const checklists: BundleChecklist[] = task.checklists.map((checklist) => ({
@@ -281,11 +263,13 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       items: checklist.items.map((item) => {
         const others = item.assignee_keys.slice(1).map((key) => nameOf.get(key) ?? key);
         return {
-          content: `${item.content}${others.length > 0 ? `（ほかの担当: ${others.join('、')}）` : ''}${timeNote(item)}`,
+          content: `${item.content}${others.length > 0 ? `（ほかの担当: ${others.join('、')}）` : ''}`,
           checked: item.checked ? 1 : 0,
           assignee_ref: ref(item.assignee_keys.at(0) ?? null),
           start_date: sqlDate(item.start),
           due_date: sqlDate(item.deadline),
+          start_time: sqlTime(item.start),
+          due_time: sqlTime(item.deadline),
         };
       }),
     }));
@@ -335,6 +319,8 @@ export function boardToImport(snapshot: Pick<JootoSnapshot, 'source' | 'users'>,
       watcher_refs: watchers,
       start_date: sqlDate(task.start),
       due_date: sqlDate(task.deadline),
+      start_time: sqlTime(task.start),
+      due_time: sqlTime(task.deadline),
       estimated_hours: task.effort,
       actual_hours: task.actual,
       custom_fields: customValues,
