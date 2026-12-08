@@ -1,4 +1,5 @@
 import { defineScheduled } from 'void';
+import { pruneCliAuthRequests } from '#server/cli-auth.ts';
 import { pruneExpiredRateLimits } from '#server/rate-limit.ts';
 import { runDueRecurringIssues } from '#server/recurring.ts';
 
@@ -12,6 +13,7 @@ export default defineScheduled(async (controller, env, ctx) => {
     origin: env.APP_URL || '',
   });
   await pruneExpiredRateLimits(env.DB, scheduledAt.getTime());
+  await pruneCliAuthRequests(env.DB, scheduledAt.getTime());
   if (result.failed > 0) {
     console.error(`Recurring issues cron completed with ${result.failed} failure(s), created ${result.created}`);
   }

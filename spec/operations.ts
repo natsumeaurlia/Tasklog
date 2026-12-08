@@ -83,6 +83,9 @@ const P_COMMENT: Fields = { issue, comment: id('コメント') };
 const TEAM_P: Fields = { team: id('チーム') };
 
 const AUTH = '/api/auth';
+const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
+const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
+const CLI_AUTH_CODE: Fields = { code: reqStr('確認コード（例: WDJB-MJHT）') };
 const ME = '/api/users/me';
 const PJ = '/api/projects/{project}';
 const ISS = '/api/issues/{issue}';
@@ -208,6 +211,31 @@ const SECTIONS = [
     post('auth.confirmPasswordReset', `${AUTH}/password-reset/confirm`, '再設定トークンで新しいパスワードを設定する', {
       access: 'public',
       body: { token: reqStr('再設定トークン'), password: reqStr('新しいパスワード') },
+    }),
+    post('cliAuth.start', CLI_AUTH_REQUESTS, 'tasklog CLI のブラウザログインを開始する', {
+      description:
+        'device_code（CLI だけが保持する）と user_code（画面に表示する確認コード）を発行する。要求は 10 分で失効する。ログイン済みのブラウザで verification_path を開いて許可すると、POST /api/cli-auth/token で API キーを受け取れる。',
+      access: 'public',
+      body: { client_name: str('CLI を実行している端末の名前（最大60文字）'), client_version: str('CLI のバージョン（最大32文字）') },
+    }),
+    post('cliAuth.token', '/api/cli-auth/token', 'tasklog CLI のブラウザログインの結果を受け取る', {
+      description:
+        'status は pending / approved / denied / expired のいずれか。approved のときだけ api_key を 1 回限り返す。interval 秒ごとに呼び出す。',
+      access: 'public',
+      body: { device_code: reqStr('POST /api/cli-auth/requests が返した device_code') },
+    }),
+    get('cliAuth.get', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求の内容を取得する', {
+      description: 'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。',
+      params: CLI_AUTH_CODE,
+    }),
+    post('cliAuth.decide', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求を許可または拒否する', {
+      description:
+        'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。許可すると、CLI が受け取るときに API キーを発行する。',
+      params: CLI_AUTH_CODE,
+      body: {
+        action: reqStr('approve（許可）または deny（拒否）', { enum: ['approve', 'deny'] }),
+        expires_in_days: int('発行する API キーの有効日数（30 / 90 / 365。null で無期限）。省略時は 90'),
+      },
     }),
     get('users.loginHistory', `${ME}/login-history`, '自分のログイン履歴（過去30日）を取得する'),
     get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する'),

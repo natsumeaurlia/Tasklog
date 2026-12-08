@@ -28,6 +28,26 @@ export async function sha256Hex(str: string): Promise<string> {
   return toHex(digest);
 }
 
+export interface IssuedApiKey {
+  id: number;
+  apiKey: string;
+  createdAt: string;
+}
+
+/** Adds a personal API key for a user. `expiresAt` is a database time, or null for a key that never expires. */
+export async function issueApiKey(
+  db: D1Database,
+  { userId, memo, expiresAt }: { userId: number; memo: string; expiresAt: string | null }
+): Promise<IssuedApiKey> {
+  const createdAt = nowSql();
+  const apiKey = `pk_${randomHex(20)}`;
+  const res = await db
+    .prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(userId, apiKey, memo, expiresAt, createdAt)
+    .run();
+  return { id: res.meta.last_row_id, apiKey, createdAt };
+}
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomHex(16);
   const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']);

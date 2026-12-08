@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
-import { randomHex, refuseApiKey, requireAuth } from '#server/auth.ts';
+import { issueApiKey, refuseApiKey, requireAuth } from '#server/auth.ts';
 import type { AuthGuard } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
@@ -75,12 +75,7 @@ export const POST = defineHandler(async (c) => {
     expiresAt = new Date(expiresMs).toISOString().replace('T', ' ').slice(0, 19);
   }
 
-  const now = nowSql();
-  const apiKey = `pk_${randomHex(20)}`;
-  const res = await env.DB.prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(user.id, apiKey, memo, expiresAt, now)
-    .run();
-  const id = res.meta.last_row_id;
+  const { id, apiKey, createdAt: now } = await issueApiKey(env.DB, { userId: user.id, memo, expiresAt });
   await recordAuditLog(env.DB, { user, action: 'APIキーを発行', category: 'security', target: memo || `#${id}`, request });
   const created = { id, api_key: apiKey, memo, expires_at: expiresAt, last_used_at: null, created_at: now };
   return json({ api_key: present(created, now) }, 201);

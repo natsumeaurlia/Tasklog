@@ -1,0 +1,215 @@
+import { describe, it } from 'bun:test';
+import assert from 'node:assert/strict';
+import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import * as cliAuthRequestRoute from '../../routes/api/cli-auth/requests/[code].ts';
+import * as cliAuthRequestsRoute from '../../routes/api/cli-auth/requests/index.ts';
+import * as cliAuthTokenRoute from '../../routes/api/cli-auth/token.ts';
+import * as projectsRoute from '../../routes/api/projects/index.ts';
+import * as apiKeysRoute from '../../routes/api/users/me/api-keys/index.ts';
+import { createSession, sha256Hex, sqlTime } from '../../server/auth.ts';
+import { pruneCliAuthRequests } from '../../server/cli-auth.ts';
+import type { Env } from '../../server/types.ts';
+import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createRouteApp } from '../helpers/route-app.ts';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+async function harness() {
+  const { DB, sqlite } = createMemoryDb();
+  await seedDemoDataIfEmpty({ DB });
+  const app = createRouteApp({ DB } as unknown as Env, {
+    '/api/cli-auth/requests': cliAuthRequestsRoute,
+    '/api/cli-auth/requests/:code': cliAuthRequestRoute,
+    '/api/cli-auth/token': cliAuthTokenRoute,
+    '/api/projects': projectsRoute,
+    '/api/users/me/api-keys': apiKeysRoute,
+  });
+  const idOf = (handle: string) => (sqlite.prepare('SELECT id FROM users WHERE user_id = ?').get(handle) as { id: number }).id;
+  async function sessionOf(handle: string): Promise<Record<string, string>> {
+    const { token } = await createSession(DB, idOf(handle));
+    return { Cookie: `tasklog_session=${token}` };
+  }
+  const start = (clientName = 'dev-laptop') =>
+    app.request('/api/cli-auth/requests', { method: 'POST', body: { client_name: clientName, client_version: '2.2.0' } });
+  const poll = (deviceCode: string) => app.request('/api/cli-auth/token', { method: 'POST', body: { device_code: deviceCode } });
+  const view = (code: string, headers: Record<string, string>) => app.request(`/api/cli-auth/requests/${code}`, { headers });
+  const decide = (code: string, headers: Record<string, string>, body: Record<string, unknown>) =>
+    app.request(`/api/cli-auth/requests/${code}`, { method: 'POST', headers, body });
+  const countKeys = () => (sqlite.prepare('SELECT COUNT(*) AS c FROM api_keys').get() as { c: number }).c;
+  return { DB, sqlite, app, idOf, sessionOf, start, poll, view, decide, countKeys };
+}
+
+describe('CLI sign-in through the browser', () => {
+  it('issues a working key once, after the browser approves', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const started = await h.start();
+    assert.equal(started.status, 201);
+    const { device_code: deviceCode, user_code: userCode, verification_path: path, expires_in: ttl, interval } = started.data;
+    assert.match(deviceCode, /^[0-9a-f]{64}$/);
+    assert.match(userCode, /^[BCDFGHJKLMNPQRSTVWXZ]{4}-[BCDFGHJKLMNPQRSTVWXZ]{4}$/);
+    assert.deepEqual([path, ttl, interval], [`/cli-auth?code=${userCode}`, 600, 3]);
+
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'pending' });
+    const shown = await h.view(userCode, admin);
+    assert.equal(shown.status, 200);
+    assert.equal(shown.data.request.client_name, 'dev-laptop');
+    assert.equal(shown.data.request.client_version, '2.2.0');
+    assert.equal(shown.data.request.requester_ip, '127.0.0.1');
+    assert.equal(shown.data.request.status, 'pending');
+
+    const keysBefore = h.countKeys();
+    const approved = await h.decide(userCode, admin, { action: 'approve', expires_in_days: 30 });
+    assert.deepEqual([approved.status, approved.data], [200, { ok: true, status: 'approved' }]);
+    assert.equal(h.countKeys(), keysBefore, 'approving alone creates no key');
+
+    const taken = await h.poll(deviceCode);
+    assert.equal(taken.data.status, 'approved');
+    assert.match(taken.data.api_key, /^pk_[0-9a-f]{40}$/);
+    assert.deepEqual(taken.data.user, { user_id: 'admin', name: '山田 太郎' });
+    const row = h.sqlite.prepare('SELECT user_id, memo, expires_at FROM api_keys WHERE api_key = ?').get(taken.data.api_key) as {
+      user_id: number;
+      memo: string;
+      expires_at: string;
+    };
+    assert.equal(row.user_id, h.idOf('admin'));
+    assert.equal(row.memo, 'tasklog CLI（dev-laptop）');
+    assert.equal(row.expires_at, taken.data.expires_at);
+    assert.ok(Math.abs(Date.parse(`${row.expires_at.replace(' ', 'T')}Z`) - (Date.now() + 30 * DAY_MS)) < 60_000, row.expires_at);
+
+    const asKey = { 'X-API-Key': taken.data.api_key };
+    assert.equal((await h.app.request('/api/projects', { headers: asKey })).status, 200);
+    assert.equal((await h.app.request('/api/users/me/api-keys', { headers: asKey })).data.error.code, 'SESSION_REQUIRED');
+
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'expired' }, 'the key is handed out once');
+    assert.equal(h.countKeys(), keysBefore + 1);
+
+    const audit = h.sqlite
+      .prepare("SELECT action, target, details_json FROM audit_logs WHERE action IN ('CLIのログインを許可', 'APIキーを発行') ORDER BY id")
+      .all() as { action: string; target: string; details_json: string }[];
+    assert.deepEqual(
+      audit.map(({ action, target, details_json: details }) => [action, target, JSON.parse(details)]),
+      [
+        ['CLIのログインを許可', 'dev-laptop', { requester_ip: '127.0.0.1' }],
+        ['APIキーを発行', 'tasklog CLI（dev-laptop）', { via: 'cli' }],
+      ]
+    );
+  });
+
+  it('stores only hashes of the codes, and finds a code typed in any case with or without the hyphen', async () => {
+    const h = await harness();
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    const stored = h.sqlite.prepare('SELECT * FROM cli_auth_requests').all() as Record<string, unknown>[];
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].device_code_hash, await sha256Hex(deviceCode));
+    assert.equal(stored[0].user_code_hash, await sha256Hex(userCode.replace('-', '')));
+    for (const value of Object.values(stored[0])) {
+      assert.ok(!String(value).includes(deviceCode) && !String(value).includes(userCode.replace('-', '')), String(value));
+    }
+
+    const admin = await h.sessionOf('admin');
+    const typed = await h.view(userCode.replace('-', '').toLowerCase(), admin);
+    assert.equal(typed.status, 200);
+    assert.equal(typed.data.request.client_name, 'dev-laptop');
+  });
+
+  it('does not let an API key, a signed-out browser or a session held at MFA enrolment approve', async () => {
+    const h = await harness();
+    const { user_code: userCode } = (await h.start()).data;
+    const asKey = { 'X-API-Key': seededApiKey(h.sqlite, 'admin') };
+    for (const res of [await h.view(userCode, asKey), await h.decide(userCode, asKey, { action: 'approve' })]) {
+      assert.deepEqual([res.status, res.data.error.code], [403, 'SESSION_REQUIRED']);
+    }
+    for (const res of [await h.view(userCode, {}), await h.decide(userCode, {}, { action: 'approve' })]) {
+      assert.deepEqual([res.status, res.data.error.code], [401, 'UNAUTHORIZED']);
+    }
+
+    h.sqlite.prepare('UPDATE org_settings SET require_mfa = 1 WHERE id = 1').run();
+    const held = await h.decide(userCode, await h.sessionOf('admin'), { action: 'approve' });
+    assert.deepEqual([held.status, held.data.error.code], [403, 'MFA_SETUP_REQUIRED']);
+    assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
+  });
+
+  it('ends a denied request, and refuses a second decision', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    assert.deepEqual((await h.decide(userCode, admin, { action: 'deny' })).data, { ok: true, status: 'denied' });
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
+    const again = await h.decide(userCode, admin, { action: 'approve' });
+    assert.deepEqual([again.status, again.data.error.code], [409, 'CLI_AUTH_NOT_PENDING']);
+    const denials = h.sqlite.prepare("SELECT COUNT(*) AS c FROM audit_logs WHERE action = 'CLIのログインを拒否'").get() as { c: number };
+    assert.equal(denials.c, 1);
+  });
+
+  it('refuses a lifetime the screen does not offer, and an action it does not know', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const { user_code: userCode } = (await h.start()).data;
+    assert.equal((await h.decide(userCode, admin, { action: 'approve', expires_in_days: 7 })).status, 400);
+    assert.equal((await h.decide(userCode, admin, { action: 'maybe' })).status, 400);
+    assert.deepEqual((await h.decide(userCode, admin, { action: 'approve', expires_in_days: null })).data, {
+      ok: true,
+      status: 'approved',
+    });
+  });
+
+  it('neither shows, approves nor hands out a request that has lapsed', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    h.sqlite.prepare('UPDATE cli_auth_requests SET expires_at = ?').run(sqlTime(Date.now() - 1000));
+    assert.equal((await h.view(userCode, admin)).data.error.code, 'CLI_AUTH_NOT_FOUND');
+    assert.equal((await h.decide(userCode, admin, { action: 'approve' })).status, 409);
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'expired' });
+
+    const second = (await h.start()).data;
+    await h.decide(second.user_code, admin, { action: 'approve' });
+    h.sqlite.prepare('UPDATE cli_auth_requests SET expires_at = ?').run(sqlTime(Date.now() - 1000));
+    const keys = h.countKeys();
+    assert.deepEqual((await h.poll(second.device_code)).data, { status: 'expired' });
+    assert.equal(h.countKeys(), keys);
+  });
+
+  it('issues no key for a user suspended after approving', async () => {
+    const h = await harness();
+    const { device_code: deviceCode, user_code: userCode } = (await h.start()).data;
+    await h.decide(userCode, await h.sessionOf('sato'), { action: 'approve' });
+    h.sqlite.prepare("UPDATE users SET status = 'suspended' WHERE user_id = 'sato'").run();
+    const keys = h.countKeys();
+    assert.deepEqual((await h.poll(deviceCode)).data, { status: 'denied' });
+    assert.equal(h.countKeys(), keys);
+  });
+
+  it('limits how often one address starts or guesses', async () => {
+    const h = await harness();
+    for (let i = 0; i < 10; i++) assert.equal((await h.start()).status, 201);
+    const eleventh = await h.start();
+    assert.equal(eleventh.status, 429);
+    assert.ok(Number(eleventh.headers.get('Retry-After')) > 0);
+
+    for (let i = 0; i < 30; i++) assert.equal((await h.poll('0'.repeat(64))).data.error.code, 'CLI_AUTH_NOT_FOUND');
+    const guessed = await h.poll('0'.repeat(64));
+    assert.equal(guessed.status, 429);
+    assert.ok(Number(guessed.headers.get('Retry-After')) > 0);
+
+    const admin = await h.sessionOf('admin');
+    for (let i = 0; i < 30; i++) assert.equal((await h.view('BBBB-BBBB', admin)).status, 404);
+    assert.equal((await h.view('BBBB-BBBB', admin)).status, 429);
+  });
+
+  it('prunes requests an hour after they lapse', async () => {
+    const h = await harness();
+    const now = Date.now();
+    const insert = h.sqlite.prepare('INSERT INTO cli_auth_requests (device_code_hash, user_code_hash, expires_at) VALUES (?, ?, ?)');
+    insert.run('d-old', 'u-old', sqlTime(now - 2 * 60 * 60 * 1000));
+    insert.run('d-recent', 'u-recent', sqlTime(now - 30 * 60 * 1000));
+    insert.run('d-live', 'u-live', sqlTime(now + 5 * 60 * 1000));
+    assert.equal(await pruneCliAuthRequests(h.DB, now), 1);
+    const left = h.sqlite.prepare('SELECT device_code_hash FROM cli_auth_requests ORDER BY id').all() as { device_code_hash: string }[];
+    assert.deepEqual(
+      left.map((row) => row.device_code_hash),
+      ['d-recent', 'd-live']
+    );
+  });
+});
