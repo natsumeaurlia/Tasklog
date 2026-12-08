@@ -438,14 +438,13 @@ describe('manual run and scheduled cron execution', () => {
     const logged = console.error;
     console.error = () => {};
     try {
-      await assert.rejects(
-        scheduledRecurringCron({ cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} }, w.env, {
+      await assert.rejects(async () => {
+        await scheduledRecurringCron({ cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} }, w.env, {
           waitUntil() {},
           passThroughOnException() {},
           props: {},
-        } as unknown as ExecutionContext),
-        /rate_limits/
-      );
+        } as unknown as ExecutionContext);
+      }, /rate_limits/);
     } finally {
       console.error = logged;
     }
