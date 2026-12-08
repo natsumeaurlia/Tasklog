@@ -238,8 +238,8 @@ export interface ImportFinishRequest {
 /** Largest file sent in one request; a larger one goes in parts of this size. */
 export const SINGLE_UPLOAD_LIMIT = 32 * 1024 * 1024;
 
-/** Limits of one `POST .../issues` request. */
-export const ISSUE_REQUEST_LIMITS = { issues: 50, comments: 200, bytes: 900 * 1024 } as const;
+/** Limits of one `POST .../issues` request. The body counts as UTF-8 bytes of its JSON; 900KB read as 900,000. */
+export const ISSUE_REQUEST_LIMITS = { issues: 50, comments: 200, bytes: 900_000 } as const;
 
 const encoder = new TextEncoder();
 const jsonBytes = (value: unknown): number => encoder.encode(JSON.stringify(value)).length;
