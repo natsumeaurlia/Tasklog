@@ -1421,8 +1421,9 @@ function rememberReturnTo(): void {
 function takeReturnTo(): string | null {
   try {
     const target = sessionStorage.getItem(RETURN_TO_KEY);
+    if (target === null) return null;
     sessionStorage.removeItem(RETURN_TO_KEY);
-    return target !== null && RETURN_TO_PATTERN.test(target) ? target : null;
+    return RETURN_TO_PATTERN.test(target) ? target : null;
   } catch (err) {
     console.error('Failed to read the page to return to after sign-in:', err);
     return null;
@@ -1453,7 +1454,7 @@ async function route() {
     takeReturnTo();
     const { renderCliAuth } = await import('./views/cli-auth.ts');
     if (seq !== navSeq) return;
-    await renderCliAuth(appEl);
+    await renderCliAuth(appEl, () => seq === navSeq);
     return;
   }
 

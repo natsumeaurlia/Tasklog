@@ -1,5 +1,14 @@
 import { api, esc, formatDateTime, navigate, state } from '../api.ts';
-import type { ApiData, ApiError } from '../api.ts';
+
+interface CliAuthRequest {
+  client_name: string;
+  client_version: string;
+  requester_ip: string;
+  requester_location: string;
+  created_at: string;
+  expires_at: string;
+  status: 'pending' | 'approved' | 'denied' | 'consumed';
+}
 
 /** The lifetimes the server accepts for the key, in days, with the one selected first. */
 const LIFETIMES: readonly { value: string; label: string }[] = [
@@ -10,6 +19,12 @@ const LIFETIMES: readonly { value: string; label: string }[] = [
 ];
 const DEFAULT_LIFETIME = '90';
 const RESTART = 'ターミナルで <code>tasklog auth login</code> をやり直してください。';
+
+function errorDetails(err: unknown): { status?: number; message: string } {
+  const status = typeof err === 'object' && err !== null && 'status' in err && typeof err.status === 'number' ? err.status : undefined;
+  const message = err instanceof Error && err.message ? err.message : '通信エラーが発生しました';
+  return { status, message };
+}
 
 /** A user code as typed, in any case and with or without the hyphen, as `WDJB-MJHT`; null when it cannot be one. */
 function readCode(input: string): string | null {
@@ -68,7 +83,7 @@ function factRow(label: string, value: string): string {
   return `<dt>${esc(label)}</dt><dd>${value || '<span class="text-muted">不明</span>'}</dd>`;
 }
 
-function drawApproval(container: HTMLElement, code: string, request: ApiData): void {
+function drawApproval(container: HTMLElement, code: string, request: CliAuthRequest, isCurrent: () => boolean): void {
   const client = [request.client_name, request.client_version ? `tasklog ${request.client_version}` : '']
     .filter(Boolean)
     .map((part) => esc(part))
@@ -105,48 +120,59 @@ function drawApproval(container: HTMLElement, code: string, request: ApiData): v
   );
 
   const form = container.querySelector<HTMLFormElement>('#cli-auth-decision')!;
-  const buttons = [...form.querySelectorAll<HTMLButtonElement>('button')];
+  const lifetimeSelect = form.querySelector<HTMLSelectElement>('#cli-auth-lifetime')!;
+  const controls: (HTMLButtonElement | HTMLSelectElement)[] = [...form.querySelectorAll<HTMLButtonElement>('button'), lifetimeSelect];
+  let submitting = false;
   async function decide(action: 'approve' | 'deny'): Promise<void> {
-    const lifetime = container.querySelector<HTMLSelectElement>('#cli-auth-lifetime')!.value;
+    if (submitting) return;
+    submitting = true;
+    const lifetime = lifetimeSelect.value;
     const body = action === 'approve' ? { action, expires_in_days: lifetime === '' ? null : Number(lifetime) } : { action };
-    for (const button of buttons) button.disabled = true;
+    for (const control of controls) control.disabled = true;
     try {
       await api(`/api/cli-auth/requests/${encodeURIComponent(code)}`, { method: 'POST', body });
     } catch (err) {
-      const { message } = err as ApiError;
+      if (!isCurrent()) return;
+      const { message } = errorDetails(err);
       drawMessage(container, '処理できませんでした', `${esc(message)}。${RESTART}`);
       return;
     }
+    if (!isCurrent()) return;
     if (action === 'approve') drawMessage(container, '許可しました', 'ターミナルに戻ってください。このタブは閉じて構いません。');
     else drawMessage(container, '拒否しました', 'この CLI にはログインさせません。');
   }
   form.onsubmit = (e: SubmitEvent) => {
     e.preventDefault();
-    decide('approve');
+    void decide('approve');
   };
-  container.querySelector<HTMLButtonElement>('#cli-auth-deny')!.onclick = () => decide('deny');
+  container.querySelector<HTMLButtonElement>('#cli-auth-deny')!.onclick = () => {
+    void decide('deny');
+  };
 }
 
 /** `/cli-auth?code=XXXX-XXXX`: shows a sign-in the tasklog CLI started, and lets the signed-in user approve or deny it. */
-export async function renderCliAuth(container: HTMLElement): Promise<void> {
+export async function renderCliAuth(container: HTMLElement, isCurrent: () => boolean = () => true): Promise<void> {
   const code = readCode(new URLSearchParams(location.search).get('code') ?? '');
   if (!code) {
     drawCodeForm(container);
     return;
   }
   drawMessage(container, 'CLI のログイン', '読み込み中です...');
-  let request: ApiData;
+  let request: CliAuthRequest;
   try {
-    request = (await api(`/api/cli-auth/requests/${encodeURIComponent(code)}`)).request;
+    const data: { request: CliAuthRequest } = await api(`/api/cli-auth/requests/${encodeURIComponent(code)}`);
+    request = data.request;
   } catch (err) {
-    const { status, message } = err as ApiError;
+    if (!isCurrent()) return;
+    const { status, message } = errorDetails(err);
     if (status === 404) drawMessage(container, '確認コードが見つかりません', `この確認コードは無効か、期限が切れています。${RESTART}`);
     else drawMessage(container, '読み込めませんでした', esc(message));
     return;
   }
+  if (!isCurrent()) return;
   if (request.status !== 'pending') {
     drawMessage(container, 'このログイン要求は処理済みです', `既に許可または拒否されています。${RESTART}`);
     return;
   }
-  drawApproval(container, code, request);
+  drawApproval(container, code, request, isCurrent);
 }
