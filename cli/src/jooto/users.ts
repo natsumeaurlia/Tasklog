@@ -82,6 +82,14 @@ export function decideUsers(
   active: readonly TasklogUser[]
 ): UserDecision[] {
   const byEmail = new Map(active.map((user) => [user.email.toLowerCase(), user]));
+  // Unique trimmed display name -> user; null marks a shared name so display-name linking stays unambiguous.
+  const byUniqueName = new Map<string, TasklogUser | null>();
+  if (importer.isAdmin) {
+    for (const candidate of active) {
+      const name = candidate.name.trim();
+      byUniqueName.set(name, byUniqueName.has(name) ? null : candidate);
+    }
+  }
   return users.map((user) => {
     const decision = (result: UserDecision['result'], by: UserDecision['by'], userId: number | null, link?: number | null) => ({
       ref: user.ref,
@@ -102,8 +110,8 @@ export function decideUsers(
       return importer.isAdmin ? decision('invite', by, null) : decision('none', null, null);
     }
     if (importer.isAdmin) {
-      const same = active.filter((candidate) => candidate.name.trim() === user.name.trim());
-      if (same.length === 1) return decision('existing', 'name', same[0].id, same[0].id);
+      const unique = byUniqueName.get(user.name.trim());
+      if (unique) return decision('existing', 'name', unique.id, unique.id);
     }
     return decision('none', null, null);
   });

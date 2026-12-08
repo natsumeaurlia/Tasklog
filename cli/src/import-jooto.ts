@@ -345,14 +345,25 @@ function sortAttachments(project: ProjectImport, source: JootoSource, options: O
 
 const isLost = (reason: SkipReason): boolean => reason === 'too_large' || reason === 'missing';
 
+/** Non-empty file lists grouped in the display order of `SKIP_TEXT`. */
+function skippedByReason(
+  skipped: Prepared['skipped'],
+  filter: (reason: SkipReason) => boolean = () => true
+): { reason: SkipReason; files: string[] }[] {
+  const out: { reason: SkipReason; files: string[] }[] = [];
+  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
+    if (!filter(reason)) continue;
+    const files = skipped.filter((skip) => skip.reason === reason).map((skip) => skip.attachment.filename);
+    if (files.length > 0) out.push({ reason, files });
+  }
+  return out;
+}
+
 /** What the Home page lists as not moved: what the input lacks, the viewers left out, and each attachment not sent. */
 function homeNotes(project: ProjectImport, source: JootoSource, skipped: Prepared['skipped']): string[] {
   const notes = [...source.notes];
   if (project.excluded_viewers.length > 0) notes.push(`閲覧者 ${project.excluded_viewers.length} 人は招待していない`);
-  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
-    const files = skipped.filter((skip) => skip.reason === reason).map((skip) => skip.attachment.filename);
-    if (files.length > 0) notes.push(`${SKIP_TEXT[reason]} ${files.length} 個: ${files.join('、')}`);
-  }
+  for (const { reason, files } of skippedByReason(skipped)) notes.push(`${SKIP_TEXT[reason]} ${files.length} 個: ${files.join('、')}`);
   return notes;
 }
 
@@ -486,10 +497,8 @@ function projectLines(prepared: Prepared, label: string, options: Options): stri
     lines.push(
       `  招待しない閲覧者: ${project.excluded_viewers.length} 人（${project.excluded_viewers.join('、')}）。含めるなら --include-viewers`
     );
-  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
-    const files = prepared.skipped.filter((skip) => skip.reason === reason).map((skip) => skip.attachment.filename);
-    if (files.length > 0) lines.push(`  ${SKIP_TEXT[reason]}: ${files.length} 個（${files.join('、')}）`);
-  }
+  for (const { reason, files } of skippedByReason(prepared.skipped))
+    lines.push(`  ${SKIP_TEXT[reason]}: ${files.length} 個（${files.join('、')}）`);
   return lines;
 }
 
@@ -743,9 +752,7 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
       warnings.push(warning);
     }
   }
-  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
-    const files = prepared.skipped.filter((skip) => skip.reason === reason && isLost(reason)).map((skip) => skip.attachment.filename);
-    if (files.length === 0) continue;
+  for (const { reason, files } of skippedByReason(prepared.skipped, isLost)) {
     const warning = `${target.project_key}: ${SKIP_TEXT[reason]} ${files.length} 個（${files.join('、')}）。Home の Wiki にも書きました`;
     io.err(`警告: ${warning}`);
     warnings.push(warning);
@@ -860,6 +867,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
       const refs = new Set(p.project.bundle.users.map((user) => user.ref));
       return decisions.filter((decision) => refs.has(decision.ref));
     };
+    const allShownDecisions = () => [...new Map(prepared.flatMap(shown).map((d) => [d.ref, d])).values()];
     const report = (ok: boolean, imported: ProjectOutcome[] | null) => ({
       ok,
       partial: prepared.some((p) => p.skipped.some((skip) => isLost(skip.reason))),
@@ -883,8 +891,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
         throw new UsageError(['何も送らずに止めました:', ...problems.map((problem) => `  - ${problem}`)].join('\n'));
       }
       for (const warning of warnings) io.err(`警告: ${warning}`);
-      const all = prepared.flatMap((p) => shown(p));
-      userSummary([...new Map(all.map((d) => [d.ref, d])).values()], importer).forEach((line) => io.err(line));
+      userSummary(allShownDecisions(), importer).forEach((line) => io.err(line));
       const push: Push = { run, connection: connection!, transport, record, prepared, keepBundles };
       imported = [];
       for (const [index, action] of actions.entries())
@@ -903,7 +910,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
         if (action) io.out(`  Tasklog: ${actionText(action)}`);
       });
       const lines = [
-        ...(importer ? ['', ...userLines([...new Map(prepared.flatMap(shown).map((d) => [d.ref, d])).values()], importer)] : []),
+        ...(importer ? ['', ...userLines(allShownDecisions(), importer)] : []),
         ...(problems.length > 0 ? ['', '直接取り込むと、次の理由で何も送らずに止まります:', ...problems.map((p) => `  - ${p}`)] : []),
         '',
         `合計: ${describeCounts(total)}`,

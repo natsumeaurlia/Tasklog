@@ -77,6 +77,23 @@ export class ImportRecord {
     this.save();
   }
 
+  /** Records one uploaded attachment and writes the file at once, so stopping mid-run keeps it. */
+  recordAttachment(entry: string, sourceKey: string, id: number): void {
+    const current = this.get(entry);
+    if (!current) return;
+    current.attachments[sourceKey] = { id };
+    this.save();
+  }
+
+  /** Records attachments already found on the server in one atomic write. */
+  recordAttachments(entry: string, pairs: readonly [sourceKey: string, id: number][]): void {
+    if (pairs.length === 0) return;
+    const current = this.get(entry);
+    if (!current) return;
+    for (const [sourceKey, id] of pairs) current.attachments[sourceKey] = { id };
+    this.save();
+  }
+
   delete(entry: string): void {
     delete this.data.imports[entry];
     this.save();

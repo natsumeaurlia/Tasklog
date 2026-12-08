@@ -4,7 +4,7 @@ import type { TasklogBundle, UserLinkChoices } from '../../../importers/bundle.t
 import type { ImportRecord } from './record.ts';
 import type { Importer, TasklogUser } from './users.ts';
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
+export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 const get = (transport: Transport, path: string, query: Record<string, string> = {}) => send(transport, { method: 'GET', path, query });
 
 /** The person importing. A guest is stopped here, as the import API would stop them, before anything is read. */

@@ -8,6 +8,9 @@ import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { JootoImportDeps } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
+import { ImportRecord } from '../../cli/src/jooto/record.ts';
+import { sendAttachments } from '../../cli/src/jooto/upload.ts';
+import { decideUsers } from '../../cli/src/jooto/users.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as downloadRoute from '../../routes/api/attachments/[id]/download.ts';
 import * as meRoute from '../../routes/api/auth/me.ts';
@@ -511,5 +514,85 @@ describe('tasklog import jooto: attachments', () => {
     assert.ok(seen.every((r) => r.method === 'GET'));
     assert.match(second.err, /開発 Alpha: 取り込み済みのため飛ばしました（MONE/);
     assert.match(second.err, /営業チーム: 取り込み済みのため飛ばしました（MTWO/);
+  });
+
+  it('bounds reads to maxBytes + 1 for unknown-size attachments and skips shared display names in decideUsers', async () => {
+    const readArgs: [string, number | undefined, number | undefined][] = [];
+    const recHome = path.join(scratch, 'bounded-rec');
+    fs.mkdirSync(recHome, { recursive: true });
+    const record = ImportRecord.open({ TASKLOG_CONFIG: path.join(recHome, 'config.json') }, 'http://example.test', {
+      kind: 'jooto:org_zip',
+      fingerprint: 'bounded',
+    });
+    const entry = ImportRecord.entryKey('b1', 'BND');
+    record.set(entry, {
+      status: 'imported',
+      started_at: '2026-12-09T00:00:00.000Z',
+      expected: { issues: 1, comments: 0 },
+      project: { id: 1, project_key: 'BND' },
+      attachments: {},
+    });
+    const sent = await sendAttachments(
+      {
+        io: {
+          env: {},
+          out: () => {},
+          err: () => {},
+          interactive: false,
+          readInput: () => Promise.resolve(''),
+          inputLines: async function* () {},
+          ask: () => Promise.resolve(''),
+          connect: httpTransport,
+          fetch: () => Promise.reject(new Error('must not upload oversized attachment')),
+        },
+        connection: { url: 'http://example.test', apiKey: 'k' },
+        transport: () => Promise.resolve({ status: 200, data: { issue: { id: 42 }, attachments: [] } }),
+        project: { id: 1, project_key: 'BND' },
+        files: {
+          read: (locator, start, end) => {
+            readArgs.push([locator, start, end]);
+            return Promise.resolve(new Uint8Array((end ?? 100) - (start ?? 0)));
+          },
+          pieces: async function* () {},
+        },
+        record,
+        entry,
+        maxBytes: 16,
+      },
+      [
+        {
+          source_key: 'a1',
+          key_id: 1,
+          filename: 'huge.bin',
+          content_type: 'application/octet-stream',
+          size: null,
+          locator: 'att/huge.bin',
+        },
+      ],
+      () => {}
+    );
+    assert.deepEqual(readArgs, [['att/huge.bin', 0, 17]]);
+    assert.deepEqual(sent, { sent: 0, found: 0, tooLarge: ['huge.bin'] });
+
+    const decisions = decideUsers(
+      [
+        { ref: 'u1', name: '一意 太郎', email: '' },
+        { ref: 'u2', name: '同名 花子', email: '' },
+      ],
+      {},
+      { id: 1, isAdmin: true },
+      [
+        { id: 10, email: 'a@example.com', name: '一意 太郎' },
+        { id: 11, email: 'b@example.com', name: '同名 花子' },
+        { id: 12, email: 'c@example.com', name: '同名 花子' },
+      ]
+    );
+    assert.deepEqual(
+      decisions.map((d) => [d.ref, d.result, d.user_id]),
+      [
+        ['u1', 'existing', 10],
+        ['u2', 'none', null],
+      ]
+    );
   });
 });
