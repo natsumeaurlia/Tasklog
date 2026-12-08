@@ -5,51 +5,8 @@ import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
 import { requireProject } from '#server/projects.ts';
+import { parseCsvRows } from '../../../../../importers/csv.ts';
 import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
-
-function parseCsvRows(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  const clean = text.replace(/^\uFEFF/, '');
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    if (inQuotes) {
-      if (ch === '"' && clean[i + 1] === '"') {
-        field += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      row.push(field);
-      field = '';
-    } else if (ch === '\r' && clean[i + 1] === '\n') {
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = '';
-      i++;
-    } else if (ch === '\n') {
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += ch;
-    }
-  }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    rows.push(row);
-  }
-  return rows;
-}
 
 /** The header names each issue column is read from: Tasklog's own CSV export and Backlog's. */
 const COLUMNS = {
