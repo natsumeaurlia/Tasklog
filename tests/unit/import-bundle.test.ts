@@ -1,5 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import { serverKeys } from '../../cli/src/jooto/push.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as exportJsonRoute from '../../routes/api/projects/[key]/export/json.ts';
@@ -622,6 +623,23 @@ describe('importing a Tasklog JSON bundle', () => {
       .all(res.data.project.id)
       .map((r) => (r as Row).h);
     assert.deepEqual(heads, [bound, bound]);
+  });
+
+  it('gives one asked-for key the keys the Jooto CLI looks for a cut-off send under, in the same order', async () => {
+    const { app, as } = await workspace();
+    for (const asked of ['PIN', 'ABCDEFGHIJKLMNOPQRSTUVWXY', 'low-er case_1', 'Q']) {
+      const given: string[] = [];
+      for (let n = 0; n < 4; n++) {
+        const res = await app.request('/api/migration/json/import', {
+          method: 'POST',
+          headers: as('admin'),
+          body: { format: 'tasklog-export-v1', project: { project_key: asked, name: 'キー' } },
+        });
+        assert.equal(res.status, 201, JSON.stringify(res.data));
+        given.push(res.data.project.project_key);
+      }
+      assert.deepEqual(given, serverKeys(asked, 4), asked);
+    }
   });
 
   it('refuses categories whose refs repeat or that an issue names by a ref no category has, and links by ref or by name otherwise', async () => {

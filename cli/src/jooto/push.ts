@@ -26,10 +26,11 @@ export async function activeUsers(transport: Transport): Promise<TasklogUser[]> 
   );
 }
 
+const invalidResponse = () => new ApiError(502, 'INVALID_RESPONSE', 'Tasklog サーバーから不正な応答が返りました');
+
 interface FoundProject {
   id: number;
   project_key: string;
-  created_by: number | null;
 }
 
 /** The project with this key the importer can see, or null. */
@@ -42,70 +43,105 @@ async function projectAt(transport: Transport, key: string): Promise<FoundProjec
     throw err;
   }
   const project = isRecord(data) && isRecord(data.project) ? data.project : null;
-  if (!project || typeof project.id !== 'number') throw new ApiError(502, 'INVALID_RESPONSE', 'Tasklog サーバーから不正な応答が返りました');
+  if (!project || typeof project.id !== 'number') throw invalidResponse();
+  return { id: project.id, project_key: String(project.project_key) };
+}
+
+/** The last line of the Home page a direct import sends. */
+export const importIdLine = (importId: string): string => `移行 ID: ${importId}`;
+
+/** `bundle` as a direct import sends it: its Home page ends with the import ID. The JSON written with `-o` has none. */
+export function withImportId(bundle: TasklogBundle, importId: string): TasklogBundle {
   return {
-    id: project.id,
-    project_key: String(project.project_key),
-    created_by: typeof project.created_by === 'number' ? project.created_by : null,
+    ...bundle,
+    wikis: (bundle.wikis ?? []).map((wiki) =>
+      wiki.name === 'Home' ? { ...wiki, content: `${wiki.content}\n\n---\n\n${importIdLine(importId)}` } : wiki
+    ),
   };
 }
 
-const invalidResponse = () => new ApiError(502, 'INVALID_RESPONSE', 'Tasklog サーバーから不正な応答が返りました');
+/** How many keys a send without an answer is looked for under. */
+const KEYS_LOOKED_AT = 20;
 
-async function issueTotal(transport: Transport, key: string): Promise<number> {
-  const data = await get(transport, `/api/projects/${encodeURIComponent(key)}/issues`, { limit: '1' });
-  if (!isRecord(data) || typeof data.total !== 'number') throw invalidResponse();
-  return data.total;
+/** The keys the server gives a project that asks for `key`, in its order: `key` as the server cleans it, then `_2`, `_3`... */
+export function serverKeys(key: string, count = KEYS_LOOKED_AT): string[] {
+  let base = key
+    .toUpperCase()
+    .replace(/[^A-Z0-9_]/g, '')
+    .slice(0, 20);
+  if (base.length < 2) base = 'IMPORT';
+  return [base, ...Array.from({ length: count - 1 }, (_, i) => `${base}_${i + 2}`)];
 }
 
-async function hasHomeWiki(transport: Transport, key: string): Promise<boolean> {
-  const data = await get(transport, `/api/projects/${encodeURIComponent(key)}/wikis`);
-  if (!isRecord(data) || !Array.isArray(data.wikis)) throw invalidResponse();
-  return data.wikis.some((wiki: unknown) => isRecord(wiki) && wiki.name === 'Home');
+/** A project's Home page, or null when it has none or the Wiki is off. */
+async function homePage(transport: Transport, key: string): Promise<{ content: string; whole: boolean } | null> {
+  let data: unknown;
+  try {
+    data = await get(transport, `/api/projects/${encodeURIComponent(key)}/wikis/Home`);
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 404 || err.status === 403)) return null;
+    throw err;
+  }
+  if (!isRecord(data) || !isRecord(data.wiki) || typeof data.wiki.content !== 'string' || !Array.isArray(data.revisions))
+    throw invalidResponse();
+  // The import writes version 1 of each page in its last write, so the project is whole once it is there.
+  return { content: data.wiki.content, whole: data.revisions.some((revision: unknown) => isRecord(revision) && revision.version === 1) };
 }
 
-/** A time the server wrote, `YYYY-MM-DD HH:MM:SS` in UTC, as milliseconds. */
-const serverTime = (value: unknown): number => (typeof value === 'string' ? Date.parse(`${value.replace(' ', 'T')}Z`) : Number.NaN);
-
-/** How far the local clock may be from the server's when a project's creation is compared with the time a send started. */
-const CLOCK_SKEW_MS = 10 * 60 * 1000;
+const stop = (reason: string) => ({ action: 'stop', reason }) as const;
 
 /**
- * The projects a send that started at `startedAt` may have made: those the importer can see that the importer made,
- * with the name sent, and the key asked for or that key with `_2`, `_3`..., made after the send started.
+ * What to do with a project whose send got no answer (§6.3), or null to send it again. Its project is the one whose
+ * Home page ends with the send's import ID, under one of the keys the server may have given it. When none does, the
+ * send made nothing only if an administrator, who sees every project, finds a free key among them and can read the
+ * Home page of every project there; otherwise it is sent again only with `resend`.
  */
-async function projectsSentAs(
+async function afterCutOff(
   transport: Transport,
-  asked: { key: string; name: string },
+  importId: unknown,
+  askedKey: string,
   importer: Importer,
-  startedAt: string
-): Promise<FoundProject[]> {
-  const data = await get(transport, '/api/projects');
-  if (!isRecord(data) || !Array.isArray(data.projects)) throw invalidResponse();
-  const keyPattern = new RegExp(`^${asked.key}(_\\d+)?$`, 'i');
-  const since = Date.parse(startedAt) - CLOCK_SKEW_MS;
-  return data.projects.flatMap((project: unknown) =>
-    isRecord(project) &&
-    typeof project.id === 'number' &&
-    typeof project.project_key === 'string' &&
-    keyPattern.test(project.project_key) &&
-    project.name === asked.name &&
-    project.created_by === importer.id &&
-    serverTime(project.created_at) >= since
-      ? [{ id: project.id, project_key: project.project_key, created_by: importer.id }]
-      : []
+  resend: boolean
+): Promise<ProjectAction | null> {
+  const ours: { project: FoundProject; whole: boolean }[] = [];
+  const unreadable: string[] = [];
+  let free = false;
+  if (typeof importId === 'string') {
+    for (const key of serverKeys(askedKey)) {
+      const project = await projectAt(transport, key);
+      if (project === null) {
+        free = true;
+        continue;
+      }
+      const home = await homePage(transport, project.project_key);
+      if (home === null) unreadable.push(project.project_key);
+      else if (home.content.split('\n').includes(importIdLine(importId))) ours.push({ project, whole: home.whole });
+    }
+  }
+  if (ours.length > 1)
+    return stop(
+      `前回の送信の移行 ID を持つプロジェクトが複数あります（${ours.map(({ project }) => project.project_key).join('、')}）。Tasklog で要らないものを削除してから同じコマンドを実行してください`
+    );
+  if (ours.length === 1) {
+    const [{ project, whole }] = ours;
+    if (!whole)
+      return stop(
+        `前回の送信で作られたプロジェクト ${project.project_key} は取り込みが最後まで終わっていません（Wiki の Home に最初の版がありません）。Tasklog で ${project.project_key} を削除してから、--resend を付けて同じコマンドを実行してください`
+      );
+    return { action: 'resume', project, confirmed: true };
+  }
+  if (resend || (importer.isAdmin && free && unreadable.length === 0)) return null;
+  const why =
+    typeof importId !== 'string'
+      ? '記録に移行 ID がありません'
+      : unreadable.length > 0
+        ? `${unreadable.join('、')} は Wiki の Home を読めないため、前回の送信で作られたものか分かりません`
+        : !importer.isAdmin
+          ? 'スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません'
+          : `${askedKey} から ${KEYS_LOOKED_AT} 個のキーがすべて使われています`;
+  return stop(
+    `前回の送信の結果を確かめられません（${why}）。Tasklog で ${askedKey} で始まるキーのプロジェクトを確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
   );
-}
-
-/** Why a project a cut-off send made cannot be taken as imported, or null when the server shows all of it. */
-async function unfinished(transport: Transport, key: string, expectedIssues: number): Promise<string | null> {
-  const total = await issueTotal(transport, key);
-  if (total !== expectedIssues)
-    return `前回の送信が途中で失敗したプロジェクト ${key} が残っています（課題 ${total} / ${expectedIssues} 件）。Tasklog で ${key} を削除してから同じコマンドを実行するか、--target-key で別のキーを指定してください`;
-  // The import writes the Wiki after the issues, and the Home page lists what was not moved.
-  if (!(await hasHomeWiki(transport, key)))
-    return `前回の送信で作られたプロジェクト ${key} に Wiki の Home がありません（取り込みが最後まで終わっていません）。Tasklog で ${key} を削除してから同じコマンドを実行してください`;
-  return null;
 }
 
 /** What to do with one project of the run, decided by GET requests only. */
@@ -123,10 +159,10 @@ export async function decideProject(
   transport: Transport,
   record: ImportRecord,
   entry: string,
-  asked: { key: string; name: string },
-  importer: Importer
+  askedKey: string,
+  importer: Importer,
+  resend: boolean
 ): Promise<ProjectAction> {
-  const askedKey = asked.key;
   const recorded = record.get(entry);
   if ((recorded?.status === 'done' || recorded?.status === 'imported') && recorded.project) {
     const found = await projectAt(transport, recorded.project.project_key);
@@ -136,26 +172,8 @@ export async function decideProject(
     }
   }
   if (recorded?.status === 'sending') {
-    let found = await projectAt(transport, askedKey);
-    if (found === null) {
-      // The key may belong to a project the importer cannot see, and the server then took the next free one.
-      const candidates = await projectsSentAs(transport, asked, importer, recorded.started_at);
-      if (candidates.length > 1)
-        return {
-          action: 'stop',
-          reason: `前回の送信で作られたかもしれないプロジェクトが複数あります（${candidates.map((p) => p.project_key).join('、')}）。Tasklog で中身を確かめて、要らないものを削除してから同じコマンドを実行してください`,
-        };
-      if (candidates.length === 0) return { action: 'new' };
-      found = candidates[0];
-    } else if (found.created_by !== importer.id) {
-      return {
-        action: 'stop',
-        reason: `プロジェクトキー ${askedKey} は別の人が作ったプロジェクトに使われています。--target-key で別のキーを指定してください`,
-      };
-    }
-    const reason = await unfinished(transport, found.project_key, recorded.expected.issues);
-    if (reason !== null) return { action: 'stop', reason };
-    return { action: 'resume', project: { id: found.id, project_key: found.project_key }, confirmed: true };
+    const action = await afterCutOff(transport, recorded.import_id, askedKey, importer, resend);
+    if (action !== null) return action;
   }
   if ((await projectAt(transport, askedKey)) !== null)
     return { action: 'stop', reason: `プロジェクトキー ${askedKey} は既に使われています。--target-key で別のキーを指定してください` };

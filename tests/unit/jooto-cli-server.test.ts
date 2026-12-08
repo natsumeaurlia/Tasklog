@@ -18,9 +18,7 @@ import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as uploadRoute from '../../routes/api/projects/[key]/files/upload.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
-import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
-import * as wikisRoute from '../../routes/api/projects/[key]/wikis/index.ts';
-import * as projectsRoute from '../../routes/api/projects/index.ts';
+import * as wikiRoute from '../../routes/api/projects/[key]/wikis/[...wiki].ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
 import { UsageError } from '../../spec/client.ts';
@@ -44,10 +42,8 @@ afterAll(() => {
 const ROUTES = {
   '/api/auth/me': meRoute,
   '/api/users': usersRoute,
-  '/api/projects': projectsRoute,
   '/api/projects/:key': projectRoute,
-  '/api/projects/:key/issues': issuesRoute,
-  '/api/projects/:key/wikis': wikisRoute,
+  '/api/projects/:key/wikis/:wiki{.+}': wikiRoute,
   '/api/projects/:key/files/upload': uploadRoute,
   '/api/issues/:key': issueRoute,
   '/api/attachments/:id/download': downloadRoute,
@@ -303,55 +299,89 @@ describe('tasklog import jooto: sending', () => {
 });
 
 describe('tasklog import jooto: when a send was cut off', () => {
-  /** Imports, then makes the record say the answer never came, as when the connection dropped. */
-  async function cutOff(key: string) {
+  /**
+   * A run by `handle` asking for `key` whose POST gets no answer: it reaches the server first when `reached`, as when
+   * the connection drops on the way back, and is turned away before it does otherwise.
+   */
+  async function cutOff(key: string, options: { handle?: string; reached?: boolean; csv?: string } = {}) {
+    const { handle = 'admin', reached = true } = options;
     const server = await tasklog();
-    const csv = writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
-    let drop = true;
-    server.setTap(async (request, forward) => {
-      const response = await forward();
-      if (drop && request.method === 'POST') {
-        drop = false;
-        return new Response('upstream went away', { status: 502 });
-      }
-      return response;
-    });
-    await assert.rejects(server.run([csv, '--target-key', key]));
-    const [file] = server.recordFiles();
-    const status = () => Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).imports as Record<string, { status: string }>)[0].status;
-    assert.equal(status(), 'sending');
-    return { ...server, csv, status };
+    const csv = options.csv ?? writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
+    return { ...server, csv, ...(await cutOffOn(server, csv, key, handle, reached)) };
   }
 
-  it('takes the project it made as imported when the issues are all there', async () => {
-    const { run, csv, count, status } = await cutOff('CUT');
+  async function cutOffOn(server: Awaited<ReturnType<typeof tasklog>>, csv: string, key: string, handle: string, reached: boolean) {
+    let drop = true;
+    server.setTap(async (request, forward) => {
+      if (!drop || request.method !== 'POST') return forward();
+      drop = false;
+      if (reached) await forward();
+      return new Response('upstream went away', { status: 502 });
+    });
+    await assert.rejects(server.run([csv, '--target-key', key], handle));
+    server.setTap((_request, forward) => forward());
+    const file = server.recordFiles().find((name) => name.endsWith('.json'))!;
+    const recorded = () =>
+      Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).imports as Record<string, { status: string; import_id: string }>);
+    assert.deepEqual(
+      recorded().map((entry) => entry.status),
+      ['sending']
+    );
+    return { status: () => recorded()[0].status, importId: recorded()[0].import_id };
+  }
+
+  /** A project with `key` that the member `tanaka` cannot see. */
+  const hide = (sqlite: Awaited<ReturnType<typeof tasklog>>['sqlite'], key: string) =>
+    sqlite
+      .prepare(
+        "INSERT INTO projects (project_key, name, created_by) VALUES (?, '見えない', (SELECT id FROM users WHERE user_id = 'admin'))"
+      )
+      .run(key);
+
+  const homeContent = (sqlite: Awaited<ReturnType<typeof tasklog>>['sqlite'], key: string) =>
+    (
+      sqlite
+        .prepare("SELECT w.content FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.project_key = ? AND w.name = 'Home'")
+        .get(key) as { content: string }
+    ).content;
+
+  it('takes the project it made as imported when its Home page ends with the import ID of the send', async () => {
+    const { run, csv, count, seen, sqlite, status, importId } = await cutOff('CUT');
+    assert.match(importId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.ok(homeContent(sqlite, 'CUT').endsWith(`\n\n---\n\n移行 ID: ${importId}`));
     const result = await run([csv, '--target-key', 'CUT']);
     assert.equal(result.code, 0, result.err);
     assert.match(result.err, /CUT: 前回の送信で作られていたプロジェクトを使います/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'CUT%'"), 1);
     assert.equal(status(), 'done');
   });
 
-  it('stops when the project it made holds another number of issues', async () => {
-    const { run, csv, sqlite } = await cutOff('HALF');
-    sqlite.prepare("DELETE FROM issues WHERE key_id = 2 AND project_id = (SELECT id FROM projects WHERE project_key = 'HALF')").run();
-    await assert.rejects(
-      run([csv, '--target-key', 'HALF']),
-      /前回の送信が途中で失敗したプロジェクト HALF が残っています（課題 1 \/ 2 件）。Tasklog で HALF を削除してから/
+  it('stops when the import saved the Home page but not its first version, and sends again once the project is deleted', async () => {
+    const server = await tasklog();
+    const { run, sqlite, seen, count } = server;
+    const csv = writeCsv('2026-12-08_120000_NOREV.csv', BOARD);
+    sqlite.exec("CREATE TRIGGER revision_down BEFORE INSERT ON wiki_revisions BEGIN SELECT RAISE(ABORT, 'revision down'); END");
+    await assert.rejects(run([csv, '--target-key', 'NOREV']));
+    assert.deepEqual(
+      seen.filter((request) => request.method === 'POST').map((request) => request.status),
+      [400]
     );
-  });
+    sqlite.exec('DROP TRIGGER revision_down');
+    assert.equal(count("SELECT COUNT(*) AS n FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.project_key = 'NOREV'"), 1);
 
-  it('sends again when no project was made', async () => {
-    const { run, csv, count, sqlite } = await cutOff('GONE');
-    sqlite.prepare("DELETE FROM projects WHERE project_key = 'GONE'").run();
-    assert.equal((await run([csv, '--target-key', 'GONE'])).code, 0);
-    assert.equal(issuesOf(count, 'GONE'), 2);
-  });
+    await assert.rejects(
+      run([csv, '--target-key', 'NOREV']),
+      /前回の送信で作られたプロジェクト NOREV は取り込みが最後まで終わっていません（Wiki の Home に最初の版がありません）。Tasklog で NOREV を削除してから、--resend を付けて/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    await assert.rejects(run([csv, '--target-key', 'NOREV', '--resend']), /最後まで終わっていません/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
 
-  it('stops when someone else made a project with that key', async () => {
-    const { run, csv, sqlite } = await cutOff('OTHER');
-    sqlite.prepare("UPDATE projects SET created_by = (SELECT id FROM users WHERE user_id = 'sato') WHERE project_key = 'OTHER'").run();
-    await assert.rejects(run([csv, '--target-key', 'OTHER']), /プロジェクトキー OTHER は別の人が作ったプロジェクトに使われています/);
+    sqlite.prepare("DELETE FROM projects WHERE project_key = 'NOREV'").run();
+    const again = await run([csv, '--target-key', 'NOREV']);
+    assert.equal(again.code, 0, again.err);
+    assert.equal(issuesOf(count, 'NOREV'), 2);
   });
 
   it('stops without marking done when the import saved the issues but not the Wiki', async () => {
@@ -359,48 +389,57 @@ describe('tasklog import jooto: when a send was cut off', () => {
     const csv = writeCsv('2026-12-08_120000_NOWIKI.csv', BOARD);
     sqlite.exec("CREATE TRIGGER wiki_down BEFORE INSERT ON wikis BEGIN SELECT RAISE(ABORT, 'wiki down'); END");
     await assert.rejects(run([csv, '--target-key', 'NOWIKI']));
-    assert.deepEqual(
-      seen.filter((request) => request.method === 'POST').map((request) => request.status),
-      [400]
-    );
     sqlite.exec('DROP TRIGGER wiki_down');
     const [file] = recordFiles();
     const status = () => Object.values(JSON.parse(fs.readFileSync(file, 'utf8')).imports as Record<string, { status: string }>)[0].status;
-    assert.equal(status(), 'sending');
 
     await assert.rejects(
       run([csv, '--target-key', 'NOWIKI']),
-      /前回の送信で作られたプロジェクト NOWIKI に Wiki の Home がありません（取り込みが最後まで終わっていません）。Tasklog で NOWIKI を削除してから/
+      /前回の送信の結果を確かめられません（NOWIKI は Wiki の Home を読めないため、前回の送信で作られたものか分かりません）。Tasklog で NOWIKI で始まるキーのプロジェクトを確かめ/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal(status(), 'sending');
   });
 
-  /** A project with `key` that the member `tanaka` cannot see, then a cut-off import by tanaka asking for that key. */
-  async function hiddenKey(key: string) {
-    const server = await tasklog();
-    const csv = writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
-    server.sqlite
-      .prepare(
-        "INSERT INTO projects (project_key, name, created_by) VALUES (?, '見えない', (SELECT id FROM users WHERE user_id = 'admin'))"
-      )
-      .run(key);
-    let drop = true;
-    server.setTap(async (request, forward) => {
-      const response = await forward();
-      if (drop && request.method === 'POST') {
-        drop = false;
-        return new Response('upstream went away', { status: 502 });
-      }
-      return response;
-    });
-    await assert.rejects(server.run([csv, '--target-key', key], 'tanaka'));
-    server.setTap((_request, forward) => forward());
-    return { ...server, csv };
-  }
+  it('sends again when an administrator finds no project the send made', async () => {
+    const { run, csv, count, sqlite } = await cutOff('GONE');
+    sqlite.prepare("DELETE FROM projects WHERE project_key = 'GONE'").run();
+    assert.equal((await run([csv, '--target-key', 'GONE'])).code, 0);
+    assert.equal(issuesOf(count, 'GONE'), 2);
+  });
+
+  it('does not take as its own a project another input made with the same name, issues and key', async () => {
+    for (const handle of ['tanaka', 'admin']) {
+      const key = `NOTB_${handle.toUpperCase()}`;
+      const server = await tasklog();
+      const { run, count, seen } = server;
+      const b = writeCsv(`2026-12-08_120000_同じ名前_${handle}.csv`, BOARD);
+      const { status } = await cutOffOn(server, b, key, handle, false);
+      const a = writeCsv(
+        `2026-12-08_120000_同じ名前_${handle}_A.csv`,
+        BOARD.map((cells) => cells.map((cell) => cell.replace('説明 1', '別の説明')))
+      );
+      assert.equal((await run([a, '--target-key', key], handle)).code, 0);
+      const projects = count('SELECT COUNT(*) AS n FROM projects');
+
+      await assert.rejects(
+        run([b, '--target-key', key], handle),
+        handle === 'admin'
+          ? new RegExp(`プロジェクトキー ${key} は既に使われています`)
+          : /前回の送信の結果を確かめられません（スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません）/
+      );
+      assert.ok(seen.every((request) => request.method === 'GET'));
+      assert.equal(status(), 'sending');
+      assert.equal(count('SELECT COUNT(*) AS n FROM projects'), projects);
+    }
+  });
 
   it('finds the project a cut-off send made under the next key when the key asked for is one it cannot see', async () => {
-    const { run, csv, count, seen } = await hiddenKey('SECRET');
+    const server = await tasklog();
+    hide(server.sqlite, 'SECRET');
+    const csv = writeCsv('2026-12-08_120000_SECRET.csv', BOARD);
+    await cutOffOn(server, csv, 'SECRET', 'tanaka', true);
+    const { run, count, seen } = server;
     const result = await run([csv, '--target-key', 'SECRET'], 'tanaka');
     assert.equal(result.code, 0, result.err);
     assert.match(
@@ -412,23 +451,62 @@ describe('tasklog import jooto: when a send was cut off', () => {
     assert.equal(issuesOf(count, 'SECRET_2'), 2);
   });
 
-  it('stops without sending when more than one project the cut-off send may have made is there', async () => {
-    const { run, csv, sqlite, seen } = await hiddenKey('TWO');
-    sqlite
-      .prepare(
-        "INSERT INTO projects (project_key, name, created_by) SELECT 'TWO_3', name, created_by FROM projects WHERE project_key = 'TWO_2'"
-      )
-      .run();
-    sqlite
-      .prepare(
-        "INSERT INTO project_members (project_id, user_id, role) SELECT id, created_by, 'admin' FROM projects WHERE project_key = 'TWO_3'"
-      )
-      .run();
+  it('finds an archived project, and a project under a key of 20 letters the server numbered, that a cut-off send made', async () => {
+    const long = 'ABCDEFGHIJKLMNOPQRST';
+    for (const [key, hidden, made, archive] of [
+      ['ARCH', ['ARCH'], 'ARCH_2', true],
+      [long, [long, `${long}_2`], `${long}_3`, false],
+    ] as const) {
+      const server = await tasklog();
+      for (const taken of hidden) hide(server.sqlite, taken);
+      const csv = writeCsv(`2026-12-08_120000_${key}.csv`, BOARD);
+      await cutOffOn(server, csv, key, 'tanaka', true);
+      if (archive) server.sqlite.prepare('UPDATE projects SET archived = 1 WHERE project_key = ?').run(made);
+      const projects = server.count('SELECT COUNT(*) AS n FROM projects');
+      const result = await server.run([csv, '--target-key', key], 'tanaka');
+      assert.equal(result.code, 0, result.err);
+      assert.match(result.err, new RegExp(`${made}: 前回の送信で作られていたプロジェクトを使います`));
+      assert.ok(server.seen.every((request) => request.method === 'GET'));
+      assert.equal(server.count('SELECT COUNT(*) AS n FROM projects'), projects);
+    }
+  });
+
+  it('stops a member who finds nothing the send made, and sends again with --resend', async () => {
+    const server = await tasklog();
+    hide(server.sqlite, 'TWO');
+    const csv = writeCsv('2026-12-08_120000_TWO.csv', BOARD);
+    await cutOffOn(server, csv, 'TWO', 'tanaka', false);
+    const { run, count, seen } = server;
     await assert.rejects(
       run([csv, '--target-key', 'TWO'], 'tanaka'),
-      /前回の送信で作られたかもしれないプロジェクトが複数あります（TWO_2、TWO_3）/
+      /前回の送信の結果を確かめられません（スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません）。Tasklog で TWO で始まるキーのプロジェクトを確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
+    const result = await run([csv, '--target-key', 'TWO', '--resend'], 'tanaka');
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /警告: プロジェクトキー TWO は使われていたため、TWO_2 として取り込みました/);
+    assert.equal(issuesOf(count, 'TWO_2'), 2);
+  });
+
+  it('counts the import ID line against the body limit, and leaves it out of the JSON written with -o', async () => {
+    const csv = writeCsv('2026-12-08_120000_上限.csv', BOARD);
+    const probe = await tasklog();
+    const dry = await probe.run([csv, '--target-key', 'LIMIT', '--dry-run', '--json']);
+    const sent = (JSON.parse(dry.out) as { exported: { bytes: number }[] }).exported[0].bytes;
+
+    const tight = await tasklog({ limits: { body: sent - 1, attachment: 25 * 1024 * 1024 } });
+    await assert.rejects(tight.run([csv, '--target-key', 'LIMIT']), /JSON が上限（48MB）を超えるため送れません/);
+    assert.ok(tight.seen.every((request) => request.method === 'GET'));
+
+    const exact = await tasklog({ limits: { body: sent, attachment: 25 * 1024 * 1024 } });
+    const out = path.join(scratch, 'limit-push.json');
+    assert.equal((await exact.run([csv, '--target-key', 'LIMIT', '-o', out, '--push'])).code, 0);
+    assert.equal(issuesOf(exact.count, 'LIMIT'), 2);
+    const written = JSON.parse(fs.readFileSync(out, 'utf8')) as { wikis: { content: string }[] };
+    const [record] = exact.recordFiles().filter((name) => name.endsWith('.json'));
+    const importId = (Object.values(JSON.parse(fs.readFileSync(record, 'utf8')).imports)[0] as { import_id: string }).import_id;
+    assert.doesNotMatch(written.wikis[0].content, /移行 ID/);
+    assert.equal(homeContent(exact.sqlite, 'LIMIT'), `${written.wikis[0].content}\n\n---\n\n移行 ID: ${importId}`);
   });
 });
 
@@ -694,8 +772,7 @@ describe('tasklog import jooto: attachments', () => {
     const entry = ImportRecord.entryKey('b1', 'BND');
     record.set(entry, {
       status: 'imported',
-      started_at: '2026-12-09T00:00:00.000Z',
-      expected: { issues: 1, comments: 0 },
+      import_id: '00000000-0000-4000-8000-000000000000',
       project: { id: 1, project_key: 'BND' },
       attachments: {},
     });

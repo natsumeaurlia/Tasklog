@@ -6,6 +6,7 @@ import path from 'node:path';
 import { importCommand } from '../../cli/src/import.ts';
 import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
+import { withImportId } from '../../cli/src/jooto/push.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import { UsageError } from '../../spec/client.ts';
 import { buildJootoExportZip, exportFiles, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
@@ -240,6 +241,8 @@ describe('tasklog import jooto: without a connection', () => {
 
     const dry = await run([manyCsv, '--target-key', 'MANY', '--dry-run', '--json']);
     const report = JSON.parse(dry.out) as { exported: { bytes: number }[] };
-    assert.equal(report.exported[0].bytes, Buffer.byteLength(JSON.stringify(parsed), 'utf8'));
+    // A dry run measures what a direct import sends: the bundle with the import ID on its Home page.
+    const sent = withImportId(parsed, '00000000-0000-4000-8000-000000000000');
+    assert.equal(report.exported[0].bytes, Buffer.byteLength(JSON.stringify(sent), 'utf8'));
   });
 });

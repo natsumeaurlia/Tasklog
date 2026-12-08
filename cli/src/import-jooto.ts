@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
@@ -18,7 +18,7 @@ import { writeAtomicChunks } from './import-backlog.ts';
 import type { Connection, Io } from './io.ts';
 import { inspectExport } from './jooto/inspect.ts';
 import type { InspectReport } from './jooto/inspect.ts';
-import { activeUsers, decideProject, sendProject, whoImports } from './jooto/push.ts';
+import { activeUsers, decideProject, sendProject, whoImports, withImportId } from './jooto/push.ts';
 import type { ImportResult, ProjectAction } from './jooto/push.ts';
 import { ImportRecord } from './jooto/record.ts';
 import { sendAttachments } from './jooto/upload.ts';
@@ -59,6 +59,7 @@ const HELP = [
   '                                値は Tasklog のメールアドレス、ユーザー ID、または null',
   '  -o, --out <ファイル>          JSON を保存し送信しない（- で標準出力。--push で保存＋送信）',
   '      --dry-run                 件数・警告・ユーザーの結び付けを確認し、保存も送信もしない',
+  '      --resend                  前回の送信の結果が分からないプロジェクトを、確かめた上でもう一度送る',
   '      --json / -h, --help       JSON 出力 / ヘルプ表示',
   '',
   '同じ端末で同じコマンドをもう一度実行すると、取り込み済みのプロジェクトは飛ばし、添付は続きから送ります。',
@@ -83,6 +84,7 @@ const BOOL_FLAGS = new Set([
   'allow-partial',
   'push',
   'dry-run',
+  'resend',
   'json',
   'help',
 ]);
@@ -136,6 +138,8 @@ interface Options {
   out: string | undefined;
   mode: Mode;
   json: boolean;
+  /** Send again a project whose last send got no answer and whose project cannot be found. */
+  resend: boolean;
   limits: { body: number; attachment: number };
 }
 
@@ -185,13 +189,14 @@ const DIGITS_ONLY = /^\d+$/;
 
 function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
   const on = (name: string) => flagOn(parsed, name);
-  const [allProjects, includeArchived, allowPartial, dryRun, push, json] = [
+  const [allProjects, includeArchived, allowPartial, dryRun, push, json, resend] = [
     'all-projects',
     'include-archived',
     'allow-partial',
     'dry-run',
     'push',
     'json',
+    'resend',
   ].map(on);
   const out = flagValue(parsed, 'out');
   const projects = [...new Set(all(parsed, 'project').map((name) => name.trim()))].filter(Boolean);
@@ -259,6 +264,7 @@ function readOptions(parsed: Parsed, deps: JootoImportDeps): Options {
     out,
     mode: dryRun ? 'dry-run' : out === undefined ? 'push' : push ? 'file+push' : 'file',
     json,
+    resend,
     limits: deps.limits ?? { body: MAX_BODY_BYTES, attachment: MAX_ATTACHMENT_BYTES },
   };
 }
@@ -348,7 +354,9 @@ export interface Prepared {
   skipped: { attachment: AttachmentToSend; reason: SkipReason }[];
   /** What the server is told about the people, when there is a server. */
   links: UserLinkChoices | undefined;
-  /** The size of the JSON the import API is sent. */
+  /** Made for this send of the project; the Home page sent ends with it (`withImportId`). */
+  importId: string;
+  /** The size of the JSON the import API is sent, or of the bundle written with `-o` alone. */
   bytes: number;
 }
 
@@ -454,7 +462,9 @@ async function prepare(run: Run, index: number, measureBytes = true): Promise<Pr
     homeWiki(project, source.meta.source.kind, sorted.send.length, homeNotes(project, source, sorted.skipped), today),
   ];
   const links = people ? linksFor(project.bundle.users, people.decisions) : undefined;
-  return { project, key, ...sorted, links, bytes: measureBytes ? bundleByteLength(project.bundle, links) : 0 };
+  const importId = randomUUID();
+  const sent = options.mode === 'file' ? project.bundle : withImportId(project.bundle, importId);
+  return { project, key, ...sorted, links, importId, bytes: measureBytes ? bundleByteLength(sent, links) : 0 };
 }
 
 /** The keys each chosen project asks for, decided before any is read in full. */
@@ -717,7 +727,7 @@ interface Push {
 /** Sends one project, or only what is left of it, and keeps the record up to date at each step. */
 async function pushProject(push: Push, index: number, action: Exclude<ProjectAction, { action: 'stop' }>): Promise<ProjectOutcome> {
   const { run, transport, record } = push;
-  const { io, deps } = run;
+  const { io } = run;
   const planned = push.prepared[index];
   const entry = ImportRecord.entryKey(planned.project.source_project_key, planned.key);
   const warnings: string[] = [];
@@ -740,16 +750,11 @@ async function pushProject(push: Push, index: number, action: Exclude<ProjectAct
   let project = action.action === 'resume' ? action.project : undefined;
   let result: ImportResult | null = null;
   if (action.action === 'new') {
-    const started = {
-      status: 'sending' as const,
-      started_at: new Date(deps.now()).toISOString(),
-      expected: { issues: prepared.project.counts.issues, comments: prepared.project.counts.comments },
-      attachments: {},
-    };
+    const started = { status: 'sending' as const, import_id: prepared.importId, attachments: {} };
     record.set(entry, started);
     io.err(`Tasklog へ送信中: ${prepared.key}（${prepared.project.name}）...`);
     try {
-      result = await sendProject(transport, prepared.project.bundle, prepared.links ?? {});
+      result = await sendProject(transport, withImportId(prepared.project.bundle, prepared.importId), prepared.links ?? {});
     } catch (err) {
       io.err(`送信の結果が分かりません: ${prepared.key}。同じコマンドをもう一度実行すると、Tasklog の状態を確かめてから続けます`);
       throw err;
@@ -926,8 +931,9 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
               transport,
               record,
               ImportRecord.entryKey(p.project.source_project_key, p.key),
-              { key: p.key, name: p.project.bundle.project.name },
-              importer
+              p.key,
+              importer,
+              options.resend
             )
           : null
       );
