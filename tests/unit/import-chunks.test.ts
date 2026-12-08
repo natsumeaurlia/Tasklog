@@ -50,7 +50,7 @@ async function workspace() {
   };
   const sendIssues = (id: number, issues: Row[], headers = admin) =>
     app.request(`/api/migration/imports/${id}/issues`, { method: 'POST', headers, body: { issues } });
-  return { app, sqlite, STORAGE, as, admin, userId, all, count, queries, start, sendIssues };
+  return { app, DB, sqlite, STORAGE, as, admin, userId, all, count, queries, start, sendIssues };
 }
 
 /** The header of a synthetic board export. */
@@ -475,6 +475,96 @@ describe('import API: issues', () => {
     assert.equal(twice.status, 400);
     const refs = await app.request(`/api/migration/imports/${id}/refs?kind=other`, { headers: admin });
     assert.equal(refs.status, 400);
+  });
+
+  it('maps comment refs across more than ten comments, keyless comments and concurrent user comments', async () => {
+    const { app, admin, sqlite, all, userId, start, sendIssues } = await workspace();
+    const id = await start();
+    const initialComments = Array.from({ length: 15 }, (_, idx) =>
+      idx === 3 || idx === 11
+        ? { content: `キーなし ${idx}` }
+        : { source_key: `c-1-${String(idx).padStart(2, '0')}`, content: `本文 ${idx}` }
+    );
+    const firstRes = await sendIssues(id, [issue(1, { comments: initialComments })]);
+    assert.equal(firstRes.status, 200, JSON.stringify(firstRes.data));
+    assert.equal(firstRes.data.inserted.comments, 15);
+
+    const mapped = () =>
+      all(
+        `SELECT r.source_key, c.content
+           FROM import_refs r
+           JOIN issue_comments c ON c.id = r.target_id
+          WHERE r.kind = 'comment'
+          ORDER BY r.source_key`
+      ).map((r) => [r.source_key, r.content]);
+
+    assert.deepEqual(
+      mapped(),
+      initialComments.flatMap((cm, idx) => ('source_key' in cm ? [[cm.source_key, `本文 ${idx}`]] : []))
+    );
+
+    const issueId = (all("SELECT id FROM issues WHERE issue_key = 'BOARD-1'")[0] as { id: number }).id;
+    // A regular comment added outside the import must not shift refs for follow-up chunks.
+    sqlite
+      .prepare("INSERT INTO issue_comments (issue_id, content, created_by) VALUES (?, '通常コメント', ?)")
+      .run(issueId, userId('admin'));
+
+    const followUp = [
+      { source_key: 'c-1-05', content: '本文 5' },
+      { content: '追加のキーなし' },
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        source_key: `c-1-${String(idx + 15).padStart(2, '0')}`,
+        content: `続き ${idx + 15}`,
+      })),
+    ];
+    const secondRes = await sendIssues(id, [issue(1, { comments: followUp })]);
+    assert.equal(secondRes.status, 200, JSON.stringify(secondRes.data));
+    assert.deepEqual(secondRes.data.inserted, { issues: 0, comments: 12, checklists: 0, items: 0 });
+    assert.deepEqual(secondRes.data.skipped, { issues: 1, comments: 2 });
+
+    assert.deepEqual(mapped(), [
+      ...initialComments.flatMap((cm, idx) => ('source_key' in cm ? [[cm.source_key, `本文 ${idx}`]] : [])),
+      ...Array.from({ length: 12 }, (_, idx) => [`c-1-${String(idx + 15).padStart(2, '0')}`, `続き ${idx + 15}`]),
+    ]);
+
+    const att = await app.request(
+      `/api/migration/imports/${id}/attachments?source_key=a-12&issue=t-1&comment=c-1-25&filename=note.txt&content_type=text/plain`,
+      { method: 'PUT', headers: admin, raw: 'ok' }
+    );
+    assert.equal(att.status, 201, JSON.stringify(att.data));
+    assert.equal(att.data.comment_linked, true);
+    const linked = all("SELECT content FROM issue_comments WHERE content LIKE '続き 25%'");
+    assert.equal(linked.length, 1);
+    assert.match(linked[0].content as string, /添付: \[note\.txt\]/);
+  });
+
+  it('keeps batched SQL statement counts low on full chunks and skips writes on duplicate retries', async () => {
+    const { DB, queries, start, sendIssues } = await workspace();
+    const id = await start();
+    let batchStatements = 0;
+    const origBatch = DB.batch.bind(DB);
+    DB.batch = <T = unknown>(stmts: D1PreparedStatement[]) => {
+      batchStatements += stmts.length;
+      return origBatch<T>(stmts);
+    };
+
+    const chunk = Array.from({ length: 50 }, (_, n) =>
+      issue(n + 1, { comments: [0, 1, 2, 3].map((c) => ({ source_key: `c-${n + 1}-${c}`, content: `c ${c}` })) })
+    );
+    batchStatements = 0;
+    const first = await sendIssues(id, chunk);
+    assert.equal(first.status, 200, JSON.stringify(first.data));
+    assert.equal(first.data.inserted.comments, 200);
+    assert.ok(batchStatements <= 60, `expected <= 60 batched statements, got ${batchStatements}`);
+
+    // Retrying the exact same chunk stops after the read batch with no write batch or search indexing.
+    const callsBefore = queries();
+    batchStatements = 0;
+    const retry = await sendIssues(id, chunk);
+    assert.equal(retry.status, 200, JSON.stringify(retry.data));
+    assert.deepEqual(retry.data.inserted, { issues: 0, comments: 0, checklists: 0, items: 0 });
+    assert.equal(queries() - callsBefore, 4);
+    assert.equal(batchStatements, 10);
   });
 });
 

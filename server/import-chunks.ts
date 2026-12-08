@@ -14,7 +14,8 @@ import type { AuthUser, RequestBody } from './types.ts';
 /** A bound value stays under this many bytes; D1 refuses one over 2MB. */
 const MAX_JSON_BYTES = 900_000;
 
-export const utf8Length = (text: string) => new TextEncoder().encode(text).byteLength;
+const utf8Encoder = new TextEncoder();
+export const utf8Length = (text: string) => utf8Encoder.encode(text).byteLength;
 
 /** `rows` as JSON arrays of at most `MAX_JSON_BYTES` each. */
 export function jsonChunks(rows: readonly unknown[]): string[] {
@@ -185,7 +186,7 @@ export async function createImportedProject(
   links: UserLinks,
   users: BundleUser[],
   finalize: (projectId: number) => D1PreparedStatement[] = () => []
-): Promise<{ project: ImportedProjectRef; lists: ProjectLists }> {
+): Promise<{ project: ImportedProjectRef; lists: ProjectLists; finalizeResults: D1Result[] }> {
   const projectKey = await uniqueProjectKey(db, header.project?.project_key);
   const p: RequestBody = header.project || {};
   const name = String(p.name || projectKey);
@@ -223,6 +224,7 @@ export async function createImportedProject(
     offsets[key] = setup.length;
     setup.push(...groups[key]);
   }
+  const finalizeStart = setup.length;
   setup.push(...finalize(projectId));
 
   let setupRes: D1Result[];
@@ -247,6 +249,7 @@ export async function createImportedProject(
       defaultTypeId: [...types.values()][0] ?? null,
       defaultStatusId: [...statuses.values()][0] ?? null,
     },
+    finalizeResults: setupRes.slice(finalizeStart),
   };
 }
 
@@ -304,10 +307,10 @@ export function projectListsFrom(results: D1Result[]): ProjectLists {
 }
 
 /**
- * Adds the lists of a bundle header that the project lacks by name, after the ones it has. A later export of the same
- * source can name a status or category that did not exist when the import started.
+ * Statements that add the lists of a bundle header that the project lacks by name, after the ones it has.
+ * Returning the statements lets the caller write them in one batch alongside member and source updates.
  */
-export async function addMissingLists(db: D1Database, projectId: number, header: RequestBody): Promise<void> {
+export async function missingListStatements(db: D1Database, projectId: number, header: RequestBody): Promise<D1PreparedStatement[]> {
   const [types, statuses, categories, milestones, customFields, order] = await db.batch([
     ...projectListStatements(db, projectId),
     db
@@ -329,8 +332,7 @@ export async function addMissingLists(db: D1Database, projectId: number, header:
   };
   const from = order.results[0] as { types: number; statuses: number };
   const { groups } = listStatements(db, projectId, partial, { defaults: false, orderFrom: from });
-  const stmts = Object.values(groups).flat();
-  if (stmts.length > 0) await db.batch(stmts);
+  return Object.values(groups).flat();
 }
 
 /** Who the people a bundle names are in Tasklog. */

@@ -100,26 +100,35 @@ export async function resolveBundleUsers(
   const existingById = new Set<number>();
   const existingByEmail = new Map<string, number>();
   const loadStmts: D1PreparedStatement[] = [];
-  if (choiceIds.size > 0 || lookupEmails.size > 0) {
+  // Keep PK and LOWER(email) lookups separate so SQLite uses the PK and covering email index directly.
+  if (choiceIds.size > 0) {
     loadStmts.push(
       db
-        .prepare(
-          'SELECT id, LOWER(email) AS email FROM users WHERE id IN (SELECT value FROM json_each(?)) OR LOWER(email) IN (SELECT value FROM json_each(?))'
-        )
-        .bind(JSON.stringify([...choiceIds]), JSON.stringify([...lookupEmails]))
+        .prepare('SELECT id, LOWER(email) AS email FROM users WHERE id IN (SELECT value FROM json_each(?))')
+        .bind(JSON.stringify([...choiceIds]))
     );
   }
+  if (lookupEmails.size > 0) {
+    loadStmts.push(
+      db
+        .prepare('SELECT id, LOWER(email) AS email FROM users WHERE LOWER(email) IN (SELECT value FROM json_each(?))')
+        .bind(JSON.stringify([...lookupEmails]))
+    );
+  }
+  const userLookupCount = loadStmts.length;
   if (takenUserIds && importer.role === 'admin' && lookupEmails.size > 0) {
     loadStmts.push(db.prepare('SELECT user_id FROM users'));
   }
   if (loadStmts.length > 0) {
     const res = await db.batch(loadStmts);
-    for (const r of res[0].results as { id: number; email: string }[]) {
-      existingById.add(r.id);
-      existingByEmail.set(r.email, r.id);
+    for (let i = 0; i < userLookupCount; i++) {
+      for (const r of res[i].results as { id: number; email: string }[]) {
+        existingById.add(r.id);
+        existingByEmail.set(r.email, r.id);
+      }
     }
-    if (loadStmts.length > 1) {
-      for (const r of res[1].results as { user_id: string }[]) takenUserIds!.add(r.user_id);
+    if (res.length > userLookupCount) {
+      for (const r of res[userLookupCount].results as { user_id: string }[]) takenUserIds!.add(r.user_id);
     }
   }
 
