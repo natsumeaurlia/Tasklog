@@ -210,10 +210,15 @@ function presentedToken(request: Request): string {
   );
 }
 
+/** The session token in the cookie a browser sends, or '' when the request has none. */
+export function sessionCookieOf(request: Request): string {
+  return parseCookies(request).tasklog_session || '';
+}
+
 /** The session token a request presents: the session cookie, or a bearer / `apiKey` value that is not an API key. */
 function sessionTokenFrom(request: Request): string {
   const presented = presentedToken(request);
-  return parseCookies(request).tasklog_session || (presented && !presented.startsWith('pk_') ? presented : '');
+  return sessionCookieOf(request) || (presented && !presented.startsWith('pk_') ? presented : '');
 }
 
 /**

@@ -130,6 +130,24 @@ describe('CLI sign-in through the browser', () => {
     assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
   });
 
+  it('refuses an approval sent from another origin with the session cookie, whatever other credential it carries', async () => {
+    const h = await harness();
+    const admin = await h.sessionOf('admin');
+    const { user_code: userCode } = (await h.start()).data;
+    const fromSibling = { ...admin, Origin: 'http://intranet.localhost:8787', 'Sec-Fetch-Site': 'same-site' };
+    const attempts: [string, Record<string, string>][] = [
+      [`/api/cli-auth/requests/${userCode}?apiKey=junk`, fromSibling],
+      [`/api/cli-auth/requests/${userCode}`, { ...fromSibling, Authorization: 'Bearer junk' }],
+      [`/api/cli-auth/requests/${userCode}`, { ...fromSibling, 'X-API-Key': 'junk' }],
+      [`/api/cli-auth/requests/${userCode}?apiKey=junk`, { ...admin, 'Sec-Fetch-Site': 'same-site' }],
+    ];
+    for (const [path, headers] of attempts) {
+      const res = await h.app.request(path, { method: 'POST', headers, body: { action: 'approve' } });
+      assert.deepEqual([res.status, res.data.error?.code], [403, 'CSRF_REJECTED'], `${path} ${JSON.stringify(headers)}`);
+    }
+    assert.equal((h.sqlite.prepare('SELECT status FROM cli_auth_requests').get() as { status: string }).status, 'pending');
+  });
+
   it('ends a denied request, and refuses a second decision', async () => {
     const h = await harness();
     const admin = await h.sessionOf('admin');

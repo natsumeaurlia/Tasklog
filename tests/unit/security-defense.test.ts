@@ -198,6 +198,14 @@ describe('Layer 1 security headers and edge defense', () => {
     assert.equal(extRes.status, 201);
     assert.equal(extRes.headers.get('Access-Control-Allow-Origin'), 'chrome-extension://abcdefghijklmnop');
 
+    // A key that resolves to no one leaves the cookie to sign the request in, so it earns no exemption either.
+    const cookieWithBadKey = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-API-Key': 'pk_junk', Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+      body: { summary: 'csrf attempt with a junk key' },
+    });
+    assert.deepEqual([cookieWithBadKey.status, cookieWithBadKey.data.error?.code], [403, 'CSRF_REJECTED']);
+
     const apiKey = seededApiKey(sqlite, 'admin');
     const keyRes = await app.request('/api/projects/TASK/issues', {
       method: 'POST',
