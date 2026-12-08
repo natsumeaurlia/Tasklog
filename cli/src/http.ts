@@ -12,7 +12,15 @@ export class ConnectionError extends Error {
 }
 
 function headersFor(connection: Connection): Record<string, string> {
-  return { 'X-API-Key': connection.apiKey, 'User-Agent': `tasklog-cli/${VERSION}` };
+  const headers: Record<string, string> = { 'User-Agent': `tasklog-cli/${VERSION}` };
+  if (connection.apiKey) headers['X-API-Key'] = connection.apiKey;
+  return headers;
+}
+
+/** The whole seconds a `Retry-After` header asks for, or undefined when it gives none. */
+function retryAfterOf(response: Response): number | undefined {
+  const seconds = Number(response.headers.get('Retry-After'));
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
 }
 
 /** Sends a request to the server as it is and returns the response as it is. */
@@ -39,11 +47,12 @@ export function httpTransport(connection: Connection): Transport {
     }
     const response = await fetchFrom(connection, query ? `${request.path}?${query}` : request.path, init);
     const text = await response.text();
-    if (!(response.headers.get('Content-Type') ?? '').includes('application/json')) return { status: response.status, data: text };
+    const meta = { status: response.status, retryAfter: retryAfterOf(response) };
+    if (!(response.headers.get('Content-Type') ?? '').includes('application/json')) return { ...meta, data: text };
     try {
-      return { status: response.status, data: JSON.parse(text) };
+      return { ...meta, data: JSON.parse(text) };
     } catch {
-      return { status: response.status, data: text };
+      return { ...meta, data: text };
     }
   };
 }

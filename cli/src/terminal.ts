@@ -1,4 +1,6 @@
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { UsageError } from '../../spec/client.ts';
 import { fetchFrom, httpTransport } from './http.ts';
 import type { Io } from './io.ts';
@@ -40,6 +42,29 @@ async function ask(question: string, hidden = false): Promise<string> {
   }
 }
 
+/** The command that hands a URL to the desktop's browser, or null where there is no desktop to show it on. */
+function browserCommand(url: string): [string, string[]] | null {
+  if (process.platform === 'darwin') return ['open', [url]];
+  if (process.platform === 'win32') return ['rundll32', ['url.dll,FileProtocolHandler', url]];
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return null;
+  return ['xdg-open', [url]];
+}
+
+/** Starts the browser on a web page without a shell, and without waiting for the browser to close. */
+function openBrowser(url: string): Promise<boolean> {
+  const { protocol } = new URL(url);
+  const command = protocol === 'http:' || protocol === 'https:' ? browserCommand(url) : null;
+  if (!command) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const child = spawn(command[0], command[1], { detached: true, stdio: 'ignore' });
+    child.once('error', () => resolve(false));
+    child.once('spawn', () => {
+      child.unref();
+      resolve(true);
+    });
+  });
+}
+
 /** The real terminal, file system and network. */
 export function terminalIo(): Io {
   // A reader that stops early, such as `head`, closes the pipe: that ends the output, not the command, in error.
@@ -62,5 +87,7 @@ export function terminalIo(): Io {
     ask,
     connect: httpTransport,
     fetch: fetchFrom,
+    openBrowser,
+    sleep: (ms) => delay(ms),
   };
 }

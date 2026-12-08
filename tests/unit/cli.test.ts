@@ -31,6 +31,8 @@ interface Run {
   err: string;
   requests: ApiRequest[];
   connections: Connection[];
+  /** The pages the command opened in the browser. */
+  opened: string[];
 }
 
 interface RunOptions {
@@ -48,6 +50,7 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
   const err: string[] = [];
   const requests: ApiRequest[] = [];
   const connections: Connection[] = [];
+  const opened: string[] = [];
   const answers = [...(options.answers ?? [])];
   const io: Io = {
     env: {
@@ -79,9 +82,14 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
       };
     },
     fetch: () => Promise.reject(new Error('This test downloads nothing')),
+    openBrowser(url) {
+      opened.push(url);
+      return Promise.resolve(true);
+    },
+    sleep: () => Promise.resolve(),
   };
   const code = await main(argv, io);
-  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections };
+  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections, opened };
 }
 
 const ISSUES = {
@@ -391,9 +399,9 @@ describe('tasklog CLI: login', () => {
     assert.deepEqual(login.connections, [{ url: 'https://tasklog.test', apiKey: 'pk_saved' }]);
     assert.ok(login.out.includes('https://tasklog.test に 管理者 太郎（admin）としてログインしました'));
     assert.deepEqual(JSON.parse(fs.readFileSync(env.TASKLOG_CONFIG, 'utf8')), {
-      url: 'https://tasklog.test',
-      apiKey: 'pk_saved',
-      project: 'TASK',
+      version: 2,
+      current: 'tasklog.test',
+      profiles: { 'tasklog.test': { url: 'https://tasklog.test', apiKey: 'pk_saved', project: 'TASK' } },
     });
     if (process.platform !== 'win32') assert.equal(fs.statSync(env.TASKLOG_CONFIG).mode & 0o777, 0o600);
 
@@ -420,13 +428,18 @@ describe('tasklog CLI: login', () => {
     assert.equal(piped.code, 2);
     assert.match(piped.err, /--with-token/);
 
+    // A server older than browser sign-in answers 404, and the terminal asks for the key instead.
     const typed = await run(['auth', 'login'], {
       env: { ...env, TASKLOG_CONFIG: path.join(scratch, 'typed.json') },
       interactive: true,
       answers: ['http://localhost:8787', 'pk_typed'],
+      respond: (request) =>
+        request.path === '/api/cli-auth/requests' ? { status: 404, data: { error: { code: 'NOT_FOUND', message: 'なし' } } } : undefined,
     });
     assert.equal(typed.code, 0);
-    assert.deepEqual(typed.connections, [{ url: 'http://localhost:8787', apiKey: 'pk_typed' }]);
+    assert.match(typed.err, /ブラウザでのログインに対応していません/);
+    assert.ok(!typed.err.includes('暗号化されません'));
+    assert.deepEqual(typed.connections.at(-1), { url: 'http://localhost:8787', apiKey: 'pk_typed' });
   });
 
   it('forgets the login on logout', async () => {
@@ -434,6 +447,193 @@ describe('tasklog CLI: login', () => {
     assert.equal(fs.existsSync(env.TASKLOG_CONFIG), false);
     const status = await run(['auth', 'status'], { env });
     assert.deepEqual([status.code, status.err], [1, 'ログインしていません。tasklog auth login を実行してください']);
+  });
+
+  const DEVICE_CODE = 'd'.repeat(64);
+  const fresh = (name: string) => ({ ...env, TASKLOG_CONFIG: path.join(scratch, 'browser', `${name}.json`) });
+
+  /** A server that starts a sign-in, then answers each poll with the next of `polls`, and `pending` once they run out. */
+  function browserServer(polls: Record<string, unknown>[], start: Record<string, unknown> = {}) {
+    const queue = [...polls];
+    return (request: ApiRequest): ApiResponse | undefined => {
+      if (request.path === '/api/cli-auth/requests') {
+        const started = {
+          device_code: DEVICE_CODE,
+          user_code: 'WDJB-MJHT',
+          verification_path: '/cli-auth?code=WDJB-MJHT',
+          expires_in: 600,
+          interval: 3,
+        };
+        return { status: 201, data: { ...started, ...start } };
+      }
+      if (request.path === '/api/cli-auth/token') return { status: 200, data: queue.shift() ?? { status: 'pending' } };
+      return undefined;
+    };
+  }
+  const APPROVED = {
+    status: 'approved',
+    api_key: 'pk_browser',
+    expires_at: '2027-03-08 12:00:00',
+    user: { user_id: 'admin', name: '管理者 太郎' },
+  };
+
+  it('signs in by approving in the browser, and saves the key it receives', async () => {
+    const login = await run(['auth', 'login', 'https://tasklog.test'], {
+      env: fresh('approved'),
+      interactive: true,
+      respond: browserServer([{ status: 'pending' }, APPROVED]),
+    });
+    assert.equal(login.code, 0, login.err);
+    assert.deepEqual(login.opened, ['https://tasklog.test/cli-auth?code=WDJB-MJHT']);
+    assert.ok(login.err.includes('  https://tasklog.test/cli-auth?code=WDJB-MJHT'));
+    assert.ok(login.err.includes('確認コード: WDJB-MJHT'));
+    assert.deepEqual(login.connections, [{ url: 'https://tasklog.test' }, { url: 'https://tasklog.test', apiKey: 'pk_browser' }]);
+    assert.deepEqual(
+      login.requests.map((request) => `${request.method} ${request.path}`),
+      ['POST /api/cli-auth/requests', 'POST /api/cli-auth/token', 'POST /api/cli-auth/token', 'GET /api/auth/me']
+    );
+    assert.equal(login.requests[0].body?.client_version, VERSION);
+    assert.deepEqual(login.requests[1].body, { device_code: DEVICE_CODE });
+    assert.ok(login.out.includes('API キーの有効期限: 2027-03-08'));
+    assert.ok(!login.out.includes(DEVICE_CODE) && !login.err.includes(DEVICE_CODE));
+    const saved = JSON.parse(fs.readFileSync(fresh('approved').TASKLOG_CONFIG, 'utf8'));
+    assert.equal(saved.profiles['tasklog.test'].apiKey, 'pk_browser');
+  });
+
+  it('stops when the browser denies, or when the request lapses, and saves nothing', async () => {
+    const lapsed = (respond: (request: ApiRequest) => ApiResponse | undefined) =>
+      run(['auth', 'login', 'https://tasklog.test'], { env: fresh('ended'), interactive: true, respond });
+    const denied = await lapsed(browserServer([{ status: 'denied' }]));
+    assert.deepEqual([denied.code, denied.err.split('\n').at(-1)], [1, 'エラー: ブラウザで拒否されました']);
+
+    const expired = await lapsed(browserServer([{ status: 'pending' }, { status: 'expired' }]));
+    assert.equal(expired.code, 1);
+    assert.match(expired.err, /時間切れです/);
+
+    const gone = await lapsed((request) =>
+      request.path === '/api/cli-auth/token'
+        ? { status: 404, data: { error: { code: 'CLI_AUTH_NOT_FOUND', message: 'なし' } } }
+        : browserServer([])(request)
+    );
+    assert.equal(gone.code, 1);
+    assert.match(gone.err, /時間切れです/);
+
+    // Pending until the request's own lifetime is used up: 6 seconds at 3 seconds a poll.
+    const waited = await lapsed(browserServer([], { expires_in: 6 }));
+    assert.equal(waited.code, 1);
+    assert.match(waited.err, /時間切れです/);
+    assert.equal(waited.requests.filter((request) => request.path === '/api/cli-auth/token').length, 2);
+
+    // A request the server limits is tried again after the wait it asks for.
+    let limited = true;
+    const retried = await lapsed((request) => {
+      if (request.path === '/api/cli-auth/token' && limited) {
+        limited = false;
+        return { status: 429, data: { error: { code: 'RATE_LIMITED', message: '待って' } }, retryAfter: 5 };
+      }
+      return browserServer([APPROVED])(request);
+    });
+    assert.equal(retried.code, 0, retried.err);
+    assert.equal(fs.existsSync(fresh('ended').TASKLOG_CONFIG), true);
+    fs.rmSync(fresh('ended').TASKLOG_CONFIG);
+
+    assert.equal((await lapsed(browserServer([{ status: 'denied' }]))).code, 1);
+    assert.equal(fs.existsSync(fresh('ended').TASKLOG_CONFIG), false);
+  });
+
+  it('shows the URL without opening a browser under --no-browser or over SSH', async () => {
+    for (const [argv, extra] of [
+      [['--no-browser'], {}],
+      [[], { SSH_CONNECTION: '192.0.2.1 50000 192.0.2.2 22' }],
+    ] as const) {
+      const login = await run(['auth', 'login', 'https://tasklog.test', ...argv], {
+        env: { ...fresh('quiet'), ...extra },
+        interactive: true,
+        respond: browserServer([APPROVED]),
+      });
+      assert.equal(login.code, 0, login.err);
+      assert.deepEqual(login.opened, []);
+      assert.ok(login.err.includes('https://tasklog.test/cli-auth?code=WDJB-MJHT'));
+    }
+  });
+
+  it('refuses to send the browser anywhere but the approval page of the same server', async () => {
+    for (const path of ['https://evil.example/cli-auth?code=WDJB-MJHT', '/other']) {
+      const login = await run(['auth', 'login', 'https://tasklog.test'], {
+        env: fresh('elsewhere'),
+        interactive: true,
+        respond: browserServer([APPROVED], { verification_path: path }),
+      });
+      assert.equal(login.code, 1, path);
+      assert.deepEqual(login.opened, [], path);
+      assert.ok(!login.requests.some((request) => request.path === '/api/cli-auth/token'), path);
+    }
+  });
+
+  it('keeps a profile per server, and switches between them', async () => {
+    const profiles = fresh('profiles');
+    const loginTo = (url: string, key: string, ...extra: string[]) =>
+      run(['auth', 'login', url, '--with-token', ...extra], { env: profiles, input: key });
+    assert.equal((await loginTo('https://tasklog.test', 'pk_main', '-p', 'TASK')).code, 0);
+    const staging = await loginTo('http://staging.tasklog.test:8080', 'pk_staging');
+    assert.equal(staging.code, 0);
+    assert.match(staging.err, /暗号化されません/);
+    const saved = JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8'));
+    assert.deepEqual(Object.keys(saved.profiles).sort(), ['staging.tasklog.test:8080', 'tasklog.test']);
+    assert.equal(saved.current, 'staging.tasklog.test:8080');
+
+    const listWith = (extra: Record<string, string> = {}) =>
+      run(['issue', 'list', '-p', 'TASK'], { env: { ...profiles, ...extra }, respond: listIssues });
+    assert.deepEqual((await listWith()).connections, [{ url: 'http://staging.tasklog.test:8080', apiKey: 'pk_staging' }]);
+
+    assert.equal((await run(['auth', 'switch', 'tasklog.test'], { env: profiles })).code, 0);
+    assert.deepEqual((await listWith()).connections, [{ url: 'https://tasklog.test', apiKey: 'pk_main' }]);
+    assert.deepEqual((await listWith({ TASKLOG_PROFILE: 'staging.tasklog.test:8080' })).connections, [
+      { url: 'http://staging.tasklog.test:8080', apiKey: 'pk_staging' },
+    ]);
+
+    const status = await run(['auth', 'status'], { env: profiles });
+    assert.ok(status.out.includes('* tasklog.test               https://tasklog.test'), status.out);
+    assert.ok(status.out.includes('  staging.tasklog.test:8080  http://staging.tasklog.test:8080'), status.out);
+
+    const unknown = await listWith({ TASKLOG_PROFILE: 'nope' });
+    assert.equal(unknown.code, 2);
+    assert.match(unknown.err, /profile「nope」はありません。保存されている profile: staging.tasklog.test:8080, tasklog.test/);
+    assert.equal((await run(['auth', 'switch', 'nope'], { env: profiles })).code, 2);
+    assert.equal((await run(['auth', 'login', 'https://tasklog.test', '--with-token', '--profile', 'a b'], { env: profiles })).code, 2);
+
+    assert.equal((await run(['auth', 'logout', '--profile', 'staging.tasklog.test:8080'], { env: profiles })).code, 0);
+    const left = JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8'));
+    assert.deepEqual(Object.keys(left.profiles), ['tasklog.test']);
+    assert.equal(left.current, 'tasklog.test');
+
+    // A named profile keeps its project when it logs in again without one.
+    assert.equal((await loginTo('https://tasklog.test', 'pk_again')).code, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(profiles.TASKLOG_CONFIG, 'utf8')).profiles['tasklog.test'], {
+      url: 'https://tasklog.test',
+      apiKey: 'pk_again',
+      project: 'TASK',
+    });
+    assert.equal((await run(['auth', 'logout', '--all'], { env: profiles })).code, 0);
+    assert.equal(fs.existsSync(profiles.TASKLOG_CONFIG), false);
+  });
+
+  it('reads a settings file written before profiles, and leaves it as it is', async () => {
+    const legacy = fresh('legacy');
+    fs.mkdirSync(path.dirname(legacy.TASKLOG_CONFIG), { recursive: true });
+    const text = `${JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'TASK' }, null, 2)}\n`;
+    fs.writeFileSync(legacy.TASKLOG_CONFIG, text, { mode: 0o600 });
+
+    const list = await run(['issue', 'list'], { env: legacy, respond: listIssues });
+    assert.equal(list.code, 0, list.err);
+    assert.deepEqual(list.connections, [{ url: 'https://tasklog.test', apiKey: 'pk_old' }]);
+    assert.equal(list.requests.at(-1)!.path, '/api/projects/TASK/issues');
+
+    const status = await run(['auth', 'status'], { env: legacy });
+    assert.equal(status.code, 0);
+    assert.ok(status.out.includes('URL: https://tasklog.test'));
+    assert.ok(status.out.includes('既定のプロジェクト: TASK'));
+    assert.equal(fs.readFileSync(legacy.TASKLOG_CONFIG, 'utf8'), text);
   });
 });
 
