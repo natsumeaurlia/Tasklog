@@ -39,10 +39,25 @@ export function utf8Length(text: string): number {
 }
 
 /**
- * `rows` in order as JSON arrays of at most `MAX_JSON_BYTES` each. A row over that on its own is left as the row: its
- * escaped JSON can pass D1's limit on one value even when each of its values is within it.
+ * Whether `json_extract` gives back what binding the row's values stores, as the import did before the chunks: it
+ * does for null, a string and a number, but not for a number or boolean in a column of text the bundle filled as it
+ * was (`text`), and not for an array (bound as bytes) or an object (refused).
  */
-export function jsonChunks(rows: readonly object[]): (string | object)[] {
+function sameThroughJson(row: object, text: ReadonlySet<string>): boolean {
+  for (const [field, value] of Object.entries(row)) {
+    if (value === null || value === undefined || typeof value === 'string') continue;
+    if (typeof value === 'number' && !text.has(field)) continue;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * `rows` in order as JSON arrays of at most `MAX_JSON_BYTES` each. A row over that on its own is left as the row: its
+ * escaped JSON can pass D1's limit on one value even when each of its values is within it. So is a row whose values
+ * JSON would store otherwise (`sameThroughJson`).
+ */
+export function jsonChunks(rows: readonly object[], text: ReadonlySet<string> = new Set()): (string | object)[] {
   const out: (string | object)[] = [];
   let part: string[] = [];
   let size = 2;
@@ -52,52 +67,52 @@ export function jsonChunks(rows: readonly object[]): (string | object)[] {
     size = 2;
   };
   for (const row of rows) {
-    const text = JSON.stringify(row);
-    const bytes = utf8Length(text) + 1;
+    if (!sameThroughJson(row, text)) {
+      flush();
+      out.push(row);
+      continue;
+    }
+    const json = JSON.stringify(row);
+    const bytes = utf8Length(json) + 1;
     if (size + bytes > MAX_JSON_BYTES) flush();
     if (2 + bytes > MAX_JSON_BYTES) {
       out.push(row);
       continue;
     }
-    part.push(text);
+    part.push(json);
     size += bytes;
   }
   flush();
   return out;
 }
 
-/** A row's value as `json_extract` gives it back from the row's JSON. */
-function columnValue(value: unknown): unknown {
-  if (value === undefined || value === null) return null;
-  if (typeof value === 'boolean') return value ? 1 : 0;
-  return typeof value === 'object' ? JSON.stringify(value) : value;
-}
-
 /** SQL that reads each field of a row through `value`, which gives the SQL expression of a field. */
 type RowSql = (value: (field: string) => string) => string;
 
 /**
- * One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. A row too long
- * for a chunk binds each field as a value of its own after those, with a one-row array as `?2`, as the import did
- * before the chunks.
+ * One statement per JSON chunk of `rows`, bound as `?1` = project id, `?2` = the rows, then `extra`. A row left out of
+ * the chunks binds each field as a value of its own after those, with a one-row array as `?2`, as the import did
+ * before the chunks. `text` names the fields of text columns that hold a bundle's value as it was.
  */
 function rowStatements(
   db: D1Database,
   sql: RowSql,
   projectId: number,
   rows: readonly object[],
-  ...extra: unknown[]
+  extra: readonly unknown[] = [],
+  text: ReadonlySet<string> = new Set()
 ): D1PreparedStatement[] {
   if (rows.length === 0) return [];
   let chunked: D1PreparedStatement | undefined;
-  return jsonChunks(rows).map((part) => {
+  return jsonChunks(rows, text).map((part) => {
     if (typeof part === 'string') {
       chunked ??= db.prepare(sql(VALUE));
       return chunked.bind(projectId, part, ...extra);
     }
     const fields = Object.keys(part);
     const at = new Map(fields.map((field, i) => [field, `?${3 + extra.length + i}`]));
-    return db.prepare(sql((field) => at.get(field) ?? 'NULL')).bind(projectId, '[0]', ...extra, ...Object.values(part).map(columnValue));
+    const values = Object.values(part).map((value: unknown) => (value === undefined ? null : value));
+    return db.prepare(sql((field) => at.get(field) ?? 'NULL')).bind(projectId, '[0]', ...extra, ...values);
   });
 }
 
@@ -149,31 +164,63 @@ export async function uniqueProjectKey(db: D1Database, requested: unknown): Prom
 
 const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
 
-const isName = (value: unknown) => typeof value === 'string' || typeof value === 'number';
+/**
+ * Whether D1 binds `value` as the import binds a bundle's value as it is: it refuses an object and `undefined`, and
+ * decides on an array itself (bytes), as it did for the import before.
+ */
+const bindable = (value: unknown) =>
+  value === null || Array.isArray(value) || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean';
 
 /**
- * Why the lists of a bundle cannot be imported, or null. These are the lists the import failed on part-way before it
- * checked them: a type or status without a name, and categories or milestones given as something other than a list,
- * with an empty entry, or with a name or text that is not a string.
+ * Why a bundle cannot be imported, or null. These are what the import has always failed on, checked before anyone is
+ * invited or any project is made: no bundle, a type or status without a name, and categories or milestones given as
+ * something other than a list, with an empty entry, or with a value D1 does not bind.
  */
-export function bundleListsError(bundle: RequestBody): string | null {
+export function bundleListsError(bundle: unknown): string | null {
+  if (bundle === null || bundle === undefined) return 'プロジェクトの内容がありません';
+  const lists = bundle as RequestBody;
   for (const key of ['issueTypes', 'statuses'] as const) {
-    const items: unknown = bundle[key];
+    const items: unknown = lists[key];
     if (!Array.isArray(items)) continue;
-    if (items.some((it: RequestBody | null) => !it || typeof it !== 'object' || !isName(it.name))) {
+    if (items.some((it: RequestBody | null) => !it || typeof it !== 'object' || it.name === null || !bindable(it.name))) {
       return `${key} の項目には name が必要です`;
     }
   }
   for (const key of ['categories', 'milestones'] as const) {
-    const items: unknown = bundle[key];
+    const items: unknown = lists[key];
     if (!items) continue;
     if (!Array.isArray(items)) return `${key} は配列で指定してください`;
     const fields = key === 'milestones' ? ['name', 'description', 'start_date', 'release_due_date'] : ['name'];
     for (const it of items as (RequestBody | null | undefined)[]) {
       if (it === null || it === undefined) return `${key} に空の項目があります`;
       if (!it.name) continue;
-      if (fields.some((field) => it[field] && !isName(it[field]))) return `${key} の項目の値は文字列で指定してください`;
+      if (fields.some((field) => it[field] && !bindable(it[field]))) return `${key} の項目に使えない値があります`;
     }
+  }
+  return categoryRefsError(lists);
+}
+
+/** A bundle's category ref as the import reads it, or null for none. */
+const refOf = (value: unknown): string | null => (value === null || value === undefined || value === '' ? null : String(value));
+
+/**
+ * When the categories carry refs, issues name their categories by ref: each ref names one category, and every ref an
+ * issue gives is one of them. A bundle without refs names categories by name, as before.
+ */
+function categoryRefsError(bundle: RequestBody): string | null {
+  const categories = (list(bundle.categories) as (RequestBody | null)[]).filter((c): c is RequestBody => Boolean(c?.name));
+  const refs = new Set<string>();
+  for (const category of categories) {
+    const ref = refOf(category.ref);
+    if (ref === null) continue;
+    if (refs.has(ref)) return `categories の ref が重複しています: ${ref}`;
+    refs.add(ref);
+  }
+  if (refs.size === 0) return null;
+  for (const issue of list(bundle.issues) as (RequestBody | null)[]) {
+    if (!issue || typeof issue !== 'object' || !Array.isArray(issue.category_refs)) continue;
+    const missing = issue.category_refs.find((ref: unknown) => !refs.has(String(ref)));
+    if (missing !== undefined) return `課題の category_refs にカテゴリーに無い ref があります: ${String(missing)}`;
   }
   return null;
 }
@@ -210,7 +257,7 @@ function listStatements(
     types: types.map((t, i) =>
       insert('issue_types', {
         project_id: projectId,
-        name: String(t.name),
+        name: t.name,
         color: isValidHexColor(t.color) ? t.color : '#1C7ED6',
         display_order: orderFrom.types + i + 1,
       })
@@ -218,7 +265,7 @@ function listStatements(
     statuses: statuses.map((st, i) =>
       insert('statuses', {
         project_id: projectId,
-        name: String(st.name),
+        name: st.name,
         color: isValidHexColor(st.color) ? st.color : '#3E63DD',
         display_order: orderFrom.statuses + i + 1,
         is_closed: st.is_closed ? 1 : 0,
@@ -229,7 +276,7 @@ function listStatements(
     categories: categories.map((c) =>
       insert('categories', {
         project_id: projectId,
-        name: String(c.name),
+        name: c.name,
         color: isValidHexColor(c.color) ? c.color : '',
         display_order: Number.isInteger(c.display_order) && c.display_order > 0 ? c.display_order : 0,
       })
@@ -237,7 +284,7 @@ function listStatements(
     milestones: milestones.map((m) =>
       insert('milestones', {
         project_id: projectId,
-        name: String(m.name),
+        name: m.name,
         description: m.description || '',
         start_date: m.start_date || '',
         release_due_date: m.release_due_date || '',
@@ -258,7 +305,7 @@ function listStatements(
     types: types.map((t) => String(t.name)),
     statuses: statuses.map((st) => String(st.name)),
     categories: categories.map((c) => String(c.name)),
-    categoryRefs: categories.map((c) => (c.ref === null || c.ref === undefined || c.ref === '' ? null : String(c.ref))),
+    categoryRefs: categories.map((c) => refOf(c.ref)),
     milestones: milestones.map((m) => String(m.name)),
     customFields: customFields.map((f) => String(f.name)),
   };
@@ -409,7 +456,8 @@ export interface CommentRow {
   c: string;
   l: string;
   a: number;
-  at: string;
+  /** The bundle's `created_at` as it is, else the time of the import. */
+  at: unknown;
 }
 
 export interface IssueRows {
@@ -482,7 +530,7 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
       r: [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
       cf: customFieldValues(item.custom_fields),
       by: creator,
-      ca: item.created_at ? String(item.created_at) : now,
+      ca: item.created_at || now,
       ua: item.updated_at ? String(item.updated_at) : now,
     });
     for (const u of assigneeIds) rows.assignees.push({ k, u });
@@ -538,7 +586,7 @@ export function appendCommentRows(out: CommentRow[], k: number, item: RequestBod
     if (!cm || typeof cm !== 'object') continue;
     const changeLog = list(cm.change_log);
     if (!cm.content && changeLog.length === 0) continue;
-    const at = cm.created_at ? String(cm.created_at) : now;
+    const at: unknown = cm.created_at || now;
     out.push({
       k,
       c: String(cm.content || ''),
@@ -572,17 +620,21 @@ const INSERT_ISSUES: RowSql = (v) => `INSERT INTO issues (
   SELECT ?1, ${['k', 'ik', 't', 's', 'd', 'st', 'p', 'c', 'm', 'a', 'sd', 'dd', 'eh', 'ah', 'r', 'cf', 'by', 'by', 'ca', 'ua', 'sh', 'dh'].map(v).join(', ')}
   FROM json_each(?2) j`;
 
+/** The text columns of an issue and of a comment that take the bundle's `created_at` as it is. */
+const ISSUE_TEXT: ReadonlySet<string> = new Set(['ca']);
+const COMMENT_TEXT: ReadonlySet<string> = new Set(['at']);
+
 /** The statements that write `rows`: the issues first, then what hangs off them, found by the issue's key id. */
 export function issueRowStatements(db: D1Database, projectId: number, rows: IssueRows, now: string): D1PreparedStatement[] {
   return [
-    ...rowStatements(db, INSERT_ISSUES, projectId, rows.issues),
+    ...rowStatements(db, INSERT_ISSUES, projectId, rows.issues, [], ISSUE_TEXT),
     ...rowStatements(
       db,
       (v) => `INSERT OR IGNORE INTO issue_assignees (issue_id, user_id, role, created_at)
        SELECT i.id, ${v('u')}, 'assignee', ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.assignees,
-      now
+      [now]
     ),
     ...rowStatements(
       db,
@@ -596,7 +648,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
         `INSERT OR IGNORE INTO issue_watchers (issue_id, user_id, created_at) SELECT i.id, ${v('u')}, ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.watchers,
-      now
+      [now]
     ),
     ...rowStatements(
       db,
@@ -604,7 +656,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
        SELECT i.id, ${v('t')}, ${v('p')}, ?3 FROM json_each(?2) j ${issueOfRow(v)}`,
       projectId,
       rows.checklists,
-      now
+      [now]
     ),
     ...rowStatements(
       db,
@@ -616,7 +668,7 @@ export function issueRowStatements(db: D1Database, projectId: number, rows: Issu
        CROSS JOIN issue_checklists cl ON cl.issue_id = i.id AND cl.position = ${v('cp')}`,
       projectId,
       rows.items,
-      now
+      [now]
     ),
   ];
 }
@@ -628,7 +680,9 @@ export function commentRowStatements(db: D1Database, projectId: number, comments
     (v) => `INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at)
      SELECT i.id, ${['c', 'l', 'a', 'at', 'at'].map(v).join(', ')} FROM json_each(?2) j ${issueOfRow(v)}`,
     projectId,
-    comments
+    comments,
+    [],
+    COMMENT_TEXT
   );
 }
 

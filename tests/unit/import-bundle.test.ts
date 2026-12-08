@@ -559,23 +559,93 @@ describe('importing a Tasklog JSON bundle', () => {
       assert.deepEqual([res.status, res.data.error?.code], [400, 'IMPORT_FAILED'], JSON.stringify(overrides));
     }
     const second = { ...bundle(1, { categories: {} }), project: { project_key: 'PIN2', name: '二つ目' } };
-    const many = await app.request('/api/migration/json/import', {
-      method: 'POST',
-      headers: as('admin'),
-      body: { projects: [bundle(1), second] },
-    });
-    assert.equal(many.status, 400);
+    for (const projects of [[bundle(1), second], [null], [bundle(1), null]]) {
+      const many = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: { projects } });
+      assert.deepEqual([many.status, many.data.error?.code], [400, 'IMPORT_FAILED'], JSON.stringify(many.data));
+    }
     assert.deepEqual({ projects: count('projects'), users: count('users') }, before);
 
-    // What the import has always taken stays taken: a list that is not one, no list, and entries without a name.
+    // What the import has always taken stays taken: a list that is not one, no list, entries without a name, and names
+    // and texts that are numbers, stored as binding them stores them.
     for (const overrides of [
       { statuses: {}, issueTypes: 'タスク' },
       { categories: null, milestones: 0 },
       { categories: ['画面', { name: '' }, { color: '#FFFFFF' }] },
+      { statuses: [{ name: 2 }], categories: [{ name: 1.5 }], milestones: [{ name: 3, description: 4 }] },
     ]) {
       const res = await app.request('/api/migration/json/import', { method: 'POST', headers: as('admin'), body: bundle(1, overrides) });
       assert.equal(res.status, 201, JSON.stringify([overrides, res.data]));
     }
+    const pid = (sqlite.prepare('SELECT MAX(id) AS id FROM projects').get() as { id: number }).id;
+    const names = (table: string, column = 'name') =>
+      sqlite
+        .prepare(`SELECT ${column} AS v FROM ${table} WHERE project_id = ? ORDER BY id`)
+        .all(pid)
+        .map((r) => (r as Row).v);
+    assert.deepEqual(
+      [names('statuses'), names('categories'), names('milestones'), names('milestones', 'description')],
+      [['2.0'], ['1.5'], ['3.0'], ['4.0']]
+    );
+  });
+
+  it('stores a created time given as a number as binding it stores it, for issues and comments', async () => {
+    const { app, sqlite, as } = await workspace();
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(0, { issues: [{ key_id: 1, summary: '数の日時', created_at: 20260102, comments: [{ content: 'c', created_at: 5 }] }] }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    const row = sqlite
+      .prepare(
+        'SELECT i.created_at AS issue, c.created_at AS comment FROM issues i JOIN issue_comments c ON c.issue_id = i.id WHERE i.project_id = ?'
+      )
+      .get(res.data.project.id);
+    assert.deepEqual({ ...(row as Row) }, { issue: '20260102.0', comment: '5.0' });
+  });
+
+  it('refuses categories whose refs repeat or that an issue names by a ref no category has, and links by ref or by name otherwise', async () => {
+    const { app, sqlite, as } = await workspace();
+    const projects = () => (sqlite.prepare('SELECT COUNT(*) AS n FROM projects').get() as { n: number }).n;
+    const before = projects();
+    const send = (categories: Row[], issue: Row) =>
+      app.request('/api/migration/json/import', {
+        method: 'POST',
+        headers: as('admin'),
+        body: bundle(0, { categories, issues: [{ key_id: 1, summary: '分類', ...issue }] }),
+      });
+    const repeated = await send(
+      [
+        { name: '画面', ref: 'c1' },
+        { name: 'API', ref: 'c1' },
+      ],
+      { category_name: '画面', category_refs: ['c1'] }
+    );
+    assert.deepEqual([repeated.status, repeated.data.error?.code], [400, 'IMPORT_FAILED']);
+    const unknown = await send([{ name: '画面', ref: 'c1' }], { category_name: '画面', category_refs: ['c9'] });
+    assert.deepEqual([unknown.status, unknown.data.error?.code], [400, 'IMPORT_FAILED']);
+    assert.equal(projects(), before);
+
+    const linked = (pid: number) =>
+      sqlite
+        .prepare(
+          `SELECT c.name, c.id = i.category_id AS primary_one FROM issues i JOIN issue_categories ic ON ic.issue_id = i.id
+           JOIN categories c ON c.id = ic.category_id WHERE i.project_id = ? ORDER BY c.id`
+        )
+        .all(pid)
+        .map((r) => ({ ...(r as Row) }));
+    const byRef = await send(
+      [
+        { name: '画面', ref: 'c1' },
+        { name: 'API', ref: 'c2' },
+      ],
+      { category_name: '画面', category_refs: ['c2'] }
+    );
+    assert.equal(byRef.status, 201, JSON.stringify(byRef.data));
+    assert.deepEqual(linked(byRef.data.project.id), [{ name: 'API', primary_one: 1 }]);
+    const byName = await send([{ name: '画面' }, { name: 'API' }], { category_name: 'API' });
+    assert.equal(byName.status, 201, JSON.stringify(byName.data));
+    assert.deepEqual(linked(byName.data.project.id), [{ name: 'API', primary_one: 1 }]);
   });
 
   it('gives an issue without a type or status the first type and status named by an integer, as before', async () => {
