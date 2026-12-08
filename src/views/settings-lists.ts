@@ -86,10 +86,13 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, me
     if (from < 0 || to < 0 || to >= order.length) return;
     [order[from], order[to]] = [order[to], order[from]];
     try {
-      for (const [index, item] of order.entries()) {
-        if (item.display_order !== index + 1)
-          await api(`${base}${path}/${item.id}`, { method: 'PATCH', body: { display_order: index + 1 } });
-      }
+      await Promise.all(
+        order.flatMap((item, index) =>
+          item.display_order !== index + 1
+            ? [api(`${base}${path}/${item.id}`, { method: 'PATCH', body: { display_order: index + 1 } })]
+            : []
+        )
+      );
       toast('並び順を変更しました');
     } catch (err) {
       toast((err as Error).message, 'error');

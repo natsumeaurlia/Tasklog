@@ -169,7 +169,14 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
     const allIssues = data.issues || [];
     const checklistItems: ApiData[] = data.checklistItems || [];
     const itemsByIssue = new Map<number, ApiData[]>();
-    for (const item of checklistItems) itemsByIssue.set(item.issue_id, [...(itemsByIssue.get(item.issue_id) ?? []), item]);
+    for (const item of checklistItems) {
+      let bucket = itemsByIssue.get(item.issue_id);
+      if (!bucket) {
+        bucket = [];
+        itemsByIssue.set(item.issue_id, bucket);
+      }
+      bucket.push(item);
+    }
     // An issue without dates is drawn when it has dated checklist items.
     const datedIssues = allIssues.filter((i: ApiData) => i.start_date || i.due_date || itemsByIssue.has(i.id));
     const undatedIssues = data.undatedIssues || [];
@@ -258,18 +265,18 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
       groups.get(gName)!.push(iss);
     }
 
-    let leftRowsHtml = '';
-    let rightRowsHtml = '';
+    const leftRowsParts: string[] = [];
+    const rightRowsParts: string[] = [];
 
     for (const [gName, list] of groups.entries()) {
       const overdueInGroup = list.filter((x) => isOverdue(x.due_date, x.is_closed)).length;
       if (grouping !== 'none') {
-        leftRowsHtml += `
+        leftRowsParts.push(`
           <div class="gantt-group-row">
             <span>▾ ${esc(gName)} (${list.length})</span>
             ${overdueInGroup > 0 ? `<span style="background:#fdecec;color:#d9383a;font-size:10px;padding:1px 7px;border-radius:10px;font-weight:700;display:inline-flex;align-items:center;gap:3px;">${ICONS.flame} 期限切れ ${overdueInGroup}件</span>` : ''}
-          </div>`;
-        rightRowsHtml += `<div class="gantt-group-row" style="width:${timelineWidth}px;"></div>`;
+          </div>`);
+        rightRowsParts.push(`<div class="gantt-group-row" style="width:${timelineWidth}px;"></div>`);
       }
 
       for (const iss of list) {
@@ -310,7 +317,7 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
           items.length && folded
             ? ` <span class="subtask-badge" style="margin:0;" title="チェックリストの項目">${ICONS.itemOpen} ${items.length}</span>`
             : '';
-        leftRowsHtml += `
+        leftRowsParts.push(`
           <div class="gantt-row ${isChild ? 'is-child' : ''}" data-row-key="${esc(iss.issue_key)}">
             <span class="gantt-row-title">
               ${foldButton}<a href="/view/${esc(iss.issue_key)}" data-nav="/view/${esc(iss.issue_key)}" class="gantt-row-link ${isParent ? 'is-parent' : ''}">${esc(iss.summary)}</a>${foldedCount}
@@ -319,13 +326,13 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
             <span class="pill pill-status gantt-row-status" style="--pill:${safeColor(iss.status_color, '#E5484D')}">${esc(iss.status_name || '')}</span>
             <span class="gantt-row-overdue">${overdue ? flameIconHtml() : ''}</span>
           </div>
-        `;
+        `);
 
-        rightRowsHtml += `
+        rightRowsParts.push(`
           <div class="gantt-row ${isChild ? 'is-child' : ''}" style="width:${timelineWidth}px;">
             ${barHtml}
           </div>
-        `;
+        `);
 
         if (folded) continue;
         for (const item of items) {
@@ -349,17 +356,20 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
                 <div class="gantt-bar-handle right" data-resize="right"></div>
               </div>`;
           }
-          leftRowsHtml += `
+          leftRowsParts.push(`
             <div class="gantt-row is-child is-checklist-item ${done ? 'is-done' : ''}" data-row-key="${esc(iss.issue_key)}">
               <span class="gantt-row-title">${done ? ICONS.itemDone : ICONS.itemOpen} ${esc(item.content)}</span>
               <span class="gantt-row-assignee">${item.assignee_name ? avatarHtml(item.assignee_name, item.assignee_color, 'avatar-sm') : ''}</span>
               <span class="gantt-row-status-empty"></span>
               <span class="gantt-row-overdue">${itemOverdue ? flameIconHtml() : ''}</span>
-            </div>`;
-          rightRowsHtml += `<div class="gantt-row is-child is-checklist-item" style="width:${timelineWidth}px;">${itemBarHtml}</div>`;
+            </div>`);
+          rightRowsParts.push(`<div class="gantt-row is-child is-checklist-item" style="width:${timelineWidth}px;">${itemBarHtml}</div>`);
         }
       }
     }
+
+    const leftRowsHtml = leftRowsParts.join('');
+    const rightRowsHtml = rightRowsParts.join('');
 
     container.innerHTML = `
       <div class="bl-section-head">
@@ -569,15 +579,17 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
       showItems = v === 'show';
     });
 
-    container.querySelectorAll<HTMLElement>('[data-fold-items]').forEach((button) => {
-      button.onclick = (e: MouseEvent) => {
-        e.stopPropagation();
+    const left = container.querySelector<HTMLElement>('.gantt-left');
+    if (left) {
+      left.onclick = (e: MouseEvent) => {
+        const button = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-fold-items]');
+        if (!button) return;
         const id = Number(button.dataset.foldItems);
         if (foldedItems.has(id)) foldedItems.delete(id);
         else foldedItems.add(id);
         render(data, true);
       };
-    });
+    }
 
     const meBtn = container.querySelector<HTMLElement>('#g-assignee-me');
     if (meBtn) {
@@ -612,16 +624,21 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
 
     container.querySelectorAll<HTMLElement>('.gantt-row[data-row-key]').forEach((row) => {
       row.onclick = (e: MouseEvent) => {
-        if ((e.target as HTMLElement | null)?.closest('a')) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('a') || target?.closest('[data-fold-items]')) return;
         loadSidePanel(row.dataset.rowKey!);
       };
     });
 
-    // Interactive Drag-to-Move & Edge-Resize on Gantt Bars!
-    container.querySelectorAll<HTMLElement>('.gantt-bar').forEach((bar) => {
-      bar.onmousedown = (e: MouseEvent) => {
+    // Interactive Drag-to-Move & Edge-Resize on Gantt Bars (delegated on the timeline container)
+    const right = container.querySelector<HTMLElement>('.gantt-right');
+    if (right) {
+      right.onmousedown = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        const bar = target?.closest<HTMLElement>('.gantt-bar');
+        if (!bar) return;
         e.preventDefault();
-        const resizeMode = (e.target as HTMLElement).dataset.resize || 'move';
+        const resizeMode = target?.dataset.resize || 'move';
         const startX = e.clientX;
         const origLeft = parseFloat(bar.style.left) || 0;
         const origWidth = parseFloat(bar.style.width) || dayWidth;
@@ -688,9 +705,8 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
         window.addEventListener('mousemove', onMove);
         window.addEventListener('mouseup', onUp);
       };
-    });
+    }
 
-    const right = container.querySelector('.gantt-right');
     if (refold && right) right.scrollLeft = keptScroll;
     const panelHost = container.querySelector('#gantt-sidepanel-host');
     if (keptPanel && panelHost) panelHost.append(keptPanel);

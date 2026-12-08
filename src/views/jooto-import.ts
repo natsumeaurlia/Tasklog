@@ -43,22 +43,12 @@ interface Choices {
 }
 
 /** The import of `csv` with the person's choices, as `tasklog import jooto` maps it. */
-async function mapped(
-  files: CsvFile[],
-  csv: CsvRead,
-  choices: Choices | null,
-  authors?: MappingOptions['authors']
-): Promise<ProjectImport> {
-  // The project's name is the board's name and so part of what tells this import from another, as `--name` is.
-  const read =
-    choices && (choices.name !== csv.snapshot.boards[0].title || choices.timeZone !== DEFAULT_TIMEZONE)
-      ? await readJootoCsv(files, { timeZone: choices.timeZone, name: choices.name })
-      : csv;
-  const board = read.snapshot.boards[0];
+function mapBoard(csv: CsvRead, choices: Choices | null, authors?: MappingOptions['authors']): ProjectImport {
+  const board = csv.snapshot.boards[0];
   const lists = board.lists.filter((list) => !list.archived);
   const ids = (closed: boolean) =>
     lists.filter((list) => choices?.closed.has(list.name) === closed).map((list) => `${board.title}/${list.name}`);
-  return boardToImport(read.snapshot, board, {
+  return boardToImport(csv.snapshot, board, {
     now: new Date(),
     ...(choices ? { projectKeys: new Map([[board.title, choices.projectKey]]), closedLists: ids(true), openLists: ids(false) } : {}),
     ...(authors ? { authors } : {}),
@@ -252,13 +242,19 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
     }
     throw err;
   }
-  const first = await mapped(files, csv, null);
+  const first = mapBoard(csv, null);
   const choices = await confirmImport(csv, files, first, await planFor(csv, first));
   if (!choices) return;
 
+  // The project's name is the board's name and so part of what tells this import from another, as `--name` is.
+  // Reuse the re-read CSV across both planning and final mapping so changing name or time zone parses the file only once.
+  const activeCsv =
+    choices.name !== csv.snapshot.boards[0].title || choices.timeZone !== DEFAULT_TIMEZONE
+      ? await readJootoCsv(files, { timeZone: choices.timeZone, name: choices.name })
+      : csv;
   // Planned again with the choices: the name and key may differ, and the plan says whom the server would link.
-  const chosen = await mapped(files, csv, choices);
-  const plan = await planFor(csv, chosen);
+  const chosen = mapBoard(activeCsv, choices);
+  const plan = await planFor(activeCsv, chosen);
   // A new name can be one imported before: ask again, as the dialog asked about the name it opened with.
   const again = choices.asNew ? null : existingText(plan.projects[0].existing);
   if (again?.needsNew) {
@@ -274,7 +270,7 @@ export async function importJootoCsv(fileList: FileList, chooseUserLinks: Choose
   const linked = new Set(
     plan.users.filter((user) => (user.ref in links ? links[user.ref] !== null : user.result !== 'none')).map((user) => user.ref)
   );
-  const project = await mapped(files, csv, choices, { isAdmin: plan.importer.is_admin, linked });
+  const project = mapBoard(activeCsv, choices, { isAdmin: plan.importer.is_admin, linked });
   const progress = progressDialog();
   let created: ImportCreateResponse;
   try {

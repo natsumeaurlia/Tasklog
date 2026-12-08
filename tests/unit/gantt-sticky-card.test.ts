@@ -13,6 +13,7 @@ interface FakeElement {
   id?: string;
   dataset: Record<string, string>;
   innerHTML: string;
+  scrollLeft?: number;
   onclick: ((e: unknown) => unknown) | null;
   onchange: ((e: unknown) => unknown) | null;
   onmousedown: ((e: unknown) => unknown) | null;
@@ -24,6 +25,8 @@ interface FakeGanttHarness {
   container: FakeElement;
   getHost: () => FakeElement;
   getRows: () => FakeElement[];
+  getLeft: () => FakeElement | null;
+  getRight: () => FakeElement | null;
   getCloseButton: () => FakeElement | null;
 }
 
@@ -45,6 +48,8 @@ function createFakeGanttContainer(): FakeGanttHarness {
   let hostHtml = '';
   let closeBtn: FakeElement | null = null;
   let rows: FakeElement[] = [];
+  let leftEl: FakeElement | null = null;
+  let rightEl: FakeElement | null = null;
 
   const host: FakeElement = {
     id: 'gantt-sidepanel-host',
@@ -89,6 +94,8 @@ function createFakeGanttContainer(): FakeGanttHarness {
       closeBtn = null;
       controls.clear();
       rows = [];
+      leftEl = next.includes('class="gantt-left') ? makeElement('gantt-left') : null;
+      rightEl = next.includes('class="gantt-right"') ? { ...makeElement('gantt-right'), scrollLeft: 0 } : null;
       for (const match of next.matchAll(/class="gantt-row[^"]*"\s+data-row-key="([^"]+)"/g)) {
         rows.push(makeElement(undefined, { rowKey: match[1] }));
       }
@@ -100,6 +107,8 @@ function createFakeGanttContainer(): FakeGanttHarness {
       if (selector === '#gantt-sidepanel-host') {
         return html.includes('id="gantt-sidepanel-host"') ? host : null;
       }
+      if (selector === '.gantt-left') return leftEl;
+      if (selector === '.gantt-right') return rightEl;
       if (controlIds.has(selector)) {
         let el = controls.get(selector);
         if (!el) {
@@ -120,6 +129,8 @@ function createFakeGanttContainer(): FakeGanttHarness {
     container,
     getHost: () => host,
     getRows: () => rows,
+    getLeft: () => leftEl,
+    getRight: () => rightEl,
     getCloseButton: () => closeBtn,
   };
 }
@@ -353,5 +364,156 @@ describe('Gantt view markup and row click behavior', () => {
       assert.match(harness.getHost().innerHTML, /DEMO-2/);
       assert.doesNotMatch(harness.getHost().innerHTML, /DEMO-1/);
     });
+  });
+
+  it('delegates checklist fold clicks on .gantt-left and bar drag/click on .gantt-right', async () => {
+    const ganttIssues = [
+      {
+        id: 10,
+        issue_key: 'DEMO-1',
+        summary: 'Delegation test issue',
+        start_date: '2026-12-01',
+        due_date: '2026-12-10',
+        status_name: '処理中',
+        status_color: '#4488C5',
+        assignee_name: 'Alice',
+        assignee_color: '#4655C4',
+        is_closed: 0,
+        child_count: 0,
+        parent_issue_id: null,
+      },
+    ];
+    const checklistItems = [
+      {
+        id: 99,
+        issue_id: 10,
+        checklist_title: '準備',
+        content: '項目A',
+        checked: 0,
+        start_date: '2026-12-02',
+        due_date: '2026-12-04',
+        start_time: '',
+        due_time: '',
+        assignee_name: null,
+        assignee_color: null,
+      },
+    ];
+    let ganttCalls = 0;
+    const patchCalls: { url: string; body: unknown }[] = [];
+    const issueCalls: string[] = [];
+
+    const fakeFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      if (url.startsWith('/api/gantt')) {
+        ganttCalls++;
+        return jsonResponse({
+          issues: ganttIssues,
+          undatedIssues: [],
+          undatedCount: 0,
+          milestones: [],
+          truncated: false,
+          checklistItems,
+          checklistItemsTruncated: false,
+        });
+      }
+      if (init?.method === 'PATCH') {
+        patchCalls.push({ url, body: JSON.parse(String(init.body)) });
+        return jsonResponse({ ok: true });
+      }
+      if (url.startsWith('/api/issues/')) {
+        issueCalls.push(url);
+        return jsonResponse({ issue: { ...ganttIssues[0], description: 'Detail' } });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+
+    const listeners = new Map<string, Set<(e: unknown) => unknown>>();
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener(type: string, fn: (e: unknown) => unknown) {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (e: unknown) => unknown) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    (globalThis as Record<string, unknown>).document = {
+      getElementById: () => null,
+    };
+
+    try {
+      await withTestBrowserShims(fakeFetch, async () => {
+        const { renderGantt } = await import(ganttModulePath);
+        const harness = createFakeGanttContainer();
+        await renderGantt(harness.container, 'DEMO');
+
+        assert.equal(ganttCalls, 1);
+        assert.match(harness.container.innerHTML, /項目A/);
+
+        // Clicking a fold button must not open the sidepanel via row.onclick.
+        const foldTarget = {
+          dataset: { foldItems: '10' },
+          closest: (sel: string) => (sel === '[data-fold-items]' ? { dataset: { foldItems: '10' } } : null),
+        };
+        harness.getRows()[0].onclick!({ target: foldTarget });
+        await flushAsync();
+        assert.equal(issueCalls.length, 0);
+
+        // Delegated fold click on .gantt-left folds without refetching /api/gantt and preserves scrollLeft.
+        harness.getRight()!.scrollLeft = 140;
+        harness.getLeft()!.onclick!({ target: foldTarget });
+        assert.equal(ganttCalls, 1);
+        assert.doesNotMatch(harness.container.innerHTML, /項目A/);
+        assert.equal(harness.getRight()!.scrollLeft, 140);
+
+        // Unfold again.
+        harness.getLeft()!.onclick!({ target: foldTarget });
+        assert.match(harness.container.innerHTML, /項目A/);
+
+        // Empty-space mousedown on .gantt-right is ignored.
+        let prevented = false;
+        harness.getRight()!.onmousedown!({
+          target: { dataset: {}, closest: () => null },
+          preventDefault: () => {
+            prevented = true;
+          },
+          clientX: 100,
+        });
+        assert.equal(prevented, false);
+
+        // Delegated bar drag on a checklist item bar sends PATCH to checklist-items endpoint.
+        const barEl = {
+          dataset: { barKey: 'DEMO-1', itemId: '99', start: '2026-12-02', end: '2026-12-04' },
+          style: { left: '28px', width: '83px' },
+        };
+        harness.getRight()!.onmousedown!({
+          target: { dataset: {}, closest: (sel: string) => (sel === '.gantt-bar' ? barEl : null) },
+          preventDefault: () => {
+            prevented = true;
+          },
+          clientX: 100,
+        });
+        assert.equal(prevented, true);
+        // Move +56px (= +2 days in day scale where dayWidth=28).
+        for (const fn of Array.from(listeners.get('mousemove') ?? [])) fn({ clientX: 156 });
+        for (const fn of Array.from(listeners.get('mouseup') ?? [])) await fn({ clientX: 156 });
+        await waitFor(() => patchCalls.length === 1);
+        assert.deepEqual(patchCalls[0], {
+          url: '/api/issues/DEMO-1/checklist-items/99',
+          body: { start_date: '2026-12-04', due_date: '2026-12-06' },
+        });
+      });
+    } finally {
+      if (prevWindow === undefined) delete (globalThis as Record<string, unknown>).window;
+      else (globalThis as Record<string, unknown>).window = prevWindow;
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+    }
   });
 });
