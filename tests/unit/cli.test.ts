@@ -602,12 +602,12 @@ describe('tasklog CLI: login', () => {
 
     // A wait that oversleeps the end, as when the computer sleeps meanwhile, sends no poll after it.
     clock = 0;
-    sentAt.length = 0;
+    const oversleptAt: number[] = [];
     const overslept = await run(['auth', 'login', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: (request) => {
-        if (request.path === '/api/cli-auth/token') sentAt.push(clock);
+        if (request.path === '/api/cli-auth/token') oversleptAt.push(clock);
         return server(request);
       },
       sleep: (ms) => {
@@ -618,15 +618,16 @@ describe('tasklog CLI: login', () => {
     });
     assert.equal(overslept.code, 1);
     assert.match(overslept.err, /時間切れです/);
-    assert.deepEqual(sentAt, []);
+    assert.deepEqual(oversleptAt, []);
 
     // The time starts when the server answers, not once the browser has opened.
     clock = 0;
+    const slowBrowserAt: number[] = [];
     const slowBrowser = await run(['auth', 'login', 'https://tasklog.test'], {
       env: fresh('deadline'),
       interactive: true,
       respond: (request) => {
-        if (request.path === '/api/cli-auth/token') sentAt.push(clock);
+        if (request.path === '/api/cli-auth/token') slowBrowserAt.push(clock);
         return server(request);
       },
       openBrowser: () => {
@@ -640,7 +641,7 @@ describe('tasklog CLI: login', () => {
       now: () => clock,
     });
     assert.equal(slowBrowser.code, 1);
-    assert.deepEqual(sentAt, [], 'a poll at 2.5 seconds would be past the end at 2');
+    assert.deepEqual(slowBrowserAt, [], 'a poll at 2.5 seconds would be past the end at 2');
 
     // An interval longer than the whole lifetime ends at once.
     const long = await run(['auth', 'login', 'https://tasklog.test'], {
