@@ -108,8 +108,24 @@ describe('tasklog import jooto: options', () => {
     await usage([folder, '-p', '開発 Alpha', '-o', path.join(folder, 'export.sqlite')], /出力先が入力のファイルと同じです/);
     assert.deepEqual(fs.readFileSync(path.join(folder, 'export.sqlite')), database);
     const beside = path.join(folder, 'out.json');
-    assert.equal((await run([folder, '-p', '開発 Alpha', '-o', beside])).code, 0);
+    for (let n = 0; n < 2; n++) assert.equal((await run([folder, '-p', '開発 Alpha', '-o', beside])).code, 0);
     assert.equal(readJson(beside).format, 'tasklog-export-v1');
+    const readme = fs.readFileSync(path.join(folder, 'README.txt'));
+    await usage([folder, '-p', '開発 Alpha', '-o', path.join(folder, 'README.txt')], /出力先が入力のファイルと同じです/);
+    const attachment = fs
+      .readdirSync(path.join(folder, 'attachment'), { recursive: true, withFileTypes: true })
+      .find((entry) => entry.isFile())!;
+    const attachmentPath = path.join(attachment.parentPath, attachment.name);
+    await usage([folder, '-p', '開発 Alpha', '-o', attachmentPath], /出力先が入力のファイルと同じです/);
+    assert.deepEqual(fs.readFileSync(path.join(folder, 'README.txt')), readme);
+  });
+
+  it('stops before writing over the user map it reads', async () => {
+    const map = path.join(scratch, 'map-and-out.json');
+    const text = JSON.stringify({ 'name:山田 太郎': null });
+    fs.writeFileSync(map, text);
+    await usage([csvFile, '--user-map', map, '-o', map], /出力先が入力のファイルと同じです/);
+    assert.equal(fs.readFileSync(map, 'utf8'), text);
   });
 
   it('is reached through tasklog import, which lists it', async () => {

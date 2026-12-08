@@ -17,7 +17,7 @@ import type {
 import { PROFILES, matchProfile, missingFor } from './profiles.ts';
 import type { Schema, SqliteProfile } from './profiles.ts';
 import type { JootoSource } from './source.ts';
-import { findByName, openExport } from './zip.ts';
+import { attachmentFolders, openExport } from './zip.ts';
 import type { ExportArchive, ExportEntry } from './zip.ts';
 
 /** The part of `node:sqlite` the reader uses. */
@@ -237,9 +237,7 @@ class SqliteSource implements JootoSource {
     this.boards = [...this.rows.values()].map(({ key, title, archived }) => ({ key, title, archived }));
 
     const entries = input.archive.entries();
-    const root = path.posix.dirname(findByName(entries, ['export.sqlite'])?.path ?? 'export.sqlite');
-    const prefix = root === '.' ? '' : `${root}/`;
-    this.attachmentFolders = [`${prefix}attachment/`, `${prefix}attachments/`];
+    this.attachmentFolders = attachmentFolders(entries);
     this.attachmentEntries = new Map(
       entries
         .filter((entry) => !entry.isDirectory && this.attachmentFolders.some((folder) => entry.path.startsWith(folder)))

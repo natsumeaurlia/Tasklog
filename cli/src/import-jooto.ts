@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
 import type { Transport } from '../../spec/client.ts';
@@ -29,7 +29,7 @@ import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-sour
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
 import { decideUsers, decisionRows, linksFor, mappedIdsOutside, readUserMap, userMapKey, withMappedEmails } from './jooto/users.ts';
 import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
-import { ZipError } from './jooto/zip.ts';
+import { ZipError, folderFilesRead } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
 
 const HELP = [
@@ -159,28 +159,21 @@ function checkWritable(out: string): void {
   }
 }
 
-/** Every file an input reads: the file itself, or each file under an exported folder, `export.sqlite` among them. */
-function* inputFiles(inputs: readonly string[]): Generator<string> {
-  for (const input of inputs) {
-    if (!isDirectory(input)) {
-      yield input;
-      continue;
-    }
-    for (const entry of readdirSync(input, { recursive: true, withFileTypes: true }))
-      if (!entry.isDirectory()) yield path.join(entry.parentPath, entry.name);
-  }
-}
-
-/** Stops before anything is written when the output is one of the input files, by any path that leads to it. */
-function checkNotInput(out: string, inputs: readonly string[]): void {
+/**
+ * Stops before anything is written when the output is a file the run reads, by any path that leads to it: an input
+ * file, the user map, or the `export.sqlite`, README or an attachment file of an unpacked export.
+ */
+async function checkNotInput(out: string, inputs: readonly string[]): Promise<void> {
   const target = statSync(out, { throwIfNoEntry: false });
   if (!target) return;
   const real = realpathSync(out);
-  for (const file of inputFiles(inputs)) {
-    const input = statSync(file, { throwIfNoEntry: false });
-    if (!input) continue;
-    if ((input.dev === target.dev && input.ino === target.ino) || realpathSync(file) === real)
-      throw new UsageError(`出力先が入力のファイルと同じです: ${out}（${file}）。別のファイル名を指定してください`);
+  for (const input of inputs) {
+    for (const file of isDirectory(input) ? await folderFilesRead(input) : [input]) {
+      const read = statSync(file, { throwIfNoEntry: false });
+      if (!read) continue;
+      if ((read.dev === target.dev && read.ino === target.ino) || realpathSync(file) === real)
+        throw new UsageError(`出力先が入力のファイルと同じです: ${out}（${file}）。別のファイル名を指定してください`);
+    }
   }
 }
 
@@ -840,7 +833,8 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
   const options = flagOn(parsed, 'list-projects') ? undefined : readOptions(parsed, deps);
   if (options?.out !== undefined && options.out !== '-') {
     checkWritable(options.out);
-    checkNotInput(options.out, parsed.positionals);
+    const userMap = flagValue(parsed, 'user-map');
+    await checkNotInput(options.out, userMap === undefined ? parsed.positionals : [...parsed.positionals, userMap]);
   }
   const connection = options ? connectionFor(options, io.env) : undefined;
   const transport = connection ? io.connect(connection, { sameOriginOnly: true }) : undefined;

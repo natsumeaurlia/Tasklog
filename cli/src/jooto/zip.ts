@@ -215,6 +215,24 @@ export function findByName(entries: readonly ExportEntry[], names: readonly stri
 
 const README_NAMES = ['README.txt', 'README.ja.txt', 'README.en.txt'];
 
+/** The folders an export keeps its attachment files in: next to its `export.sqlite`. */
+export function attachmentFolders(entries: readonly ExportEntry[]): string[] {
+  const root = path.posix.dirname(findByName(entries, ['export.sqlite'])?.path ?? 'export.sqlite');
+  const prefix = root === '.' ? '' : `${root}/`;
+  return [`${prefix}attachment/`, `${prefix}attachments/`];
+}
+
+/** The paths of the files of an unpacked export that an import reads: its `export.sqlite`, README and attachment files. */
+export async function folderFilesRead(root: string): Promise<string[]> {
+  const entries = await walk(root);
+  const folders = attachmentFolders(entries);
+  return [
+    findByName(entries, ['export.sqlite']),
+    findByName(entries, README_NAMES),
+    ...entries.filter((entry) => !entry.isDirectory && folders.some((folder) => entry.path.startsWith(folder))),
+  ].flatMap((entry) => (entry ? [path.join(root, entry.path)] : []));
+}
+
 class ZipArchive implements ExportArchive {
   private readonly file: string;
   private readonly handle: FileHandle;
