@@ -145,9 +145,30 @@ describe('tasklog import jooto: options', () => {
       await usage([folder, '-p', 'WAL だけの名前', '-o', target], /出力先が入力のファイルと同じです/);
       assert.deepEqual(fs.readFileSync(target), before);
     }
+    const hardLink = path.join(scratch, 'wal-hard-link');
+    fs.linkSync(path.join(folder, 'export.sqlite-wal'), hardLink);
+    await usage([folder, '-p', 'WAL だけの名前', '-o', hardLink], /出力先が入力のファイルと同じです/);
     const out = path.join(scratch, 'wal-out.json');
     assert.equal((await run([folder, '-p', 'WAL だけの名前', '-o', out])).code, 0);
     assert.equal(readJson(out).project.name, 'WAL だけの名前');
+  });
+
+  it('stops before writing the WAL or journal of the export.sqlite it reads when they are not there yet, by any path to its folder', async () => {
+    const folder = path.join(scratch, 'no-wal-unpacked');
+    unpack(folder);
+    const linked = path.join(scratch, 'no-wal-link');
+    fs.symlinkSync(folder, linked);
+    for (const out of [
+      path.join(folder, 'export.sqlite-wal'),
+      path.join(folder, 'export.sqlite-journal'),
+      path.join(linked, 'export.sqlite-wal'),
+    ]) {
+      await usage([folder, '-p', '開発 Alpha', '-o', out], /出力先が入力のファイルと同じです/);
+      assert.equal(fs.existsSync(out), false);
+    }
+    const beside = path.join(folder, 'export.sqlite-wal.backup');
+    assert.equal((await run([folder, '-p', '開発 Alpha', '-o', beside])).code, 0);
+    assert.equal(readJson(beside).format, 'tasklog-export-v1');
   });
 
   it('stops before writing over the user map it reads', async () => {

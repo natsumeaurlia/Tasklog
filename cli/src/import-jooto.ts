@@ -159,21 +159,28 @@ function checkWritable(out: string): void {
   }
 }
 
+/** Where a path leads with its folder resolved, so a file not made yet is found by the place it would be made in. */
+function placeOf(file: string): string {
+  const resolved = path.resolve(file);
+  const folder = path.dirname(resolved);
+  return statSync(folder, { throwIfNoEntry: false }) ? path.join(realpathSync(folder), path.basename(resolved)) : resolved;
+}
+
 /**
  * Stops before anything is written when the output is a file the run reads, by any path that leads to it: an input
  * file, the user map, or the `export.sqlite` with the WAL and journal beside it, README or an attachment file of an
- * unpacked export.
+ * unpacked export. A file there now is matched by what it is, so a hard link to it is too; the WAL and journal, which
+ * SQLite may make while the run reads, are matched by their place even when they are not there yet.
  */
 async function checkNotInput(out: string, inputs: readonly string[]): Promise<void> {
   const target = statSync(out, { throwIfNoEntry: false });
-  if (!target) return;
-  const real = realpathSync(out);
+  const place = target ? realpathSync(out) : placeOf(out);
   for (const input of inputs) {
     for (const file of isDirectory(input) ? await folderFilesRead(input) : [input]) {
       const read = statSync(file, { throwIfNoEntry: false });
-      if (!read) continue;
-      if ((read.dev === target.dev && read.ino === target.ino) || realpathSync(file) === real)
-        throw new UsageError(`出力先が入力のファイルと同じです: ${out}（${file}）。別のファイル名を指定してください`);
+      const same =
+        read && target ? (read.dev === target.dev && read.ino === target.ino) || realpathSync(file) === place : placeOf(file) === place;
+      if (same) throw new UsageError(`出力先が入力のファイルと同じです: ${out}（${file}）。別のファイル名を指定してください`);
     }
   }
 }
