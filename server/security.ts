@@ -7,7 +7,8 @@ import { error } from './http.ts';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|projects\/[^/]+\/(files\/upload|import\/csv))$/;
-const ATTACHMENT_DOWNLOAD_RE = /^\/api\/attachments\/[^/]+\/download$/;
+/** Responses that carry a stored file rather than an app page, so they get no app CSP. */
+const ATTACHMENT_DOWNLOAD_RE = /^\/api\/(attachments\/[^/]+\/download|share\/files\/[^/]+\/items\/[^/]+)$/;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const LARGE_MAX_BODY_BYTES = 50 * 1024 * 1024;
 
@@ -16,6 +17,17 @@ const BLOCKED_PROBE_PATH_RE =
   /^\/(?:\.env(?:\.|$)|\.git(?:\/|$)|\.hg(?:\/|$)|\.svn(?:\/|$)|\.htaccess$|\.htpasswd$|\.ds_store$|\.aws(?:\/|$)|wp-admin(?:\/|$)|wp-login\.php$|wp-content(?:\/|$)|wp-includes(?:\/|$)|xmlrpc\.php$|phpinfo\.php$|phpmyadmin(?:\/|$)|cgi-bin(?:\/|$)|actuator(?:\/|$)|vendor\/phpunit(?:\/|$))/i;
 
 const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
+
+const PUBLIC_FILE_SHARE_PATH = '/api/share/files/';
+/**
+ * Headers of every answer under the public file share routes, those the middleware gives before a handler runs
+ * included. Their URLs hold the token, so no Referer may carry it to another site.
+ */
+const PUBLIC_FILE_SHARE_HEADERS: Readonly<Record<string, string>> = {
+  'X-Robots-Tag': 'noindex, nofollow',
+  'Cache-Control': 'private, no-store',
+  'Referrer-Policy': 'no-referrer',
+};
 
 const BASE_SECURE_HEADER_OPTIONS: NonNullable<Parameters<typeof secureHeaders>[0]> = {
   overwrite: false,
@@ -233,6 +245,9 @@ export async function applyEdgeSecurity(c: Context, next: () => Promise<unknown>
 
   if (url.protocol === 'https:' && !c.res.headers.has('Strict-Transport-Security')) {
     c.res.headers.set('Strict-Transport-Security', HSTS_HEADER);
+  }
+  if (url.pathname.startsWith(PUBLIC_FILE_SHARE_PATH)) {
+    for (const [name, value] of Object.entries(PUBLIC_FILE_SHARE_HEADERS)) c.res.headers.set(name, value);
   }
   if (outcome.shortCircuited) return c.res;
 }

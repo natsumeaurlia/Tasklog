@@ -62,6 +62,9 @@
               "routes/api/share/[token]/approve.ts",
               "routes/api/share/[token]/comments.ts",
               "routes/api/share/[token]/index.ts",
+              "routes/api/share/files/[token]/index.ts",
+              "routes/api/share/files/[token]/items/[id].ts",
+              "routes/api/share/files/[token]/unlock.ts",
               "routes/api/webhooks/github.ts"
             ]
           }

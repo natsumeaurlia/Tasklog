@@ -15,7 +15,7 @@ export interface RateLimitVerdict {
   retryAfterSec: number;
 }
 
-interface RateLimitRow {
+export interface RateLimitRow {
   count: number;
   reset_at: string;
 }
@@ -30,16 +30,13 @@ function secondsUntil(resetAt: string, nowMs: number): number {
   return Math.max(1, Math.ceil((parseSqlUtcMs(resetAt) - nowMs) / 1000));
 }
 
-/**
- * Checks whether an existing rate-limit bucket is already exhausted without incrementing it.
- * Useful for failure-counted endpoints such as password sign-in.
- */
-export async function isRateLimited(db: D1Database, key: string, limit: number, nowMs = Date.now()): Promise<RateLimitVerdict> {
-  const nowStr = sqlTime(nowMs);
-  const row = await db
-    .prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ? AND reset_at > ?')
-    .bind(key, nowStr)
-    .first<RateLimitRow>();
+/** Builds the read statement used by `isRateLimited`, for callers that bundle checks into `db.batch()`. */
+export function prepareRateLimitCheck(db: D1Database, key: string, nowMs = Date.now()): D1PreparedStatement {
+  return db.prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ? AND reset_at > ?').bind(key, sqlTime(nowMs));
+}
+
+/** Evaluates a row returned by `prepareRateLimitCheck` without incrementing the bucket. */
+export function evaluateRateLimitCheck(row: RateLimitRow | null | undefined, limit: number, nowMs = Date.now()): RateLimitVerdict {
   if (!row) return { allowed: true, count: 0, remaining: limit, retryAfterSec: 0 };
   if (row.count >= limit) {
     return { allowed: false, count: row.count, remaining: 0, retryAfterSec: secondsUntil(row.reset_at, nowMs) };
@@ -48,12 +45,40 @@ export async function isRateLimited(db: D1Database, key: string, limit: number, 
 }
 
 /**
- * Atomically increments a fixed-window bucket in D1 (1 query) and reports whether the request is within limit.
+ * Checks whether an existing rate-limit bucket is already exhausted without incrementing it.
+ * Useful for failure-counted endpoints such as password sign-in.
  */
-export async function consumeRateLimit(db: D1Database, rule: RateLimitRule, nowMs = Date.now()): Promise<RateLimitVerdict> {
+export async function isRateLimited(db: D1Database, key: string, limit: number, nowMs = Date.now()): Promise<RateLimitVerdict> {
+  const row = await prepareRateLimitCheck(db, key, nowMs).first<RateLimitRow>();
+  return evaluateRateLimitCheck(row, limit, nowMs);
+}
+
+/**
+ * Builds the atomic increment statement used by `consumeRateLimit`, for callers that bundle it into `db.batch()`.
+ * When `unlessBlocked` is given, skips the write if that guard bucket is already exhausted.
+ */
+export function prepareRateLimitConsume(
+  db: D1Database,
+  rule: RateLimitRule,
+  nowMs = Date.now(),
+  unlessBlocked?: { key: string; limit: number }
+): D1PreparedStatement {
   const nowStr = sqlTime(nowMs);
   const nextReset = sqlTime(nowMs + rule.windowSec * 1000);
-  const row = await db
+  if (unlessBlocked) {
+    return db
+      .prepare(
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+         SELECT ?, 1, ?
+          WHERE NOT EXISTS (SELECT 1 FROM rate_limits WHERE bucket_key = ? AND reset_at > ? AND count >= ?)
+         ON CONFLICT(bucket_key) DO UPDATE SET
+           count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
+           reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
+         RETURNING count, reset_at`
+      )
+      .bind(rule.key, nextReset, unlessBlocked.key, nowStr, unlessBlocked.limit, nowStr, nowStr, nextReset);
+  }
+  return db
     .prepare(
       `INSERT INTO rate_limits (bucket_key, count, reset_at)
        VALUES (?, 1, ?)
@@ -62,10 +87,13 @@ export async function consumeRateLimit(db: D1Database, rule: RateLimitRule, nowM
          reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
        RETURNING count, reset_at`
     )
-    .bind(rule.key, nextReset, nowStr, nowStr, nextReset)
-    .first<RateLimitRow>();
+    .bind(rule.key, nextReset, nowStr, nowStr, nextReset);
+}
+
+/** Evaluates a row returned by `prepareRateLimitConsume`. */
+export function evaluateRateLimitConsume(row: RateLimitRow | null | undefined, rule: RateLimitRule, nowMs = Date.now()): RateLimitVerdict {
   const count = row?.count ?? 1;
-  const resetAt = row?.reset_at ?? nextReset;
+  const resetAt = row?.reset_at ?? sqlTime(nowMs + rule.windowSec * 1000);
   const allowed = count <= rule.limit;
   return {
     allowed,
@@ -73,6 +101,14 @@ export async function consumeRateLimit(db: D1Database, rule: RateLimitRule, nowM
     remaining: Math.max(0, rule.limit - count),
     retryAfterSec: allowed ? 0 : secondsUntil(resetAt, nowMs),
   };
+}
+
+/**
+ * Atomically increments a fixed-window bucket in D1 (1 query) and reports whether the request is within limit.
+ */
+export async function consumeRateLimit(db: D1Database, rule: RateLimitRule, nowMs = Date.now()): Promise<RateLimitVerdict> {
+  const row = await prepareRateLimitConsume(db, rule, nowMs).first<RateLimitRow>();
+  return evaluateRateLimitConsume(row, rule, nowMs);
 }
 
 /** Clears one or more buckets (for example after a successful sign-in). */

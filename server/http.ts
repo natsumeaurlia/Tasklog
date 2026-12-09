@@ -54,6 +54,22 @@ export function nowSql(): string {
   return new Date().toISOString().replace('T', ' ').slice(0, 19);
 }
 
+const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
+
+/** Epoch milliseconds of a full ISO 8601 instant such as `2027-03-31T23:59:59+09:00`, or null for anything else. */
+export function parseIsoInstant(value: string): number | null {
+  const match = ISO_INSTANT.exec(value);
+  if (!match) return null;
+  const [year, month, day, hour, minute, second, offsetHour, offsetMinute] = match
+    .slice(1)
+    .map((part: string | undefined) => Number(part ?? 0));
+  // Date.parse rolls an impossible day such as 02-30 over into the next month instead of rejecting it.
+  const date = new Date(Date.UTC(year, month - 1, day));
+  const realDate = date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  if (!realDate || hour > 23 || minute > 59 || second > 59 || offsetHour > 23 || offsetMinute > 59) return null;
+  return Date.parse(value);
+}
+
 /**
  * Produces a UTC timestamp strictly greater than `previous` so back-to-back updates within the same wall-clock second
  * still get distinct `updated_at` values for optimistic locking while preserving lexicographical sort order.

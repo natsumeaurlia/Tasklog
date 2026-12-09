@@ -353,6 +353,57 @@ describe('tasklog CLI: commands', () => {
     assert.deepEqual([result.code, result.out, result.err], [1, '', 'エラー: 課題が見つかりません（404 NOT_FOUND）']);
   });
 
+  it('issues a file share link and prints its URL', async () => {
+    const token = 'a1b2c3'.repeat(8);
+    const issued = {
+      link: { id: 3, label: '納品物', token_prefix: 'a1b2c3', status: 'active', file_count: 2 },
+      token,
+      share_path: `#/share/files/${token}`,
+      share_url: `https://tasklog.test/#/share/files/${token}`,
+    };
+    const respond = (request: ApiRequest) =>
+      request.method === 'POST' && request.path === '/api/projects/TASK/files/shares' ? { status: 201, data: issued } : undefined;
+
+    const result = await run(['file', 'share', '-p', 'TASK', '12,15', '--label', '納品物'], { respond });
+    assert.equal(result.code, 0);
+    assert.deepEqual(result.requests, [
+      { method: 'POST', path: '/api/projects/TASK/files/shares', query: {}, body: { attachment_ids: [12, 15], label: '納品物' } },
+    ]);
+    assert.ok(result.out.includes(`https://tasklog.test/#/share/files/${token}`), result.out);
+
+    const withPassword = await run(['file', 'share', '-p', 'TASK', '12', '--password', '-'], { respond, input: 'secret-pass\n' });
+    assert.deepEqual(withPassword.requests[0].body, { attachment_ids: [12], password: 'secret-pass' });
+  });
+
+  it('lists file share links as a table and deletes one only with --yes', async () => {
+    const links = [
+      {
+        id: 3,
+        label: '納品物',
+        status: 'active',
+        file_count: 2,
+        expires_at: '2026-12-15 03:00:00',
+        access_count: 4,
+        last_accessed_at: null,
+      },
+    ];
+    const listed = await run(['file', 'shares', '-p', 'TASK'], {
+      respond: (request) => (request.path === '/api/projects/TASK/files/shares' ? { status: 200, data: { links } } : undefined),
+    });
+    assert.equal(listed.code, 0);
+    assert.deepEqual(listed.out.split('\n'), [
+      'ID  LABEL   STATUS  FILE_COUNT  EXPIRES_AT           ACCESS_COUNT  LAST_ACCESSED_AT',
+      '3   納品物  active  2           2026-12-15 03:00:00  4',
+    ]);
+
+    const refused = await run(['file', 'unshare', '-p', 'TASK', '3']);
+    assert.equal(refused.code, 2);
+    assert.deepEqual(refused.requests, []);
+    const removed = await run(['file', 'unshare', '-p', 'TASK', '3', '--yes']);
+    assert.equal(removed.code, 0);
+    assert.deepEqual(removed.requests, [{ method: 'DELETE', path: '/api/projects/TASK/files/shares/3', query: {}, body: undefined }]);
+  });
+
   it('calls any endpoint with tasklog api', async () => {
     const read = await run(['api', 'projects/TASK/issues?sort=updated', '-f', 'statusId=not_closed'], { respond: listIssues });
     assert.deepEqual(read.requests, [

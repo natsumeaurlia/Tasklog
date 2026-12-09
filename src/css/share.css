@@ -233,6 +233,72 @@
   background: #fee2e2;
 }
 
+/* File share links: create and manage dialogs of the file screen */
+
+.file-share-targets {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.file-share-targets li {
+  padding: 7px 10px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.file-share-targets li:last-child {
+  border-bottom: none;
+}
+
+.file-share-target-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+dialog.tasklog-dialog.file-share-manage-dialog {
+  max-width: 1080px;
+}
+
+.file-share-manage {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.file-share-table td,
+.file-share-table th {
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.file-share-table td.file-share-label {
+  white-space: normal;
+  min-width: 140px;
+  font-weight: 600;
+}
+
+.file-share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.file-share-actions .file-share-expiry {
+  width: auto;
+  height: 26px;
+  padding: 0 24px 0 6px;
+  font-size: 12px;
+}
+
 /* Standalone client share portal (#/share/<token>) */
 
 .share-portal-page {
@@ -401,6 +467,108 @@
   padding: 36px 20px;
   color: #64748b;
   font-size: 14px;
+}
+
+/* Login-less file share page (#/share/files/<token>) */
+
+.file-share-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.file-share-dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 18px 0 6px;
+  font-size: 13px;
+  color: #475569;
+}
+
+.file-share-dir svg {
+  color: #eab308;
+}
+
+.file-share-files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.file-share-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  flex-wrap: wrap;
+}
+
+.file-share-file:last-child {
+  border-bottom: none;
+}
+
+.file-share-file-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 180px;
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.file-share-file-size {
+  min-width: 64px;
+  text-align: right;
+}
+
+.file-share-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.file-share-unlock {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+  width: 100%;
+  margin: 40px auto 0;
+}
+
+.file-share-unlock-row {
+  display: flex;
+  gap: 8px;
+}
+
+.file-share-unlock-error {
+  color: #b91c1c;
+  min-height: 1em;
+}
+
+dialog.tasklog-dialog.file-share-preview-dialog {
+  max-width: 960px;
+}
+
+.file-share-preview img,
+.file-share-preview video {
+  display: block;
+  max-width: 100%;
+  max-height: 72vh;
+  margin: 0 auto;
+}
+
+.file-share-preview audio {
+  width: 100%;
 }
 
 @media (max-width: 600px) {

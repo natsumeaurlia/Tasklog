@@ -82,6 +82,8 @@ const P_REC: Fields = { project, rule: id('繰り返しタスク') };
 const P_WIKI: Fields = { project, wiki };
 const P_DOC: Fields = { project, document: id('ドキュメント') };
 const AT: Fields = { attachment: id('ファイル') };
+const P_SHARE: Fields = { project, share: id('ファイルの共有リンク') };
+const FSHARE_TOKEN: Fields = { token: reqStr('ファイルの共有リンクのトークン') };
 const P_COMMENT: Fields = { issue, comment: id('コメント') };
 const P_CHECKLIST: Fields = { issue, checklist: id('チェックリスト（課題詳細の checklists[].id）') };
 const P_CHECKLIST_ITEM: Fields = { issue, item: id('チェックリストの項目（課題詳細の checklists[].items[].id）') };
@@ -124,6 +126,8 @@ const GIT_ITEM = `${GIT}/{repo}`;
 const WIKI_ITEM = `${PJ}/wikis/{wiki}`;
 const DOC_ITEM = `${PJ}/documents/{document}`;
 const ATT = '/api/attachments/{attachment}';
+const FSHARE = `${PJ}/files/shares`;
+const FSHARE_ITEM = `${FSHARE}/{share}`;
 const ORG_U = '/api/org/users/{user}';
 const SCIM = '/api/scim/v2/Users';
 const SCIM_U = `${SCIM}/{user}`;
@@ -945,6 +949,70 @@ const SECTIONS = [
     get('attachments.download', `${ATT}/download`, 'ファイルをダウンロードする', {
       params: AT,
       produces: 'application/octet-stream',
+      ranges: true,
+    }),
+    get('files.shares.list', FSHARE, 'ファイルの共有リンクの一覧を取得する', {
+      description:
+        'ゲスト以外のプロジェクトメンバーが利用できる。URL はハッシュしか保存しないため返さない。token_prefix（URL の先頭6文字）で見分ける。',
+      params: P,
+      cli: 'file shares',
+      list: ls('links', 'id', 'label', 'status', 'file_count', 'expires_at', 'access_count', 'last_accessed_at'),
+    }),
+    post('files.shares.create', FSHARE, 'ファイルの共有リンクを発行する', {
+      description:
+        'ログインせずに開ける URL を発行する。フォルダは発行時点の中身に展開し、後から追加したファイルは共有しない。URL（token、share_path、share_url）は発行時にだけ返す。ゲスト以外のプロジェクトメンバーが利用できる。',
+      params: P,
+      body: {
+        attachment_ids: f('integer[]', '共有する共有ファイルまたはフォルダの ID（1〜50件。展開後のファイルは200件まで）', {
+          required: true,
+          arg: 'files',
+          positional: true,
+        }),
+        label: str('ラベル（100文字まで）。省略時は先頭のファイル名から付ける'),
+        expires_at: str(
+          '有効期限。タイムゾーン付きの ISO 8601 形式（例: 2027-01-31T23:59:59+09:00）で、現在より後の日時。null で無期限。省略時は 7 日後',
+          { nullable: true }
+        ),
+        password: str('閲覧用のパスワード（8〜128文字）。省略時はパスワードなし。- で標準入力から読む', { nullable: true }),
+        allow_download: bool('ダウンロードを許可する。false ならブラウザで表示できる形式のプレビューだけを許す。省略時は true'),
+      },
+      cli: 'file share',
+    }),
+    get('files.shares.get', FSHARE_ITEM, 'ファイルの共有リンクと共有中のファイルを取得する', { params: P_SHARE }),
+    patch('files.shares.update', FSHARE_ITEM, 'ファイルの共有リンクの設定を変更する', {
+      description:
+        '指定した項目だけを変える。password を変更・解除すると、解錠済みのブラウザも再入力になる。regenerate で URL を作り直したときだけ token、share_path、share_url を返す。共有するファイルは変更できない。',
+      params: P_SHARE,
+      body: {
+        label: str('ラベル（100文字まで）'),
+        expires_at: str('有効期限。作成時と同じ形式。null で無期限', { nullable: true }),
+        password: str('閲覧用のパスワード（8〜128文字）。null で解除', { nullable: true }),
+        allow_download: bool('ダウンロードを許可する'),
+        enabled: bool('有効にする。false で無効化し、公開側は 404 になる'),
+        regenerate: bool('URL を作り直す。古い URL は使えなくなる'),
+      },
+    }),
+    del('files.shares.delete', FSHARE_ITEM, 'ファイルの共有リンクを削除する', { params: P_SHARE, cli: 'file unshare' }),
+    get('fileShare.get', '/api/share/files/{token}', 'ファイルの共有リンクで共有中のファイルの一覧を取得する', {
+      description:
+        'ログイン不要。パスワード付きのリンクは解錠するまで { "locked": true } だけを返す。無効・期限切れ・存在しないリンクはすべて 404 SHARE_NOT_FOUND。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+    }),
+    post('fileShare.unlock', '/api/share/files/{token}/unlock', 'パスワード付きのファイル共有リンクを解錠する', {
+      description: '正しいパスワードなら、そのリンクだけに使える HttpOnly Cookie（12時間）を返す。誤りが続くと 429 になる。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+      body: { password: reqStr('共有リンクのパスワード') },
+    }),
+    get('fileShare.download', '/api/share/files/{token}/items/{attachment}', 'ファイルの共有リンクからファイルを取得する', {
+      description:
+        'Range ヘッダーには 206 で応える。download=1 で保存用に返す。ダウンロード不可のリンクでは download=1 が 403 になり、ブラウザで表示できない形式も 403 になる。',
+      access: 'token',
+      params: { ...FSHARE_TOKEN, attachment: id('ファイル') },
+      query: { download: str('1 で保存用（Content-Disposition: attachment）に返す') },
+      produces: 'application/octet-stream',
+      ranges: true,
     }),
   ]),
 

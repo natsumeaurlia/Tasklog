@@ -13,6 +13,8 @@ export default defineConfig({
         'Referrer-Policy: strict-origin-when-cross-origin',
         'Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()',
       ],
+      // These paths hold a file share token, so no Referer may carry one. A later rule wins over `/*`.
+      '/api/share/files/*': ['Referrer-Policy: no-referrer'],
     },
   },
   worker: {
