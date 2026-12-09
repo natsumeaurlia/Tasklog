@@ -1,5 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import { serverKeys } from '../../cli/src/jooto/push.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as jsonImportRoute from '../../routes/api/migration/json/import.ts';
 import * as exportJsonRoute from '../../routes/api/projects/[key]/export/json.ts';
@@ -381,7 +382,7 @@ describe('importing a Tasklog JSON bundle', () => {
     });
   });
 
-  it('matches ref-less comments by unique display name only for an administrator', async () => {
+  it('matches ref-less comments by unique display name only for an administrator, and ignores author name when author_ref is set', async () => {
     const { app, sqlite, as, userId } = await workspace();
     // Duplicate display name must never match unambiguously.
     sqlite
@@ -404,6 +405,8 @@ describe('importing a Tasklog JSON bundle', () => {
           comments: [
             { content: '一意の名前', author_ref: null, author: satoName, created_at: '2026-01-03 00:00:01' },
             { content: '同名ユーザー', author_ref: null, author: '同名 ユーザー', created_at: '2026-01-03 00:00:02' },
+            // When author_ref is set but unlinked, author name must not be used as fallback.
+            { content: 'refあり未紐付け', author_ref: 'unknown-ref', author: satoName, created_at: '2026-01-03 00:00:03' },
           ],
         },
       ],
@@ -421,6 +424,7 @@ describe('importing a Tasklog JSON bundle', () => {
       [
         ['一意の名前', userId('sato')],
         ['同名ユーザー', userId('admin')],
+        ['refあり未紐付け', userId('admin')],
       ]
     );
 
@@ -437,7 +441,7 @@ describe('importing a Tasklog JSON bundle', () => {
       .all(asMember.data.project.id) as { content: string; created_by: number }[];
     assert.deepEqual(
       memberComments.map((r) => r.created_by),
-      [userId('tanaka'), userId('tanaka')]
+      [userId('tanaka'), userId('tanaka'), userId('tanaka')]
     );
   });
 
@@ -650,6 +654,23 @@ describe('importing a Tasklog JSON bundle', () => {
       { k: '1000000000000000128', comments: 1, parent: null, relations: 1 },
       { k: '1000000000000000256', comments: 1, parent: '1000000000000000128', relations: 0 },
     ]);
+  });
+
+  it('gives one asked-for key the keys the Jooto CLI looks for a cut-off send under, in the same order', async () => {
+    const { app, as } = await workspace();
+    for (const asked of ['PIN', 'ABCDEFGHIJKLMNOPQRSTUVWXY', 'low-er case_1', 'Q']) {
+      const given: string[] = [];
+      for (let n = 0; n < 4; n++) {
+        const res = await app.request('/api/migration/json/import', {
+          method: 'POST',
+          headers: as('admin'),
+          body: { format: 'tasklog-export-v1', project: { project_key: asked, name: 'キー' } },
+        });
+        assert.equal(res.status, 201, JSON.stringify(res.data));
+        given.push(res.data.project.project_key);
+      }
+      assert.deepEqual(given, serverKeys(asked, 4), asked);
+    }
   });
 
   it('refuses categories whose refs repeat or that an issue names by a ref no category has, and links by ref or by name otherwise', async () => {

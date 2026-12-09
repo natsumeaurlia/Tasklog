@@ -1,6 +1,7 @@
 import { UsageError } from '../../spec/client.ts';
 import { importBacklog } from './import-backlog.ts';
 import type { BacklogImportDeps } from './import-backlog.ts';
+import { importJooto } from './import-jooto.ts';
 import type { Io } from './io.ts';
 
 const HELP = [
@@ -11,6 +12,7 @@ const HELP = [
   '',
   '対応しているソース:',
   '  backlog  Backlog API v2（読み取り専用）から課題・コメント・Wiki・カスタム属性を取り込む',
+  '  jooto    Jooto のエクスポート（組織情報のエクスポート ZIP・CSV）から課題・コメント・チェックリスト・添付を取り込む',
   '',
   '例:',
   '  tasklog import backlog --help',
@@ -28,5 +30,6 @@ export async function importCommand(argv: readonly string[], io: Io, deps?: Back
     return 0;
   }
   if (first === 'backlog') return importBacklog(argv.slice(1), io, deps);
-  throw new UsageError(`不明なインポート元です: ${first}。対応しているインポート元: backlog`);
+  if (first === 'jooto') return importJooto(argv.slice(1), io);
+  throw new UsageError(`不明なインポート元です: ${first}。対応しているインポート元: backlog、jooto`);
 }

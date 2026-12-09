@@ -1,0 +1,172 @@
+/**
+ * How to read one shape of `export.sqlite`. Jooto does not publish the schema, so each profile states the tables and
+ * columns it needs and the SQL that reads them. The column names of each query's result are the names the reader
+ * expects (`AS` renames them). The first profile whose tables and columns are all present is used; when none is,
+ * nothing is imported.
+ */
+export interface SqliteProfile {
+  id: string;
+  /** Whether the rows carry Jooto ids, so a later export can be added to an earlier import. */
+  hasIds: boolean;
+  /** Table name to the columns the queries read. */
+  requires: Readonly<Record<string, readonly string[]>>;
+  queries: {
+    /** `id`, `name`: one row. */
+    organization: string;
+    /** `id`, `name`, `display_name`, `email`, `org_role`. */
+    users: string;
+    /** `id`, `title`, `description`, `archived`. */
+    boards: string;
+    /** (board id) `user_id`, `role`. */
+    boardMembers: string;
+    /** (board id) `id`, `name`, `position`, `color`, `auto_status`, `archived`. */
+    lists: string;
+    /** (board id) `id`, `name`, `color`, `position`. */
+    labels: string;
+    /**
+     * (board id, last task id read, page size) `id`, `number`, `list_id`, `title`, `description`, `status`, `start`,
+     * `deadline`, `effort`, `actual`, `archived`, `creator_id`, `created_at`, `updated_at`, in id order.
+     */
+    tasks: string;
+    /** (board id) `task_id`, `label_id`. */
+    taskLabels: string;
+    /** (board id) `task_id`, `user_id`. */
+    taskAssignees: string;
+    /** (board id) `task_id`, `user_id`; null when the export has no followers. */
+    taskFollowers: string | null;
+    /** (board id) `id`, `task_id`, `title`. */
+    checklists: string;
+    /** (board id) `id`, `checklist_id`, `content`, `checked`, `start`, `deadline`. */
+    items: string;
+    /** (board id) `item_id`, `user_id`. */
+    itemAssignees: string;
+    /** (board id) `id`, `task_id`, `author_id`, `author_name`, `body`, `created_at`. */
+    comments: string;
+    /** (board id) `id`, `task_id`, `comment_id`, `owner_id`, `file_name`, `content_type`, `size`, `uploaded_at`. */
+    attachments: string;
+    /** (board id) `task_id`, `created_at`, `creator_id`, `updated_at` from the activity log, for tasks that lack them. */
+    taskTimes: string;
+  };
+  /** Whether a start or deadline value has a time of day (stored in UTC) rather than being a date alone. */
+  isTimed(value: string): boolean;
+  /** Where an attachment's file may be, relative to the attachment folder, most likely first. */
+  attachmentPaths(attachment: { id: string; file_name: string }): string[];
+}
+
+/**
+ * The schema guessed from Jooto's help pages and the field names of its public API, before a real export was seen.
+ * Replace it with the real definition once one is; delete it if it turns out wrong.
+ */
+const assumedV0: SqliteProfile = {
+  id: 'assumed-v0',
+  hasIds: true,
+  requires: {
+    organizations: ['id', 'name'],
+    users: ['id', 'name', 'display_name', 'email', 'role'],
+    boards: ['id', 'title', 'description', 'archived'],
+    board_users: ['board_id', 'user_id', 'role'],
+    lists: ['id', 'board_id', 'name', 'order', 'color', 'archived', 'auto_task_status'],
+    categories: ['id', 'board_id', 'name', 'color'],
+    tasks: [
+      'id',
+      'board_id',
+      'list_id',
+      'task_number',
+      'name',
+      'description',
+      'status',
+      'start_date_time',
+      'deadline_date_time',
+      'effort',
+      'actual',
+      'archived',
+      'creator_id',
+      'created_at',
+      'updated_at',
+    ],
+    task_assignees: ['task_id', 'user_id'],
+    task_categories: ['task_id', 'category_id'],
+    checklists: ['id', 'task_id', 'title'],
+    items: ['id', 'checklist_id', 'content', 'checked', 'start_date_time', 'deadline_date_time'],
+    item_assignees: ['item_id', 'user_id'],
+    comments: ['id', 'task_id', 'sender_id', 'content', 'created_at'],
+    attachments: ['id', 'board_id', 'task_id', 'comment_id', 'owner_id', 'name', 'content_type', 'size', 'uploaded_at'],
+    activities: ['id', 'board_id', 'task_id', 'sender_id', 'created_at'],
+  },
+  queries: {
+    organization: 'SELECT id, name FROM organizations ORDER BY id LIMIT 1',
+    users: 'SELECT id, name, display_name, email, role AS org_role FROM users ORDER BY id',
+    boards: 'SELECT id, title, description, archived FROM boards ORDER BY id',
+    boardMembers: 'SELECT user_id, role FROM board_users WHERE board_id = ? ORDER BY user_id',
+    lists:
+      'SELECT id, name, "order" AS position, color, auto_task_status AS auto_status, archived FROM lists WHERE board_id = ? ORDER BY "order", id',
+    labels: 'SELECT id, name, color, id AS position FROM categories WHERE board_id = ? ORDER BY id',
+    tasks: `SELECT id, task_number AS number, list_id, name AS title, description, status,
+              start_date_time AS start, deadline_date_time AS deadline, effort, actual, archived,
+              creator_id, created_at, updated_at
+              FROM tasks WHERE board_id = ? AND id > ? ORDER BY id LIMIT ?`,
+    taskLabels: `SELECT tc.task_id, tc.category_id AS label_id FROM task_categories tc
+                   JOIN tasks t ON t.id = tc.task_id WHERE t.board_id = ? ORDER BY tc.rowid`,
+    taskAssignees: `SELECT ta.task_id, ta.user_id FROM task_assignees ta
+                      JOIN tasks t ON t.id = ta.task_id WHERE t.board_id = ? ORDER BY ta.rowid`,
+    taskFollowers: null,
+    checklists: `SELECT c.id, c.task_id, c.title FROM checklists c
+                   JOIN tasks t ON t.id = c.task_id WHERE t.board_id = ? ORDER BY c.id`,
+    items: `SELECT i.id, i.checklist_id, i.content, i.checked, i.start_date_time AS start, i.deadline_date_time AS deadline
+              FROM items i JOIN checklists c ON c.id = i.checklist_id JOIN tasks t ON t.id = c.task_id
+              WHERE t.board_id = ? ORDER BY i.id`,
+    itemAssignees: `SELECT ia.item_id, ia.user_id FROM item_assignees ia
+                      JOIN items i ON i.id = ia.item_id JOIN checklists c ON c.id = i.checklist_id JOIN tasks t ON t.id = c.task_id
+                      WHERE t.board_id = ? ORDER BY ia.rowid`,
+    comments: `SELECT cm.id, cm.task_id, cm.sender_id AS author_id, COALESCE(NULLIF(u.display_name, ''), u.name) AS author_name,
+                 cm.content AS body, cm.created_at
+                 FROM comments cm JOIN tasks t ON t.id = cm.task_id LEFT JOIN users u ON u.id = cm.sender_id
+                 WHERE t.board_id = ? ORDER BY cm.created_at, cm.id`,
+    attachments: `SELECT id, task_id, comment_id, owner_id, name AS file_name, content_type, size, uploaded_at
+                    FROM attachments WHERE board_id = ? ORDER BY id`,
+    // The times come from the project's activities; the creator is the first sender among every activity of the task,
+    // on whatever project it was. Each is one pass with window functions, as activities may have no index on task_id.
+    taskTimes: `SELECT t.task_id, t.created_at, t.updated_at, c.creator_id FROM (
+                  SELECT task_id, MIN(created_at) AS created_at, MAX(created_at) AS updated_at
+                    FROM activities WHERE board_id = ?1 AND task_id IS NOT NULL GROUP BY task_id
+                ) t LEFT JOIN (
+                  SELECT task_id, sender_id AS creator_id,
+                         ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at, id) AS rn
+                    FROM activities WHERE task_id IN (SELECT task_id FROM activities WHERE board_id = ?1)
+                ) c ON c.task_id = t.task_id AND c.rn = 1`,
+  },
+  isTimed: (value) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value),
+  attachmentPaths: ({ id, file_name }) => [`${id}/${file_name}`, `${id}_${file_name}`, file_name],
+};
+
+export const PROFILES: readonly SqliteProfile[] = [assumedV0];
+
+/** The tables of a database, each with its columns and their declared types. */
+export type Schema = Map<string, { name: string; type: string }[]>;
+
+/** What a profile lacks of a schema: whole tables, and columns of the tables that are there. */
+export function missingFor(profile: SqliteProfile, schema: Schema): { tables: string[]; columns: Record<string, string[]> } {
+  const tables: string[] = [];
+  const columns: Record<string, string[]> = {};
+  for (const [table, needed] of Object.entries(profile.requires)) {
+    const present = schema.get(table);
+    if (!present) {
+      tables.push(table);
+      continue;
+    }
+    const names = new Set(present.map((column) => column.name));
+    const lacking = needed.filter((column) => !names.has(column));
+    if (lacking.length > 0) columns[table] = lacking;
+  }
+  return { tables, columns };
+}
+
+/** The first profile the schema has everything for, or null. */
+export function matchProfile(schema: Schema, profiles: readonly SqliteProfile[] = PROFILES): SqliteProfile | null {
+  return (
+    profiles.find((profile) => {
+      const missing = missingFor(profile, schema);
+      return missing.tables.length === 0 && Object.keys(missing.columns).length === 0;
+    }) ?? null
+  );
+}

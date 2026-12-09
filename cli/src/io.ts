@@ -35,6 +35,8 @@ export interface Io {
   connect(connection: Connection, options?: { sameOriginOnly?: boolean }): Transport;
   /** Fetches a response as it is, for the downloads the JSON transport cannot carry. */
   fetch(connection: Connection, path: string): Promise<Response>;
+  /** Sends a request as it is, for the uploads the JSON transport cannot carry. */
+  fetch(connection: Connection, path: string, init: RequestInit, options?: { sameOriginOnly?: boolean }): Promise<Response>;
   /**
    * Runs a program without a terminal to ask on, and waits for it. A captured run returns what it printed instead of
    * showing it. `env` adds variables to the ones the program inherits.

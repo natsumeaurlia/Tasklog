@@ -1000,6 +1000,60 @@ describe('tasklog CLI: HTTP', () => {
     }
   });
 
+  it('lets an import follow a 300 by GET or HEAD and take an empty Location as the answer, and leaves other requests as they were', async () => {
+    const elsewhere = await listen(() => ({ status: 200 }));
+    const once = new Set<string>();
+    const server = await listen((seen) => {
+      const [path, query] = seen.url.split('?');
+      if (path === '/choices')
+        return { status: 300, headers: { Location: '/landed' }, body: JSON.stringify({ error: { code: 'CHOICES', message: 'どれか' } }) };
+      if (path === '/choices-away') return { status: 300, headers: { Location: `${elsewhere.url}/landed` } };
+      // A 307 or 308 with an empty Location the first time a path is asked, as a proxy may answer after the server took the request.
+      if (path.startsWith('/once/') && !once.has(path)) {
+        once.add(path);
+        return { status: Number(query), headers: { Location: '' } };
+      }
+      return { status: 200, body: JSON.stringify({ method: seen.method, body: seen.body }) };
+    });
+    const conn = { url: server.url, apiKey: 'pk_test' };
+    const hits = (path: string) => server.seen.filter((seen) => seen.url.split('?')[0] === path).length;
+    try {
+      // An import's GET and HEAD go on to the Location of a 300 on the same origin, as they did before the imports and the sign-in shared this code.
+      for (const method of ['GET', 'HEAD'] as const) {
+        const got = await fetchFrom(conn, '/choices', { method }, { sameOriginOnly: true });
+        assert.equal(got.status, 200, method);
+        assert.equal(server.seen.at(-1)!.url, '/landed', method);
+        assert.equal(server.seen.at(-1)!.method, method);
+      }
+      // Its POST does not, and no other request does: the 300 is the answer, as it is in main.
+      assert.equal((await fetchFrom(conn, '/choices', { method: 'POST', body: '{}' }, { sameOriginOnly: true })).status, 300);
+      assert.equal((await fetchFrom(conn, '/choices')).status, 300);
+      assert.equal((await fetchFrom(conn, '/choices', { method: 'HEAD' })).status, 300);
+      // A 300 to another origin is refused as any redirect there is.
+      await assert.rejects(fetchFrom(conn, '/choices-away', {}, { sameOriginOnly: true }), /別の origin/);
+      assert.deepEqual(elsewhere.seen, []);
+
+      for (const status of [307, 308]) {
+        // An import takes the empty Location as the answer, and sends its POST once.
+        const imported = await fetchFrom(
+          conn,
+          `/once/import-${status}?${status}`,
+          { method: 'POST', body: 'file' },
+          { sameOriginOnly: true }
+        );
+        assert.equal(imported.status, status);
+        assert.equal(hits(`/once/import-${status}`), 1, `import POST after ${status}`);
+        // Any other request follows it to where it went, as fetch does, and sends the same POST again.
+        const plain = await fetchFrom(conn, `/once/plain-${status}?${status}`, { method: 'POST', body: 'file' });
+        assert.equal(plain.status, 200);
+        assert.deepEqual(await plain.json(), { method: 'POST', body: 'file' });
+        assert.equal(hits(`/once/plain-${status}`), 2, `plain POST after ${status}`);
+      }
+    } finally {
+      await Promise.all([server.close(), elsewhere.close()]);
+    }
+  });
+
   it('does not follow a redirect to another origin, so neither the key nor the device code reaches it', async () => {
     const elsewhere = await listen(() => ({ status: 200, body: JSON.stringify({ user: { user_id: 'x', name: 'x', role: 'admin' } }) }));
     // Another port is another origin, as a proxy that sends the client to another host would be.

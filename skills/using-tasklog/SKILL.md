@@ -64,6 +64,10 @@ tasklog file download 15 -o report.pdf
 # 横断検索、自分のダッシュボード
 tasklog search "決済"
 tasklog dashboard --json
+
+# Jooto のエクスポート（組織情報の ZIP か CSV）を取り込む。--dry-run は保存も送信もしない
+tasklog import jooto jooto_export.zip -p "サイト改修" --dry-run
+tasklog import jooto jooto_export.zip -p "サイト改修" --target-key SITE
 ```
 
 ## GitHub 連携
