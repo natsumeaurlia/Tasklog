@@ -49,31 +49,16 @@ type BrowserLogin = { apiKey: string; expiresAt: string | null } | { failed: str
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
+const stringIn = (data: Record<string, unknown>, key: string) => (typeof data[key] === 'string' ? data[key] : undefined);
+const positiveIn = (data: Record<string, unknown>, key: string) =>
+  typeof data[key] === 'number' && Number.isFinite(data[key]) && data[key] > 0 ? data[key] : undefined;
+
 function parseStarted(data: unknown): Started | null {
   if (!isRecord(data)) return null;
-  if (
-    typeof data.device_code !== 'string' ||
-    data.device_code === '' ||
-    typeof data.user_code !== 'string' ||
-    data.user_code === '' ||
-    typeof data.verification_path !== 'string' ||
-    data.verification_path === '' ||
-    typeof data.expires_in !== 'number' ||
-    !Number.isFinite(data.expires_in) ||
-    data.expires_in <= 0 ||
-    typeof data.interval !== 'number' ||
-    !Number.isFinite(data.interval) ||
-    data.interval <= 0
-  ) {
-    return null;
-  }
-  return {
-    device_code: data.device_code,
-    user_code: data.user_code,
-    verification_path: data.verification_path,
-    expires_in: data.expires_in,
-    interval: data.interval,
-  };
+  const [device_code, user_code, verification_path] = ['device_code', 'user_code', 'verification_path'].map((key) => stringIn(data, key));
+  const [expires_in, interval] = ['expires_in', 'interval'].map((key) => positiveIn(data, key));
+  if (!device_code || !user_code || !verification_path || !expires_in || !interval) return null;
+  return { device_code, user_code, verification_path, expires_in, interval };
 }
 
 function parseCollected(data: unknown): Collected | null {
@@ -82,8 +67,8 @@ function parseCollected(data: unknown): Collected | null {
   if (status !== 'pending' && status !== 'approved' && status !== 'denied' && status !== 'expired') return null;
   return {
     status,
-    api_key: typeof data.api_key === 'string' ? data.api_key : undefined,
-    expires_at: typeof data.expires_at === 'string' ? data.expires_at : null,
+    api_key: stringIn(data, 'api_key'),
+    expires_at: stringIn(data, 'expires_at') ?? null,
   };
 }
 
