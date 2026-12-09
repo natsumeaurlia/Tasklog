@@ -42,15 +42,22 @@ export function utf8Length(text: string): number {
 const LONE_SURROGATE = /\p{Cs}/u;
 
 /**
+ * An integer past 2^53, such as a key id of 1000000000000000100: JSON writes it in the shortest digits that read back
+ * as the same double, and SQLite reads those digits as another integer than the one binding the double stores.
+ */
+const unsafeInteger = (value: number) => Number.isInteger(value) && !Number.isSafeInteger(value);
+
+/**
  * Whether `json_extract` gives back what binding the row's values stores, as the import did before the chunks: it
- * does for null, a string and a number, but not for a string with a lone surrogate, a number or boolean in a column of
- * text the bundle filled as it was (`text`), an array (bound as bytes) or an object (refused).
+ * does for null, a string and a number, but not for a string with a lone surrogate, an integer past 2^53, a number or
+ * boolean in a column of text the bundle filled as it was (`text`), an array (bound as bytes) or an object (refused).
+ * A row that names an issue by such a key id is bound as the issue is, so the two find each other.
  */
 function sameThroughJson(row: object, text: ReadonlySet<string>): boolean {
   for (const [field, value] of Object.entries(row)) {
     if (value === null || value === undefined) continue;
     if (typeof value === 'string' && !LONE_SURROGATE.test(value)) continue;
-    if (typeof value === 'number' && !text.has(field)) continue;
+    if (typeof value === 'number' && !text.has(field) && !unsafeInteger(value)) continue;
     return false;
   }
   return true;

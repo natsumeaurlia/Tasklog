@@ -625,6 +625,37 @@ describe('importing a Tasklog JSON bundle', () => {
     assert.deepEqual(heads, [bound, bound]);
   });
 
+  it('keeps the comments, parent and relation of issues whose key ids are past 2^53, by binding the key ids as main did', async () => {
+    const { app, sqlite, as } = await workspace();
+    const [first, second] = [1000000000000000100, 1000000000000000300];
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: bundle(0, {
+        project: { project_key: 'BIG', name: '大きい課題番号' },
+        issues: [
+          { key_id: first, summary: '親', created_at: 20260102, comments: [{ content: '短い' }] },
+          { key_id: second, summary: '子', parent_issue_key: `BIG-${first}`, comments: [{ content: 'a'.repeat(900_001) }] },
+        ],
+        relations: [{ issue_key: `BIG-${first}`, related_issue_key: `BIG-${second}` }],
+      }),
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    const rows = sqlite
+      .prepare(
+        `SELECT CAST(i.key_id AS TEXT) AS k, (SELECT COUNT(*) FROM issue_comments c WHERE c.issue_id = i.id) AS comments,
+           (SELECT CAST(p.key_id AS TEXT) FROM issues p WHERE p.id = i.parent_issue_id) AS parent,
+           (SELECT COUNT(*) FROM issue_relations r WHERE r.issue_id = i.id) AS relations
+         FROM issues i WHERE i.project_id = ? ORDER BY i.id`
+      )
+      .all(res.data.project.id)
+      .map((r) => ({ ...(r as Row) }));
+    assert.deepEqual(rows, [
+      { k: '1000000000000000128', comments: 1, parent: null, relations: 1 },
+      { k: '1000000000000000256', comments: 1, parent: '1000000000000000128', relations: 0 },
+    ]);
+  });
+
   it('gives one asked-for key the keys the Jooto CLI looks for a cut-off send under, in the same order', async () => {
     const { app, as } = await workspace();
     for (const asked of ['PIN', 'ABCDEFGHIJKLMNOPQRSTUVWXY', 'low-er case_1', 'Q']) {
