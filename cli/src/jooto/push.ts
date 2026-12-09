@@ -116,7 +116,7 @@ async function afterCutOff(
       }
       const home = await homePage(transport, project.project_key);
       if (home === null) unreadable.push(project.project_key);
-      else if (home.content.split('\n').includes(importIdLine(importId))) ours.push({ project, whole: home.whole });
+      else if (home.content.split(/\r?\n/).includes(importIdLine(importId))) ours.push({ project, whole: home.whole });
     }
   }
   if (ours.length > 1)

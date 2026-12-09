@@ -112,7 +112,7 @@ export async function tasklog(deps: Partial<JootoImportDeps> = {}) {
     assert.equal(res.status, 200);
     return new Uint8Array(await res.arrayBuffer());
   };
-  return { sqlite, STORAGE, seen, run, count, home, recordFiles, download, setTap: (next: Tap) => void (tap = next) };
+  return { sqlite, STORAGE, seen, run, count, home, recordFiles, download, url: server.url, setTap: (next: Tap) => void (tap = next) };
 }
 
 type Row = Record<string, unknown>;
@@ -398,6 +398,24 @@ describe('tasklog import jooto: when a send was cut off', () => {
     assert.match(result.err, /CUT: 前回の送信で作られていたプロジェクトを使います/);
     assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'CUT%'"), 1);
+    assert.equal(status(), 'done');
+  });
+
+  it('finds the import ID on a Home page saved again with CRLF line ends', async () => {
+    const { run, csv, count, seen, sqlite, status, url } = await cutOff('CRLF');
+    const content = `${homeContent(sqlite, 'CRLF').replaceAll('\n', '\r\n')}\r\n`;
+    const saved = await fetch(new URL('/api/projects/CRLF/wikis/Home', url), {
+      method: 'PATCH',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content }),
+    });
+    assert.equal(saved.status, 200, await saved.text());
+    assert.equal(homeContent(sqlite, 'CRLF'), content);
+    const result = await run([csv, '--target-key', 'CRLF']);
+    assert.equal(result.code, 0, result.err);
+    assert.match(result.err, /CRLF: 前回の送信で作られていたプロジェクトを使います/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'CRLF%'"), 1);
     assert.equal(status(), 'done');
   });
 
