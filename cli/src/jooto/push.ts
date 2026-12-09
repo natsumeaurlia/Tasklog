@@ -100,8 +100,9 @@ const stop = (reason: string) => ({ action: 'stop', reason }) as const;
 async function afterCutOff(transport: Transport, importId: unknown, askedKey: string, resend: boolean): Promise<ProjectAction | null> {
   const ours: { project: FoundProject; whole: boolean }[] = [];
   const unreadable: string[] = [];
+  const keys = serverKeys(askedKey);
   if (typeof importId === 'string') {
-    for (const key of serverKeys(askedKey)) {
+    for (const key of keys) {
       const project = await projectAt(transport, key);
       if (project === null) continue;
       const home = await homePage(transport, project.project_key);
@@ -127,9 +128,11 @@ async function afterCutOff(transport: Transport, importId: unknown, askedKey: st
       ? '記録に移行 ID がありません'
       : unreadable.length > 0
         ? `${unreadable.join('、')} は Wiki の Home を読めないため、前回の送信で作られたものか分かりません`
-        : `${askedKey} から ${KEYS_LOOKED_AT} 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません`;
+        : `${keys[0]} から ${KEYS_LOOKED_AT} 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません`;
+  // The key the server starts from, which is not the key asked for when it cleans or cuts that key: a second board
+  // asking for a key of 20 letters with `_2` is made under the 20 letters numbered on.
   return stop(
-    `前回の送信の結果を確かめられません（${why}）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${askedKey} で始まるキーのプロジェクト（${KEYS_LOOKED_AT} 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
+    `前回の送信の結果を確かめられません（${why}）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${keys[0]} で始まるキーのプロジェクト（${KEYS_LOOKED_AT} 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
   );
 }
 

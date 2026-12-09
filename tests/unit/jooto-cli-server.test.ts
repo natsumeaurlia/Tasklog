@@ -390,6 +390,22 @@ describe('tasklog import jooto: when a send was cut off', () => {
         .get(key) as { content: string }
     ).content;
 
+  /** A run of two boards of a ZIP both given `key` by `tanaka`, whose second POST reaches the server but gets no answer. */
+  async function cutOffSecondBoard(server: Awaited<ReturnType<typeof tasklog>>, key: string, name: string) {
+    const zip = path.join(scratch, name);
+    fs.writeFileSync(zip, buildJootoExportZip());
+    const argv = [zip, '--all-projects', '--project-key', `開発 Alpha=${key}`, '--project-key', `営業チーム=${key}`, '--no-attachments'];
+    let posts = 0;
+    server.setTap(async (request, forward) => {
+      const response = await forward();
+      if (request.method === 'POST' && ++posts === 2) return new Response('upstream went away', { status: 502 });
+      return response;
+    });
+    await assert.rejects(server.run(argv, 'tanaka'));
+    server.setTap((_request, forward) => forward());
+    return argv;
+  }
+
   it('takes the project it made as imported when its Home page ends with the import ID of the send', async () => {
     const { run, csv, count, seen, sqlite, status, importId } = await cutOff('CUT');
     assert.match(importId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
@@ -563,23 +579,31 @@ describe('tasklog import jooto: when a send was cut off', () => {
     const key = 'ABCDEFGHIJKLMNOPQRST';
     const server = await tasklog();
     for (const taken of [key, `${key}_2`]) hide(server.sqlite, taken);
-    const zip = path.join(scratch, 'two-boards-one-key.zip');
-    fs.writeFileSync(zip, buildJootoExportZip());
-    const argv = [zip, '--all-projects', '--project-key', `開発 Alpha=${key}`, '--project-key', `営業チーム=${key}`, '--no-attachments'];
-    let posts = 0;
-    server.setTap(async (request, forward) => {
-      const response = await forward();
-      if (request.method === 'POST' && ++posts === 2) return new Response('upstream went away', { status: 502 });
-      return response;
-    });
-    await assert.rejects(server.run(argv, 'tanaka'));
-    server.setTap((_request, forward) => forward());
+    const argv = await cutOffSecondBoard(server, key, 'two-boards-one-key.zip');
     const projects = server.count('SELECT COUNT(*) AS n FROM projects');
 
     const result = await server.run(argv, 'tanaka');
     assert.equal(result.code, 0, result.err);
     assert.match(result.err, new RegExp(`開発 Alpha: 取り込み済みのため飛ばしました（${key}_3。`));
     assert.match(result.err, new RegExp(`${key}_4: 前回の送信で作られていたプロジェクトを使います`));
+    assert.ok(server.seen.every((request) => request.method === 'GET'));
+    assert.equal(server.count('SELECT COUNT(*) AS n FROM projects'), projects);
+  });
+
+  it('names the key the server numbered from when it stops for the second of two boards given one key of 20 letters', async () => {
+    const key = 'ABCDEFGHIJKLMNOPQRST';
+    const server = await tasklog();
+    for (const taken of serverKeys(key, 28)) hide(server.sqlite, taken);
+    const argv = await cutOffSecondBoard(server, key, 'two-boards-past-the-keys.zip');
+    assert.equal(issuesOf(server.count, `${key}_30`) > 0, true);
+    const projects = server.count('SELECT COUNT(*) AS n FROM projects');
+
+    await assert.rejects(
+      server.run(argv, 'tanaka'),
+      new RegExp(
+        `（${key} から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${key} で始まるキーのプロジェクト（`
+      )
+    );
     assert.ok(server.seen.every((request) => request.method === 'GET'));
     assert.equal(server.count('SELECT COUNT(*) AS n FROM projects'), projects);
   });
