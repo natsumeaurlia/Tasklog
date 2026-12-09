@@ -1,5 +1,6 @@
 import { hostname } from 'node:os';
 import { ApiError, UsageError, send } from '../../spec/client.ts';
+import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { configPath, loadConfig, removeConfig, resolveSettings, saveConfig } from './config.ts';
@@ -65,14 +66,46 @@ function parseCollected(data: unknown): Collected | null {
   if (!isRecord(data)) return null;
   const { status } = data;
   if (status !== 'pending' && status !== 'approved' && status !== 'denied' && status !== 'expired') return null;
-  return {
-    status,
-    api_key: stringIn(data, 'api_key'),
-    expires_at: stringIn(data, 'expires_at') ?? null,
-  };
+  return { status, api_key: stringIn(data, 'api_key'), expires_at: stringIn(data, 'expires_at') ?? null };
 }
 
 const maskKey = (key: string): string => `${key.slice(0, 7)}${'*'.repeat(8)}`;
+
+/** Polls a sign-in until the browser decides or the request lapses at `deadline`. */
+async function pollLogin(transport: Transport, io: Io, started: Started, deadline: number): Promise<BrowserLogin> {
+  const intervalSec = Math.max(1, started.interval);
+  let waitMs = intervalSec * 1000;
+  for (;;) {
+    if (deadline - io.now() <= waitMs) return { failed: EXPIRED };
+    await io.sleep(waitMs);
+    // A sleep can outlast what it asked for, as when the computer sleeps meanwhile.
+    if (io.now() >= deadline) return { failed: EXPIRED };
+    waitMs = intervalSec * 1000;
+    let rawAnswer: unknown;
+    try {
+      rawAnswer = await send(transport, {
+        method: 'POST',
+        path: '/api/cli-auth/token',
+        query: {},
+        body: { device_code: started.device_code },
+        // Node takes whole milliseconds only.
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(deadline - io.now()))),
+      });
+    } catch (err) {
+      // Whatever stopped the poll, the request it asked about is gone by now.
+      if (io.now() >= deadline) return { failed: EXPIRED };
+      if (err instanceof ApiError && err.status === 404) return { failed: EXPIRED };
+      if (!(err instanceof ApiError && err.status === 429)) throw err;
+      waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
+      continue;
+    }
+    const answer = parseCollected(rawAnswer);
+    if (!answer) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
+    if (answer.status === 'approved' && answer.api_key) return { apiKey: answer.api_key, expiresAt: answer.expires_at ?? null };
+    if (answer.status === 'denied') return { failed: 'ブラウザで拒否されました' };
+    if (answer.status === 'expired') return { failed: EXPIRED };
+  }
+}
 
 /** Starts a sign-in, shows where to approve it, and polls until the browser decides or the request lapses. */
 async function browserLogin(url: string, io: Io): Promise<BrowserLogin> {
@@ -107,39 +140,7 @@ async function browserLogin(url: string, io: Io): Promise<BrowserLogin> {
   io.err(`  ${target.href}`);
   io.err(`確認コード: ${started.user_code}`);
   if (!io.env.SSH_CONNECTION && !io.env.SSH_TTY) await io.openBrowser(target.href);
-
-  const intervalSec = Math.max(1, started.interval);
-  let waitMs = intervalSec * 1000;
-  for (;;) {
-    if (deadline - io.now() <= waitMs) return { failed: EXPIRED };
-    await io.sleep(waitMs);
-    // A sleep can outlast what it asked for, as when the computer sleeps meanwhile.
-    if (io.now() >= deadline) return { failed: EXPIRED };
-    waitMs = intervalSec * 1000;
-    let rawAnswer: unknown;
-    try {
-      rawAnswer = await send(transport, {
-        method: 'POST',
-        path: '/api/cli-auth/token',
-        query: {},
-        body: { device_code: started.device_code },
-        // Node takes whole milliseconds only.
-        signal: AbortSignal.timeout(Math.max(1, Math.ceil(deadline - io.now()))),
-      });
-    } catch (err) {
-      // Whatever stopped the poll, the request it asked about is gone by now.
-      if (io.now() >= deadline) return { failed: EXPIRED };
-      if (err instanceof ApiError && err.status === 404) return { failed: EXPIRED };
-      if (!(err instanceof ApiError && err.status === 429)) throw err;
-      waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
-      continue;
-    }
-    const answer = parseCollected(rawAnswer);
-    if (!answer) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
-    if (answer.status === 'approved' && answer.api_key) return { apiKey: answer.api_key, expiresAt: answer.expires_at ?? null };
-    if (answer.status === 'denied') return { failed: 'ブラウザで拒否されました' };
-    if (answer.status === 'expired') return { failed: EXPIRED };
-  }
+  return pollLogin(transport, io, started, deadline);
 }
 
 async function login(argv: readonly string[], io: Io): Promise<number> {
