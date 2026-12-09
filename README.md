@@ -65,6 +65,7 @@ npx tasklog-cli@latest deploy
 - **ファイル共有**:
   - Cloudflare R2 バックエンドのフォルダ階層管理、一括操作（名前変更／削除／ダウンロード）、最近更新されたファイル＆検索サイドバー
   - ブラウザーでそのまま開くのは画像（PNG・JPEG・GIF・WebP など）、PDF、テキスト、音声、動画だけです。HTML や SVG などはファイルとして保存されます。アップロードされたスクリプトを Tasklog の画面として動かさないためです
+  - ファイルとフォルダを選んで、ログインせずに開ける共有リンクを発行できます（有効期限・パスワード・ダウンロード可否を指定。フォルダは発行時点の中身を共有し、無効化・URL 再発行・閲覧回数の確認は管理画面から）
 - **GitHub 連携（Git タブ）**:
   - プロジェクトごとに自分の GitHub リポジトリを接続し（複数可）、ファイルブラウザ・コミット履歴・ブランチ・タグ・プルリクエストを閲覧
   - GitHub Webhook（HMAC-SHA256 署名検証、Webhook Secret は必須）により、`TASK-12` の自動コメントリンクと、デフォルトブランチへの push と、デフォルトブランチへマージされた PR にある `fixes TASK-12` での課題自動完了に対応
@@ -161,6 +162,7 @@ tasklog issue comment TASK-12 --body "対応しました" --status 完了 --reso
 tasklog issue view TASK-12 --json
 tasklog wiki edit -p TASK "設計/認証" --content - < auth.md
 tasklog repo list -p TASK
+tasklog file share -p TASK 12,15 --label "納品物"          # ファイルの共有リンクを発行して URL を表示
 tasklog api /api/projects/TASK/templates                   # 専用コマンドのない API も呼び出せる
 ```
 
