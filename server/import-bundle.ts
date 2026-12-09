@@ -425,7 +425,7 @@ function memberStatements(
   for (const u of users) {
     const memberId = links.byRef.get(u.ref);
     if (memberId === undefined || memberId === importer.id) continue;
-    out.push(stmt.bind(projectId, u.project_role === 'admin' ? 'admin' : 'member', memberId));
+    out.push(stmt.bind(projectId, u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member', memberId));
   }
   return out;
 }
@@ -579,9 +579,15 @@ export function buildIssueRows(keyed: readonly KeyedIssue[], lists: ProjectLists
   return rows;
 }
 
-/** A comment is by the user its author ref links to, else the user its author's name matches, else the importer. */
+/** Whether a comment carries a non-empty `author_ref` (which takes precedence over `author` name lookup). */
+export function hasAuthorRef(cm: RequestBody): boolean {
+  return cm.author_ref !== null && cm.author_ref !== undefined && String(cm.author_ref).trim() !== '';
+}
+
+/** A comment with an author ref is by that user or the importer; only one without a ref is matched by the author's name. */
 function commentAuthor(cm: RequestBody, people: People): number {
-  return people.author(cm.author_ref) ?? (cm.author ? people.byName.get(String(cm.author)) : undefined) ?? people.importerId;
+  const id = hasAuthorRef(cm) ? people.author(cm.author_ref) : cm.author ? people.byName.get(String(cm.author)) : undefined;
+  return id ?? people.importerId;
 }
 
 /** Appends the comments of `item` worth keeping onto `out`. */

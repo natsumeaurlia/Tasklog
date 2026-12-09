@@ -4,6 +4,7 @@ import {
   bundleListsError,
   commentRowStatements,
   createImportedProject,
+  hasAuthorRef,
   issueRowStatements,
   parentStatements,
   peopleOf,
@@ -172,12 +173,12 @@ async function usersByUniqueName(db: D1Database): Promise<Map<string, number>> {
   return byName;
 }
 
-/** Whether any comment of `issues` carries a display name to look up in `users`, for an author ref that links to no one. */
+/** Whether any comment of `issues` lacks `author_ref` and carries a display name to look up in `users`. */
 function needsAuthorNameLookup(issues: readonly RequestBody[]): boolean {
   for (const item of issues) {
     if (!Array.isArray(item.comments)) continue;
     for (const cm of item.comments as (RequestBody | null)[]) {
-      if (cm && typeof cm === 'object' && Boolean(cm.author)) return true;
+      if (cm && typeof cm === 'object' && !hasAuthorRef(cm) && Boolean(cm.author)) return true;
     }
   }
   return false;
