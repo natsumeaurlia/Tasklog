@@ -1,3 +1,4 @@
+import * as v from 'valibot';
 import { hostname } from 'node:os';
 import { ApiError, UsageError, send } from '../../spec/client.ts';
 import type { Transport } from '../../spec/client.ts';
@@ -31,43 +32,21 @@ interface Me {
   user: { user_id: string; name: string; role: string } | null;
 }
 
-interface Started {
-  device_code: string;
-  user_code: string;
-  verification_path: string;
-  expires_in: number;
-  interval: number;
-}
+const Text = v.pipe(v.string(), v.nonEmpty());
+const Positive = v.pipe(v.number(), v.finite(), v.gtValue(0));
 
-interface Collected {
-  status: 'pending' | 'approved' | 'denied' | 'expired';
-  api_key?: string;
-  expires_at?: string | null;
-}
+const Started = v.object({ device_code: Text, user_code: Text, verification_path: Text, expires_in: Positive, interval: Positive });
+type Started = v.InferOutput<typeof Started>;
+
+/** A key or an expiry that is not text is read as absent. */
+const Collected = v.object({
+  status: v.picklist(['pending', 'approved', 'denied', 'expired']),
+  api_key: v.fallback(v.optional(v.string()), undefined),
+  expires_at: v.fallback(v.nullish(v.string(), null), null),
+});
 
 /** How a browser sign-in ended: with a key, refused with a message, or not offered by the server at all. */
 type BrowserLogin = { apiKey: string; expiresAt: string | null } | { failed: string } | { unsupported: true };
-
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
-
-const stringIn = (data: Record<string, unknown>, key: string) => (typeof data[key] === 'string' ? data[key] : undefined);
-const positiveIn = (data: Record<string, unknown>, key: string) =>
-  typeof data[key] === 'number' && Number.isFinite(data[key]) && data[key] > 0 ? data[key] : undefined;
-
-function parseStarted(data: unknown): Started | null {
-  if (!isRecord(data)) return null;
-  const [device_code, user_code, verification_path] = ['device_code', 'user_code', 'verification_path'].map((key) => stringIn(data, key));
-  const [expires_in, interval] = ['expires_in', 'interval'].map((key) => positiveIn(data, key));
-  if (!device_code || !user_code || !verification_path || !expires_in || !interval) return null;
-  return { device_code, user_code, verification_path, expires_in, interval };
-}
-
-function parseCollected(data: unknown): Collected | null {
-  if (!isRecord(data)) return null;
-  const { status } = data;
-  if (status !== 'pending' && status !== 'approved' && status !== 'denied' && status !== 'expired') return null;
-  return { status, api_key: stringIn(data, 'api_key'), expires_at: stringIn(data, 'expires_at') ?? null };
-}
 
 const maskKey = (key: string): string => `${key.slice(0, 7)}${'*'.repeat(8)}`;
 
@@ -99,11 +78,12 @@ async function pollLogin(transport: Transport, io: Io, started: Started, deadlin
       waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
       continue;
     }
-    const answer = parseCollected(rawAnswer);
-    if (!answer) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
-    if (answer.status === 'approved' && answer.api_key) return { apiKey: answer.api_key, expiresAt: answer.expires_at ?? null };
-    if (answer.status === 'denied') return { failed: 'ブラウザで拒否されました' };
-    if (answer.status === 'expired') return { failed: EXPIRED };
+    const answer = v.safeParse(Collected, rawAnswer);
+    if (!answer.success) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
+    const { status, api_key, expires_at } = answer.output;
+    if (status === 'approved' && api_key) return { apiKey: api_key, expiresAt: expires_at };
+    if (status === 'denied') return { failed: 'ブラウザで拒否されました' };
+    if (status === 'expired') return { failed: EXPIRED };
   }
 }
 
@@ -122,8 +102,9 @@ async function browserLogin(url: string, io: Io): Promise<BrowserLogin> {
     if (err instanceof ApiError && err.status === 404) return { unsupported: true };
     throw err;
   }
-  const started = parseStarted(rawStarted);
-  if (!started) return { failed: 'サーバーから正しいログイン開始応答を受け取れませんでした' };
+  const parsed = v.safeParse(Started, rawStarted);
+  if (!parsed.success) return { failed: 'サーバーから正しいログイン開始応答を受け取れませんでした' };
+  const started = parsed.output;
   // The request lapses `expires_in` after the server answered: every wait and every poll ends by then.
   const deadline = io.now() + started.expires_in * 1000;
 
