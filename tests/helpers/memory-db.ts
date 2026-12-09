@@ -15,13 +15,95 @@ export function createMemoryDb(): { DB: D1Database; sqlite: DatabaseSync } {
     .sort()) {
     sqlite.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, file), 'utf8'));
   }
+  likeWithD1Limit(sqlite);
   return { DB: sqliteAsD1(sqlite), sqlite };
+}
+
+/** D1 refuses a LIKE pattern over 50 bytes, which local SQLite takes. */
+const D1_MAX_LIKE_PATTERN_BYTES = 50;
+
+/** Replaces `LIKE` with SQLite's own rules (ASCII-only case folding, `%`, `_`, ESCAPE) plus D1's limit on the pattern. */
+function likeWithD1Limit(sqlite: DatabaseSync): void {
+  const fold = (text: string) => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const literal = (ch: string) => ch.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
+  sqlite.function('like', { deterministic: true, varargs: true }, (...args: unknown[]) => {
+    const [pattern, value, escape] = args;
+    if (pattern === null || value === null) return null;
+    const text = String(pattern);
+    if (Buffer.byteLength(text) > D1_MAX_LIKE_PATTERN_BYTES) throw new Error('D1_ERROR: LIKE or GLOB pattern too complex');
+    let source = '';
+    const chars = Array.from(fold(text));
+    for (let i = 0; i < chars.length; i++) {
+      const ch = chars[i];
+      if (escape !== undefined && escape !== null && ch === fold(String(escape))) source += literal(chars[++i] ?? '');
+      else if (ch === '%') source += '[\\s\\S]*';
+      else if (ch === '_') source += '[\\s\\S]';
+      else source += literal(ch);
+    }
+    return new RegExp(`^${source}$`, 'u').test(fold(String(value))) ? 1 : 0;
+  });
 }
 
 /** The API key the demo seed gave a user, by handle. */
 export function seededApiKey(sqlite: DatabaseSync, handle: string): string {
   const row = sqlite.prepare('SELECT k.api_key FROM api_keys k JOIN users u ON u.id = k.user_id WHERE u.user_id = ?').get(handle);
   return (row as { api_key: string }).api_key;
+}
+
+// The shim's statement methods read only their closure, never `this`.
+type Statement = {
+  bind(this: void, ...params: unknown[]): Statement;
+  first(this: void, ...args: unknown[]): Promise<unknown>;
+  all(this: void): Promise<unknown>;
+  run(this: void): Promise<unknown>;
+};
+
+/** Runs `act` before the first query or batch whose SQL matches `pattern`, and lets the rest through. */
+function interceptNext(DB: D1Database, pattern: RegExp, act: () => Promise<void>): void {
+  const db = DB as unknown as { prepare(this: void, sql: string): Statement; batch(this: void, statements: Statement[]): Promise<unknown> };
+  const sqlOf = new WeakMap<object, string>();
+  let armed = true;
+  const before = async (sql: string[]) => {
+    if (!armed || !sql.some((text) => pattern.test(text))) return;
+    armed = false;
+    await act();
+  };
+  const tag = (stmt: Statement, sql: string): Statement => {
+    sqlOf.set(stmt, sql);
+    const { bind, first, all, run } = stmt;
+    stmt.bind = (...params) => tag(bind(...params), sql);
+    stmt.first = async (...args) => (await before([sql]), first(...args));
+    stmt.all = async () => (await before([sql]), all());
+    stmt.run = async () => (await before([sql]), run());
+    return stmt;
+  };
+  const { prepare, batch } = db;
+  db.prepare = (sql) => tag(prepare(sql), sql);
+  db.batch = async (statements) => {
+    await before(statements.map((stmt) => sqlOf.get(stmt) ?? ''));
+    return batch(statements);
+  };
+}
+
+/**
+ * Holds the first query or batch whose SQL matches `pattern` until `release()`, so a test can run another request
+ * between one request's reads and its write. `parked` resolves once that query is waiting.
+ */
+export function holdNextWrite(DB: D1Database, pattern: RegExp): { parked: Promise<void>; release(): void } {
+  let release = () => {};
+  let markParked = () => {};
+  const parked = new Promise<void>((resolve) => (markParked = resolve));
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  interceptNext(DB, pattern, async () => {
+    markParked();
+    await gate;
+  });
+  return { parked, release: () => release() };
+}
+
+/** Fails the first query or batch whose SQL matches `pattern`, as D1 does when a statement fails. */
+export function failNextQuery(DB: D1Database, pattern: RegExp): void {
+  interceptNext(DB, pattern, () => Promise.reject(new Error('D1_ERROR: injected failure')));
 }
 
 let issuedKeys = 0;
@@ -48,10 +130,18 @@ function sliceRange(data: Uint8Array, range: MemoryRange | undefined): { offset:
   return { offset, bytes: data.subarray(offset, end) };
 }
 
-function toBytes(value: ArrayBuffer | ArrayBufferView | string): Uint8Array {
+type MemoryValue = ArrayBuffer | ArrayBufferView | string | ReadableStream<Uint8Array>;
+
+function toBytes(value: Exclude<MemoryValue, ReadableStream>): Uint8Array {
   if (typeof value === 'string') return new TextEncoder().encode(value);
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+}
+
+/** The bytes of a value R2 takes, reading a stream to its end as R2 does. */
+async function readValue(value: MemoryValue): Promise<Uint8Array> {
+  if (!(value instanceof ReadableStream)) return toBytes(value).slice();
+  return new Uint8Array(await new Response(value).arrayBuffer());
 }
 
 /**
@@ -59,13 +149,62 @@ function toBytes(value: ArrayBuffer | ArrayBufferView | string): Uint8Array {
  * option and every object reports its `size`, so routes that serve partial content see the
  * same slices R2 returns.
  */
+/** The error R2 throws for a multipart upload it does not hold, aborted, completed or expired. */
+const noSuchUpload = (action: string) =>
+  Object.assign(new Error(`${action}: The specified multipart upload does not exist. (10024)`), { name: 'R2Error', code: 10024, action });
+
 export function createMemoryBucket() {
   const objects = new Map<string, Uint8Array>();
   const meta = (key: string, size: number) => ({ key, size, httpMetadata: {}, writeHttpMetadata() {} });
+  /** Multipart uploads in progress: the parts sent so far by number, under the upload id. */
+  const uploads = new Map<string, { key: string; parts: Map<number, Uint8Array> }>();
+  let uploadCount = 0;
+  const multipart = (key: string, uploadId: string) => ({
+    key,
+    uploadId,
+    async uploadPart(partNumber: number, value: MemoryValue) {
+      const upload = uploads.get(uploadId);
+      if (!upload) throw noSuchUpload('uploadPart');
+      upload.parts.set(partNumber, await readValue(value));
+      return { partNumber, etag: `etag-${uploadId}-${partNumber}` };
+    },
+    async complete(parts: { partNumber: number; etag: string }[]) {
+      const upload = uploads.get(uploadId);
+      if (!upload) throw noSuchUpload('completeMultipartUpload');
+      const chunks = parts.map((p) => {
+        const chunk = upload.parts.get(p.partNumber);
+        if (!chunk || p.etag !== `etag-${uploadId}-${p.partNumber}`) throw new Error(`Part ${p.partNumber} was not uploaded`);
+        return chunk;
+      });
+      const data = new Uint8Array(chunks.reduce((n, c) => n + c.byteLength, 0));
+      let offset = 0;
+      for (const chunk of chunks) {
+        data.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      objects.set(key, data);
+      uploads.delete(uploadId);
+      return meta(key, data.byteLength);
+    },
+    async abort() {
+      uploads.delete(uploadId);
+    },
+  });
   return {
     objects,
-    async put(key: string, value: ArrayBuffer | ArrayBufferView | string) {
-      objects.set(key, toBytes(value).slice());
+    uploads,
+    async put(key: string, value: MemoryValue) {
+      const data = await readValue(value);
+      objects.set(key, data);
+      return meta(key, data.byteLength);
+    },
+    async createMultipartUpload(key: string) {
+      const uploadId = `upload-${++uploadCount}`;
+      uploads.set(uploadId, { key, parts: new Map() });
+      return multipart(key, uploadId);
+    },
+    resumeMultipartUpload(key: string, uploadId: string) {
+      return multipart(key, uploadId);
     },
     async head(key: string) {
       const data = objects.get(key);

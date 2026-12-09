@@ -221,6 +221,33 @@ export interface IssueShareLinkRow {
   updated_at: string;
 }
 
+/** A login-less link to a fixed set of shared files. Only the SHA-256 of the token and its first 6 characters are stored. */
+export interface FileShareLinkRow {
+  id: number;
+  project_id: number;
+  token_hash: string;
+  token_prefix: string;
+  label: string;
+  /** `hashPassword` of the link's password, or null when the link has none. */
+  password_hash: string | null;
+  allow_download: number;
+  enabled: number;
+  /** UTC `YYYY-MM-DD HH:MM:SS`, or null for no expiry. */
+  expires_at: string | null;
+  access_count: number;
+  last_accessed_at: string | null;
+  created_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One file of a share link. `display_dir` is its path below the folder it was shared with, empty for a file shared by itself. */
+export interface FileShareLinkItemRow {
+  link_id: number;
+  attachment_id: number;
+  display_dir: string;
+}
+
 export interface IssueWatcherRow {
   issue_id: number;
   user_id: number;

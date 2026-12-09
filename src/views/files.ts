@@ -1,5 +1,6 @@
 import { api, state, esc, toast, formatDateTime, optionsHtml, ICONS } from '../api.ts';
 import type { ApiData } from '../api.ts';
+import { openFileShareCreateDialog, openFileShareManageDialog } from './file-share-dialog.ts';
 
 function fileBadgeHtml(filename: string | null | undefined, isFolder: boolean): string {
   if (isFolder) {
@@ -28,6 +29,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
   let searchQ = '';
   let uploaderId = '';
   let selectedIds = new Set<number>();
+  const canShare = !(state.user?.role === 'guest' || meta?.project?.my_role === 'guest');
 
   async function load() {
     const q = new URLSearchParams({ folder: currentFolder });
@@ -57,6 +59,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
           <button type="button" class="btn btn-xs file-act-rename" ${selectedIds.size !== 1 ? 'disabled' : ''}>名前を変更</button>
           <button type="button" class="btn btn-xs file-act-delete" ${selectedIds.size === 0 ? 'disabled' : ''}>削除</button>
           <button type="button" class="btn btn-xs file-act-download" ${selectedIds.size === 0 ? 'disabled' : ''}>ダウンロード</button>
+          ${canShare ? `<button type="button" class="btn btn-xs file-act-share" ${selectedIds.size === 0 ? 'disabled' : ''}>${ICONS.link} 共有リンクを作成</button>` : ''}
         </div>
       </div>
     `;
@@ -67,6 +70,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
           <div class="bl-section-head">
             <div style="font-size:15px;font-weight:700;">${crumbHtml}</div>
             <div class="flex gap-2">
+              ${canShare ? `<button type="button" class="btn-pill" id="file-share-links">${ICONS.link} 共有リンク</button>` : ''}
               <button type="button" class="btn-pill" id="file-new-folder">${ICONS.folderPlus} 新しいフォルダ</button>
               <label class="btn-pill" style="cursor:pointer;">
                 ${ICONS.filePlus} 新しいファイル
@@ -263,6 +267,16 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         if (files.length < selectedIds.size) toast('選択中のフォルダはダウンロードの対象外です');
       };
     });
+
+    container.querySelectorAll<HTMLElement>('.file-act-share').forEach((btn) => {
+      btn.onclick = () =>
+        openFileShareCreateDialog(
+          projectKey,
+          items.filter((x: ApiData) => selectedIds.has(x.id))
+        );
+    });
+    const shareLinksBtn = container.querySelector<HTMLElement>('#file-share-links');
+    if (shareLinksBtn) shareLinksBtn.onclick = () => openFileShareManageDialog(projectKey);
 
     // Create folder & upload
     container.querySelector<HTMLElement>('#file-new-folder')!.onclick = async () => {

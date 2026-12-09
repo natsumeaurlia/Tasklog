@@ -88,6 +88,16 @@ function parseAuditQuery(search: URLSearchParams): AuditQuery | string {
   return { where: where.length ? `WHERE ${where.join(' AND ')}` : '', params, limit, offset };
 }
 
+/**
+ * A cell as text a spreadsheet will not run: names, targets and browsers come from users and clients, and one that
+ * starts like a formula gets a leading apostrophe, which spreadsheets take as "this is text". The signs are those of
+ * the OWASP guidance on CSV injection, full-width ones included, which Japanese spreadsheets take for formulas too.
+ */
+function textCell(value: unknown): string {
+  const text = value == null ? '' : String(value);
+  return csvEscape(/^[=+\-@\t\r\n＝＋－＠]/.test(text) ? `'${text}` : text);
+}
+
 function csvResponse(logs: AuditLogRow[]): Response {
   const header = ['日時 (UTC)', 'カテゴリ', '操作ユーザー', 'メール', 'アクション', '対象', 'IPアドレス', 'ブラウザー', '地域'];
   const lines = [header.map(csvEscape).join(',')];
@@ -95,7 +105,7 @@ function csvResponse(logs: AuditLogRow[]): Response {
     const category = CATEGORY_LABELS.get(l.category) ?? l.category;
     lines.push(
       [l.created_at, category, l.actor_name, l.actor_email, l.action, l.target, l.ip_address, l.user_agent, l.location]
-        .map(csvEscape)
+        .map(textCell)
         .join(',')
     );
   }

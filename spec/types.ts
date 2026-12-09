@@ -15,6 +15,8 @@ export interface Field {
   description: string;
   required?: boolean;
   enum?: readonly string[];
+  /** Also takes `null`, whose meaning the description gives, such as an expiry of null for a link that never expires. */
+  nullable?: boolean;
   /** The name of the CLI flag and the tool argument, when it differs from the API field name. */
   arg?: string;
   /** The CLI and the tools also accept a name for this id, and send the id it resolves to. */
@@ -55,6 +57,8 @@ export interface Operation {
   list?: { rows: string; columns: readonly string[] };
   /** The media type of a response that is not JSON. */
   produces?: string;
+  /** Answers a `Range` request with 206 and the part of the `produces` content it asks for. */
+  ranges?: boolean;
   /** Removes data. The CLI asks for confirmation and the tool is marked destructive. */
   destructive?: boolean;
   /** Dotted paths of the answer that the CLI and the tools leave out, such as the caller's own API key. */

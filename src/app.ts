@@ -1371,9 +1371,9 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
 
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
 
-function parsePublicShareToken(): string | null {
-  const hash = location.hash || '';
-  const match = hash.match(/^#\/share\/([^/?#]+)/);
+/** The share token the URL fragment holds where `pattern` captures it, or null. */
+function hashToken(pattern: RegExp): string | null {
+  const match = (location.hash || '').match(pattern);
   if (!match) return null;
   try {
     const token = decodeURIComponent(match[1]).trim();
@@ -1383,6 +1383,12 @@ function parsePublicShareToken(): string | null {
   }
 }
 
+const parsePublicFileShareToken = (): string | null => hashToken(/^#\/share\/files\/([^/?#]+)/);
+const parsePublicShareToken = (): string | null => hashToken(/^#\/share\/([^/?#]+)/);
+
+/** The page is one of the login-less share pages, which never ask the API who is signed in. */
+const onPublicSharePage = (): boolean => parsePublicFileShareToken() !== null || parsePublicShareToken() !== null;
+
 async function renderPublicRoute(seq: number): Promise<boolean> {
   if (location.pathname === '/invite') {
     await renderInviteScreen();
@@ -1390,6 +1396,14 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
   }
   if (location.pathname === '/reset-password') {
     renderResetPasswordScreen();
+    return true;
+  }
+  // Checked first: the issue share pattern also matches `#/share/files/...`.
+  const fileShareToken = parsePublicFileShareToken();
+  if (fileShareToken) {
+    const { renderPublicFileShare } = await import('./views/public-file-share.ts');
+    if (seq !== navSeq) return true;
+    await renderPublicFileShare(appEl, fileShareToken);
     return true;
   }
   const shareToken = parsePublicShareToken();
@@ -1574,7 +1588,7 @@ async function route() {
 }
 
 async function bootstrap() {
-  if (parsePublicShareToken()) {
+  if (onPublicSharePage()) {
     await route();
     return;
   }
@@ -1644,7 +1658,7 @@ attachImeGuard(document);
 
 // Keyboard Shortcuts (Cmd/Ctrl+K, /, p, c, ?)
 document.addEventListener('keydown', (e: KeyboardEvent) => {
-  if (!state.user || parsePublicShareToken() || isImeComposing(e)) return;
+  if (!state.user || onPublicSharePage() || isImeComposing(e)) return;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openCommandPalette();

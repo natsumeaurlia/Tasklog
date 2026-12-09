@@ -22,9 +22,9 @@ const SECURITY = [{ apiKeyHeader: [] }, { bearer: [] }, { apiKeyQuery: [] }, { s
 function schemaOf(field: Field): Record<string, unknown> {
   const description = field.lookup ? `${field.description}（ID で指定）` : field.description;
   if (field.type.endsWith('[]')) return { type: 'array', description, items: { type: field.type.slice(0, -2) } };
-  const schema: Record<string, unknown> = { type: field.type, description };
+  const schema: Record<string, unknown> = { type: field.nullable ? [field.type, 'null'] : field.type, description };
   if (field.type === 'object') schema.additionalProperties = true;
-  if (field.enum) schema.enum = field.enum;
+  if (field.enum) schema.enum = field.nullable ? [...field.enum, null] : field.enum;
   return schema;
 }
 
@@ -50,6 +50,7 @@ function requestBodyOf(op: Operation): Record<string, unknown> | undefined {
 
 function describe(op: Operation): Record<string, unknown> {
   const group = GROUPS.find((candidate) => candidate.id === op.group);
+  const content = { [op.produces ?? 'application/json']: { schema: op.produces ? { type: 'string' } : { type: 'object' } } };
   const described: Record<string, unknown> = {
     operationId: op.id,
     tags: [group?.title ?? op.group],
@@ -57,10 +58,8 @@ function describe(op: Operation): Record<string, unknown> {
     security: op.access === 'public' || op.access === 'token' ? [] : SECURITY,
     parameters: [...parametersOf(op.params, 'path'), ...parametersOf(op.query, 'query')],
     responses: {
-      [op.method === 'POST' ? '2XX' : '200']: {
-        description: '成功',
-        content: { [op.produces ?? 'application/json']: { schema: op.produces ? { type: 'string' } : { type: 'object' } } },
-      },
+      [op.method === 'POST' ? '2XX' : '200']: { description: '成功', content },
+      ...(op.ranges ? { '206': { description: 'Range で指定された部分', content } } : {}),
       default: { description: 'エラー', content: { 'application/json': { schema: { $ref: '#/components/schemas/Error' } } } },
     },
   };

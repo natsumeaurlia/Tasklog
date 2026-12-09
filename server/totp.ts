@@ -62,7 +62,8 @@ export async function hotp(key: Uint8Array<ArrayBuffer>, counter: number, digits
   return String(binary % 10 ** digits).padStart(digits, '0');
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+/** Whether two strings are equal, compared in a time that depends only on their length. */
+export function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);

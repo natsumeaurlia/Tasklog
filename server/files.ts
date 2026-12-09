@@ -1,9 +1,21 @@
 import type { CloudContext } from 'void';
 import { requireAuth } from './auth.ts';
+import { parseByteRange } from './byte-range.ts';
 import { apiContext, apiNotFound, digitsParam } from './context.ts';
 import { error } from './http.ts';
 import { featureDisabled, isGuestRole, projectRole } from './projects.ts';
 import type { AttachmentRow, Env, ProjectRow } from './types.ts';
+
+/**
+ * SQL for the shared files of a project inside folder `path`, at any depth.
+ * Pair with `inFolderBinds(projectId, path)` so SQLite uses `idx_attachments_project` on `folder_path`.
+ */
+export const IN_FOLDER = `project_id = ? AND is_shared_file = 1 AND (folder_path = ? OR (folder_path >= ? AND folder_path < ?))`;
+
+/** Bound parameters for `IN_FOLDER`. `'0'` (0x30) is the byte immediately after `'/'` (0x2F) in UTF-8/BINARY order. */
+export function inFolderBinds(projectId: number, path: string): [number, string, string, string] {
+  return [projectId, path, `${path}/`, `${path}0`];
+}
 
 /** The attachment named by `:id`, when the signed-in user belongs to its project and, for a shared file, the project shares files. */
 export async function requireAttachment(c: CloudContext): Promise<{ denied: Response; att: null } | { denied: null; att: AttachmentRow }> {
@@ -102,4 +114,99 @@ export function attachmentContentType(stored: string | null | undefined, filenam
   if (declared && declared.split(';')[0].trim().toLowerCase() !== 'application/octet-stream') return declared;
   const ext = /\.([a-z0-9]+)$/i.exec(filename)?.[1]?.toLowerCase() ?? '';
   return VIDEO_TYPES.get(ext) ?? (declared || 'application/octet-stream');
+}
+
+/** Types a browser shows from the app's own origin without running anything the uploader wrote. */
+const SHOWN_INLINE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/plain|(audio|video)\/[\w.+-]+)$/;
+
+export function isShownInline(contentType: string): boolean {
+  return SHOWN_INLINE.test(contentType.split(';')[0].trim().toLowerCase());
+}
+
+export interface ServeOptions {
+  /** Always `Content-Disposition: attachment`. */
+  forceDownload: boolean;
+  /** Serves only the types a browser shows inline, always inline; any other type answers 403 `PREVIEW_UNAVAILABLE`. */
+  inlineOnly: boolean;
+}
+
+const MISSING_IN_STORAGE = 'ストレージ上にファイルが見つかりません';
+
+function partialResponse(body: BodyInit, start: number, end: number, totalSize: number, headers: Headers): Response {
+  headers.set('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+  headers.set('Content-Length', String(end - start + 1));
+  return new Response(body, { status: 206, headers });
+}
+
+/** The stored bytes of a file attachment. A `Range` header is answered with 206 so video players can seek. */
+export async function serveAttachment(
+  env: Pick<Env, 'STORAGE'>,
+  att: Pick<AttachmentRow, 'filename' | 'content_type' | 'size_bytes' | 'r2_key'>,
+  request: Request,
+  { forceDownload, inlineOnly }: ServeOptions
+): Promise<Response> {
+  const contentType = attachmentContentType(att.content_type, att.filename);
+  const shownInline = isShownInline(contentType);
+  if (inlineOnly && !shownInline) {
+    return error('このファイルはプレビューできません', 403, 'PREVIEW_UNAVAILABLE');
+  }
+  const key = att.r2_key;
+  if (!key) return error(MISSING_IN_STORAGE, 404);
+
+  const inline = !forceDownload && shownInline;
+  const headers = new Headers();
+  headers.set('Content-Type', contentType);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Accept-Ranges', 'bytes');
+  headers.set('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(att.filename)}`);
+  // The uploader chooses the type. HTML or SVG opened as a page of this origin would run its scripts with the reader's session.
+  if (!inline) headers.set('Content-Security-Policy', "sandbox; default-src 'none'");
+
+  const rangeHeader = request.headers.get('Range');
+  if (rangeHeader === null) {
+    const obj = await env.STORAGE.get(key);
+    if (!obj) return error(MISSING_IN_STORAGE, 404);
+    headers.set('Content-Length', String(obj.size));
+    return new Response(obj.body, { headers });
+  }
+
+  // Answer from one R2 `get` of the range worked out from the recorded size. When the stored object is another size,
+  // that range can fall outside it and storage refuses it, so a failed `get` asks `head` for the size: a size that
+  // differs explains the failure and the range is worked out again, and the same size leaves it a storage failure.
+  let actualSize: number | null = null;
+  if (att.size_bytes > 0) {
+    const guessed = parseByteRange(rangeHeader, att.size_bytes);
+    if (guessed) {
+      const length = guessed.end - guessed.start + 1;
+      try {
+        const obj = await env.STORAGE.get(key, { range: { offset: guessed.start, length } });
+        if (!obj) return error(MISSING_IN_STORAGE, 404);
+        if (obj.size === att.size_bytes) return partialResponse(obj.body, guessed.start, guessed.end, obj.size, headers);
+        actualSize = obj.size;
+        if (obj.body instanceof ReadableStream) await obj.body.cancel();
+      } catch (err) {
+        const head = await env.STORAGE.head(key);
+        if (!head) return error(MISSING_IN_STORAGE, 404);
+        if (head.size === att.size_bytes) throw err;
+        actualSize = head.size;
+      }
+    }
+  }
+
+  if (actualSize === null) {
+    const head = await env.STORAGE.head(key);
+    if (!head) return error(MISSING_IN_STORAGE, 404);
+    actualSize = head.size;
+  }
+  const range = parseByteRange(rangeHeader, actualSize);
+  if (!range) {
+    return new Response(null, {
+      status: 416,
+      headers: { 'Content-Range': `bytes */${actualSize}`, 'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff' },
+    });
+  }
+  const length = range.end - range.start + 1;
+  const obj = await env.STORAGE.get(key, { range: { offset: range.start, length } });
+  if (!obj) return error(MISSING_IN_STORAGE, 404);
+  return partialResponse(obj.body, range.start, range.end, actualSize, headers);
 }

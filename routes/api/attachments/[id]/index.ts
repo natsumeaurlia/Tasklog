@@ -1,11 +1,8 @@
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
-import { deleteStorageKeys, joinFolder, normalizeFolder, requireAttachment } from '#server/files.ts';
+import { deleteStorageKeys, IN_FOLDER, inFolderBinds, joinFolder, normalizeFolder, requireAttachment } from '#server/files.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import type { AttachmentRow } from '#server/types.ts';
-
-/** SQL for the shared files of a project inside folder `path`, at any depth; bind the project id, `path` and `path + '/'` twice. */
-const IN_FOLDER = `project_id = ? AND is_shared_file = 1 AND (folder_path = ? OR substr(folder_path, 1, length(?)) = ?)`;
 
 // Update / Rename / Move attachment; a folder takes its contents along.
 export const PATCH = defineHandler(async (c) => {
@@ -16,6 +13,7 @@ export const PATCH = defineHandler(async (c) => {
   const nextName = body.filename !== undefined ? String(body.filename).trim().replace(/[\\/]/g, '') || att.filename : att.filename;
   const nextFolder = body.folder_path !== undefined ? normalizeFolder(body.folder_path) : normalizeFolder(att.folder_path);
 
+  const writes: D1PreparedStatement[] = [];
   if (att.is_folder) {
     const oldPath = joinFolder(att.folder_path, att.filename);
     const newPath = joinFolder(nextFolder, nextName);
@@ -27,12 +25,17 @@ export const PATCH = defineHandler(async (c) => {
         .bind(att.project_id, nextFolder, nextName, att.id)
         .first();
       if (taken) return error('同じ名前のフォルダが既にあります', 409);
-      await env.DB.prepare(`UPDATE attachments SET folder_path = ? || substr(folder_path, length(?) + 1) WHERE ${IN_FOLDER}`)
-        .bind(newPath, oldPath, att.project_id, oldPath, `${oldPath}/`, `${oldPath}/`)
-        .run();
+      // Cut the old path off by bytes: text `length` and `substr` stop at a NUL, which a folder name may hold.
+      // Moved in the same batch as the folder, so nothing reads the folder in one place and its contents in another.
+      writes.push(
+        env.DB.prepare(
+          `UPDATE attachments SET folder_path = ? || CAST(substr(CAST(folder_path AS BLOB), length(CAST(? AS BLOB)) + 1) AS TEXT) WHERE ${IN_FOLDER}`
+        ).bind(newPath, oldPath, ...inFolderBinds(att.project_id, oldPath))
+      );
     }
   }
-  await env.DB.prepare('UPDATE attachments SET filename = ?, folder_path = ? WHERE id = ?').bind(nextName, nextFolder, att.id).run();
+  writes.push(env.DB.prepare('UPDATE attachments SET filename = ?, folder_path = ? WHERE id = ?').bind(nextName, nextFolder, att.id));
+  await env.DB.batch(writes);
   const updated = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(att.id).first<AttachmentRow>();
   return json({ attachment: updated });
 });
@@ -46,7 +49,7 @@ export const DELETE = defineHandler(async (c) => {
   const folderPath = att.is_folder ? joinFolder(att.folder_path, att.filename) : null;
   if (folderPath) {
     const { results } = await env.DB.prepare(`SELECT * FROM attachments WHERE ${IN_FOLDER}`)
-      .bind(att.project_id, folderPath, `${folderPath}/`, `${folderPath}/`)
+      .bind(...inFolderBinds(att.project_id, folderPath))
       .all<AttachmentRow>();
     removed.push(...results);
   }
@@ -56,7 +59,7 @@ export const DELETE = defineHandler(async (c) => {
   );
   if (folderPath) {
     await env.DB.prepare(`DELETE FROM attachments WHERE ${IN_FOLDER}`)
-      .bind(att.project_id, folderPath, `${folderPath}/`, `${folderPath}/`)
+      .bind(...inFolderBinds(att.project_id, folderPath))
       .run();
   }
   await env.DB.prepare('DELETE FROM attachments WHERE id = ?').bind(att.id).run();
