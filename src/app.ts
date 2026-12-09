@@ -1416,6 +1416,34 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
   return false;
 }
 
+const RETURN_TO_KEY = 'tasklog_return_to';
+// Only the CLI approval page is kept, so the stored value can never send the browser anywhere else.
+const RETURN_TO_PATTERN = /^\/cli-auth(\?code=[A-Za-z0-9-]{1,16})?$/;
+
+/** Keeps the CLI approval page open before sign-in, for a sign-in that ends on `/`, as SSO does. */
+function rememberReturnTo(): void {
+  const target = location.pathname + location.search;
+  if (!RETURN_TO_PATTERN.test(target)) return;
+  try {
+    sessionStorage.setItem(RETURN_TO_KEY, target);
+  } catch (err) {
+    console.error('Failed to keep the page to return to after sign-in:', err);
+  }
+}
+
+/** The page `rememberReturnTo` kept, removed so that it is used at most once. */
+function takeReturnTo(): string | null {
+  try {
+    const target = sessionStorage.getItem(RETURN_TO_KEY);
+    if (target === null) return null;
+    sessionStorage.removeItem(RETURN_TO_KEY);
+    return RETURN_TO_PATTERN.test(target) ? target : null;
+  } catch (err) {
+    console.error('Failed to read the page to return to after sign-in:', err);
+    return null;
+  }
+}
+
 async function route() {
   const seq = ++navSeq;
   closeDropdowns();
@@ -1428,7 +1456,24 @@ async function route() {
     return;
   }
   if (!state.user) {
+    if (location.pathname === '/cli-auth') rememberReturnTo();
     await renderAuthScreen();
+    return;
+  }
+  if (location.pathname === '/') {
+    const target = takeReturnTo();
+    if (target) {
+      // Load the approval page as its own document, so that the headers it is served with keep its code out of
+      // Referer headers and caches, as when its link is opened directly.
+      location.replace(target);
+      return;
+    }
+  }
+  if (location.pathname === '/cli-auth') {
+    takeReturnTo();
+    const { renderCliAuth } = await import('./views/cli-auth.ts');
+    if (seq !== navSeq) return;
+    await renderCliAuth(appEl, () => seq === navSeq);
     return;
   }
 

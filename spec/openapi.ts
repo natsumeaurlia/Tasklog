@@ -17,7 +17,15 @@ const API_DESCRIPTION = [
   'プロジェクトはキー（`TASK`）または ID、課題はキー（`TASK-12`）または ID で指定できます。',
 ].join('\n');
 
-const SECURITY = [{ apiKeyHeader: [] }, { bearer: [] }, { apiKeyQuery: [] }, { sessionCookie: [] }];
+type Security = Record<string, string[]>[];
+const SECURITY: Security = [{ apiKeyHeader: [] }, { bearer: [] }, { apiKeyQuery: [] }, { sessionCookie: [] }];
+const SECURITY_BY_ACCESS: Record<Operation['access'], Security> = {
+  public: [],
+  token: [],
+  user: SECURITY,
+  admin: SECURITY,
+  session: [{ sessionCookie: [] }],
+};
 
 function schemaOf(field: Field): Record<string, unknown> {
   const description = field.lookup ? `${field.description}（ID で指定）` : field.description;
@@ -55,7 +63,7 @@ function describe(op: Operation): Record<string, unknown> {
     operationId: op.id,
     tags: [group?.title ?? op.group],
     summary: op.summary,
-    security: op.access === 'public' || op.access === 'token' ? [] : SECURITY,
+    security: SECURITY_BY_ACCESS[op.access],
     parameters: [...parametersOf(op.params, 'path'), ...parametersOf(op.query, 'query')],
     responses: {
       [op.method === 'POST' ? '2XX' : '200']: { description: '成功', content },

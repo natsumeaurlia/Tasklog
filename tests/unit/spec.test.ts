@@ -171,6 +171,22 @@ describe('OpenAPI document and reference page', () => {
     assert.ok(Object.keys(document.components.securitySchemes).includes('apiKeyHeader'));
   });
 
+  it('offers only the session cookie for what a personal API key may not call', () => {
+    for (const op of OPERATIONS) {
+      const source = fs.readFileSync(path.join(ROUTES, findRouteFile(op.path, routeFiles)!), 'utf8');
+      const sessionOnly = /\b(requireSession|refuseApiKey)\(/.test(source);
+      assert.equal(op.access === 'session', sessionOnly, `${op.id}: access is ${op.access}`);
+      if (sessionOnly) assert.deepEqual(document.paths[op.path][op.method.toLowerCase()].security, [{ sessionCookie: [] }], op.id);
+    }
+  });
+
+  it('describes a value the API also takes as null', () => {
+    const decide = document.paths['/api/cli-auth/requests/{code}'].post.requestBody.content['application/json'].schema;
+    assert.deepEqual(decide.properties.expires_in_days.type, ['integer', 'null']);
+    assert.deepEqual(decide.properties.expires_in_days.enum, [30, 90, 365, null]);
+    assert.deepEqual(decide.required, ['action', 'user_id']);
+  });
+
   it('renders every operation on the reference page, with markup escaped', () => {
     const html = renderDocs({ version: '1.2.3', origin: 'https://tasklog.example.com/"><script>' });
     for (const op of OPERATIONS) assert.ok(html.includes(`id="${op.id}"`), op.id);

@@ -198,6 +198,14 @@ describe('Layer 1 security headers and edge defense', () => {
     assert.equal(extRes.status, 403);
     assert.equal(extRes.data.error.code, 'CSRF_REJECTED');
 
+    // A key that resolves to no one leaves the cookie to sign the request in, so it earns no exemption either.
+    const cookieWithBadKey = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: { Cookie: cookie, 'X-API-Key': 'pk_junk', Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' },
+      body: { summary: 'csrf attempt with a junk key' },
+    });
+    assert.deepEqual([cookieWithBadKey.status, cookieWithBadKey.data.error?.code], [403, 'CSRF_REJECTED']);
+
     const apiKey = seededApiKey(sqlite, 'admin');
     const keyRes = await app.request('/api/projects/TASK/issues', {
       method: 'POST',
@@ -205,6 +213,34 @@ describe('Layer 1 security headers and edge defense', () => {
       body: { summary: 'api key issue' },
     });
     assert.equal(keyRes.status, 201);
+  });
+
+  it('lets an API key through beside a cookie of some other app that is not encoded as a URI', async () => {
+    const { app, sqlite } = await createSecurityHarness('https://tasklog.example.com');
+    const strayCookie = await app.request('/api/projects/TASK/issues', {
+      method: 'POST',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin'), Cookie: 'displayZoom=100%', Origin: 'https://external-client.example' },
+      body: { summary: 'api key issue with a stray cookie' },
+    });
+    assert.equal(strayCookie.status, 201);
+  });
+
+  it('reads the session cookie as main did: percent-encoded it signs in, and broken it signs no one in', async () => {
+    const { app } = await createSecurityHarness('https://tasklog.example.com');
+    const loginRes = await app.request('/api/auth/login', {
+      method: 'POST',
+      body: { email: 'admin@tasklog.example', password: PASSWORD },
+    });
+    const token = loginRes.headers
+      .getSetCookie()
+      .find((v) => v.startsWith('tasklog_session='))!
+      .split(';')[0]
+      .slice('tasklog_session='.length);
+    const encoded = `%${token.charCodeAt(0).toString(16).toUpperCase()}${token.slice(1)}`;
+    const projects = await app.request('/api/projects/TASK/issues', { headers: { Cookie: `tasklog_session=${encoded}` } });
+    assert.equal(projects.status, 200);
+    const broken = await app.request('/api/projects/TASK/issues', { headers: { Cookie: `tasklog_session=%E0%A4%A${token}` } });
+    assert.equal(broken.status, 401);
   });
 
   it('enforces the 2MB body limit on standard API routes', async () => {

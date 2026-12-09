@@ -8,7 +8,7 @@ import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import type { FlagSpec } from './args.ts';
 import { requireConnection } from './config.ts';
-import { ConnectionError } from './http.ts';
+import { ConnectionError, unreachable } from './http.ts';
 import type { Io } from './io.ts';
 import { renderTable } from './output.ts';
 
@@ -181,7 +181,7 @@ function createBacklogClient(origin: string, apiKey: string, io: Io, deps: Backl
           signal: AbortSignal.timeout(30_000),
         });
         if (res.status >= 300 && res.status < 400)
-          throw new ConnectionError(origin, new Error(`Backlog API からのリダイレクトは許可されません (${res.status})`));
+          throw unreachable(origin, new Error(`Backlog API からのリダイレクトは許可されません (${res.status})`));
         text = await res.text();
       } catch (err) {
         if (err instanceof ConnectionError) throw err;
@@ -192,7 +192,7 @@ function createBacklogClient(origin: string, apiKey: string, io: Io, deps: Backl
               : err instanceof Error
                 ? err.message
                 : String(err);
-          throw new ConnectionError(origin, new Error(redactSecret(msg, apiKey)));
+          throw unreachable(origin, new Error(redactSecret(msg, apiKey)));
         }
         await deps.sleep(Math.min(1_000 * 2 ** retries++, 30_000));
         continue;

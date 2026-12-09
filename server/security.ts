@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { csrf } from 'hono/csrf';
 import { HTTPException } from 'hono/http-exception';
 import { secureHeaders } from 'hono/secure-headers';
+import { sessionCookieOf } from './auth.ts';
 import { error } from './http.ts';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
@@ -87,7 +88,13 @@ function isCsrfExemptPath(pathname: string): boolean {
   );
 }
 
+/**
+ * The request authenticates with something a browser does not attach on its own, so a forged cross-site request
+ * cannot carry it. A session cookie rules this out: the cookie signs the request in whenever the other value is
+ * not a working API key, and this check runs before that is known.
+ */
 function hasNonCookieAuth(request: Request): boolean {
+  if (sessionCookieOf(request)) return false;
   const url = new URL(request.url);
   return Boolean(request.headers.get('X-API-Key') || request.headers.get('Authorization') || url.searchParams.get('apiKey'));
 }
