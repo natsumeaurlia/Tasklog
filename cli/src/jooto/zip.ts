@@ -222,15 +222,22 @@ export function attachmentFolders(entries: readonly ExportEntry[]): string[] {
   return [`${prefix}attachment/`, `${prefix}attachments/`];
 }
 
-/** The paths of the files of an unpacked export that an import reads: its `export.sqlite`, README and attachment files. */
+/**
+ * The paths of the files of an unpacked export that an import reads: its `export.sqlite` with the WAL, shared memory
+ * and journal SQLite reads beside it, its README and its attachment files.
+ */
 export async function folderFilesRead(root: string): Promise<string[]> {
   const entries = await walk(root);
   const folders = attachmentFolders(entries);
+  const sqlite = findByName(entries, ['export.sqlite']);
+  const besideSqlite = sqlite ? ['-wal', '-shm', '-journal'].map((suffix) => path.join(root, `${sqlite.path}${suffix}`)) : [];
   return [
-    findByName(entries, ['export.sqlite']),
+    sqlite,
     findByName(entries, README_NAMES),
     ...entries.filter((entry) => !entry.isDirectory && folders.some((folder) => entry.path.startsWith(folder))),
-  ].flatMap((entry) => (entry ? [path.join(root, entry.path)] : []));
+  ]
+    .flatMap((entry) => (entry ? [path.join(root, entry.path)] : []))
+    .concat(besideSqlite);
 }
 
 class ZipArchive implements ExportArchive {

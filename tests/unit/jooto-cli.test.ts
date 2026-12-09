@@ -48,6 +48,20 @@ async function run(argv: string[]) {
   return { code, out: out.join('\n'), err: err.join('\n') };
 }
 
+/** Writes the files of the fixture export into `folder`, as unpacking its ZIP does. */
+function unpack(folder: string): void {
+  fs.mkdirSync(folder);
+  for (const file of exportFiles()) {
+    if (typeof file.name !== 'string') continue;
+    const target = path.join(folder, file.name);
+    if (file.data === undefined) fs.mkdirSync(target, { recursive: true });
+    else {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, file.data);
+    }
+  }
+}
+
 const usage = async (argv: string[], message: RegExp) =>
   assert.rejects(run(argv), (e: Error) => e instanceof UsageError && message.test(e.message));
 const readJson = (file: string) => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -94,16 +108,7 @@ describe('tasklog import jooto: options', () => {
     assert.deepEqual(fs.readFileSync(csvFile), original);
 
     const folder = path.join(scratch, 'unpacked');
-    fs.mkdirSync(folder);
-    for (const file of exportFiles()) {
-      if (typeof file.name !== 'string') continue;
-      const target = path.join(folder, file.name);
-      if (file.data === undefined) fs.mkdirSync(target, { recursive: true });
-      else {
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, file.data);
-      }
-    }
+    unpack(folder);
     const database = fs.readFileSync(path.join(folder, 'export.sqlite'));
     await usage([folder, '-p', '開発 Alpha', '-o', path.join(folder, 'export.sqlite')], /出力先が入力のファイルと同じです/);
     assert.deepEqual(fs.readFileSync(path.join(folder, 'export.sqlite')), database);
@@ -118,6 +123,31 @@ describe('tasklog import jooto: options', () => {
     const attachmentPath = path.join(attachment.parentPath, attachment.name);
     await usage([folder, '-p', '開発 Alpha', '-o', attachmentPath], /出力先が入力のファイルと同じです/);
     assert.deepEqual(fs.readFileSync(path.join(folder, 'README.txt')), readme);
+  });
+
+  it('stops before writing over the WAL, shared memory or journal beside the export.sqlite it reads', async () => {
+    const source = path.join(scratch, 'wal-source');
+    const folder = path.join(scratch, 'wal-unpacked');
+    unpack(source);
+    unpack(folder);
+    const { DatabaseSync } = await import('node:sqlite');
+    const writer = new DatabaseSync(path.join(source, 'export.sqlite'));
+    writer.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0');
+    writer.exec("UPDATE boards SET title = 'WAL だけの名前' WHERE title = '開発 Alpha'");
+    for (const name of ['export.sqlite', 'export.sqlite-wal', 'export.sqlite-shm'])
+      fs.copyFileSync(path.join(source, name), path.join(folder, name));
+    writer.close();
+    fs.writeFileSync(path.join(folder, 'export.sqlite-journal'), '');
+
+    for (const suffix of ['-wal', '-shm', '-journal']) {
+      const target = path.join(folder, `export.sqlite${suffix}`);
+      const before = fs.readFileSync(target);
+      await usage([folder, '-p', 'WAL だけの名前', '-o', target], /出力先が入力のファイルと同じです/);
+      assert.deepEqual(fs.readFileSync(target), before);
+    }
+    const out = path.join(scratch, 'wal-out.json');
+    assert.equal((await run([folder, '-p', 'WAL だけの名前', '-o', out])).code, 0);
+    assert.equal(readJson(out).project.name, 'WAL だけの名前');
   });
 
   it('stops before writing over the user map it reads', async () => {

@@ -161,7 +161,8 @@ function checkWritable(out: string): void {
 
 /**
  * Stops before anything is written when the output is a file the run reads, by any path that leads to it: an input
- * file, the user map, or the `export.sqlite`, README or an attachment file of an unpacked export.
+ * file, the user map, or the `export.sqlite` with the WAL and journal beside it, README or an attachment file of an
+ * unpacked export.
  */
 async function checkNotInput(out: string, inputs: readonly string[]): Promise<void> {
   const target = statSync(out, { throwIfNoEntry: false });
