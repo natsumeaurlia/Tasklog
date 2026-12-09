@@ -7,6 +7,7 @@ import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
 import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { JootoImportDeps } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
+import { serverKeys } from '../../cli/src/jooto/push.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
 import { ImportRecord } from '../../cli/src/jooto/record.ts';
 import { sendAttachments } from '../../cli/src/jooto/upload.ts';
@@ -441,7 +442,7 @@ describe('tasklog import jooto: when a send was cut off', () => {
     assert.ok(seen.every((request) => request.method === 'GET'));
 
     sqlite.prepare("DELETE FROM projects WHERE project_key = 'NOREV'").run();
-    const again = await run([csv, '--target-key', 'NOREV']);
+    const again = await run([csv, '--target-key', 'NOREV', '--resend']);
     assert.equal(again.code, 0, again.err);
     assert.equal(issuesOf(count, 'NOREV'), 2);
   });
@@ -457,17 +458,44 @@ describe('tasklog import jooto: when a send was cut off', () => {
 
     await assert.rejects(
       run([csv, '--target-key', 'NOWIKI']),
-      /前回の送信の結果を確かめられません（NOWIKI は Wiki の Home を読めないため、前回の送信で作られたものか分かりません）。Tasklog で NOWIKI で始まるキーのプロジェクトを確かめ/
+      /前回の送信の結果を確かめられません（NOWIKI は Wiki の Home を読めないため、前回の送信で作られたものか分かりません）。前回の送信がまだ処理中でないことを確かめ、Tasklog で NOWIKI で始まるキーのプロジェクト（/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal(status(), 'sending');
   });
 
-  it('sends again when an administrator finds no project the send made', async () => {
-    const { run, csv, count, sqlite } = await cutOff('GONE');
+  it('stops an administrator who finds no project the send made though a key is free, and sends again with --resend', async () => {
+    const { run, csv, count, seen, sqlite } = await cutOff('GONE');
     sqlite.prepare("DELETE FROM projects WHERE project_key = 'GONE'").run();
-    assert.equal((await run([csv, '--target-key', 'GONE'])).code, 0);
+    await assert.rejects(
+      run([csv, '--target-key', 'GONE']),
+      /前回の送信の結果を確かめられません（GONE から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）。前回の送信がまだ処理中でないことを確かめ、Tasklog で GONE で始まるキーのプロジェクト（20 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください/
+    );
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal((await run([csv, '--target-key', 'GONE', '--resend'])).code, 0);
     assert.equal(issuesOf(count, 'GONE'), 2);
+  });
+
+  it('does not send again for an administrator when the send made its project under a key past the twenty it looks at', async () => {
+    const server = await tasklog();
+    for (const key of serverKeys('PAST')) {
+      hide(server.sqlite, key);
+      server.sqlite
+        .prepare("INSERT INTO wikis (project_id, name, content) SELECT id, 'Home', '別の取り込み' FROM projects WHERE project_key = ?")
+        .run(key);
+    }
+    const csv = writeCsv('2026-12-08_120000_PAST.csv', BOARD);
+    await cutOffOn(server, csv, 'PAST', 'tanaka', true);
+    assert.equal(issuesOf(server.count, 'PAST_21'), 2);
+    server.sqlite.prepare("DELETE FROM projects WHERE project_key = 'PAST'").run();
+    server.sqlite.prepare("UPDATE users SET role = 'admin' WHERE user_id = 'tanaka'").run();
+    const projects = server.count('SELECT COUNT(*) AS n FROM projects');
+    await assert.rejects(
+      server.run([csv, '--target-key', 'PAST'], 'tanaka'),
+      /前回の送信の結果を確かめられません（PAST から 20 個のキーの/
+    );
+    assert.ok(server.seen.every((request) => request.method === 'GET'));
+    assert.equal(server.count('SELECT COUNT(*) AS n FROM projects'), projects);
   });
 
   it('does not take as its own a project another input made with the same name, issues and key', async () => {
@@ -486,9 +514,7 @@ describe('tasklog import jooto: when a send was cut off', () => {
 
       await assert.rejects(
         run([b, '--target-key', key], handle),
-        handle === 'admin'
-          ? new RegExp(`プロジェクトキー ${key} は既に使われています`)
-          : /前回の送信の結果を確かめられません（スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません）/
+        new RegExp(`前回の送信の結果を確かめられません（${key} から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）`)
       );
       assert.ok(seen.every((request) => request.method === 'GET'));
       assert.equal(status(), 'sending');
@@ -566,7 +592,7 @@ describe('tasklog import jooto: when a send was cut off', () => {
     const { run, count, seen } = server;
     await assert.rejects(
       run([csv, '--target-key', 'TWO'], 'tanaka'),
-      /前回の送信の結果を確かめられません（スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません）。Tasklog で TWO で始まるキーのプロジェクトを確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください/
+      /前回の送信の結果を確かめられません（TWO から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）。/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
     const result = await run([csv, '--target-key', 'TWO', '--resend'], 'tanaka');

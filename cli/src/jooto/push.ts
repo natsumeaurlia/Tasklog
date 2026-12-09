@@ -93,27 +93,17 @@ const stop = (reason: string) => ({ action: 'stop', reason }) as const;
 
 /**
  * What to do with a project whose send got no answer (§6.3), or null to send it again. Its project is the one whose
- * Home page ends with the send's import ID, under one of the keys the server may have given it. When none does, the
- * send made nothing only if an administrator, who sees every project, finds a free key among them and can read the
- * Home page of every project there; otherwise it is sent again only with `resend`.
+ * Home page holds the send's import ID on a line of its own, under one of the keys the server may have given it. When
+ * none does, nothing tells that the send made nothing: it may still be running, or have made a project under a key past
+ * those, so it is sent again only with `resend`.
  */
-async function afterCutOff(
-  transport: Transport,
-  importId: unknown,
-  askedKey: string,
-  importer: Importer,
-  resend: boolean
-): Promise<ProjectAction | null> {
+async function afterCutOff(transport: Transport, importId: unknown, askedKey: string, resend: boolean): Promise<ProjectAction | null> {
   const ours: { project: FoundProject; whole: boolean }[] = [];
   const unreadable: string[] = [];
-  let free = false;
   if (typeof importId === 'string') {
     for (const key of serverKeys(askedKey)) {
       const project = await projectAt(transport, key);
-      if (project === null) {
-        free = true;
-        continue;
-      }
+      if (project === null) continue;
       const home = await homePage(transport, project.project_key);
       if (home === null) unreadable.push(project.project_key);
       else if (home.content.split(/\r?\n/).includes(importIdLine(importId))) ours.push({ project, whole: home.whole });
@@ -131,17 +121,15 @@ async function afterCutOff(
       );
     return { action: 'resume', project, confirmed: true };
   }
-  if (resend || (importer.isAdmin && free && unreadable.length === 0)) return null;
+  if (resend) return null;
   const why =
     typeof importId !== 'string'
       ? '記録に移行 ID がありません'
       : unreadable.length > 0
         ? `${unreadable.join('、')} は Wiki の Home を読めないため、前回の送信で作られたものか分かりません`
-        : !importer.isAdmin
-          ? 'スペース管理者でないため、見えないプロジェクトに作られていないかを確かめられません'
-          : `${askedKey} から ${KEYS_LOOKED_AT} 個のキーがすべて使われています`;
+        : `${askedKey} から ${KEYS_LOOKED_AT} 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません`;
   return stop(
-    `前回の送信の結果を確かめられません（${why}）。Tasklog で ${askedKey} で始まるキーのプロジェクトを確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
+    `前回の送信の結果を確かめられません（${why}）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${askedKey} で始まるキーのプロジェクト（${KEYS_LOOKED_AT} 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
   );
 }
 
@@ -161,7 +149,6 @@ export async function decideProject(
   record: ImportRecord,
   entry: string,
   askedKey: string,
-  importer: Importer,
   resend: boolean
 ): Promise<ProjectAction> {
   const recorded = record.get(entry);
@@ -173,7 +160,7 @@ export async function decideProject(
     }
   }
   if (recorded?.status === 'sending') {
-    const action = await afterCutOff(transport, recorded.import_id, askedKey, importer, resend);
+    const action = await afterCutOff(transport, recorded.import_id, askedKey, resend);
     if (action !== null) return action;
   }
   if ((await projectAt(transport, askedKey)) !== null)

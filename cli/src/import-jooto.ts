@@ -934,14 +934,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     for (const p of prepared)
       actions.push(
         transport && importer && record
-          ? await decideProject(
-              transport,
-              record,
-              ImportRecord.entryKey(p.project.source_project_key, p.key),
-              p.key,
-              importer,
-              options.resend
-            )
+          ? await decideProject(transport, record, ImportRecord.entryKey(p.project.source_project_key, p.key), p.key, options.resend)
           : null
       );
     const pending = prepared.filter((_, i) => actions[i]?.action !== 'skip');
