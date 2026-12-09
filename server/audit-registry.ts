@@ -305,6 +305,7 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
 export const AUDIT_EXEMPT_TREES: Readonly<Record<string, string>> = {
   '/api/auth': 'sign-in, sign-out, registration, invitation and SSO handlers record their own rows',
   '/api/users/me': "the signed-in user's own profile, password, MFA and API key handlers record their own rows",
+  '/api/cli-auth': 'CLI sign-in: the approval and the key issue record their own rows',
   '/api/org/users': RECORDS_ITS_OWN,
   '/api/scim': RECORDS_ITS_OWN,
   '/api/health': 'health check',

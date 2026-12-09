@@ -1,4 +1,4 @@
-import { parseCookies, error, nowSql } from './http.ts';
+import { error, nowSql } from './http.ts';
 import { checkIpRestriction, evaluateIpRestriction } from './ip-guard.ts';
 import { ssoReady } from './sso.ts';
 import type { AuthUser, Env, OrgSettingsRow, SessionRow, UserRole } from './types.ts';
@@ -26,6 +26,29 @@ export function randomHex(bytes = 24): string {
 export async function sha256Hex(str: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', enc.encode(str));
   return toHex(digest);
+}
+
+export interface IssuedApiKey {
+  id: number;
+  apiKey: string;
+  createdAt: string;
+}
+
+/** A new personal API key: `pk_` and 40 hex digits. */
+export const newApiKey = (): string => `pk_${randomHex(20)}`;
+
+/** Adds a personal API key for a user. `expiresAt` is a database time, or null for a key that never expires. */
+export async function issueApiKey(
+  db: D1Database,
+  { userId, memo, expiresAt }: { userId: number; memo: string; expiresAt: string | null }
+): Promise<IssuedApiKey> {
+  const createdAt = nowSql();
+  const apiKey = newApiKey();
+  const res = await db
+    .prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
+    .bind(userId, apiKey, memo, expiresAt, createdAt)
+    .run();
+  return { id: res.meta.last_row_id, apiKey, createdAt };
 }
 
 export async function hashPassword(password: string): Promise<string> {
@@ -190,10 +213,34 @@ function presentedToken(request: Request): string {
   );
 }
 
+/**
+ * The session cookie as the browser sent it, or '' when the request has none. Only that cookie is read: another app on
+ * the domain may set cookies that are not encoded as URIs, and they must not fail a request.
+ */
+export function sessionCookieOf(request: Request): string {
+  let token = '';
+  for (const part of (request.headers.get('Cookie') || '').split(';')) {
+    const idx = part.indexOf('=');
+    // The last one wins, as with parseCookies.
+    if (idx !== -1 && part.slice(0, idx).trim() === 'tasklog_session') token = part.slice(idx + 1).trim();
+  }
+  return token;
+}
+
+/** The session cookie decoded as a URI component, as parseCookies does, or '' when its encoding is broken. */
+function decodedSessionCookie(request: Request): string {
+  const raw = sessionCookieOf(request);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+}
+
 /** The session token a request presents: the session cookie, or a bearer / `apiKey` value that is not an API key. */
 function sessionTokenFrom(request: Request): string {
   const presented = presentedToken(request);
-  return parseCookies(request).tasklog_session || (presented && !presented.startsWith('pk_') ? presented : '');
+  return decodedSessionCookie(request) || (presented && !presented.startsWith('pk_') ? presented : '');
 }
 
 /**
@@ -313,6 +360,14 @@ export type AuthGuard = { denied: Response; user: null } | { denied: null; user:
 export function requireAuth(user: AuthUser | null): AuthGuard {
   if (!user) return { denied: error('ログインが必要です', 401, 'UNAUTHORIZED'), user: null };
   return { denied: null, user };
+}
+
+/** Signed in through a session rather than a personal API key, so a leaked key cannot mint or manage keys. */
+export function requireSession(user: AuthUser | null, request: Request): AuthGuard {
+  const guard = requireAuth(user);
+  if (guard.denied) return guard;
+  const keyRefused = refuseApiKey(request);
+  return keyRefused ? { denied: keyRefused, user: null } : guard;
 }
 
 /** Signed in as a space admin or member. Guests work only in the projects they are added to, so they cannot create one. */

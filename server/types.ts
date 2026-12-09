@@ -84,6 +84,22 @@ export interface ApiKeyRow {
   created_at: string;
 }
 
+/** A sign-in the tasklog CLI started, waiting for a signed-in browser to approve or deny it. Only hashes of its codes are kept. */
+export interface CliAuthRequestRow {
+  id: number;
+  device_code_hash: string;
+  user_code_hash: string;
+  client_name: string;
+  client_version: string;
+  requester_ip: string;
+  requester_location: string;
+  status: 'pending' | 'approved' | 'denied' | 'consumed';
+  approved_by: number | null;
+  key_expires_at: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
 export interface SessionRow {
   id: number;
   token_hash: string;

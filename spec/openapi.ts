@@ -17,14 +17,22 @@ const API_DESCRIPTION = [
   'プロジェクトはキー（`TASK`）または ID、課題はキー（`TASK-12`）または ID で指定できます。',
 ].join('\n');
 
-const SECURITY = [{ apiKeyHeader: [] }, { bearer: [] }, { apiKeyQuery: [] }, { sessionCookie: [] }];
+type Security = Record<string, string[]>[];
+const SECURITY: Security = [{ apiKeyHeader: [] }, { bearer: [] }, { apiKeyQuery: [] }, { sessionCookie: [] }];
+const SECURITY_BY_ACCESS: Record<Operation['access'], Security> = {
+  public: [],
+  token: [],
+  user: SECURITY,
+  admin: SECURITY,
+  session: [{ sessionCookie: [] }],
+};
 
 function schemaOf(field: Field): Record<string, unknown> {
   const description = field.lookup ? `${field.description}（ID で指定）` : field.description;
   if (field.type.endsWith('[]')) return { type: 'array', description, items: { type: field.type.slice(0, -2) } };
-  const schema: Record<string, unknown> = { type: field.type, description };
+  const schema: Record<string, unknown> = { type: field.nullable ? [field.type, 'null'] : field.type, description };
   if (field.type === 'object') schema.additionalProperties = true;
-  if (field.enum) schema.enum = field.enum;
+  if (field.enum) schema.enum = field.nullable ? [...field.enum, null] : field.enum;
   return schema;
 }
 
@@ -54,7 +62,7 @@ function describe(op: Operation): Record<string, unknown> {
     operationId: op.id,
     tags: [group?.title ?? op.group],
     summary: op.summary,
-    security: op.access === 'public' || op.access === 'token' ? [] : SECURITY,
+    security: SECURITY_BY_ACCESS[op.access],
     parameters: [...parametersOf(op.params, 'path'), ...parametersOf(op.query, 'query')],
     responses: {
       [op.method === 'POST' ? '2XX' : '200']: {
