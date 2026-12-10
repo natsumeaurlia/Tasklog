@@ -7,13 +7,21 @@ import { error } from '#server/http.ts';
 /** Types a browser shows from the app's own origin without running anything the uploader wrote. */
 const SHOWN_INLINE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|text\/plain|(audio|video)\/[\w.-]+)$/;
 
-// Rebuild from checked parts so parameters cannot carry a second type. SVG keeps its image type for `<img>`,
-// while other non-inline types use octet-stream so `nosniff` blocks `<script>` and `<link>`.
+const TOKEN = /^[\w!#$%&'*+.^`|~-]+$/;
+
+// Rebuild from checked parts so parameters cannot carry a second type. A parameter is read as a MIME parser reads it, so a quoted
+// value may hold `;`, and kept only when its name and value are tokens. Only `charset` ignores case, so other values keep theirs.
+// SVG keeps its image type for `<img>`, while other non-inline types use octet-stream so `nosniff` blocks `<script>` and `<link>`.
 function servedType(contentType: string): string {
-  const [essence, ...params] = contentType.split(';').map((s) => s.trim().toLowerCase());
+  const essence = contentType.split(';')[0].trim().toLowerCase();
   if (!SHOWN_INLINE.test(essence) && !/^image\/[\w.+-]+$/.test(essence)) return 'application/octet-stream';
-  const charset = params.find((p) => /^charset=("?)[\w.-]+\1$/.test(p))?.replaceAll('"', '');
-  return charset ? `${essence}; ${charset}` : essence;
+  const params = new Map<string, string>();
+  for (const [, rawName, value] of contentType.matchAll(/;([^;=]*)=("(?:\\.?|[^"\\])*"?|[^;]*[^;\s])/gs)) {
+    const name = rawName.trimStart().toLowerCase();
+    if (!params.has(name)) params.set(name, value.replace(/^"(.*?)"?$/s, '$1'));
+  }
+  const kept = [...params].filter((p) => p.every((s) => TOKEN.test(s)));
+  return [essence, ...kept.map(([name, value]) => `${name}=${name === 'charset' ? value.toLowerCase() : value}`)].join('; ');
 }
 
 const MISSING_IN_STORAGE = 'ストレージ上にファイルが見つかりません';

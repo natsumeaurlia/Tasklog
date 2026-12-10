@@ -314,15 +314,15 @@ describe('attachment download with Range', () => {
     }
   });
 
-  it('plays video and audio stored with parameters inline under their bare types', async () => {
-    for (const [name, stored, bare] of [
-      ['clip.webm', 'video/webm;codecs=vp9', 'video/webm'],
-      ['note.ogg', 'audio/ogg;codecs=opus', 'audio/ogg'],
+  it('plays video and audio stored with parameters inline', async () => {
+    for (const [name, stored, served] of [
+      ['clip.webm', 'video/webm;codecs=vp9', 'video/webm; codecs=vp9'],
+      ['note.ogg', 'audio/ogg;codecs=opus', 'audio/ogg; codecs=opus'],
     ]) {
       const res = await (await uploaded(name, stored))('bytes=0-3');
       assert.equal(res.status, 206);
       assert.equal(res.data, '0123');
-      assert.equal(res.headers.get('Content-Type'), bare);
+      assert.equal(res.headers.get('Content-Type'), served);
       assert.equal(res.headers.get('Content-Disposition'), `inline; filename*=UTF-8''${name}`);
     }
   });
