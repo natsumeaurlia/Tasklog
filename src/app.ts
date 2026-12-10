@@ -300,6 +300,7 @@ function renderResetPasswordScreen() {
 async function signOut() {
   await api('/api/auth/logout', { method: 'POST' });
   state.user = null;
+  document.querySelector('#fshare-result-dialog')?.remove();
   state.projects = [];
   state.projectMeta = null;
   state.currentProject = null;
@@ -1374,13 +1375,13 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
 
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
 
-function parsePublicShareToken(): { token: string; kind: 'issue' | 'project' } | null {
+function parsePublicShareToken(): { token: string; kind: 'issue' | 'project' | 'files' } | null {
   const hash = location.hash || '';
-  const match = hash.match(/^#\/share\/(?:(project)\/)?([^/?#]+)/);
+  const match = hash.match(/^#\/share\/(?:(project|files)\/)?([^/?#]+)/);
   if (!match) return null;
   try {
     const token = decodeURIComponent(match[2]).trim();
-    return SHARE_TOKEN_RE.test(token) ? { token, kind: (match[1] as 'project' | undefined) ?? 'issue' } : null;
+    return SHARE_TOKEN_RE.test(token) ? { token, kind: (match[1] as 'project' | 'files' | undefined) ?? 'issue' } : null;
   } catch {
     return null;
   }
@@ -1396,6 +1397,12 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
     return true;
   }
   const share = parsePublicShareToken();
+  if (share?.kind === 'files') {
+    const { renderPublicFileShare } = await import('./views/public-file-share.ts');
+    if (seq !== navSeq) return true;
+    await renderPublicFileShare(appEl, share.token, () => seq !== navSeq);
+    return true;
+  }
   if (share) {
     const render =
       share.kind === 'project'

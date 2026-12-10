@@ -311,6 +311,7 @@ describe('attachment download with Range', () => {
       const res = await download(range);
       assert.equal(res.status, 416, range);
       assert.equal(res.headers.get('Content-Range'), 'bytes */10', range);
+      assert.equal(res.headers.get('Accept-Ranges'), 'bytes', range);
     }
   });
 

@@ -79,6 +79,7 @@ const P_REC: Fields = { project, rule: id('繰り返しタスク') };
 const P_WIKI: Fields = { project, wiki };
 const P_DOC: Fields = { project, document: id('ドキュメント') };
 const AT: Fields = { attachment: id('ファイル') };
+const FSHARE_TOKEN: Fields = { token: reqStr('ファイルの共有リンクのトークン') };
 const P_COMMENT: Fields = { issue, comment: id('コメント') };
 const TEAM_P: Fields = { team: id('チーム') };
 
@@ -886,6 +887,43 @@ const SECTIONS = [
     del('attachments.delete', ATT, 'ファイルを削除する', { params: AT, cli: 'file delete' }),
     get('attachments.download', `${ATT}/download`, 'ファイルをダウンロードする', {
       params: AT,
+      produces: 'application/octet-stream',
+    }),
+    pj('GET', 'files.shares.list', '/files/shares', 'ファイルの共有リンクの一覧を取得する', {
+      description: 'ゲスト以外のプロジェクトメンバーが利用できる。URL はハッシュしか保存しないため返さない。',
+      cli: 'file shares',
+      list: ls('links', 'id', 'has_password', 'file_count', 'filenames', 'created_by_name', 'created_at'),
+    }),
+    pj('POST', 'files.shares.create', '/files/shares', 'ファイルの共有リンクを発行する', {
+      description:
+        'リンクを知っている人がログインせずに開ける URL を発行する。URL（token、share_path、share_url）は発行時にだけ返す。ゲスト以外のプロジェクトメンバーが利用できる。',
+      body: {
+        attachment_ids: f('integer[]', '共有する共有ファイルの ID（1〜50件。フォルダは指定できない）', { required: true, arg: 'files' }),
+        password: str('閲覧用のパスワード（8〜128文字）。省略時はリンクを知っている全員が開ける'),
+      },
+      cli: 'file share',
+    }),
+    del('files.shares.delete', `${PJ}/files/shares/{share}`, 'ファイルの共有リンクを削除する', {
+      params: { project, share: id('ファイルの共有リンク') },
+      cli: 'file unshare',
+    }),
+    get('fileShare.get', '/api/share/files/{token}', 'ファイルの共有リンクで共有中のファイルの一覧を取得する', {
+      description:
+        'ログイン不要。パスワード付きのリンクは解錠するまで { "locked": true } だけを返す。存在しない・削除されたリンクは 404 SHARE_NOT_FOUND。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+    }),
+    post('fileShare.unlock', '/api/share/files/{token}/unlock', 'パスワード付きのファイル共有リンクを解錠する', {
+      description: '正しいパスワードなら、そのリンクだけに使える HttpOnly Cookie（12時間）を返す。誤りが続くと 429 になる。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+      body: { password: reqStr('共有リンクのパスワード') },
+    }),
+    get('fileShare.download', '/api/share/files/{token}/items/{attachment}', 'ファイルの共有リンクからファイルを取得する', {
+      description: 'Range ヘッダーには 206 で応える。download=1 で保存用（Content-Disposition: attachment）に返す。',
+      access: 'token',
+      params: { ...FSHARE_TOKEN, attachment: id('ファイル') },
+      query: { download: str('1 で保存用に返す') },
       produces: 'application/octet-stream',
     }),
   ]),

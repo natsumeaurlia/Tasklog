@@ -257,6 +257,23 @@ describe('tasklog CLI: commands', () => {
     ]);
   });
 
+  it('takes the files of a share link only through --files', async () => {
+    const env = { TASKLOG_PROJECT: 'TASK' };
+    for (const [argv, message] of [
+      [['file', 'share', '1', '2'], /引数が多すぎます: 2/],
+      [['file', 'share', '5'], /必須の引数がありません: files/],
+    ] as const) {
+      const result = await run([...argv], { env });
+      assert.deepEqual([result.code, result.requests], [2, []], argv.join(' '));
+      assert.match(result.err, message);
+    }
+    const shared = await run(['file', 'share', '--files', '1,2'], { env });
+    assert.deepEqual(
+      [shared.code, shared.requests],
+      [0, [{ method: 'POST', path: '/api/projects/TASK/files/shares', query: {}, body: { attachment_ids: [1, 2] } }]]
+    );
+  });
+
   it('prints JSON, whole or reduced to the chosen fields', async () => {
     const whole = await run(['issue', 'list', '-p', 'TASK', '--json'], { respond: listIssues });
     assert.deepEqual(JSON.parse(whole.out), ISSUES);

@@ -13,6 +13,8 @@ export default defineConfig({
         'Referrer-Policy: strict-origin-when-cross-origin',
         'Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()',
       ],
+      // Header rules overwrite the worker's answer, and a later rule wins over `/*`. A file share token must not leave in a Referer.
+      '/api/share/files/*': ['Referrer-Policy: no-referrer'],
     },
   },
   worker: {

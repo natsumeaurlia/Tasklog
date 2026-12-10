@@ -174,6 +174,16 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
     target: (s) => named('ファイル', s.result?.attachment?.filename, s.params.id),
   },
   'DELETE /api/attachments/:id': { category: 'file', action: 'ファイルを削除', target: (s) => numbered('ファイル', s.params.id) },
+  'POST /api/projects/:key/files/shares': {
+    category: 'file',
+    action: 'ファイル共有リンクを作成',
+    target: (s) => inProject(s, `${numbered('共有リンク', s.result?.link?.id)} (${text(s.result?.link?.filenames?.join(', '))})`),
+  },
+  'DELETE /api/projects/:key/files/shares/:id': {
+    category: 'file',
+    action: 'ファイル共有リンクを削除',
+    target: (s) => inProject(s, numbered('共有リンク', s.params.id)),
+  },
 
   'POST /api/projects/:key/git/repos': {
     category: 'git',
@@ -295,6 +305,8 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
     'public client share portal comment authenticated by a share link token rather than a Tasklog user; recorded as a public comment and activity on the issue',
   'POST /api/share/:token/approve':
     'public client share portal review decision authenticated by a share link token rather than a Tasklog user; recorded on the share link and as a public comment on the issue',
+  'POST /api/share/files/:token/unlock':
+    'public file share password check authenticated by a share link token rather than a Tasklog user; attempts are rate limited',
   'POST /api/projects/:key/*': NOT_FOUND_ONLY,
   'PUT /api/projects/:key/*': NOT_FOUND_ONLY,
   'PUT /api/projects/:key/wikis': NOT_FOUND_ONLY,

@@ -232,6 +232,16 @@ export interface ProjectShareLinkRow {
   created_at: string;
 }
 
+export interface FileShareLinkRow {
+  id: number;
+  project_id: number;
+  token_hash: string;
+  /** `hashPassword` of the link's password, or null for anyone with the link. */
+  password_hash: string | null;
+  created_by: number | null;
+  created_at: string;
+}
+
 export interface IssueWatcherRow {
   issue_id: number;
   user_id: number;

@@ -100,11 +100,18 @@ describe('Layer 1 security headers and edge defense', () => {
     app.use(apiMiddleware as unknown as MiddlewareHandler);
     app.get('/', () => new Response('<html><body>Tasklog</body></html>', { headers: { 'Content-Type': 'text/html' } }));
     app.get('/api/health', () => new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': 'application/json' } }));
+    app.get('/projects/:key/board', (c) => c.text(c.req.param('key')));
+    app.get('/api/projects/:key', (c) => c.json({ key: c.req.param('key') }));
 
     const pageRes = await app.request('https://tasklog.example.com/', {}, { DB });
     assert.equal(pageRes.status, 200);
     assert.equal(pageRes.headers.get('X-Frame-Options'), 'DENY');
     assert.equal(pageRes.headers.get('Strict-Transport-Security'), 'max-age=31536000; includeSubDomains');
+
+    const page = await app.request('https://tasklog.example.com/projects/T%41SK/board', {}, { DB });
+    assert.deepEqual([page.status, await page.text()], [200, 'TASK'], 'an encoded letter in a page path reaches the page');
+    const api = await app.request('https://tasklog.example.com/api/projects/T%41SK', {}, { DB });
+    assert.deepEqual([api.status, await api.json()], [200, { key: 'TASK' }], 'an encoded letter in an API path reaches the route');
 
     const probeRes = await app.request('https://tasklog.example.com/.env', {}, { DB });
     assert.equal(probeRes.status, 404);
