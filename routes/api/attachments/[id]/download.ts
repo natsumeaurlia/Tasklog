@@ -1,3 +1,4 @@
+import { MIMEType } from 'node:util';
 import { defineHandler } from 'void';
 import { parseByteRange } from '#server/byte-range.ts';
 import { apiContext } from '#server/context.ts';
@@ -9,19 +10,17 @@ const SHOWN_INLINE = /^(image\/(png|jpeg|gif|webp|avif|bmp)|application\/pdf|tex
 
 const TOKEN = /^[\w!#$%&'*+.^`|~-]+$/;
 
-// Rebuild from checked parts so parameters cannot carry a second type. A parameter is read as a MIME parser reads it, so a quoted
-// value may hold `;`, and kept only when its name and value are tokens. Only `charset` ignores case, so other values keep theirs.
+// Rebuild from parsed parts, keeping only parameters whose value is a token, so a parameter cannot carry a second type.
 // SVG keeps its image type for `<img>`, while other non-inline types use octet-stream so `nosniff` blocks `<script>` and `<link>`.
 function servedType(contentType: string): string {
-  const essence = contentType.split(';')[0].trim().toLowerCase();
-  if (!SHOWN_INLINE.test(essence) && !/^image\/[\w.+-]+$/.test(essence)) return 'application/octet-stream';
-  const params = new Map<string, string>();
-  for (const [, rawName, value] of contentType.matchAll(/;([^;=]*)=("(?:\\.?|[^"\\])*"?|[^;]*[^;\s])/gs)) {
-    const name = rawName.trimStart().toLowerCase();
-    if (!params.has(name)) params.set(name, value.replace(/^"(.*?)"?$/s, '$1'));
+  let mime;
+  try {
+    mime = new MIMEType(contentType);
+  } catch {
+    return 'application/octet-stream';
   }
-  const kept = [...params].filter((p) => p.every((s) => TOKEN.test(s)));
-  return [essence, ...kept.map(([name, value]) => `${name}=${name === 'charset' ? value.toLowerCase() : value}`)].join('; ');
+  if (!SHOWN_INLINE.test(mime.essence) && !/^image\/[\w.+-]+$/.test(mime.essence)) return 'application/octet-stream';
+  return [mime.essence, ...[...mime.params].filter(([, value]) => TOKEN.test(value)).map((p) => p.join('='))].join('; ');
 }
 
 const MISSING_IN_STORAGE = 'ストレージ上にファイルが見つかりません';

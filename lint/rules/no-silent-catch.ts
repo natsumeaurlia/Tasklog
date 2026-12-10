@@ -1,7 +1,7 @@
 import { contains, type Node, type Rule } from '../rule.ts';
 
 // Calls that throw to say "this input is not valid". Catching one of them is how the input is tested.
-const PARSER = /^(JSON\.parse|atob|decodeURIComponent|URL)$|\.json$/;
+const PARSER = /^(JSON\.parse|atob|decodeURIComponent|URL|MIMEType)$|\.json$/;
 
 const rule: Rule = {
   meta: {
