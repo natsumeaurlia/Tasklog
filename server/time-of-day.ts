@@ -1,3 +1,5 @@
+import * as v from 'valibot';
+
 export type TimeField = 'start_time' | 'due_time';
 type Resolved =
   | { error: { code: 'INVALID_TIME' | 'TIME_WITHOUT_DATE'; message: string }; value?: undefined }
@@ -11,14 +13,14 @@ export const DATE_TIME_PAIRS = [
 /** A due date without a time sorts after the timed ones of its day, whichever the direction. */
 export const dueTimeOrderSql = (dir: 'ASC' | 'DESC') => `(i.due_time = '') ASC, i.due_time ${dir}`;
 
-export const isTimeOfDay = (value: unknown): value is string => typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+const TimeOfDay = v.pipe(v.string(), v.isoTime());
+// isoDate takes any day up to 31 in any month, and Date carries such a day over into the next month.
+const dayExists = (day: string) => new Date(day).getUTCDate() === Number(day.slice(-2));
+const IssueDate = v.pipe(v.string(), v.isoDate(), v.check(dayExists));
 
+export const isTimeOfDay = (value: unknown): value is string => v.is(TimeOfDay, value);
 /** A day that exists, as `YYYY-MM-DD`: the only kind of date that can carry a time. */
-export function isIssueDate(raw: unknown): raw is string {
-  if (typeof raw !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(raw)) return false;
-  const ms = Date.parse(raw);
-  return !Number.isNaN(ms) && new Date(ms).toISOString().startsWith(raw);
-}
+export const isIssueDate = (raw: unknown): raw is string => v.is(IssueDate, raw);
 
 /** The times to store once `body` is applied to `current`: a time needs its date, and goes when the date is emptied. */
 export function resolveTimes(
