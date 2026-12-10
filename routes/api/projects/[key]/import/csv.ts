@@ -4,7 +4,9 @@ import { RESOLUTIONS } from '#server/db.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
+import { insertEach } from '#server/orm.ts';
 import { requireProject } from '#server/projects.ts';
+import { issues } from '#server/schema.ts';
 import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
 import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
 
@@ -199,24 +201,24 @@ export const POST = defineHandler(async (c) => {
       id: 0,
       oldKey: pick(r, col.key),
       parentKey: pick(r, col.parent),
-      values: [
-        lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
+      values: {
+        issue_type_id: lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
         summary,
-        col.description === -1 ? '' : r[col.description] || '',
-        lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
-        lookup(r, col.priority, priorityIds, '優先度') ?? 3,
-        lookup(r, col.resolution, resolutionIds, '完了理由'),
-        lookup(r, col.assignee, memberIds, '担当者'),
-        lookup(r, col.category, categoryIds, 'カテゴリー'),
-        lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
-        date(r, col.start, '開始日'),
-        date(r, col.due, '期限日'),
-        hours(r, col.estimated, '予定時間'),
-        hours(r, col.actual, '実績時間'),
-        JSON.stringify(fields.values satisfies CustomFieldValues),
-        time(r, timeCol.start, col.start, '開始時刻'),
-        time(r, timeCol.due, col.due, '期限時刻'),
-      ],
+        description: col.description === -1 ? '' : r[col.description] || '',
+        status_id: lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
+        priority_id: lookup(r, col.priority, priorityIds, '優先度') ?? 3,
+        resolution_id: lookup(r, col.resolution, resolutionIds, '完了理由'),
+        assignee_id: lookup(r, col.assignee, memberIds, '担当者'),
+        category_id: lookup(r, col.category, categoryIds, 'カテゴリー'),
+        milestone_id: lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
+        start_date: date(r, col.start, '開始日'),
+        due_date: date(r, col.due, '期限日'),
+        estimated_hours: hours(r, col.estimated, '予定時間'),
+        actual_hours: hours(r, col.actual, '実績時間'),
+        custom_fields_json: JSON.stringify(fields.values satisfies CustomFieldValues),
+        start_time: time(r, timeCol.start, col.start, '開始時刻'),
+        due_time: time(r, timeCol.due, col.due, '期限時刻'),
+      },
     });
   }
 
@@ -229,17 +231,12 @@ export const POST = defineHandler(async (c) => {
       .bind(prepared.length, now, project.id)
       .first<Pick<ProjectRow, 'issue_seq'>>();
     let seq = reserved!.issue_seq - prepared.length;
+    const stamps = { created_by: user.id, updated_by: user.id, created_at: now, updated_at: now };
+    const insertIssue = insertEach(db, issues);
     const insertRes = await db.batch(
       prepared.map((row) => {
         seq++;
-        return db
-          .prepare(
-            `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, resolution_id,
-               assignee_id, category_id, milestone_id, start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
-               start_time, due_time, created_by, updated_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .bind(project.id, seq, `${project.project_key}-${seq}`, ...row.values, user.id, user.id, now, now);
+        return insertIssue({ project_id: project.id, key_id: seq, issue_key: `${project.project_key}-${seq}`, ...row.values, ...stamps });
       })
     );
     prepared.forEach((row, idx) => {
