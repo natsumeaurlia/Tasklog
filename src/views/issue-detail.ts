@@ -15,7 +15,7 @@ import {
   priorityLabel,
   avatarHtml,
   formatDateTime,
-  formatDateShort,
+  formatDateWithTime,
   isOverdue,
   flameIconHtml,
   canManageProject,
@@ -409,8 +409,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             <button type="button" class="btn-circle" id="copy-issue-key" title="課題キーと件名をコピー">${ICONS.copy}</button>
           </div>
           <div class="flex items-center gap-3" style="position:relative;">
-            <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateShort(i.start_date) || '-')}</strong></span>
-            <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateShort(i.due_date) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
+            <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateWithTime(i.start_date, i.start_time) || '-')}</strong></span>
+            <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
             <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:pointer;--pill:${safeColor(i.status_color, '#E5484D')}" title="クリックして状態を変更">
               ${esc(i.status_name || '未対応')}
             </button>
@@ -696,7 +696,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (passed) {
           subLeft.innerHTML = `<strong style="font-size:13px;color:#333;">${esc(i.issue_key)}</strong> <span style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(i.summary)}</span>`;
           subRight.innerHTML = `
-            ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateShort(i.due_date))}${overdue ? flameIconHtml() : ''}</span>` : ''}
+            ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
             <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" title="編集">${ICONS.edit}</a>
           `;

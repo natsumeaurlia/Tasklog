@@ -24,6 +24,8 @@ const DEFAULT_DEPENDS_ON_DB_AGE = new Set([
   'statuses.color',
   'users.avatar_color',
 ]);
+// SQLite reports `DEFAULT NULL` as the text NULL.
+const NO_DEFAULT = new Set<string | null>([null, 'NULL']);
 // Any other column class converts values, so a row would no longer read as the raw query returned it.
 const UNCONVERTED = { INTEGER: 'SQLiteInteger', TEXT: 'SQLiteText', REAL: 'SQLiteReal' } as Record<string, string>;
 const dialect = new SQLiteSyncDialect();
@@ -59,7 +61,7 @@ test('every Drizzle table matches the migrated database column for column', () =
       type: UNCONVERTED[c.type],
       notNull: c.pk && singlePk ? null : !!c.notnull,
       pk: c.pk,
-      default: c.dflt_value === null || DEFAULT_DEPENDS_ON_DB_AGE.has(`${name}.${c.name}`) ? null : unwrap(c.dflt_value),
+      default: NO_DEFAULT.has(c.dflt_value) || DEFAULT_DEPENDS_ON_DB_AGE.has(`${name}.${c.name}`) ? null : unwrap(c.dflt_value!),
     }));
     expect({ table: name, columns: declared }).toEqual({ table: name, columns: actual });
   }

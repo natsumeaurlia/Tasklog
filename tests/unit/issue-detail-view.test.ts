@@ -10,6 +10,7 @@ import { createRouteApp } from '../helpers/route-app.ts';
 
 // Computed path keeps the root type check out of client modules, which have their own tsconfig with DOM types.
 const issueDetailModulePath = '../../src/views/issue-detail.ts';
+const { renderIssueDetail } = await import(issueDetailModulePath);
 
 describe('the issue detail view', () => {
   it('shows hours stored as text as text', async () => {
@@ -28,7 +29,6 @@ describe('the issue detail view', () => {
     Object.defineProperty(DOMPurify, 'sanitize', Object.getOwnPropertyDescriptor(DOMPurify(window), 'sanitize')!);
     globalThis.fetch = (async (url: string) => Response.json(url === '/api/issues/TASK-1' ? data : { share: null })) as typeof fetch;
     try {
-      const { renderIssueDetail } = await import(issueDetailModulePath);
       const main = window.document.querySelector('main')!;
       await renderIssueDetail(main, 'TASK-1');
       assert.ok(main.textContent!.includes('<b class="estimated">8</b> h'));

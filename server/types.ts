@@ -1,4 +1,5 @@
 import type { CloudBindings } from 'void';
+import type { issues } from './schema.ts';
 
 declare global {
   interface VoidGeneratedEnvBindings {
@@ -165,31 +166,7 @@ export interface CustomFieldRow {
   display_order: number;
 }
 
-export interface IssueRow {
-  id: number;
-  project_id: number;
-  key_id: number;
-  issue_key: string;
-  parent_issue_id: number | null;
-  issue_type_id: number | null;
-  summary: string;
-  description: string | null;
-  status_id: number | null;
-  priority_id: number;
-  resolution_id: number | null;
-  assignee_id: number | null;
-  category_id: number | null;
-  milestone_id: number | null;
-  start_date: string | null;
-  due_date: string | null;
-  estimated_hours: number | null;
-  actual_hours: number | null;
-  custom_fields_json: string | null;
-  created_by: number | null;
-  updated_by: number | null;
-  created_at: string;
-  updated_at: string;
-}
+export type IssueRow = typeof issues.$inferSelect;
 
 export interface IssueCommentRow {
   id: number;

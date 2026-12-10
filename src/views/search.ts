@@ -11,6 +11,7 @@ import {
   avatarHtml,
   priorityIconHtml,
   formatDateShort,
+  formatDateWithTime,
   isOverdue,
   flameIconHtml,
   optionsHtml,
@@ -197,11 +198,12 @@ const COLUMNS: Record<ColumnKey, Column> = {
   priority: { label: '優先度', className: 'issue-search-center', cell: (i) => priorityIconHtml(i.priority_id) },
   milestone: { label: 'マイルストーン', className: 'issue-search-nowrap', cell: (i) => esc(i.milestone_name || '') },
   created: { label: '登録日', className: 'issue-search-nowrap', cell: (i) => esc(formatDateShort(i.created_at)) },
-  startDate: { label: '開始日', className: 'issue-search-nowrap', cell: (i) => esc(formatDateShort(i.start_date)) },
+  startDate: { label: '開始日', className: 'issue-search-nowrap', cell: (i) => esc(formatDateWithTime(i.start_date, i.start_time)) },
   dueDate: {
     label: '期限日',
     className: 'issue-search-nowrap',
-    cell: (i) => (i.due_date ? `${esc(formatDateShort(i.due_date))}${isOverdue(i.due_date, i.is_closed) ? flameIconHtml() : ''}` : ''),
+    cell: (i) =>
+      i.due_date ? `${esc(formatDateWithTime(i.due_date, i.due_time))}${isOverdue(i.due_date, i.is_closed) ? flameIconHtml() : ''}` : '',
   },
   estimatedHours: { label: '予定時間', className: 'issue-search-number', cell: (i) => hours(i.estimated_hours) },
   actualHours: { label: '実績時間', className: 'issue-search-number', cell: (i) => hours(i.actual_hours) },

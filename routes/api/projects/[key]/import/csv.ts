@@ -5,6 +5,7 @@ import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
 import { requireProject } from '#server/projects.ts';
+import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
 import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
 
 function parseCsvRows(text: string): string[][] {
@@ -76,6 +77,13 @@ function csvDate(text: string): string | null {
   return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : null;
 }
 
+/** `9:30` or `09:30:00` as `09:30`; null when the text is not a time of day. */
+function csvTime(text: string): string | null {
+  const m = /^(\d{1,2}):(\d{2})(?::[0-5]\d)?$/.exec(text);
+  const time = m ? `${m[1].padStart(2, '0')}:${m[2]}` : '';
+  return isTimeOfDay(time) ? time : null;
+}
+
 // Import a CSV of issues into an existing project
 export const POST = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
@@ -127,6 +135,10 @@ export const POST = defineHandler(async (c) => {
   ]);
   const resolutionIds = new Map(RESOLUTIONS.map((r) => [r.name, r.id]));
   const fieldColumns = cfRows.map((f) => ({ field: f, at: header.indexOf(f.name) })).filter((f) => f.at !== -1);
+  // A project export puts the times last, after a custom field that may bear the same name.
+  const fieldAt = new Set(fieldColumns.map((f) => f.at));
+  const timeAt = (names: string[]) => header.findLastIndex((h, i) => names.includes(h) && !fieldAt.has(i));
+  const timeCol = { start: timeAt(['開始時刻', 'Start Time', 'start_time']), due: timeAt(['期限時刻', 'Due Time', 'due_time']) };
 
   // Values that cannot be used are left empty and reported once per column and value.
   const unmatched = new Map<string, number>();
@@ -161,6 +173,15 @@ export const POST = defineHandler(async (c) => {
     if (!Number.isFinite(n) || n < 0) miss(label, value, '時間として読めない');
     return Number.isFinite(n) && n >= 0 ? n : null;
   };
+  const time = (r: string[], at: number, dateAt: number, label: string) => {
+    const value = pick(r, at);
+    if (!value) return '';
+    const t = csvTime(value);
+    const dated = isIssueDate(csvDate(pick(r, dateAt)));
+    if (t === null) miss(label, value, '時刻として読めない');
+    else if (!dated) miss(label, value, `${label.replace('時刻', '日')}が無い`);
+    return (dated && t) || '';
+  };
 
   const skipped: string[] = [];
   const prepared = [];
@@ -193,6 +214,8 @@ export const POST = defineHandler(async (c) => {
         hours(r, col.estimated, '予定時間'),
         hours(r, col.actual, '実績時間'),
         JSON.stringify(fields.values satisfies CustomFieldValues),
+        time(r, timeCol.start, col.start, '開始時刻'),
+        time(r, timeCol.due, col.due, '期限時刻'),
       ],
     });
   }
@@ -213,8 +236,8 @@ export const POST = defineHandler(async (c) => {
           .prepare(
             `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, resolution_id,
                assignee_id, category_id, milestone_id, start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
-               created_by, updated_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               start_time, due_time, created_by, updated_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .bind(project.id, seq, `${project.project_key}-${seq}`, ...row.values, user.id, user.id, now, now);
       })
@@ -256,7 +279,7 @@ export const POST = defineHandler(async (c) => {
   }
   if (parentUpdates.length > 0) await db.batch(parentUpdates);
 
-  const read = new Set([...Object.values(col), ...fieldColumns.map((f) => f.at)]);
+  const read = new Set([...Object.values(col), ...Object.values(timeCol), ...fieldColumns.map((f) => f.at)]);
   const ignoredColumns = header.filter((h, i) => h && !read.has(i));
   const warnings = [...skipped, ...parentProblems, ...[...unmatched].map(([what, n]) => `${what}（${n}件）`)];
   return json({ ok: true, imported: prepared.length, skipped: skipped.length, warnings, ignoredColumns }, 201);

@@ -7,7 +7,7 @@ import {
   openModal,
   avatarHtml,
   ICONS,
-  formatDateShort,
+  formatDateWithTime,
   isOverdue,
   flameIconHtml,
   optionsHtml,
@@ -94,7 +94,7 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
             <span class="text-xs text-muted">担当: ${esc(i.assignee_name || '未設定')}</span>
           </div>
-          <div class="text-xs text-muted mb-3">期間: <strong>${esc(formatDateShort(i.start_date) || '未設定')}</strong> 〜 <strong>${esc(formatDateShort(i.due_date) || '未設定')}</strong></div>
+          <div class="text-xs text-muted mb-3">期間: <strong>${esc(formatDateWithTime(i.start_date, i.start_time) || '未設定')}</strong> 〜 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '未設定')}</strong></div>
           <div class="md-body issue-slideover-desc">
             ${renderMarkdown(i.description || '（詳細なし）')}
           </div>
@@ -277,7 +277,7 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
                  data-start="${esc(formatYmd(sDt))}"
                  data-end="${esc(formatYmd(eDt))}"
                  style="left:${leftPx}px;width:${widthPx}px;background:${barBg};border:1px solid ${esc(accentColor)};--bar-accent:${esc(accentColor)};"
-                 title="${esc(iss.issue_key)} ${esc(iss.summary)} (${esc(formatDateShort(formatYmd(sDt)))} 〜 ${esc(formatDateShort(formatYmd(eDt)))}) ドラッグで移動・端ドラッグで期間変更">
+                 title="${esc(iss.issue_key)} ${esc(iss.summary)} (${esc(formatDateWithTime(formatYmd(sDt), iss.start_time))} 〜 ${esc(formatDateWithTime(formatYmd(eDt), iss.due_time))}) ドラッグで移動・端ドラッグで期間変更">
               <div class="gantt-bar-handle left" data-resize="left"></div>
               <span class="gantt-bar-label">${esc(iss.issue_key)} ${esc(iss.summary)}</span>
               <div class="gantt-bar-handle right" data-resize="right"></div>

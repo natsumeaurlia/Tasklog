@@ -2,6 +2,7 @@ import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
 import type { AuthUser, RequestBody, UserRole, UserRow } from './types.ts';
 import { DEFAULT_THEME, isThemeId } from './themes.ts';
+import { isIssueDate, isTimeOfDay } from './time-of-day.ts';
 import { AVATAR_COLORS, validEmail } from './users.ts';
 
 export interface ImportedProject {
@@ -227,13 +228,14 @@ export async function importTasklogBundle(
     ...parseBundleUsers(bundle.users).flatMap((u) => {
       const memberId = linked(u.ref);
       if (memberId === undefined || memberId === userId) return [];
+      const projRole = u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member';
       return [
         db
           .prepare(
             `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
-               SELECT ?, id, CASE WHEN role = 'guest' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
+               SELECT ?, id, CASE WHEN role = 'guest' AND ? = 'admin' THEN 'member' ELSE ? END, 0 FROM users WHERE id = ?`
           )
-          .bind(projectId, u.project_role === 'admin' ? 'admin' : 'member', memberId),
+          .bind(projectId, projRole, projRole, memberId),
       ];
     }),
   ];
@@ -348,8 +350,9 @@ export async function importTasklogBundle(
               `INSERT INTO issues (
                 project_id, key_id, issue_key, issue_type_id, summary, description,
                 status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date,
-                estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                start_time, due_time, estimated_hours, actual_hours, resolution_id, custom_fields_json,
+                created_by, updated_by, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
               projectId,
@@ -365,6 +368,8 @@ export async function importTasklogBundle(
               linked(item.assignee_ref) ?? null,
               String(item.start_date || ''),
               String(item.due_date || ''),
+              isIssueDate(item.start_date) && isTimeOfDay(item.start_time) ? item.start_time : '',
+              isIssueDate(item.due_date) && isTimeOfDay(item.due_time) ? item.due_time : '',
               importedHours(item.estimated_hours),
               importedHours(item.actual_hours),
               [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
@@ -389,7 +394,8 @@ export async function importTasklogBundle(
     for (const cm of item.comments || []) {
       const changeLog = Array.isArray(cm.change_log) ? cm.change_log : [];
       if (!cm.content && changeLog.length === 0) continue;
-      const authorId = author(cm.author_ref) ?? (cm.author ? byName.get(String(cm.author)) : undefined) ?? userId;
+      const hasAuthorRef = cm.author_ref !== null && cm.author_ref !== undefined && String(cm.author_ref).trim() !== '';
+      const authorId = (hasAuthorRef ? author(cm.author_ref) : cm.author ? byName.get(String(cm.author)) : undefined) ?? userId;
       followUpStmts.push(
         db
           .prepare(

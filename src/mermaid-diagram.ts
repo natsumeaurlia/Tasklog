@@ -43,7 +43,9 @@ export async function renderDiagram(code: Element) {
   // Checked after the waits above, so a block that a preview edit or a page change dropped meanwhile is not drawn.
   if (!code.isConnected) return;
   const svg = diagramSvg((await mermaid.render('mermaid-svg', source)).svg);
-  const src = `data:image/svg+xml,${encodeURIComponent(new XMLSerializer().serializeToString(svg))}`;
+  // XML cannot hold most control characters, which pasted terminal output brings, and a browser refuses an SVG image with one.
+  const xml = new XMLSerializer().serializeToString(svg).replace(/[^\t\n\r\x20-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/gu, '');
+  const src = `data:image/svg+xml,${encodeURIComponent(xml)}`;
   // An <img> runs no script and keeps the diagram's ids, styles and links out of the page.
   // Its alt is the code, the only text of the diagram a screen reader can reach.
   (code.closest('pre') ?? code).replaceWith(Object.assign(new Image(), { className: 'mermaid-diagram', alt: source, src }));

@@ -402,7 +402,7 @@ describe('cross-project issue search', () => {
     const withComments = await call(keyOf.admin, '/api/search/issues?keyword=API&sort=key&order=asc&format=csv&comments=true');
     const text: string = withComments.data;
     const header = text.slice(1).split('\r\n')[0].split(',');
-    assert.equal(header.at(-1), 'コメント1');
+    assert.deepEqual(header.slice(-3), ['コメント1', '開始時刻', '期限時刻']);
     assert.ok(text.includes('管理者\nキャッシュ戦略を決めました'));
   });
 

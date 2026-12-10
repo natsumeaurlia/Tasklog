@@ -1,3 +1,4 @@
+import { and, eq, sql } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import {
   buildPeopleSyncStatements,
@@ -18,7 +19,11 @@ import type { BackgroundContext } from './db.ts';
 import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
+import { orm } from './orm.ts';
 import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
+import { issues } from './schema.ts';
+import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
+import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type {
   AuthUser,
@@ -321,7 +326,9 @@ const TEXT_FIELD_SPECS: { field: keyof IssueRow; label: string }[] = [
   { field: 'summary', label: '件名' },
   { field: 'description', label: '詳細' },
   { field: 'start_date', label: '開始日' },
+  { field: 'start_time', label: '開始時刻' },
   { field: 'due_date', label: '期限日' },
+  { field: 'due_time', label: '期限時刻' },
 ];
 
 const NULLABLE_NUM_FIELDS: { field: keyof IssueRow; label: string; format?: (v: unknown) => unknown }[] = [
@@ -376,8 +383,7 @@ export async function applyIssueUpdate(
     if (parentError) return { error: parentError, issue: null, changeLog: null, commentId: null };
   }
 
-  const updates: string[] = [];
-  const vals: unknown[] = [];
+  const set: Partial<IssueRow> = {};
   const pendingChanges: {
     field: keyof IssueRow;
     label: string;
@@ -399,15 +405,25 @@ export async function applyIssueUpdate(
     const normNew = newVal === '' ? null : newVal;
     const normOld = rawOld === '' ? null : rawOld;
     if (String(normNew ?? '') !== String(normOld ?? '')) {
-      updates.push(`${field} = ?`);
-      vals.push(storeVal);
+      Object.assign(set, { [field]: storeVal });
       pendingChanges.push({ field, label, oldVal: normOld, newVal: normNew, ...opts });
     }
   };
 
-  for (const { field, label } of TEXT_FIELD_SPECS) {
-    if (body[field] !== undefined) stageChange(field, label, body[field], String(body[field] || ''));
+  const times = resolveTimes(issue, body);
+  if (times.error !== null) {
+    return { error: times.error.message, status: 400, code: times.error.code, issue: null, changeLog: null, commentId: null };
   }
+  const textBody: RequestBody = { ...body, ...times.value };
+  for (const { field, label } of TEXT_FIELD_SPECS) {
+    if (textBody[field] !== undefined) stageChange(field, label, textBody[field], String(textBody[field] || ''));
+  }
+  // The times were checked against the row as read. A write goes through only while the half of a pair it relies on
+  // but does not write is still as read: a new time needs its date, and a date that cannot carry a time needs no time.
+  const pairsAsRead = DATE_TIME_PAIRS.flatMap(({ date, time }) => [
+    set[time] && !(date in set) ? sql`${issues[date]} IS ${issue[date]}` : undefined,
+    date in set && !(time in set) && !isIssueDate(set[date]) ? eq(issues[time], '') : undefined,
+  ]);
   for (const { field, label, table } of FK_FIELD_SPECS) {
     if (body[field] !== undefined) {
       const n = body[field] ? Number(body[field]) : null;
@@ -433,8 +449,7 @@ export async function applyIssueUpdate(
   const ballChanged = people.ballHolderId !== undefined && currentPeople.ballHolderId !== people.ballHolderId;
   const nextPrimaryAssigneeId = nextAssigneeIds[0] ?? null;
   if (people.assigneeIds !== undefined && nextPrimaryAssigneeId !== issue.assignee_id) {
-    updates.push('assignee_id = ?');
-    vals.push(nextPrimaryAssigneeId);
+    set.assignee_id = nextPrimaryAssigneeId;
   }
 
   const extraCustomLogs: ChangeLogEntry[] = [];
@@ -450,8 +465,7 @@ export async function applyIssueUpdate(
       }
     }
     if (JSON.stringify(merged.values) !== JSON.stringify(current)) {
-      updates.push('custom_fields_json = ?');
-      vals.push(JSON.stringify(merged.values));
+      set.custom_fields_json = JSON.stringify(merged.values);
     }
   }
 
@@ -530,14 +544,19 @@ export async function applyIssueUpdate(
 
   const now = nextUpdatedAt(issue.updated_at);
   let updated: IssueRow = issue;
-  if (updates.length > 0 || peopleChanged) {
-    updates.push('updated_by = ?', 'updated_at = ?');
-    vals.push(user.id, now, issue.id);
-    const whereClause = expectedUpdatedAt !== null ? 'WHERE id = ? AND updated_at = ?' : 'WHERE id = ?';
-    if (expectedUpdatedAt !== null) vals.push(expectedUpdatedAt);
-    const saved = await env.DB.prepare(`UPDATE issues SET ${updates.join(', ')} ${whereClause} RETURNING *`)
-      .bind(...vals)
-      .first<IssueRow>();
+  const written = Object.keys(set).length > 0 || peopleChanged;
+  if (written) {
+    const where = and(
+      eq(issues.id, issue.id),
+      expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
+      ...pairsAsRead
+    );
+    const rows = await orm(env.DB)
+      .update(issues)
+      .set({ ...set, updated_by: user.id, updated_at: now })
+      .where(where)
+      .returning();
+    const saved = rows.at(0);
     if (!saved) {
       const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
       return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
@@ -657,7 +676,7 @@ export async function applyIssueUpdate(
   const textChanged = body.summary !== undefined || body.description !== undefined || Boolean(commentText);
   if (textChanged) {
     await reindexIssue(env.DB, issue.id);
-  } else if (updates.length > 0) {
+  } else if (written) {
     await touchIssueSearchUpdatedAt(env.DB, issue.id, now);
   }
 
@@ -678,7 +697,9 @@ export async function createIssue(
   body: CheckedIssueInput,
   /** The site origin that links in notification mail point to. */
   origin: string,
-  customFields: CustomFieldValues = {}
+  customFields: CustomFieldValues = {},
+  /** Start/due times validated by `resolveTimes`. */
+  times: Partial<Record<TimeField, string>> = {}
 ): Promise<HydratedIssue<IssueRow>> {
   const summary = String(body.summary || '').trim();
   const description = String(body.description || '');
@@ -709,39 +730,33 @@ export async function createIssue(
 
   const issueKey = `${project.project_key}-${nextSeq}`;
   const hours = (v: unknown) => (v !== '' && v != null ? Number(v) : null);
-  const created = (await env.DB.prepare(
-    `INSERT INTO issues (
-      project_id, key_id, issue_key, parent_issue_id, issue_type_id, summary, description,
-      status_id, priority_id, assignee_id, category_id, milestone_id,
-      start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
-      created_by, updated_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    RETURNING *`
-  )
-    .bind(
-      project.id,
-      nextSeq,
-      issueKey,
-      body.parent_issue_id ? Number(body.parent_issue_id) : null,
-      issueTypeId,
+  const [created] = await orm(env.DB)
+    .insert(issues)
+    .values({
+      project_id: project.id,
+      key_id: nextSeq,
+      issue_key: issueKey,
+      parent_issue_id: body.parent_issue_id ? Number(body.parent_issue_id) : null,
+      issue_type_id: issueTypeId,
       summary,
       description,
-      statusId,
-      body.priority_id ? Number(body.priority_id) : 3,
-      primaryAssigneeId,
-      body.category_id ? Number(body.category_id) : null,
-      body.milestone_id ? Number(body.milestone_id) : null,
-      String(body.start_date || ''),
-      String(body.due_date || ''),
-      hours(body.estimated_hours),
-      hours(body.actual_hours),
-      JSON.stringify(customFields),
-      user.id,
-      user.id,
-      now,
-      now
-    )
-    .first<IssueRow>())!;
+      status_id: statusId,
+      priority_id: body.priority_id ? Number(body.priority_id) : 3,
+      assignee_id: primaryAssigneeId,
+      category_id: body.category_id ? Number(body.category_id) : null,
+      milestone_id: body.milestone_id ? Number(body.milestone_id) : null,
+      start_date: String(body.start_date || ''),
+      due_date: String(body.due_date || ''),
+      ...times,
+      estimated_hours: hours(body.estimated_hours),
+      actual_hours: hours(body.actual_hours),
+      custom_fields_json: JSON.stringify(customFields),
+      created_by: user.id,
+      updated_by: user.id,
+      created_at: now,
+      updated_at: now,
+    })
+    .returning();
 
   const issueId = created.id;
   const syncStmts = buildPeopleSyncStatements(

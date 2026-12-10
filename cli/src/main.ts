@@ -7,6 +7,7 @@ import { deploy } from './deploy.ts';
 import { download, upload } from './files.ts';
 import { NOUNS, commandsOf, mainHelp, nounHelp } from './help.ts';
 import { ConnectionError } from './http.ts';
+import { importCommand } from './import.ts';
 import type { Io } from './io.ts';
 import { mcp } from './mcp.ts';
 
@@ -27,6 +28,7 @@ async function run(argv: readonly string[], io: Io): Promise<number> {
   if (first === 'api') return api(argv.slice(1), io);
   if (first === 'mcp') return mcp(argv.slice(1), io);
   if (first === 'deploy') return deploy(argv.slice(1), io);
+  if (first === 'import') return importCommand(argv.slice(1), io);
   if (first === 'file' && second === 'upload') return upload(argv.slice(2), io);
   if (first === 'file' && second === 'download') return download(argv.slice(2), io);
 

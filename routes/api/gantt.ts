@@ -15,6 +15,8 @@ type GanttIssue = Pick<
   | 'summary'
   | 'start_date'
   | 'due_date'
+  | 'start_time'
+  | 'due_time'
   | 'estimated_hours'
   | 'actual_hours'
   | 'priority_id'
@@ -97,7 +99,7 @@ export const GET = defineHandler(async (c) => {
     where.push('COALESCE(st.is_closed, 0) = 0');
   }
 
-  const columns = `i.id, i.project_id, i.issue_key, i.parent_issue_id, i.summary, i.start_date, i.due_date,
+  const columns = `i.id, i.project_id, i.issue_key, i.parent_issue_id, i.summary, i.start_date, i.due_date, i.start_time, i.due_time,
               i.estimated_hours, i.actual_hours, i.priority_id,
               p.project_key, p.name as project_name, p.icon_color as project_color,
               st.id as status_id, st.name as status_name, st.color as status_color, st.is_closed,

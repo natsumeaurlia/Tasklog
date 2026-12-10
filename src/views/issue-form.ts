@@ -29,6 +29,8 @@ interface IssueFormDraft {
   milestone_id?: string;
   start_date?: string;
   due_date?: string;
+  start_time?: string;
+  due_time?: string;
   estimated_hours?: string;
   actual_hours?: string;
   parent_issue_id?: string;
@@ -72,6 +74,8 @@ function isIssueDraftDirty(current: Required<IssueFormDraft>, base: Required<Iss
     current.milestone_id !== base.milestone_id ||
     current.start_date !== base.start_date ||
     current.due_date !== base.due_date ||
+    current.start_time !== base.start_time ||
+    current.due_time !== base.due_time ||
     current.estimated_hours !== base.estimated_hours ||
     current.actual_hours !== base.actual_hours ||
     current.parent_issue_id !== base.parent_issue_id ||
@@ -126,6 +130,8 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       milestone_id: existing?.milestone_id != null ? String(existing.milestone_id) : '',
       start_date: String(existing?.start_date || ''),
       due_date: String(existing?.due_date || ''),
+      start_time: String(existing?.start_time || ''),
+      due_time: String(existing?.due_time || ''),
       estimated_hours: existing?.estimated_hours != null ? String(existing.estimated_hours) : '',
       actual_hours: existing?.actual_hours != null ? String(existing.actual_hours) : '',
       parent_issue_id: parentId,
@@ -210,7 +216,9 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         serverValue: findName(meta.milestones, current.milestone_id),
       },
       { label: '開始日', localValue: String(payload.start_date || ''), serverValue: String(current.start_date || '') },
+      { label: '開始時刻', localValue: String(payload.start_time || ''), serverValue: String(current.start_time || '') },
       { label: '期限日', localValue: String(payload.due_date || ''), serverValue: String(current.due_date || '') },
+      { label: '期限時刻', localValue: String(payload.due_time || ''), serverValue: String(current.due_time || '') },
       { label: '予定時間 (h)', localValue: String(payload.estimated_hours ?? ''), serverValue: String(current.estimated_hours ?? '') },
       { label: '実績時間 (h)', localValue: String(payload.actual_hours ?? ''), serverValue: String(current.actual_hours ?? '') },
     ];
@@ -236,6 +244,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
 
   function draw() {
     draftSession?.dispose();
+    const timesShown = Boolean(initialValues.start_time || initialValues.due_time);
     const currentStatusObj = meta.statuses.find((s: ApiData) => String(s.id) === String(initialValues.status_id)) || meta.statuses[0];
 
     container.innerHTML = `
@@ -379,12 +388,14 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                   </div>
                 </div>
 
-                <div class="issue-meta-row">
-                  <span class="issue-meta-label">開始日 / 期限日</span>
+                <div class="issue-meta-row${timesShown ? ' has-times' : ''}" id="form-dates-row">
+                  <span class="issue-meta-label">開始日 / 期限日<button type="button" class="btn btn-xs mt-2" id="form-time-toggle">${timesShown ? '時刻を外す' : '時刻を設定'}</button></span>
                   <div class="issue-meta-val">
                     <input class="form-control" type="date" name="start_date" value="${esc(initialValues.start_date)}" aria-label="開始日" />
+                    <input class="form-control issue-time-input" type="time" name="start_time" value="${esc(initialValues.start_time)}" aria-label="開始時刻" ${timesShown ? '' : 'hidden'} />
                     <span class="text-muted">〜</span>
                     <input class="form-control" type="date" name="due_date" value="${esc(initialValues.due_date)}" aria-label="期限日" />
+                    <input class="form-control issue-time-input" type="time" name="due_time" value="${esc(initialValues.due_time)}" aria-label="期限時刻" ${timesShown ? '' : 'hidden'} />
                   </div>
                 </div>
 
@@ -467,6 +478,8 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         milestone_id: String(raw.milestone_id || ''),
         start_date: String(raw.start_date || ''),
         due_date: String(raw.due_date || ''),
+        start_time: String(raw.start_time || ''),
+        due_time: String(raw.due_time || ''),
         estimated_hours: String(raw.estimated_hours || ''),
         actual_hours: String(raw.actual_hours || ''),
         parent_issue_id: selectedParentId,
@@ -703,6 +716,28 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       session.schedule();
       toast(`マイルストーン「${name}」を追加しました`);
     };
+    const timeInputs = [...form.querySelectorAll<HTMLInputElement>('input[type="time"]')];
+    const timeToggle = container.querySelector<HTMLButtonElement>('#form-time-toggle')!;
+    timeToggle.onclick = () => {
+      const show = timeInputs.every((input) => input.hidden);
+      for (const input of timeInputs) {
+        input.hidden = !show;
+        if (!show) input.value = '';
+      }
+      container.querySelector('#form-dates-row')!.classList.toggle('has-times', show);
+      timeToggle.textContent = show ? '時刻を外す' : '時刻を設定';
+      session.schedule();
+    };
+    for (const [dateName, timeName] of [
+      ['start_date', 'start_time'],
+      ['due_date', 'due_time'],
+    ]) {
+      const date = form.querySelector<HTMLInputElement>(`input[name="${dateName}"]`)!;
+      const time = form.querySelector<HTMLInputElement>(`input[name="${timeName}"]`)!;
+      date.addEventListener('change', () => {
+        if (!date.value) time.value = '';
+      });
+    }
     container.querySelector<HTMLElement>('#quick-add-cat')!.onclick = async () => {
       const name = prompt('新しいカテゴリー名');
       if (!name) return;

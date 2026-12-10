@@ -55,6 +55,8 @@ const issueFields: Fields = {
   parent_issue_id: lk('integer', '親課題', 'issue', 'parent_issue'),
   start_date: str('開始日（YYYY-MM-DD）'),
   due_date: str('期限日（YYYY-MM-DD）'),
+  start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
   estimated_hours: num('予定時間'),
   actual_hours: num('実績時間'),
   custom_fields: obj('カスタム属性の値（属性ID をキーにしたオブジェクト）'),

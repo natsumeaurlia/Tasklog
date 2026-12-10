@@ -2367,6 +2367,16 @@ textarea.form-control {
   gap: 6px;
   min-width: 0;
 }
+.issue-time-input {
+  flex: 0 0 auto;
+  width: 104px;
+}
+/* With times shown, start and due each take a row, so the pair needs no more width than the two dates did. */
+.issue-meta-row.has-times .issue-meta-val {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  row-gap: 6px;
+}
 
 .issue-subtasks-toggle {
   display: inline-flex;

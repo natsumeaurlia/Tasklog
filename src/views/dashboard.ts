@@ -218,23 +218,9 @@ export async function renderDashboard(container: HTMLElement) {
   let mySearchOpen = false;
   let mySearchQ = '';
   const newSince = startFeedVisit('dashboard');
+  let data: ApiData;
 
-  async function load() {
-    const data = await api(`/api/dashboard?myFilter=${myFilter}&dueFilter=${dueFilter}&activityFilter=${activityFilter}`);
-    state.projects = data.projects;
-    const counts = data.counts || {
-      assigned: 0,
-      reviewing: 0,
-      ball_holder: 0,
-      created: 0,
-      watching: 0,
-      due4days: 0,
-      dueToday: 0,
-      overdue: 0,
-    };
-    const reviewCount = counts.reviewing ?? data.reviewCount ?? 0;
-    const ballCount = counts.ball_holder ?? data.ballCount ?? 0;
-
+  function renderProjects() {
     const filteredProjs = projSearchQ
       ? data.projects.filter((p: ApiData) => (p.name + ' ' + p.project_key).toLowerCase().includes(projSearchQ.toLowerCase()))
       : data.projects;
@@ -272,6 +258,35 @@ export async function renderDashboard(container: HTMLElement) {
           .join('')
       : '<div class="empty-state">プロジェクトがありません。「+」から作成してください。</div>';
 
+    container.querySelector<HTMLElement>('#dash-proj-list')!.innerHTML = `
+      <div class="card">${projRows}</div>
+      ${
+        filteredProjs.length > 5
+          ? `<div style="text-align:center;margin-top:6px;">
+              <button type="button" class="btn btn-xs" id="toggle-more-projs" style="border:none;background:transparent;color:#555;">
+                ${showAllProjects ? '⌃ 折りたたむ' : `⌄ すべて表示 (${filteredProjs.length}件)`}
+              </button>
+            </div>`
+          : ''
+      }
+    `;
+
+    const moreBtn = container.querySelector<HTMLElement>('#toggle-more-projs');
+    if (moreBtn)
+      moreBtn.onclick = () => {
+        showAllProjects = !showAllProjects;
+        load();
+      };
+
+    container.querySelectorAll<HTMLElement>('[data-pin-key]').forEach((btn) => {
+      btn.onclick = async () => {
+        await api(`/api/projects/${btn.dataset.pinKey}/pin`, { method: 'POST' });
+        load();
+      };
+    });
+  }
+
+  function renderMyIssues() {
     const filteredMyIssues = mySearchQ
       ? data.myIssues.filter((i: ApiData) => (i.issue_key + ' ' + i.summary).toLowerCase().includes(mySearchQ.toLowerCase()))
       : data.myIssues;
@@ -309,7 +324,7 @@ export async function renderDashboard(container: HTMLElement) {
                 <td style="text-align:center;">${priorityIconHtml(i.priority_id)}</td>
                 <td style="text-align:center;"><span class="pill pill-status" style="min-width:74px;--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '未対応')}</span></td>
                 <td class="text-sm ${overdue ? 'due-overdue' : 'text-muted'}" style="white-space:nowrap;">
-                  ${i.due_date ? `${esc(formatMonthDayJa(i.due_date))}${overdue ? flameIconHtml() : ''}` : '-'}
+                  ${i.due_date ? `${esc(formatMonthDayJa(i.due_date))}${i.due_time ? ` ${esc(i.due_time)}` : ''}${overdue ? flameIconHtml() : ''}` : '-'}
                 </td>
               </tr>
             `;
@@ -319,6 +334,26 @@ export async function renderDashboard(container: HTMLElement) {
         </table>`
       : '<div class="empty-state">該当する課題はありません</div>';
 
+    container.querySelector<HTMLElement>('#dash-myissues-body .table-scroll-region')!.innerHTML = issueRows;
+  }
+
+  async function load() {
+    data = await api(`/api/dashboard?myFilter=${myFilter}&dueFilter=${dueFilter}&activityFilter=${activityFilter}`);
+    state.projects = data.projects;
+    const counts = data.counts || {
+      assigned: 0,
+      reviewing: 0,
+      ball_holder: 0,
+      created: 0,
+      watching: 0,
+      due4days: 0,
+      dueToday: 0,
+      overdue: 0,
+    };
+    const reviewCount = counts.reviewing ?? data.reviewCount ?? 0;
+    const ballCount = counts.ball_holder ?? data.ballCount ?? 0;
+
+    const typing = [...container.querySelectorAll('input')].find((el) => el === document.activeElement);
     container.innerHTML = `
       <div class="space-hero">
         <div class="space-hero-icon">${ICONS.building}</div>
@@ -341,21 +376,8 @@ export async function renderDashboard(container: HTMLElement) {
               </div>
             </div>
             <div id="dash-proj-body" style="${projOpen ? '' : 'display:none;'}">
-              ${
-                projSearchOpen
-                  ? `<div class="mb-2"><input class="form-control" id="dash-proj-search-in" value="${esc(projSearchQ)}" placeholder="プロジェクト名またはキーで絞り込み..." /></div>`
-                  : ''
-              }
-              <div class="card">${projRows}</div>
-              ${
-                filteredProjs.length > 5
-                  ? `<div style="text-align:center;margin-top:6px;">
-                      <button type="button" class="btn btn-xs" id="toggle-more-projs" style="border:none;background:transparent;color:#555;">
-                        ${showAllProjects ? '⌃ 折りたたむ' : `⌄ すべて表示 (${filteredProjs.length}件)`}
-                      </button>
-                    </div>`
-                  : ''
-              }
+              <div class="mb-2" ${projSearchOpen ? '' : 'hidden'}><input class="form-control" id="dash-proj-search-in" value="${esc(projSearchQ)}" placeholder="プロジェクト名またはキーで絞り込み..." /></div>
+              <div id="dash-proj-list"></div>
             </div>
           </section>
 
@@ -388,13 +410,9 @@ export async function renderDashboard(container: HTMLElement) {
                   <button type="button" class="bl-chip-green ${dueFilter === 'today' ? 'active' : ''}" data-due="today">今日まで <span class="cnt">(${counts.dueToday})</span></button>
                   <button type="button" class="bl-chip-green ${dueFilter === 'overdue' ? 'active' : ''}" data-due="overdue">期限切れ <span class="cnt">(${counts.overdue})</span></button>
                 </div>
-                ${
-                  mySearchOpen
-                    ? `<input class="form-control" id="dash-my-search-in" value="${esc(mySearchQ)}" placeholder="課題キー・件名で絞り込み..." style="height:30px;margin-top:4px;" />`
-                    : ''
-                }
+                <input class="form-control" id="dash-my-search-in" value="${esc(mySearchQ)}" placeholder="課題キー・件名で絞り込み..." style="height:30px;margin-top:4px;" ${mySearchOpen ? '' : 'hidden'} />
               </div>
-              <div class="table-scroll-region">${issueRows}</div>
+              <div class="table-scroll-region"></div>
             </div>
           </section>
         </div>
@@ -416,6 +434,14 @@ export async function renderDashboard(container: HTMLElement) {
         </section>
       </div>
     `;
+    renderProjects();
+    renderMyIssues();
+    // A filter rebuilt while being typed in gets its focus and selection back, or the next keys would run page shortcuts ("p").
+    if (typing) {
+      const input = container.querySelector<HTMLInputElement>(`#${typing.id}`)!;
+      input.focus();
+      input.setSelectionRange(typing.selectionStart, typing.selectionEnd);
+    }
 
     // Section toggles
     container.querySelector<HTMLElement>('#toggle-proj-sec')!.onclick = () => {
@@ -431,54 +457,42 @@ export async function renderDashboard(container: HTMLElement) {
       load();
     };
 
-    const moreBtn = container.querySelector<HTMLElement>('#toggle-more-projs');
-    if (moreBtn)
-      moreBtn.onclick = () => {
-        showAllProjects = !showAllProjects;
-        load();
-      };
-
     container.querySelector<HTMLElement>('#dash-add-proj')!.onclick = () =>
       openNewProjectModal((proj) => navigate(`/projects/${proj.project_key}`));
 
-    container.querySelector<HTMLElement>('#dash-proj-search-toggle')!.onclick = () => {
-      projSearchOpen = !projSearchOpen;
-      if (!projSearchOpen) projSearchQ = '';
-      load();
+    // A magnifier shows its filter without a reload: by the time a response lands, the focus may belong elsewhere.
+    const pSearchIn = container.querySelector<HTMLInputElement>('#dash-proj-search-in')!;
+    const pToggle = container.querySelector<HTMLElement>('#dash-proj-search-toggle')!;
+    pToggle.onclick = () => {
+      projSearchOpen = pToggle.classList.toggle('active');
+      pSearchIn.parentElement!.hidden = !projSearchOpen;
+      projSearchQ = pSearchIn.value = '';
+      renderProjects();
+      // A hidden filter that kept the focus would go on filtering the list as the user types.
+      pSearchIn[projSearchOpen ? 'focus' : 'blur']();
     };
-    const pSearchIn = container.querySelector<HTMLInputElement>('#dash-proj-search-in');
-    if (pSearchIn) {
-      pSearchIn.focus();
-      pSearchIn.oninput = (e: Event) => {
-        projSearchQ = (e.target as HTMLInputElement).value;
-        load();
-      };
-    }
+    pSearchIn.oninput = () => {
+      projSearchQ = pSearchIn.value;
+      renderProjects();
+    };
 
-    container.querySelector<HTMLElement>('#dash-my-search-toggle')!.onclick = () => {
-      mySearchOpen = !mySearchOpen;
-      if (!mySearchOpen) mySearchQ = '';
-      load();
+    const mSearchIn = container.querySelector<HTMLInputElement>('#dash-my-search-in')!;
+    const mToggle = container.querySelector<HTMLElement>('#dash-my-search-toggle')!;
+    mToggle.onclick = () => {
+      mySearchOpen = mToggle.classList.toggle('active');
+      mSearchIn.hidden = !mySearchOpen;
+      mySearchQ = mSearchIn.value = '';
+      renderMyIssues();
+      mSearchIn[mySearchOpen ? 'focus' : 'blur']();
     };
-    const mSearchIn = container.querySelector<HTMLInputElement>('#dash-my-search-in');
-    if (mSearchIn) {
-      mSearchIn.focus();
-      mSearchIn.oninput = (e: Event) => {
-        mySearchQ = (e.target as HTMLInputElement).value;
-        load();
-      };
-    }
+    mSearchIn.oninput = () => {
+      mySearchQ = mSearchIn.value;
+      renderMyIssues();
+    };
 
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#dash-act-filter-btn')!, activityFilter, (next) => {
       activityFilter = next;
       load();
-    });
-
-    container.querySelectorAll<HTMLElement>('[data-pin-key]').forEach((btn) => {
-      btn.onclick = async () => {
-        await api(`/api/projects/${btn.dataset.pinKey}/pin`, { method: 'POST' });
-        load();
-      };
     });
 
     container.querySelectorAll<HTMLElement>('[data-my]').forEach((btn) => {

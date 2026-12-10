@@ -1,5 +1,5 @@
 import '../css/share.css';
-import { api, avatarHtml, esc, formatDateShort, formatDateTime, ICONS, safeColor, toast } from '../api.ts';
+import { api, avatarHtml, esc, formatDateWithTime, formatDateTime, ICONS, safeColor, toast } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
 import { renderMarkdown } from '../markdown.ts';
 
@@ -154,8 +154,8 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
             <div class="share-portal-meta">
               <span>状態: <strong>${esc(issue.status_name || '未対応')}</strong></span>
               <span>優先度: <strong>${esc(issue.priority_name || '中')}</strong></span>
-              ${issue.start_date ? `<span>開始日: <strong>${esc(formatDateShort(issue.start_date))}</strong></span>` : ''}
-              <span>期限日: <strong>${esc(formatDateShort(issue.due_date) || '未設定')}</strong></span>
+              ${issue.start_date ? `<span>開始日: <strong>${esc(formatDateWithTime(issue.start_date, issue.start_time))}</strong></span>` : ''}
+              <span>期限日: <strong>${esc(formatDateWithTime(issue.due_date, issue.due_time) || '未設定')}</strong></span>
             </div>
 
             <div class="md-body">${renderMarkdown(issue.description || '（詳細は入力されていません）')}</div>

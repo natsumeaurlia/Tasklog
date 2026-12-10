@@ -3,7 +3,7 @@
 // Drizzle writes a declared DEFAULT itself, so a column whose DEFAULT differs in older databases is declared without
 // one (see DEFAULT_DEPENDS_ON_DB_AGE in tests/unit/schema-parity.test.ts).
 import { sql } from 'drizzle-orm';
-import { integer, primaryKey, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 
 const now = sql`(datetime('now'))`;
 
@@ -75,3 +75,31 @@ export const projectMembers = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.project_id, t.user_id] })]
 );
+
+export const issues = sqliteTable('issues', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  project_id: integer().notNull(),
+  key_id: integer().notNull(),
+  issue_key: text().notNull(),
+  parent_issue_id: integer(),
+  issue_type_id: integer(),
+  summary: text().notNull(),
+  description: text().default(''),
+  status_id: integer(),
+  priority_id: integer().notNull().default(3),
+  resolution_id: integer(),
+  assignee_id: integer(),
+  category_id: integer(),
+  milestone_id: integer(),
+  start_date: text().default(''),
+  due_date: text().default(''),
+  estimated_hours: real(),
+  actual_hours: real(),
+  custom_fields_json: text().default('{}'),
+  created_by: integer(),
+  updated_by: integer(),
+  created_at: text().notNull().default(now),
+  updated_at: text().notNull().default(now),
+  start_time: text().notNull().default(''),
+  due_time: text().notNull().default(''),
+});

@@ -82,6 +82,7 @@ export async function bootstrapResponse({
     ssoEnabled: !!sso,
     ssoProviderName: sso?.sso_provider_name || 'SSO',
     aiAvailable: aiAvailable(env, org),
+    importProjectGuest: true,
     unreadNotifications,
     pendingUsers,
     /** The organization requires two-step verification and this session has not set it up: the app shows enrolment only. */

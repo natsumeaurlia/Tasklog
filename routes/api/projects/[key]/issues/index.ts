@@ -5,6 +5,7 @@ import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.t
 import { PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { dueTimeOrderSql, resolveTimes } from '#server/time-of-day.ts';
 import type { CustomFieldRow, IssueRow } from '#server/types.ts';
 
 type IssueListItem = IssueRow & {
@@ -161,9 +162,11 @@ export const GET = defineHandler(async (c) => {
     due_date: 'i.due_date',
     issue_type: 'it.display_order',
   };
-  const sortKey = sp.get('sort') || 'key';
-  const sortCol = sortMap[sortKey] || 'i.key_id';
+  const sort = sp.get('sort') ?? '';
+  const sortKey = Object.hasOwn(sortMap, sort) ? sort : 'key';
+  const sortCol = sortMap[sortKey];
   const orderDir = sp.get('order') === 'asc' ? 'ASC' : 'DESC';
+  const timeSort = { start_date: `, i.start_time ${orderDir}`, due_date: `, ${dueTimeOrderSql(orderDir)}` }[sortKey] ?? '';
 
   const isCsv = sp.get('format') === 'csv';
   // A CSV export holds every matching issue; a page of the list holds at most 500.
@@ -193,7 +196,7 @@ export const GET = defineHandler(async (c) => {
            LEFT JOIN categories c ON c.id = i.category_id
            LEFT JOIN milestones m ON m.id = i.milestone_id
            WHERE ${where.join(' AND ')}
-           ORDER BY ${sortCol} ${orderDir}, i.key_id DESC`
+           ORDER BY ${sortCol} ${orderDir}${timeSort}, i.key_id DESC`
       ).bind(...params),
       env.DB.prepare('SELECT id, name FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
     ]);
@@ -216,6 +219,8 @@ export const GET = defineHandler(async (c) => {
       '登録日',
       '更新日',
       ...customFields.map((f) => f.name),
+      '開始時刻',
+      '期限時刻',
     ];
     const lines = [headers.map(csvEscape).join(',')];
     for (const r of issues) {
@@ -238,6 +243,8 @@ export const GET = defineHandler(async (c) => {
           r.created_at,
           r.updated_at,
           ...customFields.map((f) => (safeJsonParse(r.custom_fields_json, {}) as Record<string, unknown>)[f.id] ?? ''),
+          r.start_time,
+          r.due_time,
         ]
           .map(csvEscape)
           .join(',')
@@ -264,7 +271,7 @@ export const GET = defineHandler(async (c) => {
            FROM issues i
            ${pageJoins.join('\n           ')}
            WHERE ${where.join(' AND ')}
-           ORDER BY ${sortCol} ${orderDir}, i.key_id DESC
+           ORDER BY ${sortCol} ${orderDir}${timeSort}, i.key_id DESC
            LIMIT ? OFFSET ?
        )
        SELECT i.*, p.project_key,
@@ -315,7 +322,7 @@ export const GET = defineHandler(async (c) => {
              WHERE target_type = 'issue' AND target_id IN (SELECT id FROM page)
              GROUP BY target_id
          ) src ON src.target_id = i.id
-         ORDER BY ${sortCol} ${orderDir}, i.key_id DESC`
+         ORDER BY ${sortCol} ${orderDir}${timeSort}, i.key_id DESC`
     ).bind(...params, limit, offset),
   ]);
 
@@ -333,10 +340,13 @@ export const POST = defineHandler(async (c) => {
 
   const body = await parseBody(request);
   if (!String(body.summary || '').trim()) return error('件名を入力してください', 400);
+  const times = resolveTimes({}, body);
+  if (times.error !== null) return error(times.error.message, 400, times.error.code);
   const checked = await checkIssueInput(env.DB, project.id, body);
   if (checked.error !== null) return error(checked.error, 400);
   const customFields = await mergeCustomFields(env.DB, project.id, body.custom_fields, {});
   if (customFields.error !== null) return error(customFields.error, 400);
-  const issue = await createIssue(env, ctx, user, project, checked.input, new URL(request.url).origin, customFields.values);
+  const origin = new URL(request.url).origin;
+  const issue = await createIssue(env, ctx, user, project, checked.input, origin, customFields.values, times.value);
   return json({ issue }, 201);
 });

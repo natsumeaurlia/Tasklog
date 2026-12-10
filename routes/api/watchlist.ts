@@ -5,7 +5,7 @@ import { json } from '#server/http.ts';
 import { visibleProjects } from '#server/projects.ts';
 import type { IssueRow } from '#server/types.ts';
 
-type WatchlistItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary' | 'due_date' | 'priority_id' | 'updated_at'> & {
+type WatchlistItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary' | 'due_date' | 'due_time' | 'priority_id' | 'updated_at'> & {
   project_key: string;
   project_name: string;
   status_name: string | null;
@@ -22,7 +22,7 @@ export const GET = defineHandler(async (c) => {
   if (denied) return denied;
   const visible = visibleProjects(user, 'p.id');
   const { results } = await env.DB.prepare(
-    `SELECT i.id, i.issue_key, i.summary, i.due_date, i.priority_id, i.updated_at,
+    `SELECT i.id, i.issue_key, i.summary, i.due_date, i.due_time, i.priority_id, i.updated_at,
               p.project_key, p.name as project_name,
               st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color
