@@ -893,8 +893,10 @@ async function renderKeywordHits(host: HTMLElement, keyword: string, prefetched:
 }
 
 /** Values every given project has, in the order of the first: states by name, members by id. */
-function commonTo<T>(lists: T[][], same: (a: T, b: T) => boolean): T[] {
-  return lists.length ? lists[0].filter((item) => lists.every((list) => list.some((other) => same(item, other)))) : [];
+function commonTo<T>(lists: T[][], key: (item: T) => unknown): T[] {
+  const others = lists.slice(1).map((list) => new Set(list.map(key)));
+  // Matched by ===, a NaN key never equals itself; Set.has finds it, so such an item is left out here.
+  return lists.length ? lists[0].filter((item) => !Number.isNaN(key(item)) && others.every((keys) => keys.has(key(item)))) : [];
 }
 
 /**
@@ -909,11 +911,11 @@ async function openBulkDialog(issues: ApiData[]): Promise<void> {
   );
   const states = commonTo<ApiData>(
     [...metas.values()].map((m) => m.statuses),
-    (a, b) => a.name === b.name
+    (s) => s.name
   );
   const members = commonTo<ApiData>(
     [...metas.values()].map((m) => m.members),
-    (a, b) => a.id === b.id
+    (m) => m.id
   );
   const keep = '<option value="__keep__">変更しない</option>';
   const options = (rows: ApiData[]) => optionsHtml(rows);
