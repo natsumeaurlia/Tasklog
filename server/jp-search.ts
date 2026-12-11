@@ -1,6 +1,6 @@
 import { and, eq, notExists, sql } from 'drizzle-orm';
-import { orm } from './orm.ts';
-import { documents, searchIndexMeta } from './schema.ts';
+import { orm, rawBatchItem } from './orm.ts';
+import { documents, issues, searchIndexMeta } from './schema.ts';
 
 export type SearchEntityType = 'issue' | 'wiki' | 'document';
 
@@ -362,7 +362,7 @@ export async function deleteSearchIndex(db: D1Database, entityType: SearchEntity
   if (!existing) return;
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid = ?').bind(existing.id),
-    db.prepare('DELETE FROM search_index_meta WHERE id = ?').bind(existing.id),
+    rawBatchItem(db, orm(db).delete(searchIndexMeta).where(eq(searchIndexMeta.id, existing.id))).statement,
   ]);
 }
 
@@ -370,7 +370,7 @@ export async function deleteSearchIndex(db: D1Database, entityType: SearchEntity
 export async function deleteProjectSearchIndex(db: D1Database, projectId: number): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid IN (SELECT id FROM search_index_meta WHERE project_id = ?)').bind(projectId),
-    db.prepare('DELETE FROM search_index_meta WHERE project_id = ?').bind(projectId),
+    rawBatchItem(db, orm(db).delete(searchIndexMeta).where(eq(searchIndexMeta.project_id, projectId))).statement,
   ]);
 }
 
@@ -396,7 +396,7 @@ export async function pruneProjectDocumentSearchIndex(db: D1Database, projectId:
   const idsJson = JSON.stringify(stale.map((r) => r.id));
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid IN (SELECT value FROM json_each(?))').bind(idsJson),
-    db.prepare('DELETE FROM search_index_meta WHERE id IN (SELECT value FROM json_each(?))').bind(idsJson),
+    rawBatchItem(db, q.delete(searchIndexMeta).where(sql`${searchIndexMeta.id} IN (SELECT value FROM json_each(${idsJson}))`)).statement,
   ]);
 }
 
@@ -445,12 +445,17 @@ interface RawDocumentIndexRow {
  * Comments carrying `is_internal = 1` are excluded from the search body automatically when present.
  */
 export async function reindexIssue(db: D1Database, issueId: number): Promise<void> {
+  const { id, project_id, issue_key, summary, description, updated_at } = issues;
+  const issueItem = rawBatchItem(
+    db,
+    orm(db).select({ id, project_id, issue_key, summary, description, updated_at }).from(issues).where(eq(issues.id, issueId))
+  );
   const [issueRes, commentRes] = await db.batch([
-    db.prepare('SELECT id, project_id, issue_key, summary, description, updated_at FROM issues WHERE id = ?').bind(issueId),
+    issueItem.statement,
     db.prepare("SELECT * FROM issue_comments WHERE issue_id = ? AND content != '' ORDER BY id ASC LIMIT 200").bind(issueId),
   ]);
 
-  const issue = issueRes.results[0] as RawIssueIndexRow | undefined;
+  const issue = issueItem.rows(issueRes).at(0);
   if (!issue) {
     await deleteSearchIndex(db, 'issue', issueId);
     return;
