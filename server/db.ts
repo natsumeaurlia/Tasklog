@@ -4,8 +4,8 @@ import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
-import { orm } from './orm.ts';
-import { projects, wikiRevisions, wikis } from './schema.ts';
+import { insertEach, orm } from './orm.ts';
+import { issueTypes, projects, wikiRevisions, wikis } from './schema.ts';
 import type { Env, ProjectRow, UserRow } from './types.ts';
 
 export interface ActivityInput {
@@ -92,12 +92,9 @@ export async function initProjectDefaults(
   creatorId: number | null | undefined,
   projectName: string
 ): Promise<void> {
+  const insertType = insertEach(db, issueTypes);
   const stmts: D1PreparedStatement[] = [
-    ...DEFAULT_ISSUE_TYPES.map((t) =>
-      db
-        .prepare('INSERT INTO issue_types (project_id, name, color, display_order) VALUES (?, ?, ?, ?)')
-        .bind(projectId, t.name, t.color, t.display_order)
-    ),
+    ...DEFAULT_ISSUE_TYPES.map(({ name, color, display_order }) => insertType({ project_id: projectId, name, color, display_order })),
     ...DEFAULT_STATUSES.map((s) =>
       db
         .prepare('INSERT INTO statuses (project_id, name, color, display_order, is_closed) VALUES (?, ?, ?, ?, ?)')
