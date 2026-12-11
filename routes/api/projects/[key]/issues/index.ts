@@ -225,6 +225,7 @@ export const GET = defineHandler(async (c) => {
     const lines = [headers.map(csvEscape).join(',')];
     for (const r of issues) {
       const assigneeText = r.assignees.length > 0 ? r.assignees.map((a) => a.name).join(', ') : r.assignee_name || '';
+      const customValues = (customFields.length > 0 ? safeJsonParse(r.custom_fields_json, {}) : {}) as Record<string, unknown>;
       lines.push(
         [
           r.issue_key,
@@ -242,7 +243,7 @@ export const GET = defineHandler(async (c) => {
           r.actual_hours ?? '',
           r.created_at,
           r.updated_at,
-          ...customFields.map((f) => (safeJsonParse(r.custom_fields_json, {}) as Record<string, unknown>)[f.id] ?? ''),
+          ...customFields.map((f) => customValues[f.id] ?? ''),
           r.start_time,
           r.due_time,
         ]
