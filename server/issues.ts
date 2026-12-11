@@ -29,13 +29,13 @@ import type { BackgroundContext } from './db.ts';
 import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
-import { orm } from './orm.ts';
+import { orm, rawBatchItem } from './orm.ts';
 import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
-import { customFields, issues, projects, users } from './schema.ts';
+import { customFields, issueComments, issueTypes, issues, projects, users } from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
-import type { AuthUser, CustomFieldRow, Env, IssueRow, IssueTypeRow, ProjectRow, RequestBody, StatusRow, UserRole } from './types.ts';
+import type { AuthUser, CustomFieldRow, Env, IssueRow, ProjectRow, RequestBody, StatusRow, UserRole } from './types.ts';
 
 export const PRIORITY_MAP: Record<number, string> = Object.fromEntries(PRIORITIES.map((p) => [p.id, p.name]));
 export const RESOLUTION_MAP: Record<number, string> = Object.fromEntries(RESOLUTIONS.map((r) => [r.id, r.name]));
@@ -633,11 +633,17 @@ export async function applyIssueUpdate(
   let commentId: number | null = null;
   if (changeLog.length > 0 || commentText) {
     const storeInternal = isInternal ? 1 : 0;
-    const cmRes = await env.DB.prepare(
-      'INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-    )
-      .bind(issue.id, commentText, JSON.stringify(changeLog), storeInternal, user.id, now, now)
-      .run();
+    const cmRes = await orm(env.DB)
+      .insert(issueComments)
+      .values({
+        issue_id: issue.id,
+        content: commentText,
+        change_log_json: JSON.stringify(changeLog),
+        is_internal: storeInternal,
+        created_by: user.id,
+        created_at: now,
+        updated_at: now,
+      });
     commentId = cmRes.meta.last_row_id;
 
     const activityContent: Record<string, unknown> = {
@@ -760,20 +766,32 @@ export async function createIssue(
 
   let issueTypeId = body.issue_type_id ? Number(body.issue_type_id) : null;
   let statusId = body.status_id ? Number(body.status_id) : null;
-  const initStmts: D1PreparedStatement[] = [
-    env.DB.prepare('UPDATE projects SET issue_seq = issue_seq + 1, updated_at = ? WHERE id = ? RETURNING issue_seq').bind(now, project.id),
-  ];
-  const needTypeIdx = !issueTypeId
-    ? initStmts.push(
-        env.DB.prepare('SELECT id FROM issue_types WHERE project_id = ? ORDER BY display_order ASC LIMIT 1').bind(project.id)
-      ) - 1
-    : -1;
+  const seq = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .update(projects)
+      .set({ issue_seq: sql`${projects.issue_seq} + 1`, updated_at: now })
+      .where(eq(projects.id, project.id))
+      .returning({ issue_seq: projects.issue_seq })
+  );
+  const firstType = issueTypeId
+    ? null
+    : rawBatchItem(
+        env.DB,
+        orm(env.DB)
+          .select({ id: issueTypes.id })
+          .from(issueTypes)
+          .where(eq(issueTypes.project_id, project.id))
+          .orderBy(issueTypes.display_order)
+          .limit(1)
+      );
+  const initStmts = firstType ? [seq.statement, firstType.statement] : [seq.statement];
   const needStatusIdx = !statusId
     ? initStmts.push(env.DB.prepare('SELECT id FROM statuses WHERE project_id = ? ORDER BY display_order ASC LIMIT 1').bind(project.id)) - 1
     : -1;
   const initRes = await env.DB.batch(initStmts);
-  const nextSeq = (initRes[0].results[0] as Pick<ProjectRow, 'issue_seq'>).issue_seq;
-  if (needTypeIdx !== -1) issueTypeId = (initRes[needTypeIdx].results[0] as Pick<IssueTypeRow, 'id'> | undefined)?.id ?? null;
+  const nextSeq = seq.rows(initRes[0])[0].issue_seq;
+  if (firstType) issueTypeId = firstType.rows(initRes[1])[0]?.id ?? null;
   if (needStatusIdx !== -1) statusId = (initRes[needStatusIdx].results[0] as Pick<StatusRow, 'id'> | undefined)?.id ?? null;
 
   const issueKey = `${project.project_key}-${nextSeq}`;
