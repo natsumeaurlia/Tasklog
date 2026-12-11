@@ -1,7 +1,6 @@
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { accountPolicy, hashPassword, passwordPolicyError, passwordSignInBlocked, sha256Hex, ssoRequiredError } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '#server/rate-limit.ts';
 import type { UserRow } from '#server/types.ts';
@@ -15,17 +14,16 @@ const invalid = () =>
  * Refused for accounts that must sign in through SSO.
  */
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
-  const rl = await consumeRateLimit(env.DB, { key: `pwreset-confirm:ip:${clientRateKey(request)}`, limit: 15, windowSec: 900 });
+  const rl = await consumeRateLimit(c.env.DB, { key: `pwreset-confirm:ip:${clientRateKey(c.req.raw)}`, limit: 15, windowSec: 900 });
   if (!rl.allowed) return rateLimitError(rl.retryAfterSec);
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   const password = String(body.password ?? '');
-  const weakPassword = await passwordPolicyError(env.DB, password);
+  const weakPassword = await passwordPolicyError(c.env.DB, password);
   if (weakPassword) return weakPassword;
   if (typeof body.token !== 'string' || !body.token) return invalid();
 
   const tokenHash = await sha256Hex(body.token);
-  const reset = await env.DB.prepare(
+  const reset = await c.env.DB.prepare(
     `SELECT t.id, u.id AS user_id, u.name, u.email, u.role
      FROM password_reset_tokens t JOIN users u ON u.id = t.user_id
      WHERE t.token_hash = ? AND t.expires_at > ? AND u.status = 'active'`
@@ -33,22 +31,22 @@ export const POST = defineHandler(async (c) => {
     .bind(tokenHash, nowSql())
     .first<{ id: number; user_id: number } & Pick<UserRow, 'name' | 'email' | 'role'>>();
   if (!reset) return invalid();
-  if (passwordSignInBlocked(await accountPolicy(env.DB), reset.role)) return ssoRequiredError();
-  const used = await env.DB.prepare('DELETE FROM password_reset_tokens WHERE id = ?').bind(reset.id).run();
+  if (passwordSignInBlocked(await accountPolicy(c.env.DB), reset.role)) return ssoRequiredError();
+  const used = await c.env.DB.prepare('DELETE FROM password_reset_tokens WHERE id = ?').bind(reset.id).run();
   if (!used.meta.changes) return invalid();
 
-  await env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+  await c.env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
     .bind(await hashPassword(password), nowSql(), reset.user_id)
     .run();
   for (const table of ['password_reset_tokens', 'sessions', 'mfa_challenges']) {
-    await env.DB.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(reset.user_id).run();
+    await c.env.DB.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(reset.user_id).run();
   }
-  await recordAuditLog(env.DB, {
+  await recordAuditLog(c.env.DB, {
     user: { id: reset.user_id, name: reset.name, email: reset.email },
     action: 'パスワードを再設定',
     category: 'security',
     target: reset.email,
-    request,
+    request: c.req.raw,
   });
   return json({ ok: true });
 });

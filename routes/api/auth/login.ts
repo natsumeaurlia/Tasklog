@@ -1,7 +1,6 @@
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { accountPolicy, createSession, passwordSignInBlocked, ssoRequiredError, verifyPassword } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { issueMfaChallenge, MFA_PAUSED_MESSAGE, mfaState } from '#server/mfa.ts';
 import { clearRateLimits, clientRateKey, consumeRateLimit, isRateLimited, rateLimitError, refundRateLimits } from '#server/rate-limit.ts';
@@ -23,8 +22,7 @@ const LOGIN_RATE_LIMITED_MSG = 'ログイン試行が多すぎます。しばら
  * tell which accounts exist.
  */
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   const login = String(body.email || body.login || '')
     .trim()
     .toLowerCase();
@@ -32,7 +30,7 @@ export const POST = defineHandler(async (c) => {
   if (!login || !password) return error('メールアドレスとパスワードを入力してください', 400);
   if (login.length > MAX_LOGIN_LENGTH) return error('メールアドレスまたはパスワードが正しくありません', 401);
 
-  const ip = clientRateKey(request);
+  const ip = clientRateKey(c.req.raw);
   const acctKey = `login:acct:${ip}:${login}`;
   const rules = [
     { key: `login:ip:${ip}`, limit: LOGIN_IP_LIMIT, windowSec: LOGIN_WINDOW_SEC },
@@ -41,63 +39,65 @@ export const POST = defineHandler(async (c) => {
   ];
   // A full bucket refuses with reads alone, so a flood of refused attempts does not spend D1 writes.
   for (const rule of rules) {
-    const full = await isRateLimited(env.DB, rule.key, rule.limit);
+    const full = await isRateLimited(c.env.DB, rule.key, rule.limit);
     if (!full.allowed) return rateLimitError(full.retryAfterSec, LOGIN_RATE_LIMITED_MSG);
   }
   // Counted before the password is checked, so guesses sent at once cannot all pass a limit none of them has reached.
   // A refused attempt is given back, so one address cannot fill the account's total and lock its owner out.
   const taken: { key: string; resetAt: string }[] = [];
   for (const rule of rules) {
-    const used = await consumeRateLimit(env.DB, rule);
+    const used = await consumeRateLimit(c.env.DB, rule);
     taken.push({ key: rule.key, resetAt: used.resetAt });
     if (!used.allowed) {
-      await refundRateLimits(env.DB, taken);
+      await refundRateLimits(c.env.DB, taken);
       return rateLimitError(used.retryAfterSec, LOGIN_RATE_LIMITED_MSG);
     }
   }
 
-  const row = await env.DB.prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(user_id) = ?').bind(login, login).first<UserRow>();
+  const row = await c.env.DB.prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(user_id) = ?')
+    .bind(login, login)
+    .first<UserRow>();
   const passwordOk = await verifyPassword(password, row?.password_hash);
   if (!row || !passwordOk) {
-    await recordAuditLog(env.DB, { user: row, action: 'ログイン失敗', category: 'auth', target: login, request });
+    await recordAuditLog(c.env.DB, { user: row, action: 'ログイン失敗', category: 'auth', target: login, request: c.req.raw });
     return error('メールアドレスまたはパスワードが正しくありません', 401);
   }
-  await refundRateLimits(env.DB, taken);
-  await clearRateLimits(env.DB, [acctKey]);
+  await refundRateLimits(c.env.DB, taken);
+  await clearRateLimits(c.env.DB, [acctKey]);
   if (row.status === 'pending') {
     return error('スペース管理者の承認待ちのため、まだログインできません。', 403, 'PENDING_APPROVAL');
   }
   if (row.status === 'suspended') {
     return error('このアカウントは停止されています。スペース管理者に確認してください。', 403, 'ACCOUNT_SUSPENDED');
   }
-  if (passwordSignInBlocked(await accountPolicy(env.DB), row.role)) {
-    await recordAuditLog(env.DB, {
+  if (passwordSignInBlocked(await accountPolicy(c.env.DB), row.role)) {
+    await recordAuditLog(c.env.DB, {
       user: row,
       action: 'ログイン失敗',
       category: 'auth',
       target: login,
       details: { reason: 'sso_required' },
-      request,
+      request: c.req.raw,
     });
     return ssoRequiredError();
   }
 
   if (mfaState(row) === 'on') {
-    const mfaToken = await issueMfaChallenge(env.DB, row.id);
+    const mfaToken = await issueMfaChallenge(c.env.DB, row.id);
     if (!mfaToken) {
       return error(MFA_PAUSED_MESSAGE, 429, 'MFA_LOCKED');
     }
     return json({ mfa_required: true, mfa_token: mfaToken });
   }
 
-  const session = await createSession(env.DB, row.id);
-  await recordAuditLog(env.DB, {
+  const session = await createSession(c.env.DB, row.id);
+  await recordAuditLog(c.env.DB, {
     user: row,
     action: 'ログイン成功',
     category: 'auth',
     target: login,
     details: { method: 'password' },
-    request,
+    request: c.req.raw,
   });
   const safeUser = {
     id: row.id,
