@@ -128,12 +128,10 @@ const requireArr = (val: unknown, p: string): unknown[] => {
 /** Masks raw and URL-encoded API keys before printing or throwing text. */
 export function redactSecret(text: string, apiKey: string): string {
   let masked = text.replace(/([?&]apiKey=)[^&\s)'"]+/gi, '$1***');
-  if (apiKey) {
-    masked = masked.split(apiKey).join('***');
-    const enc = encodeURIComponent(apiKey);
-    if (enc !== apiKey) masked = masked.split(enc).join('***');
-  }
-  return masked;
+  if (!apiKey) return masked;
+  masked = masked.replaceAll(apiKey, '***');
+  const enc = encodeURIComponent(apiKey);
+  return enc === apiKey ? masked : masked.replaceAll(enc, '***');
 }
 
 const isLoopback = (h: string): boolean => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
