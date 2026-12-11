@@ -81,20 +81,41 @@ async function buildBurndown(
     timeline.changes.push({ day: log.created_at.slice(0, 10), closed: closedByName.get(String(entry.new)) ?? false });
   }
 
-  const series: Burndown['series'] = [];
   const last = milestone.release_due_date! < today ? milestone.release_due_date! : today;
   const end = Date.parse(last);
+  const days: string[] = [];
   for (let t = Math.max(Date.parse(milestone.start_date!), end - MAX_BURNDOWN_DAYS * DAY_MS); t <= end; t += DAY_MS) {
-    const day = new Date(t).toISOString().slice(0, 10);
-    let remaining = 0;
-    for (const issue of issues) {
-      if (issue.created_at.slice(0, 10) > day) continue;
-      const timeline = timelines.get(issue.id)!;
-      const closed = timeline.changes.filter((ch) => ch.day <= day).at(-1)?.closed ?? timeline.initiallyClosed;
-      if (!closed) remaining++;
-    }
-    series.push({ date: day, remaining });
+    days.push(new Date(t).toISOString().slice(0, 10));
   }
+  // Every check compares the days as strings, and a day past year 9999 or before year 0 is out of string order.
+  const sorted = days.toSorted();
+  const dayIndex = (day: string) => {
+    let [lo, hi] = [0, sorted.length];
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (sorted[mid] < day) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
+  const delta = Array.from({ length: sorted.length + 1 }, () => 0);
+  for (const issue of issues) {
+    const created = dayIndex(issue.created_at.slice(0, 10));
+    const { initiallyClosed, changes } = timelines.get(issue.id)!;
+    // A day takes the state of the last listed change made by then, so a change holds until a later-listed one applies.
+    let until = sorted.length;
+    for (const change of [{ day: '', closed: initiallyClosed }, ...changes].reverse()) {
+      const from = Math.max(dayIndex(change.day), created);
+      if (!change.closed && from < until) {
+        delta[from]++;
+        delta[until]--;
+      }
+      until = Math.min(until, from);
+    }
+  }
+  let remaining = 0;
+  const remainingOn = new Map(sorted.map((day, index) => [day, (remaining += delta[index])]));
+  const series = days.map((date) => ({ date, remaining: remainingOn.get(date)! }));
 
   const total = issues.length;
   const closed = issues.filter((i) => i.is_closed === 1).length;
