@@ -4,6 +4,7 @@
 // one (see DEFAULT_DEPENDS_ON_DB_AGE in tests/unit/schema-parity.test.ts).
 import { sql } from 'drizzle-orm';
 import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import type { NotificationMode, RecentlyViewedRow, SessionRow, ShareApprovalStatus, UserRole, UserStatus } from './types.ts';
 
 const now = sql`(datetime('now'))`;
 
@@ -13,13 +14,13 @@ export const users = sqliteTable('users', {
   email: text().notNull(),
   name: text().notNull(),
   password_hash: text().notNull(),
-  role: text().notNull().default('member'),
+  role: text().$type<UserRole>().notNull().default('member'),
   avatar_color: text().notNull(),
   avatar_url: text().default(''),
   created_at: text().notNull().default(now),
   updated_at: text().notNull().default(now),
   email_notifications: integer().notNull().default(1),
-  status: text().notNull().default('active'),
+  status: text().$type<UserStatus>().notNull().default('active'),
   invite_token_hash: text(),
   invite_expires_at: text(),
   mfa_secret: text(),
@@ -144,7 +145,7 @@ export const recentlyViewed = sqliteTable(
   'recently_viewed',
   {
     user_id: integer().notNull(),
-    target_type: text().notNull(),
+    target_type: text().$type<RecentlyViewedRow['target_type']>().notNull(),
     target_id: integer().notNull(),
     viewed_at: text().notNull().default(now),
   },
@@ -166,7 +167,7 @@ export const sessions = sqliteTable('sessions', {
   user_id: integer().notNull(),
   expires_at: text().notNull(),
   created_at: text().notNull().default(now),
-  auth_method: text().notNull().default('password'),
+  auth_method: text().$type<SessionRow['auth_method']>().notNull().default('password'),
 });
 
 export const spaceSettings = sqliteTable('space_settings', {
@@ -204,7 +205,7 @@ export const teamMembers = sqliteTable(
 
 export const userNotificationPrefs = sqliteTable('user_notification_prefs', {
   user_id: integer().primaryKey(),
-  mode: text().notNull().default('all'),
+  mode: text().$type<NotificationMode>().notNull().default('all'),
   updated_at: text().notNull().default(now),
 });
 
@@ -569,7 +570,7 @@ export const issueShareLinks = sqliteTable('issue_share_links', {
   enabled: integer().notNull().default(1),
   allow_comments: integer().notNull().default(1),
   allow_approval: integer().notNull().default(1),
-  approval_status: text().notNull().default('pending'),
+  approval_status: text().$type<ShareApprovalStatus>().notNull().default('pending'),
   approved_by_name: text().notNull().default(''),
   approved_at: text(),
   approval_note: text().notNull().default(''),
