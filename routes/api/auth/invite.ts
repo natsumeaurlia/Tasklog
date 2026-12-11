@@ -37,23 +37,22 @@ export const GET = defineHandler(async (c) => {
 
 /** Takes the invited account over: sets its password, activates it, uses up the link and signs in. */
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   const password = String(body.password || '');
-  const weakPassword = await passwordPolicyError(env.DB, password);
+  const weakPassword = await passwordPolicyError(c.env.DB, password);
   if (weakPassword) return weakPassword;
-  const invitee = await findInvitee(env.DB, body.token);
+  const invitee = await findInvitee(c.env.DB, body.token);
   if (!invitee) return invalid();
   // While SSO is enforced the invitee joins by signing in through the identity provider, which accepts the invite.
-  if (passwordSignInBlocked(await accountPolicy(env.DB), invitee.role)) return ssoRequiredError();
-  const res = await env.DB.prepare(
+  if (passwordSignInBlocked(await accountPolicy(c.env.DB), invitee.role)) return ssoRequiredError();
+  const res = await c.env.DB.prepare(
     `UPDATE users SET password_hash = ?, status = 'active', invite_token_hash = NULL, invite_expires_at = NULL, updated_at = ?
        WHERE id = ? AND status = 'invited'`
   )
     .bind(await hashPassword(password), nowSql(), invitee.id)
     .run();
   if (!res.meta.changes) return invalid();
-  await recordAuditLog(env.DB, { user: invitee, action: '招待を受諾', category: 'security', target: invitee.email, request });
-  const session = await createSession(env.DB, invitee.id);
+  await recordAuditLog(c.env.DB, { user: invitee, action: '招待を受諾', category: 'security', target: invitee.email, request: c.req.raw });
+  const session = await createSession(c.env.DB, invitee.id);
   return json({ ok: true }, 200, { 'Set-Cookie': session.cookie });
 });
