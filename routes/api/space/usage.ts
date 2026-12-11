@@ -1,6 +1,5 @@
 import { defineHandler } from 'void';
 import { requireAdmin } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
 
 type CountRow = { c: number };
@@ -10,17 +9,16 @@ const R2_FREE_TIER_BYTES = 10 * 1024 * 1024 * 1024;
 
 // Space usage, counted from D1. Every file Tasklog stores in R2 has an `attachments` row with its size.
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied } = requireAdmin(c.get('currentUser'));
   if (denied) return denied;
-  const [projRes, issueRes, commentRes, wikiRes, docRes, userRes, fileRes] = await env.DB.batch([
-    env.DB.prepare('SELECT COUNT(*) as c FROM projects WHERE archived = 0'),
-    env.DB.prepare('SELECT COUNT(*) as c FROM issues'),
-    env.DB.prepare('SELECT COUNT(*) as c FROM issue_comments'),
-    env.DB.prepare('SELECT COUNT(*) as c FROM wikis'),
-    env.DB.prepare('SELECT COUNT(*) as c FROM documents'),
-    env.DB.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'active'"),
-    env.DB.prepare('SELECT COUNT(*) as c, COALESCE(SUM(size_bytes), 0) as bytes FROM attachments WHERE is_folder = 0'),
+  const [projRes, issueRes, commentRes, wikiRes, docRes, userRes, fileRes] = await c.env.DB.batch([
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM projects WHERE archived = 0'),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM issues'),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM issue_comments'),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM wikis'),
+    c.env.DB.prepare('SELECT COUNT(*) as c FROM documents'),
+    c.env.DB.prepare("SELECT COUNT(*) as c FROM users WHERE status = 'active'"),
+    c.env.DB.prepare('SELECT COUNT(*) as c, COALESCE(SUM(size_bytes), 0) as bytes FROM attachments WHERE is_folder = 0'),
   ]);
   const projCnt = projRes.results[0] as CountRow | undefined;
   const issueCnt = issueRes.results[0] as CountRow | undefined;
