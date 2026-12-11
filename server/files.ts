@@ -1,4 +1,4 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { requireAuth } from './auth.ts';
 import { parseByteRange } from './byte-range.ts';
@@ -69,14 +69,19 @@ export async function claimInlineAttachments(
 ): Promise<void> {
   const ids = [...new Set([...text.matchAll(/\/api\/attachments\/(\d+)\/download/g)].map((m) => Number(m[1])))];
   if (ids.length === 0) return;
-  await db
-    .prepare(
-      `UPDATE attachments SET issue_id = ?, wiki_id = ?
-       WHERE project_id = ? AND uploaded_by = ? AND is_shared_file = 0 AND issue_id IS NULL AND wiki_id IS NULL
-         AND id IN (SELECT value FROM json_each(?))`
-    )
-    .bind(issueId, wikiId, projectId, userId, JSON.stringify(ids))
-    .run();
+  await orm(db)
+    .update(attachments)
+    .set({ issue_id: issueId, wiki_id: wikiId })
+    .where(
+      and(
+        eq(attachments.project_id, projectId),
+        eq(attachments.uploaded_by, userId),
+        sql`${attachments.is_shared_file} = 0`,
+        isNull(attachments.issue_id),
+        isNull(attachments.wiki_id),
+        sql`${attachments.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`
+      )
+    );
 }
 
 /** The path of the folder named `name` inside `parent`. */
