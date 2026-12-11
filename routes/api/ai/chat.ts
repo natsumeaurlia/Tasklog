@@ -2,7 +2,6 @@ import { defineHandler } from 'void';
 import { callCloudflareOrExternalLLM, handleLlmFailure, spendAiRequest } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { getProjectByKeyOrId } from '#server/db.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { projectRole, visibleInternalSql, visibleProjects } from '#server/projects.ts';
@@ -25,7 +24,7 @@ const MAX_MESSAGE_LENGTH = 4_000;
 const withTime = (date: string | null, time: string) => (date ? `${date}${time ? ` ${time}` : ''}` : '-');
 
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
+  const request = c.req.raw;
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
   const body = await parseBody(request);
@@ -40,10 +39,10 @@ export const POST = defineHandler(async (c) => {
 
   let project: ProjectRow | null = null;
   if (projectKey) {
-    project = await getProjectByKeyOrId(env.DB, projectKey);
-    if (!project || !(await projectRole(env.DB, user, project.id))) return error('プロジェクトが見つかりません', 404);
+    project = await getProjectByKeyOrId(c.env.DB, projectKey);
+    if (!project || !(await projectRole(c.env.DB, user, project.id))) return error('プロジェクトが見つかりません', 404);
   }
-  const spent = await spendAiRequest(env.DB, user.id);
+  const spent = await spendAiRequest(c.env.DB, user.id);
   if (spent) return spent;
 
   const visible = visibleProjects(user, 'i.project_id');
@@ -55,8 +54,8 @@ export const POST = defineHandler(async (c) => {
 
   // Open issues first via indexed `i.updated_at DESC` scan, then closed only if fewer than MAX_ISSUES open exist.
   const stmts: D1PreparedStatement[] = [
-    env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
-    env.DB.prepare(
+    c.env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
+    c.env.DB.prepare(
       `SELECT i.issue_key, i.summary, i.due_date, i.start_date, i.start_time, i.due_time, i.priority_id,
                 p.project_key, p.name as project_name,
                 st.name as status_name, st.is_closed,
@@ -68,7 +67,7 @@ export const POST = defineHandler(async (c) => {
          ${whereProj} AND COALESCE(st.is_closed, 0) = 0
          ORDER BY i.updated_at DESC LIMIT ${MAX_ISSUES}`
     ).bind(...bindParams),
-    env.DB.prepare(
+    c.env.DB.prepare(
       `SELECT w.name, substr(w.content, 1, 400) AS content, p.project_key FROM wikis w JOIN projects p ON p.id = w.project_id
          WHERE ${project ? 'w.project_id = ?' : visibleWikis.sql} AND ${visibleWikiInternal.sql} AND p.wiki_enabled = 1
          ORDER BY w.updated_at DESC LIMIT ${MAX_WIKIS}`
@@ -76,10 +75,10 @@ export const POST = defineHandler(async (c) => {
   ];
   if (!project) {
     stmts.push(
-      env.DB.prepare(`SELECT p.project_key FROM projects p WHERE ${visibleProjectsQuery.sql}`).bind(...visibleProjectsQuery.params)
+      c.env.DB.prepare(`SELECT p.project_key FROM projects p WHERE ${visibleProjectsQuery.sql}`).bind(...visibleProjectsQuery.params)
     );
   }
-  const batchRes = await env.DB.batch(stmts);
+  const batchRes = await c.env.DB.batch(stmts);
   const org = (batchRes[0].results[0] as OrgSettingsRow | undefined) ?? null;
   const issues = [...(batchRes[1].results as ChatContextIssue[])];
   const wikis = batchRes[2].results as (Pick<WikiRow, 'name' | 'content'> & { project_key: string })[];
@@ -87,7 +86,7 @@ export const POST = defineHandler(async (c) => {
 
   if (issues.length < MAX_ISSUES) {
     const rem = MAX_ISSUES - issues.length;
-    const closedRes = await env.DB.prepare(
+    const closedRes = await c.env.DB.prepare(
       `SELECT i.issue_key, i.summary, i.due_date, i.start_date, i.start_time, i.due_time, i.priority_id,
                 p.project_key, p.name as project_name,
                 st.name as status_name, st.is_closed,
@@ -106,10 +105,10 @@ export const POST = defineHandler(async (c) => {
 
   // AI Search indexes the stored files, so its answer must not quote a file `requireAttachment` would refuse the asker.
   let hiddenStorageKeys: string[] = [];
-  if (env.AI_SEARCH && user.role !== 'admin') {
+  if (c.env.AI_SEARCH && user.role !== 'admin') {
     const scope = project ? { sql: 'a.project_id = ?', params: [project.id] } : visibleProjects(user, 'a.project_id');
     const wikiInternal = visibleInternalSql(user, 'a.project_id', 'COALESCE(w.is_internal, 0)');
-    const { results } = await env.DB.prepare(
+    const { results } = await c.env.DB.prepare(
       `SELECT a.r2_key FROM attachments a LEFT JOIN wikis w ON w.id = a.wiki_id
          WHERE ${scope.sql} AND a.r2_key != '' AND NOT (${wikiInternal.sql})`
     )
@@ -128,7 +127,7 @@ export const POST = defineHandler(async (c) => {
   const today = new Date().toISOString().slice(0, 10);
 
   const llm = await callCloudflareOrExternalLLM(
-    env,
+    c.env,
     org,
     'あなたはプロジェクト管理AIアシスタントです。提供されたプロジェクト課題データに基づき、簡潔かつ実践的な日本語で回答してください。',
     [
@@ -146,6 +145,6 @@ export const POST = defineHandler(async (c) => {
   const failed = handleLlmFailure(llm);
   if (failed) return failed;
 
-  await recordAuditLog(env.DB, { user, action: 'AIアシスタントに質問', category: 'ai', target: projectKey || 'space', request });
+  await recordAuditLog(c.env.DB, { user, action: 'AIアシスタントに質問', category: 'ai', target: projectKey || 'space', request });
   return json({ reply: llm!.text, provider: llm!.provider, context: { issues: issues.length, wikis: wikis.length } });
 });
