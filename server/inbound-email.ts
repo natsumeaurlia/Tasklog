@@ -1,12 +1,15 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { Parser } from 'htmlparser2';
 import { recordActivity } from './db.ts';
 import { nowSql, extractIssueKeys } from './http.ts';
 import { reindexIssue, upsertSearchIndex } from './jp-search.ts';
+import { orm } from './orm.ts';
 import { projectRole } from './projects.ts';
 import { consumeRateLimit } from './rate-limit.ts';
+import { issueComments, issues, issueTypes, projects, statuses } from './schema.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type { ParsedEmail } from 'void/email';
-import type { AuthUser, Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
+import type { AuthUser, Env, ProjectRow } from './types.ts';
 
 /** An inbound message with its subject and body already decoded by `parseEmail` from `void/email`. */
 export interface InboundEmail {
@@ -146,23 +149,28 @@ export async function handleInboundEmail(
   const quota = await consumeRateLimit(env.DB, { key: `inbound:sender:${sender.id}`, limit: SENDER_HOURLY_LIMIT, windowSec: 3600 });
   if (!quota.allowed) return { refused: 'rate_limited' };
   const now = nowSql();
+  const db = orm(env.DB);
 
   const subjectKeys = extractIssueKeys(subject);
   const existing =
     subjectKeys.length === 0
       ? null
       : ((
-          await env.DB.prepare('SELECT * FROM issues WHERE project_id = ? AND issue_key IN (SELECT UPPER(value) FROM json_each(?))')
-            .bind(project.id, JSON.stringify(subjectKeys))
-            .all<IssueRow>()
-        ).results.sort((a, b) => subjectKeys.indexOf(a.issue_key.toUpperCase()) - subjectKeys.indexOf(b.issue_key.toUpperCase()))[0] ??
-        null);
+          await db
+            .select({ id: issues.id, project_id: issues.project_id, issue_key: issues.issue_key, summary: issues.summary })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.project_id, project.id),
+                sql`${issues.issue_key} IN (SELECT UPPER(value) FROM json_each(${JSON.stringify(subjectKeys)}))`
+              )
+            )
+        ).sort((a, b) => subjectKeys.indexOf(a.issue_key.toUpperCase()) - subjectKeys.indexOf(b.issue_key.toUpperCase()))[0] ?? null);
   if (existing) {
     const content = `メール返信 (${fromEmail}):\n\n${bodyText}`;
-    const cmRes = await env.DB.prepare(
-      'INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-      .bind(existing.id, content, '[]', sender.id, now, now)
+    const cmRes = await db
+      .insert(issueComments)
+      .values({ issue_id: existing.id, content, change_log_json: '[]', created_by: sender.id, created_at: now, updated_at: now })
       .run();
     await reindexIssue(env.DB, existing.id);
     await recordActivity(env.DB, {
@@ -182,21 +190,39 @@ export async function handleInboundEmail(
     return { accepted: 'comment', issueKey: existing.issue_key };
   }
 
-  const [typeRes, stRes, seqRes] = await env.DB.batch([
-    env.DB.prepare('SELECT id FROM issue_types WHERE project_id = ? ORDER BY display_order ASC LIMIT 1').bind(project.id),
-    env.DB.prepare('SELECT id FROM statuses WHERE project_id = ? ORDER BY display_order ASC LIMIT 1').bind(project.id),
-    env.DB.prepare('UPDATE projects SET issue_seq = issue_seq + 1, updated_at = ? WHERE id = ? RETURNING issue_seq').bind(now, project.id),
+  const [types, sts, [seq]] = await db.batch([
+    db
+      .select({ id: issueTypes.id })
+      .from(issueTypes)
+      .where(eq(issueTypes.project_id, project.id))
+      .orderBy(issueTypes.display_order)
+      .limit(1),
+    db.select({ id: statuses.id }).from(statuses).where(eq(statuses.project_id, project.id)).orderBy(statuses.display_order).limit(1),
+    db
+      .update(projects)
+      .set({ issue_seq: sql`${projects.issue_seq} + 1`, updated_at: now })
+      .where(eq(projects.id, project.id))
+      .returning({ issue_seq: projects.issue_seq }),
   ]);
-  const defType = typeRes.results[0] as Pick<IssueTypeRow, 'id'> | undefined;
-  const defSt = stRes.results[0] as Pick<StatusRow, 'id'> | undefined;
-  const nextSeq = (seqRes.results[0] as { issue_seq: number }).issue_seq;
+  const nextSeq = seq.issue_seq;
   const issueKey = `${project.project_key}-${nextSeq}`;
   const desc = `送信元: ${fromEmail}\n\n${bodyText}`;
-  const res = await env.DB.prepare(
-    `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, created_by, updated_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 3, ?, ?, ?, ?)`
-  )
-    .bind(project.id, nextSeq, issueKey, defType?.id || null, subject, desc, defSt?.id || null, sender.id, sender.id, now, now)
+  const res = await db
+    .insert(issues)
+    .values({
+      project_id: project.id,
+      key_id: nextSeq,
+      issue_key: issueKey,
+      issue_type_id: types[0]?.id || null,
+      summary: subject,
+      description: desc,
+      status_id: sts[0]?.id || null,
+      priority_id: 3,
+      created_by: sender.id,
+      updated_by: sender.id,
+      created_at: now,
+      updated_at: now,
+    })
     .run();
   await upsertSearchIndex(env.DB, {
     entityType: 'issue',
