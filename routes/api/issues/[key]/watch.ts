@@ -1,20 +1,25 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
-import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
+import { orm } from '#server/orm.ts';
+import { issueWatchers } from '#server/schema.ts';
 
-// POST /api/issues/:keyOrId/watch
 export const POST = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user, issue } = await requireIssue(c);
   if (denied) return denied;
 
-  const existing = await env.DB.prepare('SELECT 1 FROM issue_watchers WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id).first();
+  const db = orm(c.env.DB);
+  const watcher = and(eq(issueWatchers.issue_id, issue.id), eq(issueWatchers.user_id, user.id));
+  const existing = await db
+    .select({ one: sql`1` })
+    .from(issueWatchers)
+    .where(watcher)
+    .get();
   if (existing) {
-    await env.DB.prepare('DELETE FROM issue_watchers WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id).run();
+    await db.delete(issueWatchers).where(watcher);
     return json({ watching: false });
-  } else {
-    await env.DB.prepare('INSERT INTO issue_watchers (issue_id, user_id) VALUES (?, ?)').bind(issue.id, user.id).run();
-    return json({ watching: true });
   }
+  await db.insert(issueWatchers).values({ issue_id: issue.id, user_id: user.id });
+  return json({ watching: true });
 });
