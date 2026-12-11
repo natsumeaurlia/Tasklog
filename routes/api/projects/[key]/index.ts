@@ -4,16 +4,14 @@ import { apiContext } from '#server/context.ts';
 import { deleteStoredFiles } from '#server/files.ts';
 import { error, isValidHexColor, json, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { deleteProjectSearchIndex } from '#server/jp-search.ts';
-import { orm } from '#server/orm.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { requireProject, requireProjectAdmin } from '#server/projects.ts';
-import { projects } from '#server/schema.ts';
+import { customFields, issueTypes, projects } from '#server/schema.ts';
 import { isThemeId } from '#server/themes.ts';
 import type {
   CategoryRow,
-  CustomFieldRow,
   GithubRepoRow,
   IssueTemplateRow,
-  IssueTypeRow,
   MilestoneRow,
   ProjectMemberRow,
   ProjectRow,
@@ -33,8 +31,17 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, project, role } = await requireProject(c, 'NOT_FOUND');
   if (denied) return denied;
 
-  const [issueTypes, statuses, categories, milestones, members, customFields, githubRepos, templates] = await env.DB.batch([
-    env.DB.prepare('SELECT * FROM issue_types WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
+  const db = orm(env.DB);
+  const typeQuery = rawBatchItem(
+    env.DB,
+    db.select().from(issueTypes).where(eq(issueTypes.project_id, project.id)).orderBy(issueTypes.display_order, issueTypes.id)
+  );
+  const fieldQuery = rawBatchItem(
+    env.DB,
+    db.select().from(customFields).where(eq(customFields.project_id, project.id)).orderBy(customFields.display_order, customFields.id)
+  );
+  const [typeRes, statuses, categories, milestones, members, fieldRes, githubRepos, templates] = await env.DB.batch([
+    typeQuery.statement,
     env.DB.prepare('SELECT * FROM statuses WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
     env.DB.prepare('SELECT * FROM categories WHERE project_id = ? ORDER BY name ASC').bind(project.id),
     env.DB.prepare('SELECT * FROM milestones WHERE project_id = ? ORDER BY display_order ASC, release_due_date ASC, id ASC').bind(
@@ -45,7 +52,7 @@ export const GET = defineHandler(async (c) => {
          FROM project_members pm JOIN users u ON u.id = pm.user_id
          WHERE pm.project_id = ? ORDER BY u.name ASC`
     ).bind(project.id),
-    env.DB.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
+    fieldQuery.statement,
     env.DB.prepare(
       "SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues, CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token, created_at FROM github_repos WHERE project_id = ? ORDER BY id ASC"
     ).bind(project.id),
@@ -57,12 +64,12 @@ export const GET = defineHandler(async (c) => {
 
   return json({
     project: { ...project, pinned: myPinned, my_role: role },
-    issueTypes: issueTypes.results as IssueTypeRow[],
+    issueTypes: typeQuery.rows(typeRes),
     statuses: statuses.results as StatusRow[],
     categories: categories.results as CategoryRow[],
     milestones: milestones.results as MilestoneRow[],
     members: memberList,
-    customFields: (customFields.results as CustomFieldRow[]).map((cf) => ({
+    customFields: fieldQuery.rows(fieldRes).map((cf) => ({
       ...cf,
       options: safeJsonParse(cf.options_json, []),
     })),
