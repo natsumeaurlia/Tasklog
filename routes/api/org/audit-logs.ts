@@ -3,6 +3,7 @@ import { AUDIT_CATEGORIES, AUDIT_TEXT_MAX_LENGTH } from '#server/audit.ts';
 import { requireAdmin } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, csvEscape } from '#server/http.ts';
+import { isIssueDate } from '#server/time-of-day.ts';
 import type { AuditLogRow, UserRow } from '#server/types.ts';
 
 const DEFAULT_LIMIT = 50;
@@ -35,11 +36,7 @@ function sqlTime(ms: number): string {
 }
 
 /** Midnight UTC of a `YYYY-MM-DD` date in epoch ms, or null when the text is not a real date. */
-function dayStart(value: string): number | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
-  const ms = Date.parse(`${value}T00:00:00Z`);
-  return Number.isNaN(ms) || sqlTime(ms).slice(0, 10) !== value ? null : ms;
-}
+const dayStart = (value: string): number | null => (isIssueDate(value) ? Date.parse(value) : null);
 
 function integerParam(params: URLSearchParams, name: string, fallback: number, min: number, max: number): number | null {
   const raw = params.get(name);
