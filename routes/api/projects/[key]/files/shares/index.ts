@@ -24,7 +24,7 @@ const SHARED_FILES = `FROM attachments WHERE project_id = ? AND is_shared_file =
 export const GET = defineHandler(async (c) => {
   const { denied, project } = shareManagersOnly(await requireProject(c));
   if (denied) return denied;
-  return json({ links: await listFileShares(apiContext(c).env.DB, project.id) });
+  return json({ links: await listFileShares(c.env.DB, project.id) });
 });
 
 export const POST = defineHandler(async (c) => {
