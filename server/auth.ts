@@ -231,7 +231,7 @@ export async function requestSession(
     .first<Pick<SessionRow, 'id' | 'auth_method'>>();
 }
 
-const authUserColumns = {
+export const authUserColumns = {
   id: users.id,
   user_id: users.user_id,
   email: users.email,
