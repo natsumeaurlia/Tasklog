@@ -5,7 +5,7 @@ import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
 import { insertEach, orm } from './orm.ts';
-import { issueTypes, projects, wikiRevisions, wikis } from './schema.ts';
+import { issueTypes, projects, wikiRevisions, wikis, activities } from './schema.ts';
 import type { Env, ProjectRow, UserRow } from './types.ts';
 
 export interface ActivityInput {
@@ -159,13 +159,19 @@ export async function recordActivity(
   db: D1Database,
   { projectId, type, issueId = null, wikiId = null, commentId = null, content = {}, userId = null }: ActivityInput
 ): Promise<number | null> {
-  const res = await db
-    .prepare(
-      `INSERT INTO activities (project_id, type, issue_id, wiki_id, comment_id, content_json, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(projectId, type, issueId, wikiId, commentId, JSON.stringify(content), userId, nowSql())
-    .run();
+  const res = await orm(db)
+    .insert(activities)
+    .values({
+      project_id: projectId,
+      type,
+      issue_id: issueId,
+      wiki_id: wikiId,
+      comment_id: commentId,
+      // Bound as is: content that serializes to undefined fails as before instead of storing the default '{}'.
+      content_json: sql`${sql.param(JSON.stringify(content))}`,
+      created_by: userId,
+      created_at: nowSql(),
+    });
   return res.meta.last_row_id || null;
 }
 
