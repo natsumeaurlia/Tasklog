@@ -5,6 +5,7 @@ import type { BackgroundContext } from './db.ts';
 import { extractMentions } from './http.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { orm } from './orm.ts';
+import { issues } from './schema.ts';
 import type {
   AuthUser,
   Env,
@@ -473,35 +474,28 @@ async function createIssueFromRule(
   const issueKey = `${project.project_key}-${nextSeq}`;
   const actorId = options.actor?.id ?? rule.updated_by ?? rule.created_by ?? null;
 
-  const created = (await db
-    .prepare(
-      `INSERT INTO issues (
-        project_id, key_id, issue_key, issue_type_id, summary, description,
-        status_id, priority_id, assignee_id, category_id, milestone_id,
-        start_date, due_date, custom_fields_json,
-        created_by, updated_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?, ?, ?)
-      RETURNING *`
-    )
-    .bind(
-      project.id,
-      nextSeq,
-      issueKey,
-      issueTypeId,
+  const created = await orm(db)
+    .insert(issues)
+    .values({
+      project_id: project.id,
+      key_id: nextSeq,
+      issue_key: issueKey,
+      issue_type_id: issueTypeId,
       summary,
       description,
-      statusId,
-      rule.priority_id,
-      rule.assignee_id,
-      rule.category_id,
-      rule.milestone_id,
-      dueDate,
-      actorId,
-      actorId,
-      nowStr,
-      nowStr
-    )
-    .first<IssueRow>())!;
+      status_id: statusId,
+      priority_id: rule.priority_id,
+      assignee_id: rule.assignee_id,
+      category_id: rule.category_id,
+      milestone_id: rule.milestone_id,
+      due_date: dueDate,
+      created_by: actorId,
+      updated_by: actorId,
+      created_at: nowStr,
+      updated_at: nowStr,
+    })
+    .returning()
+    .get();
 
   if (rule.assignee_id) {
     const [first, ...rest] = buildPeopleSyncStatements(
