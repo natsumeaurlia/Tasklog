@@ -1,16 +1,16 @@
-import { eq } from 'drizzle-orm';
+import { count, eq, sql } from 'drizzle-orm';
 import { aiAvailable } from './ai.ts';
 import { accountPolicyFromOrg } from './auth.ts';
 import type { ApiContext } from './context.ts';
 import { PRIORITIES, RESOLUTIONS } from './db.ts';
 import { resolveMailTransport } from './email.ts';
 import { json } from './http.ts';
-import { orm } from './orm.ts';
+import { orm, rawBatchItem } from './orm.ts';
 import { visibleProjects } from './projects.ts';
-import { projects, users } from './schema.ts';
+import { orgSettings, projects, spaceSettings, users } from './schema.ts';
 import { ssoReady } from './sso.ts';
 import { DEFAULT_THEME } from './themes.ts';
-import type { AuthUser, OrgSettingsRow, SpaceSettingsRow, UserRow } from './types.ts';
+import type { AuthUser } from './types.ts';
 
 // Characters that let an address read as a link or markup in a mail client (`a@evil.example/login`) are refused.
 const EMAIL = /^[^\s@/\\:?#<>"]+@[^\s@/\\:?#<>"]+$/;
@@ -22,8 +22,6 @@ export function validEmail(email: string | undefined): email is string {
 }
 
 export const AVATAR_COLORS = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D6336C', '#E03131', '#E8590C', '#495057'];
-
-type BootstrapSpace = Pick<SpaceSettingsRow, 'id' | 'space_name' | 'theme' | 'allow_signup'>;
 
 /** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 /** Deletes a user. `projects.created_by` is the one reference to users without ON DELETE, so it is cleared first. */
@@ -37,13 +35,23 @@ export async function bootstrapResponse({
   user,
   mfaSetupRequired,
 }: Pick<ApiContext, 'env' | 'user' | 'mfaSetupRequired'>): Promise<Response> {
-  const stmts: D1PreparedStatement[] = [
-    env.DB.prepare('SELECT id, space_name, theme, allow_signup FROM space_settings WHERE id = 1'),
-    env.DB.prepare('SELECT 1 as has_user FROM users LIMIT 1'),
-    env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
-  ];
+  const db = orm(env.DB);
+  const { id, space_name, theme, allow_signup } = spaceSettings;
+  const spaceItem = rawBatchItem(env.DB, db.select({ id, space_name, theme, allow_signup }).from(spaceSettings).where(eq(id, 1)));
+  const has_user = sql`1`.as('has_user');
+  const anyUserItem = rawBatchItem(env.DB, db.select({ has_user }).from(users).limit(1));
+  const orgItem = rawBatchItem(env.DB, db.select().from(orgSettings).where(eq(orgSettings.id, 1)));
+  const stmts: D1PreparedStatement[] = [spaceItem.statement, anyUserItem.statement, orgItem.statement];
+  let batchRes: D1Result[];
+  let unreadNotifications = 0;
+  let pendingUsers = 0;
+  let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
   if (user) {
     const visible = visibleProjects(user, 'n.project_id');
+    const { email_notifications } = users;
+    const mailItem = rawBatchItem(env.DB, db.select({ email_notifications }).from(users).where(eq(users.id, user.id)));
+    const cnt = count().as('cnt');
+    const pendingItem = user.role === 'admin' && rawBatchItem(env.DB, db.select({ cnt }).from(users).where(eq(users.status, 'pending')));
     stmts.push(
       env.DB.prepare(
         `SELECT COUNT(*) as cnt
@@ -54,32 +62,23 @@ export async function bootstrapResponse({
            AND (n.project_id IS NULL OR ${visible.sql})
            AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
       ).bind(user.id, ...visible.params),
-      env.DB.prepare('SELECT email_notifications FROM users WHERE id = ?').bind(user.id)
+      mailItem.statement
     );
-    if (user.role === 'admin') {
-      stmts.push(env.DB.prepare("SELECT COUNT(*) as cnt FROM users WHERE status = 'pending'"));
-    }
+    if (pendingItem) stmts.push(pendingItem.statement);
+    batchRes = await env.DB.batch(stmts);
+    const nRow = batchRes[3].results[0] as { cnt: number } | undefined;
+    unreadNotifications = nRow?.cnt || 0;
+    fullUser = { ...user, email_notifications: mailItem.rows(batchRes[4]).at(0)?.email_notifications ?? 1 };
+    if (pendingItem) pendingUsers = pendingItem.rows(batchRes[5]).at(0)?.cnt || 0;
+  } else {
+    batchRes = await env.DB.batch(stmts);
   }
-  const batchRes = await env.DB.batch(stmts);
-  const space = (batchRes[0].results[0] as BootstrapSpace | undefined) ?? null;
-  const hasUser = batchRes[1].results.length > 0;
-  const org = (batchRes[2].results[0] as OrgSettingsRow | undefined) ?? null;
+  const space = spaceItem.rows(batchRes[0]).at(0) ?? null;
+  const hasUser = anyUserItem.rows(batchRes[1]).length > 0;
+  const org = orgItem.rows(batchRes[2]).at(0) ?? null;
   const sso = ssoReady(org) ? org : null;
   const policy = accountPolicyFromOrg(org);
   const mail = await resolveMailTransport(env, org);
-  let unreadNotifications = 0;
-  let pendingUsers = 0;
-  let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
-  if (user) {
-    const nRow = batchRes[3].results[0] as { cnt: number } | undefined;
-    const uRow = batchRes[4].results[0] as Pick<UserRow, 'email_notifications'> | undefined;
-    unreadNotifications = nRow?.cnt || 0;
-    fullUser = { ...user, email_notifications: uRow?.email_notifications ?? 1 };
-    if (user.role === 'admin') {
-      const pRow = batchRes[5].results[0] as { cnt: number } | undefined;
-      pendingUsers = pRow?.cnt || 0;
-    }
-  }
   return json({
     space: space || { space_name: 'Tasklog Space', theme: DEFAULT_THEME, allow_signup: 1 },
     user: fullUser,
