@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { and, count, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { applyPeopleHydration, hydrateIssuesWithPeople, peopleHydrationStatements } from '#server/assignees.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
@@ -8,10 +8,10 @@ import { deleteStoredFiles } from '#server/files.ts';
 import { json, nowSql, safeJsonParse } from '#server/http.ts';
 import { requireIssue, updateIssue } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
-import { orm } from '#server/orm.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, visibleProjects } from '#server/projects.ts';
-import { issues } from '#server/schema.ts';
-import type { AttachmentRow, GithubEventRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
+import { githubEventIssues, githubEvents, issues, stars } from '#server/schema.ts';
+import type { AttachmentRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
 type StatusAndTypeColumns = {
@@ -70,6 +70,23 @@ export const GET = defineHandler(async (c) => {
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
   const visible = visibleProjects(user, 'i.project_id');
+  const starCount = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ c: count().as('c') })
+      .from(stars)
+      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
+  );
+  const events = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select(getTableColumns(githubEvents))
+      .from(githubEventIssues)
+      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
+      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
+      .orderBy(desc(githubEvents.created_at))
+      .limit(20)
+  );
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
       `SELECT i.*, p.project_key, p.name as project_name,
@@ -127,13 +144,8 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare(
       `SELECT w.user_id, u.name, u.avatar_color FROM issue_watchers w JOIN users u ON u.id = w.user_id WHERE w.issue_id = ?`
     ).bind(issue.id),
-    env.DB.prepare("SELECT COUNT(*) as c FROM stars WHERE target_type = 'issue' AND target_id = ?").bind(issue.id),
-    env.DB.prepare(
-      `SELECT ge.* FROM github_event_issues gei
-       JOIN github_events ge ON ge.id = gei.event_id
-       WHERE gei.project_id = ? AND gei.issue_key = UPPER(?)
-       ORDER BY ge.created_at DESC LIMIT 20`
-    ).bind(issue.project_id, issue.issue_key),
+    starCount.statement,
+    events.statement,
     env.DB.prepare(
       `SELECT r.id as relation_id, r.relation_type, i.id, i.issue_key, i.summary,
               st.name as status_name, st.color as status_color,
@@ -183,8 +195,8 @@ export const GET = defineHandler(async (c) => {
   const children = batchRes[2].results as ChildIssueItem[];
   const attachments = batchRes[3].results as (AttachmentRow & { uploader_name: string | null })[];
   const watcherList = batchRes[4].results as WatcherItem[];
-  const starRow = batchRes[5].results[0] as { c: number } | undefined;
-  const ghEvents = batchRes[6].results as GithubEventRow[];
+  const starRow = starCount.rows(batchRes[5]).at(0);
+  const ghEvents = events.rows(batchRes[6]);
   const relations = batchRes[7].results as RelationItem[];
   const isMuted = batchRes[muteIdx].results.length > 0;
   const parent =
