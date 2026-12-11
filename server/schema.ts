@@ -4,7 +4,7 @@
 // one (see DEFAULT_DEPENDS_ON_DB_AGE in tests/unit/schema-parity.test.ts).
 import { sql } from 'drizzle-orm';
 import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
-import type { NotificationMode, RecentlyViewedRow, SessionRow, ShareApprovalStatus, UserRole, UserStatus } from './types.ts';
+import type { AiProvider, NotificationMode, RecentlyViewedRow, SessionRow, ShareApprovalStatus, UserRole, UserStatus } from './types.ts';
 
 const now = sql`(datetime('now'))`;
 
@@ -112,7 +112,7 @@ export const orgSettings = sqliteTable('org_settings', {
   email_hide_comment_body: integer().notNull().default(1),
   email_allowed_domains_json: text().default('[]'),
   ai_enabled: integer().notNull().default(1),
-  ai_provider: text().notNull().default('cloudflare'),
+  ai_provider: text().$type<AiProvider>().notNull().default('cloudflare'),
   ai_api_url: text().default(''),
   ai_api_key: text().default(''),
   ai_model: text().default('gpt-4o-mini'),
@@ -136,7 +136,8 @@ export const passwordResetTokens = sqliteTable('password_reset_tokens', {
 });
 
 export const rateLimits = sqliteTable('rate_limits', {
-  bucket_key: text().primaryKey(),
+  // SQLite stores NULL in a TEXT primary key that has no NOT NULL.
+  bucket_key: text().$type<string | null>().primaryKey(),
   count: integer().notNull().default(0),
   reset_at: text().notNull(),
 });
