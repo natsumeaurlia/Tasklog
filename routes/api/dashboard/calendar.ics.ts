@@ -1,6 +1,5 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { visibleProjects } from '#server/projects.ts';
 import type { IssueRow } from '#server/types.ts';
 
@@ -8,11 +7,10 @@ type CalendarIssue = Pick<IssueRow, 'issue_key' | 'summary' | 'start_date' | 'du
 
 // iCalendar (.ics) export for "カレンダー取込"
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
   const visible = visibleProjects(user, 'p.id');
-  const { results } = await env.DB.prepare(
+  const { results } = await c.env.DB.prepare(
     `SELECT i.issue_key, i.summary, i.start_date, i.due_date, i.due_time, p.name as project_name
        FROM issues i
        JOIN projects p ON p.id = i.project_id

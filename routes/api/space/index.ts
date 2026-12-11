@@ -1,7 +1,6 @@
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth, requireAdmin } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { isThemeId } from '#server/themes.ts';
 import type { SpaceSettingsRow } from '#server/types.ts';
@@ -17,10 +16,9 @@ function loadSpace(db: D1Database): Promise<SpaceView | null> {
 }
 
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  return json({ space: await loadSpace(env.DB) });
+  return json({ space: await loadSpace(c.env.DB) });
 });
 
 /**
@@ -29,10 +27,9 @@ export const GET = defineHandler(async (c) => {
  * An empty `github_default_token` keeps the saved token; `clear_github_default_token: true` removes it.
  */
 export const PATCH = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
   const { denied, user } = requireAdmin(c.get('currentUser'));
   if (denied) return denied;
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   const updates = new Map<string, string | number>();
 
   if (body.space_name !== undefined) {
@@ -55,25 +52,25 @@ export const PATCH = defineHandler(async (c) => {
   }
 
   // The form sends every field; the audit log names only the settings whose value changed.
-  const current = await env.DB.prepare('SELECT * FROM space_settings WHERE id = 1').first<Record<string, unknown>>();
+  const current = await c.env.DB.prepare('SELECT * FROM space_settings WHERE id = 1').first<Record<string, unknown>>();
   for (const [column, value] of updates) {
     if (current?.[column] === value) updates.delete(column);
   }
   if (updates.size > 0) {
     const columns = [...updates.keys()];
-    await env.DB.prepare(`UPDATE space_settings SET ${columns.map((col) => `${col} = ?`).join(', ')}, updated_at = ? WHERE id = 1`)
+    await c.env.DB.prepare(`UPDATE space_settings SET ${columns.map((col) => `${col} = ?`).join(', ')}, updated_at = ? WHERE id = 1`)
       .bind(...updates.values(), nowSql())
       .run();
-    const space = await loadSpace(env.DB);
-    await recordAuditLog(env.DB, {
+    const space = await loadSpace(c.env.DB);
+    await recordAuditLog(c.env.DB, {
       user,
       action: 'スペース設定を更新',
       category: 'space',
       target: space?.space_name ?? '',
       details: { changed: columns },
-      request,
+      request: c.req.raw,
     });
     return json({ space });
   }
-  return json({ space: await loadSpace(env.DB) });
+  return json({ space: await loadSpace(c.env.DB) });
 });
