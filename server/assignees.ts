@@ -1,5 +1,5 @@
-import { and, eq, sql } from 'drizzle-orm';
-import type { SQL } from 'drizzle-orm';
+import { and, asc, eq, fillPlaceholders, isNotNull, sql } from 'drizzle-orm';
+import type { Query, SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { attachCategories, categoryHydrationStatement } from './categories.ts';
 import type { CategoryHydrationRow, IssueCategoryHydration } from './categories.ts';
@@ -261,31 +261,35 @@ export function sameIdList(a: number[], b: number[]): boolean {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);
 }
 
+let peopleHydrationQueries: [Query, Query] | undefined;
+
 export function peopleHydrationStatements(
   db: D1Database,
   idsJson: string
 ): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
-  return [
-    db
-      .prepare(
-        `SELECT ia.issue_id, ia.role, u.id, u.user_id, u.name, u.avatar_color
-           FROM issue_assignees ia
-           JOIN users u ON u.id = ia.user_id
-          WHERE ia.issue_id IN (SELECT value FROM json_each(?))
-          ORDER BY ia.issue_id ASC, ia.rowid ASC`
-      )
-      .bind(idsJson),
-    db
-      .prepare(
-        `SELECT ib.issue_id, ib.user_id, u.name, u.avatar_color
-           FROM issue_ball_holders ib
-           JOIN users u ON u.id = ib.user_id
-          WHERE ib.issue_id IN (SELECT value FROM json_each(?))
-            AND ib.user_id IS NOT NULL`
-      )
-      .bind(idsJson),
-    categoryHydrationStatement(db, idsJson),
-  ];
+  if (!peopleHydrationQueries) {
+    const q = orm(db);
+    const { issue_id, role } = issueAssignees;
+    const { id, user_id, name, avatar_color } = users;
+    const ids = sql.param(sql.placeholder('idsJson'));
+    peopleHydrationQueries = [
+      q
+        .select({ issue_id, role, id, user_id, name, avatar_color })
+        .from(issueAssignees)
+        .innerJoin(users, eq(users.id, issueAssignees.user_id))
+        .where(sql`${issueAssignees.issue_id} IN (SELECT value FROM json_each(${ids}))`)
+        .orderBy(asc(issueAssignees.issue_id), sql`${issueAssignees}.rowid ASC`)
+        .toSQL(),
+      q
+        .select({ issue_id: issueBallHolders.issue_id, user_id: issueBallHolders.user_id, name, avatar_color })
+        .from(issueBallHolders)
+        .innerJoin(users, eq(users.id, issueBallHolders.user_id))
+        .where(and(sql`${issueBallHolders.issue_id} IN (SELECT value FROM json_each(${ids}))`, isNotNull(issueBallHolders.user_id)))
+        .toSQL(),
+    ];
+  }
+  const statement = ({ sql: text, params }: Query) => db.prepare(text).bind(...fillPlaceholders(params, { idsJson }));
+  return [statement(peopleHydrationQueries[0]), statement(peopleHydrationQueries[1]), categoryHydrationStatement(db, idsJson)];
 }
 
 export async function applyPeopleHydration<T extends HydratableIssue>(
