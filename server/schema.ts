@@ -6,6 +6,7 @@ import { sql } from 'drizzle-orm';
 import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 import type {
   AiProvider,
+  CliAuthRequestRow,
   CustomFieldRow,
   NotificationMode,
   RecentlyViewedRow,
@@ -72,6 +73,21 @@ export const auditLogs = sqliteTable('audit_logs', {
   created_at: text().notNull().default(now),
   user_agent: text().notNull().default(''),
   location: text().notNull().default(''),
+});
+
+export const cliAuthRequests = sqliteTable('cli_auth_requests', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  device_code_hash: text().notNull(),
+  user_code_hash: text().notNull(),
+  client_name: text().notNull().default(''),
+  client_version: text().notNull().default(''),
+  requester_ip: text().notNull().default(''),
+  requester_location: text().notNull().default(''),
+  status: text().$type<CliAuthRequestRow['status']>().notNull().default('pending'),
+  approved_by: integer(),
+  key_expires_at: text(),
+  expires_at: text().notNull(),
+  created_at: text().notNull().default(now),
 });
 
 export const mfaChallenges = sqliteTable('mfa_challenges', {

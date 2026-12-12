@@ -2,14 +2,17 @@
  * Browser sign-in for the tasklog CLI (OAuth device authorization shape): only SHA-256 hashes of
  * device_code and user_code are stored, and the API key is created only when the CLI collects it.
  */
+import { and, eq, exists, gt, lte, ne, notExists, or, sql } from 'drizzle-orm';
 import * as v from 'valibot';
 import { recordAuditLog, requestLocation } from './audit.ts';
 import { newApiKey, randomHex, sessionTokenHash, sha256Hex, sqlTime } from './auth.ts';
 import { error, json, nowSql } from './http.ts';
 import { getClientIp } from './ip-guard.ts';
+import { orm } from './orm.ts';
 import { clientRateKey, consumeRateLimit, isRateLimited, rateLimitError } from './rate-limit.ts';
 import type { RateLimitRule, RateLimitVerdict } from './rate-limit.ts';
-import type { AuthUser, CliAuthRequestRow, UserRow } from './types.ts';
+import { apiKeys, cliAuthRequests, sessions, users } from './schema.ts';
+import type { AuthUser, CliAuthRequestRow } from './types.ts';
 
 const CLI_AUTH_TTL_SEC = 600;
 const CLI_AUTH_POLL_INTERVAL_SEC = 3;
@@ -27,7 +30,6 @@ const POLL_LIMIT = { limit: 60, windowSec: 60 };
 const MISS_LIMIT = { limit: 30, windowSec: 900 };
 const CODE_MISS_LIMIT = { limit: 30, windowSec: 600 };
 
-type ApproverRow = Pick<UserRow, 'id' | 'user_id' | 'name' | 'email' | 'status'>;
 type PollRequestRow = Pick<CliAuthRequestRow, 'id' | 'client_name' | 'status' | 'approved_by' | 'key_expires_at'> & { lapsed: number };
 export type CliAuthRequestView = Pick<
   CliAuthRequestRow,
@@ -65,6 +67,9 @@ function newUserCode(): string {
 const formatUserCode = (code: string): string => `${code.slice(0, 4)}-${code.slice(4)}`;
 const normalizeUserCode = (input: string): string => input.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 const notFound = (): Response => error('この確認コードは無効か、期限が切れています', 404, 'CLI_AUTH_NOT_FOUND');
+const dbNow = sql`datetime('now')`;
+const lapsed = sql<number>`${cliAuthRequests.expires_at} <= ${dbNow}`;
+const one = { one: sql`1` };
 
 // These routes take no sign-in, so a full bucket is only read: a flood past the limit writes nothing to D1.
 async function countRequest(db: D1Database, rule: RateLimitRule): Promise<RateLimitVerdict> {
@@ -83,16 +88,23 @@ export async function startCliAuth(db: D1Database, request: Request, body: unkno
   const clientVersion = clean(parsed.output.client_version, 32);
   const location = requestLocation(request);
   const expiresAt = sqlTime(Date.now() + CLI_AUTH_TTL_SEC * 1000);
-  const insert = db.prepare(
-    `INSERT OR IGNORE INTO cli_auth_requests
-       (device_code_hash, user_code_hash, client_name, client_version, requester_ip, requester_location, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  );
   for (let attempt = 0; attempt < 3; attempt++) {
     const deviceCode = randomHex(32);
     const userCode = newUserCode();
     const [deviceCodeHash, userCodeHash] = await Promise.all([sha256Hex(deviceCode), sha256Hex(userCode)]);
-    const res = await insert.bind(deviceCodeHash, userCodeHash, clientName, clientVersion, getClientIp(request), location, expiresAt).run();
+    const res = await orm(db)
+      .insert(cliAuthRequests)
+      .values({
+        device_code_hash: deviceCodeHash,
+        user_code_hash: userCodeHash,
+        client_name: clientName,
+        client_version: clientVersion,
+        requester_ip: getClientIp(request),
+        requester_location: location,
+        expires_at: expiresAt,
+      })
+      .onConflictDoNothing()
+      .run();
     if (res.meta.changes === 1) {
       const shown = formatUserCode(userCode);
       return json(
@@ -117,13 +129,12 @@ export async function pollCliAuth(db: D1Database, request: Request, body: unknow
   const deviceCode = parsed.output.device_code;
   if (!DEVICE_CODE_PATTERN.test(deviceCode)) return notFound();
   const ip = clientRateKey(request);
-  const row = await db
-    .prepare(
-      `SELECT id, client_name, status, approved_by, key_expires_at, expires_at <= datetime('now') AS lapsed
-         FROM cli_auth_requests WHERE device_code_hash = ?`
-    )
-    .bind(await sha256Hex(deviceCode))
-    .first<PollRequestRow>();
+  const { id, client_name, status, approved_by, key_expires_at, device_code_hash } = cliAuthRequests;
+  const row = await orm(db)
+    .select({ id, client_name, status, approved_by, key_expires_at, lapsed })
+    .from(cliAuthRequests)
+    .where(eq(device_code_hash, await sha256Hex(deviceCode)))
+    .get();
   if (!row) {
     const miss = await countRequest(db, { key: `cliauth:miss:${ip}`, ...MISS_LIMIT });
     return miss.allowed ? notFound() : rateLimitError(miss.retryAfterSec);
@@ -140,28 +151,43 @@ export async function pollCliAuth(db: D1Database, request: Request, body: unknow
 async function collectKey(db: D1Database, request: Request, row: PollRequestRow): Promise<Response> {
   const memo = row.client_name ? `tasklog CLI（${row.client_name}）` : 'tasklog CLI';
   const apiKey = newApiKey();
-  const [created, , , approverRes] = await db.batch([
-    db
-      .prepare(
-        `INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at)
-         SELECT u.id, ?, ?, r.key_expires_at, ?
-           FROM cli_auth_requests r JOIN users u ON u.id = r.approved_by
-          WHERE r.id = ? AND r.status = 'approved' AND r.expires_at > datetime('now') AND u.status = 'active'`
-      )
-      .bind(apiKey, memo, nowSql(), row.id),
-    db
-      .prepare("UPDATE cli_auth_requests SET status = 'consumed' WHERE id = ? AND EXISTS (SELECT 1 FROM api_keys WHERE api_key = ?)")
-      .bind(row.id, apiKey),
-    db
-      .prepare(
-        `UPDATE cli_auth_requests SET status = 'denied'
-          WHERE id = ? AND status = 'approved'
-            AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = cli_auth_requests.approved_by AND u.status = 'active')`
-      )
-      .bind(row.id),
-    db.prepare('SELECT id, user_id, name, email, status FROM users WHERE id = ?').bind(row.approved_by),
+  const o = orm(db);
+  const r = cliAuthRequests;
+  const keyExists = o.select(one).from(apiKeys).where(eq(apiKeys.api_key, apiKey));
+  const approverActive = o
+    .select(one)
+    .from(users)
+    .where(and(eq(users.id, r.approved_by), eq(users.status, 'active')));
+  const [created, , , approvers] = await o.batch([
+    o.insert(apiKeys).select(
+      o
+        .select({
+          id: sql`null`.as('id'),
+          user_id: users.id,
+          api_key: sql`${apiKey}`.as('api_key'),
+          memo: sql`${memo}`.as('memo'),
+          expires_at: r.key_expires_at,
+          last_used_at: sql`null`.as('last_used_at'),
+          created_at: sql`${nowSql()}`.as('created_at'),
+        })
+        .from(r)
+        .innerJoin(users, eq(users.id, r.approved_by))
+        .where(and(eq(r.id, row.id), eq(r.status, 'approved'), gt(r.expires_at, dbNow), eq(users.status, 'active')))
+    ),
+    o
+      .update(r)
+      .set({ status: 'consumed' })
+      .where(and(eq(r.id, row.id), exists(keyExists))),
+    o
+      .update(r)
+      .set({ status: 'denied' })
+      .where(and(eq(r.id, row.id), eq(r.status, 'approved'), notExists(approverActive))),
+    o
+      .select({ id: users.id, user_id: users.user_id, name: users.name, email: users.email, status: users.status })
+      .from(users)
+      .where(eq(users.id, sql.param(row.approved_by))),
   ]);
-  const approver = approverRes.results[0] as ApproverRow | undefined;
+  const approver = approvers.at(0);
   if (created.meta.changes !== 1 || !approver) return json({ status: approver?.status === 'active' ? 'expired' : 'denied' });
 
   await recordAuditLog(db, {
@@ -192,14 +218,13 @@ async function findByUserCode(
   const check = await isRateLimited(db, key, CODE_MISS_LIMIT.limit);
   if (!check.allowed) return { denied: rateLimitError(check.retryAfterSec) };
 
-  const row = await db
-    .prepare(
-      `SELECT id, client_name, client_version, requester_ip, requester_location, created_at, expires_at, status,
-              expires_at <= datetime('now') AS lapsed
-         FROM cli_auth_requests WHERE user_code_hash = ?`
-    )
-    .bind(await sha256Hex(normalized))
-    .first<UserCodeRequestRow>();
+  const { id, client_name, client_version, requester_ip, requester_location, created_at, expires_at, status, user_code_hash } =
+    cliAuthRequests;
+  const row = await orm(db)
+    .select({ id, client_name, client_version, requester_ip, requester_location, created_at, expires_at, status, lapsed })
+    .from(cliAuthRequests)
+    .where(eq(user_code_hash, await sha256Hex(normalized)))
+    .get();
   if (!row) {
     const miss = await consumeRateLimit(db, { key, ...CODE_MISS_LIMIT });
     return { denied: miss.allowed ? notFound() : rateLimitError(miss.retryAfterSec) };
@@ -241,16 +266,27 @@ export async function decideCliAuthRequest(
   if (action === 'approve' && !tokenHash) return error('ログインが必要です', 401, 'UNAUTHORIZED');
   const status = action === 'approve' ? 'approved' : 'denied';
   const keyExpiresAt = action === 'approve' && lifetime !== null ? sqlTime(Date.now() + lifetime * 24 * 60 * 60 * 1000) : null;
-  const res = await db
-    .prepare(
-      `UPDATE cli_auth_requests SET status = ?, approved_by = ?, key_expires_at = ?
-        WHERE id = ? AND status = 'pending' AND expires_at > datetime('now')
-          AND (? != 'approved' OR (
-            EXISTS (SELECT 1 FROM users u WHERE u.id = ? AND u.status = 'active')
-            AND EXISTS (SELECT 1 FROM sessions s WHERE s.token_hash = ? AND s.user_id = ? AND s.expires_at > datetime('now'))
-          ))`
+  const o = orm(db);
+  const r = cliAuthRequests;
+  const userActive = o
+    .select(one)
+    .from(users)
+    .where(and(eq(users.id, user.id), eq(users.status, 'active')));
+  const sessionLive = o
+    .select(one)
+    .from(sessions)
+    .where(and(eq(sessions.token_hash, sql.param(tokenHash)), eq(sessions.user_id, user.id), gt(sessions.expires_at, dbNow)));
+  const res = await o
+    .update(r)
+    .set({ status, approved_by: action === 'approve' ? user.id : null, key_expires_at: keyExpiresAt })
+    .where(
+      and(
+        eq(r.id, found.row.id),
+        eq(r.status, 'pending'),
+        gt(r.expires_at, dbNow),
+        or(ne(sql.param(status), 'approved'), and(exists(userActive), exists(sessionLive)))
+      )
     )
-    .bind(status, action === 'approve' ? user.id : null, keyExpiresAt, found.row.id, status, user.id, tokenHash, user.id)
     .run();
   if (res.meta.changes !== 1) return error('このログイン要求は既に処理されたか、期限が切れています', 409, 'CLI_AUTH_NOT_PENDING');
 
@@ -267,9 +303,9 @@ export async function decideCliAuthRequest(
 
 /** Deletes requests that lapsed more than an hour ago. Called from the hourly cron. */
 export async function pruneCliAuthRequests(db: D1Database, nowMs = Date.now()): Promise<number> {
-  const res = await db
-    .prepare('DELETE FROM cli_auth_requests WHERE expires_at <= ?')
-    .bind(sqlTime(nowMs - PRUNE_AFTER_MS))
+  const res = await orm(db)
+    .delete(cliAuthRequests)
+    .where(lte(cliAuthRequests.expires_at, sqlTime(nowMs - PRUNE_AFTER_MS)))
     .run();
   return res.meta.changes;
 }
