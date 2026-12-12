@@ -1,11 +1,11 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import * as v from 'valibot';
 import { safeJsonParse } from './http.ts';
 import type { ChangeLogEntry } from './issues.ts';
-import { orm } from './orm.ts';
-import { issueCategories } from './schema.ts';
+import { orm, rawBatchItem } from './orm.ts';
+import { issueCategories, issues } from './schema.ts';
 import type { RequestBody } from './types.ts';
 
 export interface IssueCategory {
@@ -144,12 +144,13 @@ export async function readCategoryChange(
   if (parsed.error !== null) return { error: parsed.error, change: null };
   const next = parsed.ids;
   if (next === undefined) return { error: null, change: null };
+  const version = rawBatchItem(db, orm(db).select({ updated_at: issues.updated_at }).from(issues).where(eq(issues.id, issue.id)));
   // Read in one batch, so the version is the one the list was read at. It is null when the issue is gone.
-  const [{ results }, version] = await db.batch<CategoryHydrationRow & { updated_at: string }>([
+  const [{ results }, versionRes] = await db.batch<CategoryHydrationRow>([
     categoryHydrationStatement(db, JSON.stringify([issue.id])),
-    db.prepare('SELECT updated_at FROM issues WHERE id = ?').bind(issue.id),
+    version.statement,
   ]);
-  const readAt = version.results[0]?.updated_at ?? null;
+  const readAt = version.rows(versionRes)[0]?.updated_at ?? null;
   const current = results.map((row) => row.id);
   const sameList = current[0] === next[0] && current.length === next.length && current.every((id) => next.includes(id));
   // The first one listed is the primary, unless an old Worker cleared the primary: then it is one of the others, and
@@ -189,6 +190,9 @@ export function categoryRemovalStatements(
   userId: number,
   now: string
 ): D1PreparedStatement[] {
+  const q = orm(db);
+  const projectIssues = q.select({ id: issues.id }).from(issues).where(eq(issues.project_id, projectId));
+  const primary = q.select({ category_id: issues.category_id }).from(issues).where(eq(issues.id, issueCategories.issue_id));
   return [
     db
       .prepare(
@@ -211,11 +215,9 @@ export function categoryRemovalStatements(
       )
       .bind(categoryId, projectId, now, userId),
     // The category that became the primary is no longer one of the others.
-    db
-      .prepare(
-        `DELETE FROM issue_categories WHERE issue_id IN (SELECT id FROM issues WHERE project_id = ?)
-            AND category_id = (SELECT i.category_id FROM issues i WHERE i.id = issue_categories.issue_id)`
-      )
-      .bind(projectId),
+    rawBatchItem(
+      db,
+      q.delete(issueCategories).where(and(inArray(issueCategories.issue_id, projectIssues), eq(issueCategories.category_id, primary)))
+    ).statement,
   ];
 }
