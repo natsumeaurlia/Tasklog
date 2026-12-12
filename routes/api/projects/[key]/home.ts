@@ -1,9 +1,12 @@
+import { and, count, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
 import { json, safeJsonParse } from '#server/http.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { issueCategories, issues } from '#server/schema.ts';
 import type { CategoryRow, MilestoneRow, ProjectMemberRow, StatusRow, UserRow } from '#server/types.ts';
 
 type StatusStat = Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'> & { count: number };
@@ -32,13 +35,6 @@ const MAX_BURNDOWN_DAYS = 730;
  * or else the last one that ended. An issue counts from the day it was added until the day a status change
  * closed it; an issue without status changes stays in the state it has now.
  */
-type IssueStatAggRow = {
-  status_id: number | null;
-  milestone_id: number | null;
-  category_id: number | null;
-  cnt: number;
-};
-
 async function buildBurndown(
   db: D1Database,
   statuses: Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'>[],
@@ -137,6 +133,24 @@ export const GET = defineHandler(async (c) => {
 
   const activityFilter = url.searchParams.get('activityFilter') || 'all';
   const actTypeClause = buildActivityTypeClause(activityFilter);
+  const db = orm(env.DB);
+  const issueAgg = rawBatchItem(
+    env.DB,
+    db
+      .select({ status_id: issues.status_id, milestone_id: issues.milestone_id, category_id: issues.category_id, cnt: count().as('cnt') })
+      .from(issues)
+      .where(eq(issues.project_id, project.id))
+      .groupBy(issues.status_id, issues.milestone_id, issues.category_id)
+  );
+  const otherCategories = rawBatchItem(
+    env.DB,
+    db
+      .select({ status_id: issues.status_id, category_id: issueCategories.category_id, cnt: count().as('cnt') })
+      .from(issueCategories)
+      .innerJoin(issues, eq(issues.id, issueCategories.issue_id))
+      .where(and(eq(issues.project_id, project.id), sql`${issueCategories.category_id} IS NOT ${issues.category_id}`))
+      .groupBy(issues.status_id, issueCategories.category_id)
+  );
 
   const [statusesRes, milestonesRes, categoriesRes, issueAggRes, otherCategoriesRes, membersRes, activitiesRes] = await env.DB.batch([
     env.DB.prepare('SELECT id, name, color, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order ASC').bind(project.id),
@@ -145,16 +159,9 @@ export const GET = defineHandler(async (c) => {
     ).bind(project.id),
     env.DB.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY name ASC').bind(project.id),
     // Single covering index scan across `idx_issues_proj_stats` computes status, milestone, and category stats together.
-    env.DB.prepare(
-      'SELECT status_id, milestone_id, category_id, COUNT(*) as cnt FROM issues WHERE project_id = ? GROUP BY status_id, milestone_id, category_id'
-    ).bind(project.id),
+    issueAgg.statement,
     // Non-primary categories attached to issues, which the primary-column aggregation above does not count.
-    env.DB.prepare(
-      `SELECT i.status_id, ic.category_id, COUNT(*) AS cnt
-         FROM issue_categories ic JOIN issues i ON i.id = ic.issue_id
-        WHERE i.project_id = ? AND ic.category_id IS NOT i.category_id
-        GROUP BY i.status_id, ic.category_id`
-    ).bind(project.id),
+    otherCategories.statement,
     env.DB.prepare(
       `SELECT u.id, u.name, u.avatar_color, CASE WHEN u.role = 'guest' THEN 'member' ELSE pm.role END AS role
          FROM project_members pm JOIN users u ON u.id = pm.user_id
@@ -203,7 +210,7 @@ export const GET = defineHandler(async (c) => {
     if (closed) cur.closed += cnt;
     totals.set(id, cur);
   };
-  for (const row of issueAggRes.results as IssueStatAggRow[]) {
+  for (const row of issueAgg.rows(issueAggRes)) {
     const cnt = Number(row.cnt) || 0;
     const closed = isClosed(row.status_id);
     if (row.status_id !== null) statusTotals.set(row.status_id, (statusTotals.get(row.status_id) || 0) + cnt);
@@ -215,7 +222,7 @@ export const GET = defineHandler(async (c) => {
       if (closed) uncategorized.closed_count += cnt;
     }
   }
-  for (const row of otherCategoriesRes.results as { status_id: number | null; category_id: number; cnt: number }[]) {
+  for (const row of otherCategories.rows(otherCategoriesRes)) {
     tally(categoryTotals, row.category_id, Number(row.cnt) || 0, isClosed(row.status_id));
   }
 
