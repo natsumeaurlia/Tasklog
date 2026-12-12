@@ -7,7 +7,7 @@ import { orm } from '#server/orm.ts';
 import { projectFallback, requireProject } from '#server/projects.ts';
 import { checkRecurringReferences, computeNextRunAt, formatSqlUtc, getRecurringRuleById, parseRecurringInput } from '#server/recurring.ts';
 import { recurringIssues } from '#server/schema.ts';
-import type { AuthUser, ProjectRow, RecurringIssueRow } from '#server/types.ts';
+import type { AuthUser, ProjectRow } from '#server/types.ts';
 
 type MutationGuard =
   { denied: Response; user: null; project: null; ruleId: 0 } | { denied: null; user: AuthUser; project: ProjectRow; ruleId: number };
@@ -15,6 +15,27 @@ type MutationGuard =
 const deny = (denied: Response): MutationGuard => ({ denied, user: null, project: null, ruleId: 0 });
 
 const ruleOf = (projectId: number, ruleId: number) => and(eq(recurringIssues.id, ruleId), eq(recurringIssues.project_id, projectId));
+
+// The columns PATCH reads, all from 0006. Whether naming updated_by (0011) fails where it is missing depends on the engine.
+const patchReads = {
+  name: recurringIssues.name,
+  summary_template: recurringIssues.summary_template,
+  description_template: recurringIssues.description_template,
+  issue_type_id: recurringIssues.issue_type_id,
+  priority_id: recurringIssues.priority_id,
+  assignee_id: recurringIssues.assignee_id,
+  category_id: recurringIssues.category_id,
+  milestone_id: recurringIssues.milestone_id,
+  frequency: recurringIssues.frequency,
+  interval_value: recurringIssues.interval_value,
+  day_of_week: recurringIssues.day_of_week,
+  day_of_month: recurringIssues.day_of_month,
+  run_hour: recurringIssues.run_hour,
+  timezone: recurringIssues.timezone,
+  due_offset_days: recurringIssues.due_offset_days,
+  active: recurringIssues.active,
+  next_run_at: recurringIssues.next_run_at,
+};
 
 async function requireRuleMutation(c: CloudContext, id: string): Promise<MutationGuard> {
   const { denied, user, project, role } = await requireProject(c);
@@ -31,9 +52,7 @@ export const PATCH = defineHandler(async (c) => {
   const { denied, user, project, ruleId } = await requireRuleMutation(c, id);
   if (denied) return denied;
 
-  const existing = await c.env.DB.prepare('SELECT * FROM recurring_issues WHERE id = ? AND project_id = ?')
-    .bind(ruleId, project.id)
-    .first<RecurringIssueRow>();
+  const existing = await orm(c.env.DB).select(patchReads).from(recurringIssues).where(ruleOf(project.id, ruleId)).get();
   if (!existing) return error('繰り返しタスクが見つかりません', 404, 'NOT_FOUND');
 
   const body = await parseBody(c.req.raw);
