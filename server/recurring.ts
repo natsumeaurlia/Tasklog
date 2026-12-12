@@ -6,6 +6,7 @@ import { extractMentions } from './http.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { orm } from './orm.ts';
 import { issues } from './schema.ts';
+import type { recurringIssues } from './schema.ts';
 import type {
   AuthUser,
   Env,
@@ -324,6 +325,7 @@ const RuleDetails = v.object({
   ),
 });
 export type ValidatedRecurringInput = v.InferOutput<typeof RuleBasics> & v.InferOutput<typeof RuleDetails>;
+type StoredRuleInput = Pick<typeof recurringIssues.$inferSelect, keyof ValidatedRecurringInput>;
 
 /** The value each field of a new rule has before the request sets it. */
 const NEW_RULE = {
@@ -349,7 +351,7 @@ const NEW_RULE = {
  */
 export function parseRecurringInput(
   body: RequestBody,
-  existing: RecurringIssueRow | null
+  existing: StoredRuleInput | null
 ): { error: string; input: null } | { error: null; input: ValidatedRecurringInput } {
   const raw = { ...NEW_RULE, ...existing, ...body };
   const basics = v.safeParse(RuleBasics, raw, { abortEarly: true });
@@ -370,7 +372,7 @@ export async function checkRecurringReferences(
   db: D1Database,
   projectId: number,
   input: ValidatedRecurringInput,
-  existing: RecurringIssueRow | null
+  existing: StoredRuleInput | null
 ): Promise<string | null> {
   const checks: { stmt: D1PreparedStatement; message: string }[] = [];
   const owned: [keyof Pick<ValidatedRecurringInput, 'issue_type_id' | 'category_id' | 'milestone_id'>, string, string][] = [
