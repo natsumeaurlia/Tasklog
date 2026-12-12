@@ -1,3 +1,4 @@
+import { asc, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
@@ -5,9 +6,11 @@ import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.ts';
 import { IssueValidationError, PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { customFields as customFieldsTable } from '#server/schema.ts';
 import { dueTimeOrderSql, resolveTimes } from '#server/time-of-day.ts';
-import type { CustomFieldRow, IssueRow } from '#server/types.ts';
+import type { IssueRow } from '#server/types.ts';
 
 type IssueListItem = IssueRow & {
   project_key: string;
@@ -180,6 +183,11 @@ export const GET = defineHandler(async (c) => {
   const countFrom = needsStatusInFilter ? 'FROM issues i LEFT JOIN statuses st ON st.id = i.status_id' : 'FROM issues i';
 
   if (isCsv) {
+    const { id, name, project_id, display_order } = customFieldsTable;
+    const cfItem = rawBatchItem(
+      env.DB,
+      orm(env.DB).select({ id, name }).from(customFieldsTable).where(eq(project_id, project.id)).orderBy(asc(display_order), asc(id))
+    );
     const [csvRes, cfRes] = await env.DB.batch([
       env.DB.prepare(
         `SELECT i.*, p.project_key,
@@ -202,10 +210,10 @@ export const GET = defineHandler(async (c) => {
            WHERE ${where.join(' AND ')}
            ORDER BY ${sortCol} ${orderDir}${timeSort}, i.key_id DESC`
       ).bind(...params),
-      env.DB.prepare('SELECT id, name FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
+      cfItem.statement,
     ]);
     const issues = await hydrateIssuesWithPeople(env.DB, csvRes.results as IssueListItem[]);
-    const customFields = cfRes.results as Pick<CustomFieldRow, 'id' | 'name'>[];
+    const customFields = cfItem.rows(cfRes);
     const headers = [
       'キー',
       '種別',
