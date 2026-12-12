@@ -7,6 +7,8 @@ import { isGuestRole, projectRole } from '#server/projects.ts';
 import { activities, issueComments, issues, stars, wikis } from '#server/schema.ts';
 
 type TargetProject = { project_id: number | null; is_internal: number };
+// Qualified, so a DB without the column fails as before instead of SQLite reading the name as a string.
+const wikiInternal = sql`${wikis}.${wikis.is_internal}`.mapWith(wikis.is_internal);
 
 /** The project a star target belongs to: no row when the target does not exist, null for a space-wide activity. */
 const TARGET_PROJECT: Record<string, (d1: D1Database, id: number) => Promise<TargetProject | null | undefined>> = {
@@ -23,8 +25,7 @@ const TARGET_PROJECT: Record<string, (d1: D1Database, id: number) => Promise<Tar
       .innerJoin(issues, eq(issues.id, issueComments.issue_id))
       .where(eq(issueComments.id, id))
       .get(),
-  // wikis.is_internal came by ALTER. Where it is missing, a one-table Drizzle select reads its quoted name as a string instead of failing.
-  wiki: (d1, id) => d1.prepare('SELECT project_id, is_internal FROM wikis WHERE id = ?').bind(id).first<TargetProject>(),
+  wiki: (d1, id) => orm(d1).select({ project_id: wikis.project_id, is_internal: wikiInternal }).from(wikis).where(eq(wikis.id, id)).get(),
   activity: (d1, id) =>
     orm(d1)
       .select({
