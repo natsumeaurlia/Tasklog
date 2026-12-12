@@ -1,11 +1,11 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { claimInlineAttachments } from '#server/files.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled, upsertSearchIndex } from '#server/jp-search.ts';
-import { orm } from '#server/orm.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
 import { wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -29,7 +29,7 @@ export const GET = defineHandler(async (c) => {
   const q = (url.searchParams.get('q') || '').trim();
   const tag = (url.searchParams.get('tag') || '').trim();
 
-  let sql = `SELECT w.id, w.project_id, w.name, w.tags_json, w.version, w.is_internal, w.created_at, w.updated_at,
+  let listSql = `SELECT w.id, w.project_id, w.name, w.tags_json, w.version, w.is_internal, w.created_at, w.updated_at,
                       u.name as updated_by_name,
                       COALESCE(sc.star_count, 0) as star_count
                FROM wikis w
@@ -46,32 +46,37 @@ export const GET = defineHandler(async (c) => {
     await ensureSearchIndexBackfilled(env.DB);
     const ftsQuery = buildFtsQuery(q);
     if (ftsQuery !== null) {
-      sql +=
+      listSql +=
         " AND w.id IN (SELECT m.entity_id FROM search_index_fts JOIN search_index_meta m ON m.id = search_index_fts.rowid WHERE search_index_fts MATCH ? AND m.entity_type = 'wiki' AND m.project_id = ?)";
       params.push(ftsQuery, project.id);
     } else {
       const pattern = containsLikePattern(q);
-      sql += " AND (w.name LIKE ? ESCAPE '\\' OR w.content LIKE ? ESCAPE '\\')";
+      listSql += " AND (w.name LIKE ? ESCAPE '\\' OR w.content LIKE ? ESCAPE '\\')";
       params.push(pattern, pattern);
     }
   }
   if (tag) {
-    sql += ' AND w.tags_json LIKE ?';
+    listSql += ' AND w.tags_json LIKE ?';
     params.push(`%"${tag}"%`);
   }
   // char(1) for `/` sorts a page's descendants before siblings such as `a-b` and `a b`.
-  sql += " ORDER BY CASE WHEN w.name = 'Home' OR w.name GLOB 'Home/*' THEN 0 ELSE 1 END, replace(w.name, '/', char(1)) ASC";
+  listSql += " ORDER BY CASE WHEN w.name = 'Home' OR w.name GLOB 'Home/*' THEN 0 ELSE 1 END, replace(w.name, '/', char(1)) ASC";
   // Tags follow plain page-name order with Home first, not the nested order of the list.
-  const tagOrder = q || tag ? '' : " ORDER BY CASE WHEN name = 'Home' THEN 0 ELSE 1 END, name";
+  const tagOrder = q || tag ? [] : [sql`CASE WHEN ${wikis.name} = 'Home' THEN 0 ELSE 1 END`, wikis.name];
+  const tagList = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ tags_json: wikis.tags_json })
+      .from(wikis)
+      .where(and(eq(wikis.project_id, project.id), guest ? sql`${wikis.is_internal} = 0` : undefined))
+      .orderBy(...tagOrder)
+  );
 
-  const [list, tagRows] = await env.DB.batch([
-    env.DB.prepare(sql).bind(...params),
-    env.DB.prepare(`SELECT tags_json FROM wikis WHERE project_id = ? ${guest ? 'AND is_internal = 0' : ''}${tagOrder}`).bind(project.id),
-  ]);
+  const [list, tagRows] = await env.DB.batch([env.DB.prepare(listSql).bind(...params), tagList.statement]);
   const allWikis = (list.results as WikiListItem[]).map((w) => ({ ...w, tags: safeJsonParse(w.tags_json, []) }));
 
   const tagCounts: Record<string, number> = {};
-  for (const r of tagRows.results as Pick<WikiRow, 'tags_json'>[]) {
+  for (const r of tagList.rows(tagRows)) {
     for (const t of safeJsonParse(r.tags_json, [])) {
       tagCounts[t] = (tagCounts[t] || 0) + 1;
     }
