@@ -19,52 +19,127 @@ jobs:
       contents: write
       issues: write
       pull-requests: write
-      id-token: write
-      attestations: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag_name }}
+      created: ${{ steps.release.outputs.release_created }}
     steps:
       - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         id: release
 
-      - if: steps.release.outputs.release_created == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - if: steps.release.outputs.release_created == 'true'
-        uses: ./.github/actions/setup
+  build:
+    needs: release-please
+    if: needs.release-please.outputs.created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.save.outputs.artifact-id }}
+    env:
+      TAG: ${{ needs.release-please.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
       - name: Build release artifacts
-        if: steps.release.outputs.release_created == 'true'
         env:
-          TAG: ${{ steps.release.outputs.tag_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          test "$TAG" = "v$(node -p 'require("./package.json").version')"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          TASKLOG_RELEASE_BUILD_ID="$(node -p 'crypto.randomUUID()')"
+          export TASKLOG_RELEASE_BUILD_ID
+          echo "TASKLOG_RELEASE_BUILD_ID=$TASKLOG_RELEASE_BUILD_ID" >> "$GITHUB_ENV"
           bun run build
           bun run build:cli
           mkdir -p release-assets
           cp cli/dist/tasklog.mjs release-assets/tasklog.mjs
           tar -czf "release-assets/tasklog-dist-$TAG.tar.gz" -C dist client ssr
           (cd release-assets && sha256sum tasklog.mjs "tasklog-dist-$TAG.tar.gz" > SHA256SUMS.txt)
-      - name: Attest build provenance
-        if: steps.release.outputs.release_created == 'true'
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - name: Package the server
+        if: vars.NPM_PUBLISH == 'true'
+        run: bun run build:cli:server
+      - name: Sign the optional Worker update
+        if: vars.NPM_PUBLISH == 'true'
+        env:
+          TASKLOG_PATCH_RANGE: ${{ vars.TASKLOG_PATCH_RANGE }}
+          TASKLOG_UPDATE_SIGNING_KEY: ${{ secrets.TASKLOG_UPDATE_SIGNING_KEY }}
+        run: node scripts/update-manifest.ts
+      - name: Pack and verify the CLI
+        if: vars.NPM_PUBLISH == 'true'
+        run: |
+          cp LICENSE cli/
+          (cd cli && npm pack --ignore-scripts)
+          version="${TAG#v}"
+          archive="cli/tasklog-cli-$version.tgz"
+          mkdir -p "$RUNNER_TEMP/packed"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/packed"
+          test "$(node "$RUNNER_TEMP/packed/package/dist/tasklog.mjs" --version)" = "$version"
+          diff -r cli/dist "$RUNNER_TEMP/packed/package/dist"
+          mv "$archive" release-assets/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: save
         with:
-          subject-path: |
-            release-assets/tasklog.mjs
-            release-assets/tasklog-dist-${{ steps.release.outputs.tag_name }}.tar.gz
-            release-assets/SHA256SUMS.txt
-      - name: Upload release artifacts
-        if: steps.release.outputs.release_created == 'true'
+          name: release-${{ github.run_attempt }}
+          path: release-assets/
+          if-no-files-found: error
+
+  # Re-run failed jobs to retry publication with exactly the same signed bytes and build ID.
+  publish:
+    needs: [release-please, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.release-please.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: release-assets
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Verify release commit
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.release.outputs.tag_name }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+      - name: Attest all release files before publication
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/*
+      - name: Upload missing assets and verify previously uploaded files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" \
-            release-assets/tasklog.mjs \
-            "release-assets/tasklog-dist-$TAG.tar.gz" \
-            release-assets/SHA256SUMS.txt \
-            --clobber
-      # npm trusts this workflow file through OIDC (Trusted Publishing), so no token is stored. Set the repository
-      # variable NPM_PUBLISH to true once npm lists this workflow as the trusted publisher of tasklog-cli.
+          gh release view "$TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/existing"
+          for asset in release-assets/*; do
+            file="${asset##*/}"
+            case "$file" in tasklog-cli-*.tgz) continue ;; esac
+            if grep -Fxq "$file" "$RUNNER_TEMP/existing"; then
+              gh release download "$TAG" --pattern "$file" --dir "$RUNNER_TEMP/previous"
+              cmp "$asset" "$RUNNER_TEMP/previous/$file"
+            else
+              gh release upload "$TAG" "$asset"
+            fi
+          done
+      # npm trusts this workflow through OIDC. No publisher token is stored.
       - name: Publish the CLI to npm
-        if: steps.release.outputs.release_created == 'true' && vars.NPM_PUBLISH == 'true'
+        if: vars.NPM_PUBLISH == 'true'
         run: |
-          bun run build:cli:server
-          cp LICENSE cli/
-          cd cli
-          npm publish --access public
+          version="${TAG#v}"
+          archive="release-assets/tasklog-cli-$version.tgz"
+          test -f "$archive"
+          url="https://registry.npmjs.org/tasklog-cli/-/tasklog-cli-$version.tgz"
+          published="$RUNNER_TEMP/published.tgz"
+          status="$(curl --silent --show-error --output "$published" --write-out '%{http_code}' "$url")"
+          if test "$status" = 404; then
+            npm publish "./$archive" --access public
+            curl --fail --retry 5 --retry-all-errors --output "$published" "$url"
+          else
+            test "$status" = 200
+          fi
+          cmp "$archive" "$published"

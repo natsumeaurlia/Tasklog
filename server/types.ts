@@ -4,6 +4,7 @@ import type { issues } from './schema.ts';
 declare global {
   interface VoidGeneratedEnvBindings {
     WORKERS_AI_MODEL?: string;
+    TASKLOG_VERSION_METADATA?: WorkerVersionMetadata;
     AI_SEARCH?: AiSearchBinding;
     /** The Cloudflare Email binding `void deploy` adds once `email.from` is set. Read only to name the transport. */
     SEND_EMAIL?: SendEmail;

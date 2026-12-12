@@ -31,8 +31,11 @@ npx wrangler login
 npx tasklog-cli@latest deploy
 ```
 
-- 最後に Worker の URL を表示します。最初に登録した人が管理者になるため、すぐ開いて登録します。すぐに登録できないときは、デプロイが終わったら登録より前に `npx wrangler secret put SETUP_TOKEN --name tasklog`（`--name` は Worker の名前）で [`SETUP_TOKEN`](#環境変数) を設定します。設定するまでの間は誰でも最初の管理者になれるので、設定後に開いた登録画面にトークンの欄があることを確かめます。
-- 更新も同じコマンドです。いまの D1・R2 のままマイグレーションを適用し、`workers.dev`・カスタムドメイン・ルート・cron は変えません。
+- 新規デプロイでは CLI が初回登録用の [`SETUP_TOKEN`](#環境変数) を自動生成し、公開時から Worker のシークレットに設定します。最後に端末に一度だけ表示されるトークンを、表示された URL の「セットアップトークン」欄に入力して最初の管理者を登録します。
+- `--yes` または CI では値を出力せず、CLI 設定ディレクトリの `setup/` に所有者だけが読めるファイルを作り、保存先を表示します。管理者登録後にファイルを削除してください。使い捨ての実行環境では事前に環境変数 `SETUP_TOKEN` を指定すると、その値を使い、表示も保存もしません。
+- 再デプロイや途中からの再開では再発行しません。登録前に紛失したら `npx wrangler secret put SETUP_TOKEN --name tasklog`（`--name` は実際の Worker 名）で新しい値に変更してください。
+- 署名付きの公式版では初回配備時に [ワンクリック更新](./docs/updates.md) を選べます。更新専用 Worker が動くので、利用者の GitHub アカウントや CI の設定は不要です。
+- 手動更新も同じコマンドです。いまの D1・R2 のままマイグレーションを適用し、`workers.dev`・カスタムドメイン・ルート・cron は変えません。
 - 版固定は `npx tasklog-cli@<版> deploy`、名前変更は `--name`、確認省略は `--yes` を使います。
 - 失敗したら原因を直して再実行します。
 
@@ -376,6 +379,10 @@ Void がリソース ID を記録した `void.lock.json` が生成された場�
 - `tasklog-cli` で更新後に `bun run deploy` へ戻すときは、`void.config.ts` の `cloudflare` に `routes`（カスタムドメインとルート、なければ `[]`）・`workers_dev`・`preview_urls` を書きます（ないと Void が止めます）。
 
 ### 新しい版への更新
+
+現在の版はプロジェクトのサイドバー下部に表示されます。公式の npm 配布版は、運用者が [ワンクリック更新](./docs/updates.md) を設定すると、指定された管理者だけが互換性を確認済みのパッチを適用できます。初期状態での外部への更新チェックはありません。
+
+ワンクリック更新を利用中に手動配備した場合、配備した署名付き公式版と同じ版の `npx tasklog-cli@<版> update --name <Worker 名>` で再設定してください。ソースからのビルドや署名情報のない版では再設定できません。
 
 変更点は GitHub の [Releases](https://github.com/natsumeaurlia/Tasklog/releases) か `CHANGELOG.md` で確認します。新しいリリースのタグを取り込んでからデプロイします。D1 のマイグレーションは `bun run deploy` が適用します。
 

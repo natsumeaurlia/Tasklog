@@ -27,6 +27,7 @@ async function run(argv: readonly string[], io: Io): Promise<number> {
   if (first === 'auth') return auth(argv.slice(1), io);
   if (first === 'api') return api(argv.slice(1), io);
   if (first === 'mcp') return mcp(argv.slice(1), io);
+  if (first === 'update') return deploy(argv.slice(1), io, true);
   if (first === 'deploy') return deploy(argv.slice(1), io);
   if (first === 'import') return importCommand(argv.slice(1), io);
   if (first === 'file' && second === 'upload') return upload(argv.slice(2), io);

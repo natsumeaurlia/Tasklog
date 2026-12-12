@@ -2,6 +2,7 @@ import { api, bindSelectOnClick, state, esc, toast, navigate, formatDateTime, IC
 import type { ApiData } from '../api.ts';
 import '../css/email.css';
 import '../css/org.css';
+import { showUpdates } from '../updates.ts';
 
 const PROVIDER_LABELS: Record<string, string> = {
   'dev-inbox': 'ローカル受信箱（開発サーバー）',
@@ -34,6 +35,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     { id: 'audit', label: '監査ログ' },
     { id: 'email', label: 'メールセキュリティ設定' },
     { id: 'ai', label: 'AIアシスタント' },
+    ...(state.canUpdate ? [{ id: 'updates', label: 'バージョンと更新' }] : []),
   ];
   let section = navItems.some((n) => n.id === initialSection) ? initialSection : 'access';
 
@@ -415,6 +417,8 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         load();
       };
     });
+
+    if (section === 'updates') showUpdates(container.querySelector<HTMLElement>('.org-main')!, true);
 
     // Bind forms per section
     const aiForm = container.querySelector<HTMLFormElement>('#org-ai-form');

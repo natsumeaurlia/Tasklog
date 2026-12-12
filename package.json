@@ -8,7 +8,7 @@
     "dev": "vite",
     "dev:seed": "node scripts/seed.ts && vite",
     "build": "vite build",
-    "build:cli": "bun build cli/tasklog.ts --target=node --outfile=cli/dist/tasklog.mjs",
+    "build:cli": "bun build cli/tasklog.ts --target=node --outfile=cli/dist/tasklog.mjs && bun build updater/worker.ts --target=browser --outfile=cli/dist/updater.mjs",
     "build:cli:server": "rm -rf cli/dist/server && mkdir -p cli/dist/server && cp -R dist/ssr dist/client cli/dist/server/ && cp -R db/migrations cli/dist/server/migrations && find cli/dist/server -name '*.map' -delete",
     "preview": "vite preview",
     "seed": "node scripts/seed.ts",

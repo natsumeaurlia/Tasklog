@@ -277,6 +277,8 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'PATCH /api/org': RECORDS_ITS_OWN,
   'PATCH /api/space': RECORDS_ITS_OWN,
   'POST /api/org/scim-token': RECORDS_ITS_OWN,
+  'POST /api/org/updates/apply': RECORDS_ITS_OWN,
+  'POST /api/org/updates/notice': 'personal bookkeeping: claims a release notice once',
   'POST /api/ai/chat': RECORDS_ITS_OWN,
   'POST /api/ai/summarize-issue': RECORDS_ITS_OWN,
   'POST /api/stars': 'personal bookkeeping: starring',

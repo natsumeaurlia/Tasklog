@@ -1,4 +1,5 @@
 import './css/notifications.css';
+import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
   state,
@@ -103,8 +104,8 @@ async function renderAuthScreen(initialNotice = '') {
             ${
               mode === 'register' && setupTokenRequired
                 ? `<div class="form-group">
-                    <label class="form-label">セットアップトークン *</label>
-                    <input class="form-control" name="setup_token" type="password" required autocomplete="off" />
+                    <label class="form-label" for="setup-token">セットアップトークン *</label>
+                    <input class="form-control" id="setup-token" name="setup_token" type="password" required autocomplete="off" />
                   </div>`
                 : ''
             }
@@ -125,7 +126,7 @@ async function renderAuthScreen(initialNotice = '') {
           ${
             state.needsSetup
               ? `<div class="auth-hint">
-                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。${setupTokenRequired ? 'デプロイ時に設定した SETUP_TOKEN を入力してください。' : ''}
+                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。${setupTokenRequired ? 'デプロイ時に発行または指定した SETUP_TOKEN を入力してください。' : ''}
                 </div>`
               : ''
           }
@@ -286,6 +287,7 @@ function renderResetPasswordScreen() {
   `;
   const leave = (notice = '') => {
     history.replaceState({}, '', '/');
+    state.canUpdate = false;
     state.user = null;
     renderAuthScreen(notice);
   };
@@ -308,6 +310,7 @@ function renderResetPasswordScreen() {
 
 async function signOut() {
   await api('/api/auth/logout', { method: 'POST' });
+  state.canUpdate = false;
   state.user = null;
   state.projects = [];
   state.projectMeta = null;
@@ -631,6 +634,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 ${ICONS.sparkle}
                 <span>AIで作業を効率化</span>
               </button>
+              <div id="sidebar-version" class="sidebar-version" aria-live="polite"></div>
             </div>
           </aside>
         `
@@ -680,12 +684,17 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     </div>
   `;
 
+  const versionRow = appEl.querySelector<HTMLElement>('#sidebar-version');
+  if (versionRow) showUpdates(versionRow);
+
   // Sidebar collapse
   const collapseBtn = appEl.querySelector<HTMLElement>('#sidebar-collapse-btn');
   if (collapseBtn) {
     collapseBtn.onclick = () => {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed', state.sidebarCollapsed);
+      if (!state.sidebarCollapsed && versionRow?.querySelector('.update-expand') && !versionRow.querySelector('.update-patch'))
+        showUpdates(versionRow);
     };
   }
 
@@ -1331,11 +1340,12 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         <a href="/org" data-nav="/org" class="dropdown-item"><span class="dd-icon">${ICONS.building}</span>組織設定・セキュリティ</a>`
             : ''
         }
-        <div class="dropdown-divider"></div>
+        ${versionMenu()}
         <div class="dropdown-item" id="logout-btn" style="color:#d9383a;"><span class="dd-icon">${ICONS.logout}</span>ログアウト</div>
       `,
       true
     );
+    bindVersionMenu(menu);
     menu.querySelector<HTMLElement>('#logout-btn')!.onclick = signOut;
   };
 
@@ -1637,6 +1647,8 @@ async function bootstrap() {
     const me = await api('/api/bootstrap');
     state.space = me.space;
     state.user = me.user;
+    state.serverBuild = me.build ?? null;
+    state.canUpdate = !!me.canUpdate;
     state.needsSetup = me.needsSetup;
     state.ssoEnabled = !!me.ssoEnabled;
     state.ssoProviderName = me.ssoProviderName || 'SSO';

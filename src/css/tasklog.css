@@ -930,6 +930,75 @@ textarea:focus-visible {
   padding: 14px 12px;
   margin-top: auto;
 }
+.sidebar-version,
+.sidebar-version > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  color: var(--gray-7);
+}
+.sidebar-version {
+  margin-top: 8px;
+}
+.sidebar-version > a {
+  color: inherit;
+}
+.sidebar-version button,
+.version-copy {
+  font: inherit;
+  background: transparent;
+  border: 0;
+  padding: 3px;
+  cursor: pointer;
+  color: inherit;
+}
+.sidebar-version .update-patch,
+.sidebar-version .update-expand {
+  border-radius: 5px;
+  background: var(--brand-tint);
+  color: var(--link);
+  font-size: 11px;
+  padding: 4px 6px;
+  font-weight: 600;
+}
+.sidebar-version button:hover {
+  text-decoration: underline;
+}
+.sidebar-version .update-dismiss {
+  font-size: 15px;
+  line-height: 1;
+}
+.project-sidebar:not(.collapsed) .sidebar-version .update-expand,
+.project-sidebar.collapsed .sidebar-version :is(.update-patch, .update-dismiss),
+.project-sidebar.collapsed .sidebar-version > :not(:has(.update-expand)) {
+  display: none;
+}
+.version-copy.dropdown-item {
+  font-size: 12px;
+  width: 100%;
+}
+.version-copy span {
+  color: var(--link);
+}
+.version-hint {
+  font-size: 12px;
+  padding: 6px 14px;
+  max-width: 240px;
+}
+.update-details {
+  padding: 24px;
+  overflow-wrap: anywhere;
+}
+.update-details p {
+  margin: 12px 0;
+}
+.update-details h3 {
+  margin-top: 24px;
+}
 .sidebar-ai-pill {
   width: 100%;
   height: 34px;

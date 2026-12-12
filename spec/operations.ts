@@ -1047,6 +1047,15 @@ const SECTIONS = [
         ai_enabled: bool('AI アシスタントを有効にする'),
       },
     }),
+    get('org.updates', '/api/org/updates', '更新候補と実行履歴を確認する（更新を許可された管理者のブラウザーのみ）', { access: 'session' }),
+    post('org.updateNotice', '/api/org/updates/notice', '更新候補の初回案内を取得する（更新を許可された管理者のブラウザーのみ）', {
+      access: 'session',
+      body: { candidateId: reqStr('更新候補の ID') },
+    }),
+    post('org.applyUpdate', '/api/org/updates/apply', '登録済みの環境を更新する（更新を許可された管理者のブラウザーのみ）', {
+      access: 'session',
+      body: { candidateId: reqStr('更新候補の ID') },
+    }),
     get('org.auditLogs', '/api/org/audit-logs', '監査ログ（最新200件）を取得する', {
       access: 'admin',
       query: {

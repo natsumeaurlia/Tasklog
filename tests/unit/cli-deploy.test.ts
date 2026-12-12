@@ -78,6 +78,7 @@ interface Deploy {
   err: string;
   calls: Call[];
   asked: string[];
+  setup?: string;
 }
 
 const REPORTS: Record<string, unknown> = {
@@ -92,12 +93,14 @@ interface Options {
   reports?: Record<string, unknown>;
   interactive?: boolean;
   answer?: string;
+  setup?: string;
   server?: string;
   /** Thrown in place of running wrangler, as when npx cannot be started. */
   broken?: Error;
 }
 
 async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
+  let setup: string | undefined;
   const out: string[] = [];
   const err: string[] = [];
   const calls: Call[] = [];
@@ -106,7 +109,7 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
     throw new Error('A deploy talks to no Tasklog server');
   };
   const io: Io = {
-    env: { TASKLOG_SERVER_DIR: options.server ?? server },
+    env: { TASKLOG_SERVER_DIR: options.server ?? server, XDG_CONFIG_HOME: scratch, SETUP_TOKEN: options.setup },
     out: (text) => void out.push(text),
     err: (text) => void err.push(text),
     interactive: options.interactive ?? false,
@@ -121,10 +124,17 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
     openBrowser: refuse,
     sleep: refuse,
     now: refuse,
-    run(program, args, captured, env) {
+    run(program, args, captured, env, input) {
       assert.equal(program, 'npx');
       assert.deepEqual(args.slice(0, 2), ['--yes', 'wrangler@4.142.0']);
       const rest = args.slice(2);
+      const secret = rest.indexOf('--secrets-file');
+      if (secret >= 0) {
+        assert.equal(rest[secret + 1], '/dev/stdin');
+        setup = JSON.parse(input!).SETUP_TOKEN;
+        assert.ok(setup && !JSON.stringify([args, env]).includes(setup));
+        rest.splice(secret, 2);
+      }
       const at = rest.indexOf('--config');
       const dir = path.dirname(rest[at + 1] ?? '');
       // wrangler moves into the folder, so a path that starts from here would lead it somewhere else.
@@ -155,7 +165,7 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
     },
   };
   const code = await main(['deploy', ...argv], io);
-  return { code, out: out.join('\n'), err: err.join('\n'), calls, asked };
+  return { code, setup, out: out.join('\n'), err: err.join('\n'), calls, asked };
 }
 
 const statusOf = (name: string) => `deployments status --name ${name} --json`;
@@ -213,6 +223,7 @@ describe('tasklog deploy', () => {
     // The rest of what Void built the Worker with goes through as it is.
     const { name: _name, main: _main, assets: _assets, d1_databases: _d1, r2_buckets: _r2, keep_vars: _keep, ...rest } = config;
     assert.deepEqual(rest, {
+      version_metadata: { binding: 'TASKLOG_VERSION_METADATA' },
       compatibility_date: '2026-03-27',
       compatibility_flags: ['nodejs_compat'],
       rules: [{ type: 'ESModule', globs: ['**/*.js'] }],
@@ -222,9 +233,32 @@ describe('tasklog deploy', () => {
       no_bundle: true,
     });
     assert.equal(
-      run.out,
+      run.out.split('\n').at(-1),
       `Tasklog ${VERSION} をデプロイしました。最初に登録した人が管理者になります。すぐに https://tasklog.example.workers.dev を開いて、管理者を登録してください。`
     );
+  });
+
+  it('sets the first admin secret on the very first upload and reveals it only at an interactive terminal', async () => {
+    const wrangler = { [STATUS_COMMAND]: NO_WORKER };
+    const tty = await deploy([], { wrangler, interactive: true, answer: 'yes' });
+    assert.match(tty.setup!, /^[A-Za-z0-9_-]{43}$/);
+    assert.equal(tty.out.split(tty.setup!).length, 2);
+    const batch = await deploy(['--yes'], { wrangler, interactive: true });
+    assert.ok(batch.setup && batch.setup !== tty.setup);
+    assert.ok(!(batch.out + batch.err).includes(batch.setup));
+    const file = batch.out.split('\n')[0].split('。 ').at(-1)!;
+    const descriptor = fs.openSync(file, 'r');
+    try {
+      if (process.platform !== 'win32') assert.equal(fs.fstatSync(descriptor).mode & 0o777, 0o600);
+      assert.equal(fs.readFileSync(descriptor, 'utf8').trim(), batch.setup);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+    const supplied = await deploy([], { wrangler, interactive: true, answer: 'yes', setup: 'already-known' });
+    assert.equal(supplied.setup, 'already-known');
+    assert.doesNotMatch(supplied.out + supplied.err, /already-known/);
+    for (const state of [existing(), stopped()])
+      assert.equal((await deploy(['--yes'], { wrangler: state, setup: 'never-rotate' })).setup, undefined);
   });
 
   it('updates an install on the database and bucket it already uses, migrating before the upload', async () => {
@@ -511,10 +545,12 @@ describe('tasklog deploy', () => {
       assert.equal(run.calls.length, 2);
     }
 
-    // Void's binding goes with the update. A secret or a variable that only has its name stays, like any other.
+    // The CLI also binds version metadata, so it must never overwrite another binding with that name.
     for (const type of ['secret_text', 'plain_text', 'json']) {
       const named = [...TASKLOG_BINDINGS.slice(0, -1), { name: '__VOID_VERSION_METADATA', type }];
       assert.equal((await deploy(['--yes'], { wrangler: existing(named) })).code, 0);
+      const collision = [...TASKLOG_BINDINGS, { name: 'TASKLOG_VERSION_METADATA', type }];
+      assert.equal((await deploy(['--yes'], { wrangler: existing(collision) })).code, 1);
     }
   });
 
@@ -685,7 +721,8 @@ describe('tasklog deploy', () => {
         const run = await deploy(['--yes'], { wrangler: { ...wrangler, [failing]: reason } });
 
         assert.equal(run.code, 1, failing);
-        assert.equal(run.out, '', failing);
+        if (run.setup) assert.ok(!run.out.includes(run.setup));
+        else assert.equal(run.out, '', failing);
         assert.equal(run.calls.at(-1)!.command, failing);
         assert.match(run.err, said, failing);
       }
