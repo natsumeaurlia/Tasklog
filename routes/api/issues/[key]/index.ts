@@ -10,8 +10,8 @@ import { requireIssue, updateIssue } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, visibleProjects } from '#server/projects.ts';
-import { githubEventIssues, githubEvents, issues, stars } from '#server/schema.ts';
-import type { AttachmentRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
+import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
+import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
 type StatusAndTypeColumns = {
@@ -56,8 +56,6 @@ type ChildIssueItem = IssueRow &
     milestone_name: string | null;
   };
 
-type WatcherItem = Pick<IssueWatcherRow, 'user_id'> & Pick<UserRow, 'name' | 'avatar_color'>;
-
 type RelationItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary'> & StatusAndTypeColumns & { relation_id: number; relation_type: string };
 
 // GET /api/issues/:keyOrId
@@ -70,6 +68,14 @@ export const GET = defineHandler(async (c) => {
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
   const visible = visibleProjects(user, 'i.project_id');
+  const watchers = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
+      .from(issueWatchers)
+      .innerJoin(users, eq(users.id, issueWatchers.user_id))
+      .where(eq(issueWatchers.issue_id, issue.id))
+  );
   const starCount = rawBatchItem(
     env.DB,
     orm(env.DB)
@@ -141,9 +147,7 @@ export const GET = defineHandler(async (c) => {
        FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
        WHERE a.issue_id = ? ORDER BY a.created_at DESC`
     ).bind(issue.id),
-    env.DB.prepare(
-      `SELECT w.user_id, u.name, u.avatar_color FROM issue_watchers w JOIN users u ON u.id = w.user_id WHERE w.issue_id = ?`
-    ).bind(issue.id),
+    watchers.statement,
     starCount.statement,
     events.statement,
     env.DB.prepare(
@@ -194,7 +198,7 @@ export const GET = defineHandler(async (c) => {
   const comments = batchRes[1].results as IssueCommentItem[];
   const children = batchRes[2].results as ChildIssueItem[];
   const attachments = batchRes[3].results as (AttachmentRow & { uploader_name: string | null })[];
-  const watcherList = batchRes[4].results as WatcherItem[];
+  const watcherList = watchers.rows(batchRes[4]);
   const starRow = starCount.rows(batchRes[5]).at(0);
   const ghEvents = events.rows(batchRes[6]);
   const relations = batchRes[7].results as RelationItem[];
