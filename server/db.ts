@@ -1,11 +1,12 @@
 import { and, eq, exists, ne, or, sql } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
 import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
-import { insertEach, orm } from './orm.ts';
-import { issueTypes, projects, wikiRevisions, wikis, activities, orgSettings, projectMembers, users } from './schema.ts';
+import { insertEach, orm, rawBatchItem } from './orm.ts';
+import { issueTypes, projects, wikiRevisions, wikis, activities, orgSettings, projectMembers, users, issueComments, issues, notifications } from './schema.ts';
 import type { Env, ProjectRow, UserRow } from './types.ts';
 
 export interface ActivityInput {
@@ -225,45 +226,45 @@ async function notifyUsers(
   const unique = await filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
   if (unique.length === 0) return [];
   const now = nowSql();
-  const res = await db.batch(
-    unique.map((uid) =>
-      db
-        .prepare(
-          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at)
-           SELECT u.id, ?, ?, ?, ?, ?, 0,
-                  CASE WHEN ? IS NULL OR EXISTS (SELECT 1 FROM users s WHERE s.id = ?) THEN ? ELSE NULL END,
-                  ?
-             FROM users u
-            WHERE u.id = ?
-              AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?))
-              AND (? IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = ?))
-              AND (? IS NULL OR EXISTS (SELECT 1 FROM issue_comments cm WHERE cm.id = ?))
-              AND (? IS NULL OR EXISTS (SELECT 1 FROM activities a WHERE a.id = ?))
-           RETURNING user_id`
+  const q = orm(db);
+  const sender = alias(users, 's');
+  const found = (id: number | null, table: typeof sender | typeof projects | typeof issues | typeof issueComments | typeof activities) => {
+    const row = q
+      .select({ one: sql`1` })
+      .from(table)
+      .where(eq(table.id, sql`${id}`));
+    return sql`(${id} IS NULL OR ${exists(row)})`;
+  };
+  const known = [found(projectId, projects), found(issueId, issues), found(commentId, issueComments), found(activityId, activities)];
+  const senderOrNull = sql`CASE WHEN ${found(senderId, sender)} THEN ${senderId} ELSE NULL END`.as('sender_id');
+  const inserts = unique.map((uid) =>
+    rawBatchItem(
+      db,
+      q
+        .insert(notifications)
+        .select(
+          q
+            .select({
+              // Drizzle's insert … select writes every column in table order; a null id is numbered as an omitted one is.
+              id: sql`null`.as('id'),
+              user_id: users.id,
+              project_id: sql`${projectId}`.as('project_id'),
+              issue_id: sql`${issueId}`.as('issue_id'),
+              comment_id: sql`${commentId}`.as('comment_id'),
+              activity_id: sql`${activityId}`.as('activity_id'),
+              reason: sql`${reasonFor?.(uid) ?? reason}`.as('reason'),
+              is_read: sql`0`.as('is_read'),
+              sender_id: senderOrNull,
+              created_at: sql`${now}`.as('created_at'),
+            })
+            .from(users)
+            .where(and(eq(users.id, uid), ...known))
         )
-        .bind(
-          projectId,
-          issueId,
-          commentId,
-          activityId,
-          reasonFor?.(uid) ?? reason,
-          senderId,
-          senderId,
-          senderId,
-          now,
-          uid,
-          projectId,
-          projectId,
-          issueId,
-          issueId,
-          commentId,
-          commentId,
-          activityId,
-          activityId
-        )
+        .returning({ user_id: notifications.user_id })
     )
   );
-  return res.flatMap((r) => (r.results as { user_id: number }[]).map((row) => row.user_id));
+  const res = await db.batch(inserts.map((item) => item.statement));
+  return res.flatMap((r, i) => inserts[i].rows(r).map((row) => row.user_id));
 }
 
 /**
