@@ -6,7 +6,7 @@ import { AUDIT_CATEGORIES, AUDIT_TEXT_MAX_LENGTH } from '#server/audit.ts';
 import { requireAdmin } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, csvEscape } from '#server/http.ts';
-import { orm } from '#server/orm.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { auditLogs, users } from '#server/schema.ts';
 import { isIssueDate } from '#server/time-of-day.ts';
 import type { AuditLogRow } from '#server/types.ts';
@@ -133,7 +133,11 @@ export const GET = defineHandler(async (c) => {
   const logs = (limit: number) =>
     db.select(AUDIT_COLUMNS).from(auditLogs).where(query.where).orderBy(desc(auditLogs.created_at), desc(auditLogs.id)).limit(limit);
 
-  if (url.searchParams.get('format') === 'csv') return csvResponse(await logs(MAX_CSV_ROWS));
+  if (url.searchParams.get('format') === 'csv') {
+    // D1's own rows: Drizzle rebuilds every row field by field, which shows at MAX_CSV_ROWS, and no column here decodes.
+    const { results } = await rawBatchItem(env.DB, logs(MAX_CSV_ROWS)).statement.all<AuditLogRow>();
+    return csvResponse(results);
+  }
 
   const total = count().as('total');
   const acted = db
