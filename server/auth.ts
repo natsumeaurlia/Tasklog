@@ -225,10 +225,12 @@ export async function requestSession(
 ): Promise<Pick<SessionRow, 'id' | 'auth_method'> | null> {
   const hash = await sessionTokenHash(request);
   if (!hash) return null;
-  return db
-    .prepare("SELECT id, auth_method FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > datetime('now')")
-    .bind(hash, userId)
-    .first<Pick<SessionRow, 'id' | 'auth_method'>>();
+  const row = await orm(db)
+    .select({ id: sessions.id, auth_method: sessions.auth_method })
+    .from(sessions)
+    .where(and(eq(sessions.token_hash, hash), eq(sessions.user_id, userId), gt(sessions.expires_at, sql`datetime('now')`)))
+    .get();
+  return row ?? null;
 }
 
 export const authUserColumns = {
