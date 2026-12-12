@@ -71,8 +71,9 @@ export const POST = defineHandler(async (c) => {
 
   const now = nowSql();
   const apiKey = newApiKey();
-  const res = await env.DB.prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
-    .bind(user.id, apiKey, memo, expiresAt, now)
+  const res = await orm(env.DB)
+    .insert(apiKeys)
+    .values({ user_id: user.id, api_key: apiKey, memo, expires_at: expiresAt, created_at: now })
     .run();
   const id = res.meta.last_row_id;
   await recordAuditLog(env.DB, { user, action: 'APIキーを発行', category: 'security', target: memo || `#${id}`, request });
