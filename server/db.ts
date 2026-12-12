@@ -1,4 +1,4 @@
-import { and, eq, exists, ne, or, sql } from 'drizzle-orm';
+import { and, eq, exists, fillPlaceholders, ne, or, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
 import { sendNotificationEmail } from './email.ts';
@@ -245,34 +245,39 @@ async function notifyUsers(
   };
   const known = [found(projectId, projects), found(issueId, issues), found(commentId, issueComments), found(activityId, activities)];
   const senderOrNull = sql`CASE WHEN ${found(senderId, sender)} THEN ${senderId} ELSE NULL END`.as('sender_id');
-  const inserts = unique.map((uid) =>
-    rawBatchItem(
-      db,
+  const values = unique.map((uid) => ({ uid, reason: reasonFor?.(uid) ?? reason }));
+  const built = q
+    .insert(notifications)
+    .select(
       q
-        .insert(notifications)
-        .select(
-          q
-            .select({
-              // Drizzle's insert … select writes every column in table order; a null id is numbered as an omitted one is.
-              id: sql`null`.as('id'),
-              user_id: users.id,
-              project_id: sql`${projectId}`.as('project_id'),
-              issue_id: sql`${issueId}`.as('issue_id'),
-              comment_id: sql`${commentId}`.as('comment_id'),
-              activity_id: sql`${activityId}`.as('activity_id'),
-              reason: sql`${reasonFor?.(uid) ?? reason}`.as('reason'),
-              is_read: sql`0`.as('is_read'),
-              sender_id: senderOrNull,
-              created_at: sql`${now}`.as('created_at'),
-            })
-            .from(users)
-            .where(and(eq(users.id, uid), ...known))
-        )
-        .returning({ user_id: notifications.user_id })
+        .select({
+          // Drizzle's insert … select writes every column in table order; a null id is numbered as an omitted one is.
+          id: sql`null`.as('id'),
+          user_id: users.id,
+          project_id: sql`${projectId}`.as('project_id'),
+          issue_id: sql`${issueId}`.as('issue_id'),
+          comment_id: sql`${commentId}`.as('comment_id'),
+          activity_id: sql`${activityId}`.as('activity_id'),
+          reason: sql`${sql.placeholder('reason')}`.as('reason'),
+          is_read: sql`0`.as('is_read'),
+          sender_id: senderOrNull,
+          created_at: sql`${now}`.as('created_at'),
+        })
+        .from(users)
+        .where(and(eq(users.id, sql.placeholder('uid')), ...known))
     )
-  );
-  const res = await db.batch(inserts.map((item) => item.statement));
-  return res.flatMap((r, i) => inserts[i].rows(r).map((row) => row.user_id));
+    .returning({ user_id: notifications.user_id });
+  const prepared = built.prepare();
+  const query = prepared.getQuery();
+  const item = rawBatchItem(db, {
+    all: () => prepared.all(values[0]),
+    prepare: () => ({
+      getQuery: () => ({ ...query, params: fillPlaceholders(query.params, values[0]) }),
+      mapAllResult: (result, isFromBatch) => prepared.mapAllResult(result, isFromBatch),
+    }),
+  });
+  const res = await db.batch(values.map((value) => item.statement.bind(...fillPlaceholders(query.params, value))));
+  return res.flatMap((r) => item.rows(r).map((row) => row.user_id));
 }
 
 /**
