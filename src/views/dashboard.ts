@@ -457,8 +457,9 @@ export async function renderDashboard(container: HTMLElement) {
       load();
     };
 
-    container.querySelector<HTMLElement>('#dash-add-proj')!.onclick = () =>
-      openNewProjectModal((proj) => navigate(`/projects/${proj.project_key}`));
+    // Guests get no add-project button, so there may be nothing to bind.
+    const addProjBtn = container.querySelector<HTMLElement>('#dash-add-proj');
+    if (addProjBtn) addProjBtn.onclick = () => openNewProjectModal((proj) => navigate(`/projects/${proj.project_key}`));
 
     // A magnifier shows its filter without a reload: by the time a response lands, the focus may belong elsewhere.
     const pSearchIn = container.querySelector<HTMLInputElement>('#dash-proj-search-in')!;
