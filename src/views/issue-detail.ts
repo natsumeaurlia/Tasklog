@@ -629,7 +629,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                   <label class="form-label" style="margin-bottom:2px;">ボール持ち</label>
                   <select class="form-control" name="ball_holder_id" style="height:30px;font-size:12px;">
                     <option value="">未設定</option>
-                    ${optionsHtml(meta?.members || [], commentInitial.ball_holder_id)}
+                    ${optionsHtml(
+                      i.ball_holder_id != null && !(meta?.members || []).some((m: ApiData) => Number(m.id) === Number(i.ball_holder_id))
+                        ? [...(meta?.members || []), { id: i.ball_holder_id, name: i.ball_holder_name || 'メンバー外' }]
+                        : meta?.members || [],
+                      commentInitial.ball_holder_id
+                    )}
                   </select>
                 </div>
               </div>

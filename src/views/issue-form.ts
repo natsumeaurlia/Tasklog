@@ -409,7 +409,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                   <div class="issue-meta-val">
                     <select class="form-control" name="ball_holder_id" id="form-ball-sel">
                       <option value="">未設定</option>
-                      ${optionsHtml(meta.members, existing?.ball_holder_id)}
+                      ${optionsHtml(
+                        existing?.ball_holder_id != null && !meta.members.some((m: ApiData) => Number(m.id) === Number(existing.ball_holder_id))
+                          ? [...meta.members, { id: existing.ball_holder_id, name: existing.ball_holder_name || 'メンバー外' }]
+                          : meta.members,
+                        existing?.ball_holder_id
+                      )}
                     </select>
                     <button type="button" class="btn-pill" id="ball-me-btn" style="flex-shrink:0;">${ICONS.send} 自分が持つ</button>
                   </div>
