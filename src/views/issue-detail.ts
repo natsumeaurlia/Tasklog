@@ -723,6 +723,10 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     const cmTa = container.querySelector<HTMLTextAreaElement>('#comment-ta')!;
     const cmPrev = container.querySelector<HTMLElement>('#comment-preview');
     const cmStatusEl = container.querySelector<HTMLElement>('#cm-draft-status');
+    // The ball-holder value as first shown (including a restored draft). Submitting it
+    // unchanged must not reassign the ball: someone else may have taken it since this
+    // screen loaded, and the server treats a sent id as an explicit reassignment.
+    const initialBallHolderId = cmForm.querySelector<HTMLSelectElement>('select[name="ball_holder_id"]')?.value ?? '';
     bindMarkdownToolbar(container.querySelector<HTMLElement>('#comment-md-editor')!, cmTa, cmPrev, 'cm', meta?.members || [], {
       projectKey: i.project_key,
       issueId: i.id,
@@ -1307,7 +1311,11 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       const payload: Record<string, unknown> = Object.fromEntries(new FormData(e.target as HTMLFormElement).entries());
       payload.assignee_ids = dockAssigneePicker.getSelected();
       payload.reviewer_ids = dockReviewerPicker.getSelected();
-      payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
+      // Omit an untouched ball holder so a body-only comment keeps the latest holder
+      // (the server keeps the current holder when the field is absent, and only an
+      // explicit change -- including clearing it to null -- is sent).
+      if (String(payload.ball_holder_id || '') === initialBallHolderId) delete payload.ball_holder_id;
+      else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.notify_user_ids = [...cmNotifyIds];
       payload.is_internal = !isGuest && commentIsInternal;
       try {
