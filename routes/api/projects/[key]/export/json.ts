@@ -74,12 +74,13 @@ export const GET = defineHandler(async (c) => {
     issueAssignees,
     ballHolders,
     watchers,
+    issueCategories,
   ] = await env.DB.batch([
     env.DB.prepare('SELECT name, color, display_order FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
     env.DB.prepare('SELECT name, color, display_order, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order').bind(
       project.id
     ),
-    env.DB.prepare('SELECT name FROM categories WHERE project_id = ?').bind(project.id),
+    env.DB.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY id ASC').bind(project.id),
     env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
     env.DB.prepare(
       `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date, i.start_time, i.due_time,
@@ -126,6 +127,15 @@ export const GET = defineHandler(async (c) => {
       `SELECT i.issue_key, w.user_id FROM issue_watchers w
          JOIN issues i ON i.id = w.issue_id
          WHERE i.project_id = ? ORDER BY i.key_id ASC, w.created_at ASC, w.user_id ASC`
+    ).bind(project.id),
+    env.DB.prepare(
+      `SELECT i.issue_key, c.id, c.name
+         FROM issues i
+         JOIN categories c
+           ON c.id = i.category_id
+           OR c.id IN (SELECT ic.category_id FROM issue_categories ic WHERE ic.issue_id = i.id)
+         WHERE i.project_id = ?
+         ORDER BY i.key_id ASC, c.id = i.category_id DESC, c.name ASC, c.id ASC`
     ).bind(project.id),
   ]);
 
@@ -239,6 +249,10 @@ export const GET = defineHandler(async (c) => {
     if (eligibleParticipantIds.has(row.user_id)) pushTo(watcherRefsByIssue, row.issue_key, String(row.user_id));
   }
 
+  const categoriesByIssue = new Map<string, { ref: string; name: string }[]>();
+  for (const row of issueCategories.results as { issue_key: string; id: number; name: string }[]) {
+    pushTo(categoriesByIssue, row.issue_key, { ref: String(row.id), name: row.name });
+  }
   const bundle = {
     format: 'tasklog-export-v1',
     exported_at: new Date().toISOString(),
@@ -264,16 +278,20 @@ export const GET = defineHandler(async (c) => {
     relations: relations.results,
     issueTypes: issueTypes.results,
     statuses: statuses.results,
-    categories: categories.results,
+    categories: (categories.results as { id: number; name: string }[]).map((c) => ({ ref: String(c.id), name: c.name })),
+
     milestones: milestones.results,
     users: bundleUsers,
     ...(bundleSpaceAdmins.length > 0 ? { space_admins: bundleSpaceAdmins } : {}),
     ...(bundleAuthors.length > 0 ? { authors: bundleAuthors } : {}),
     issues: (issues.results as ExportedIssue[]).map(({ assignee_id, created_by, custom_fields_json, ...i }) => {
+      const cats = categoriesByIssue.get(i.issue_key) ?? [];
       const primaryId = assignee_id !== null && eligibleParticipantIds.has(assignee_id) ? assignee_id : null;
       const assigneeIds = primaryFirst(primaryId, assigneeIdsByIssue.get(i.issue_key));
       return {
         ...i,
+        category_names: cats.map((c) => c.name),
+        category_refs: cats.map((c) => c.ref),
         // Keyed by field name, since the field ids of the importing space differ.
         custom_fields: Object.fromEntries(
           Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)

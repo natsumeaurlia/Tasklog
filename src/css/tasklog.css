@@ -4036,3 +4036,41 @@ dialog.lightbox-dialog::backdrop {
   margin: 10px 0 16px;
   text-align: center;
 }
+
+/* CLI sign-in approval */
+.cli-auth-code {
+  margin: 4px 0 14px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+  text-align: center;
+}
+.cli-auth-code-input {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 18px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+.cli-auth-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+.cli-auth-facts dt {
+  color: var(--text-muted);
+}
+.cli-auth-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.cli-auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

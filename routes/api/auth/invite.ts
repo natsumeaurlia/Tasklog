@@ -1,3 +1,4 @@
+import { and, eq, gt } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import {
@@ -11,17 +12,17 @@ import {
 } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
-import type { UserRow } from '#server/types.ts';
+import { orm } from '#server/orm.ts';
+import { users } from '#server/schema.ts';
 
-type Invitee = Pick<UserRow, 'id' | 'name' | 'email' | 'role'>;
-
-/** The invite-pending user an unexpired invite token belongs to. */
-async function findInvitee(db: D1Database, token: unknown): Promise<Invitee | null> {
+async function findInvitee(db: D1Database, token: unknown) {
   if (typeof token !== 'string' || !token) return null;
-  return db
-    .prepare("SELECT id, name, email, role FROM users WHERE invite_token_hash = ? AND status = 'invited' AND invite_expires_at > ?")
-    .bind(await sha256Hex(token), nowSql())
-    .first<Invitee>();
+  const invitee = await orm(db)
+    .select({ id: users.id, name: users.name, email: users.email, role: users.role })
+    .from(users)
+    .where(and(eq(users.invite_token_hash, await sha256Hex(token)), eq(users.status, 'invited'), gt(users.invite_expires_at, nowSql())))
+    .get();
+  return invitee ?? null;
 }
 
 const invalid = () =>
@@ -45,12 +46,11 @@ export const POST = defineHandler(async (c) => {
   if (!invitee) return invalid();
   // While SSO is enforced the invitee joins by signing in through the identity provider, which accepts the invite.
   if (passwordSignInBlocked(await accountPolicy(c.env.DB), invitee.role)) return ssoRequiredError();
-  const res = await c.env.DB.prepare(
-    `UPDATE users SET password_hash = ?, status = 'active', invite_token_hash = NULL, invite_expires_at = NULL, updated_at = ?
-       WHERE id = ? AND status = 'invited'`
-  )
-    .bind(await hashPassword(password), nowSql(), invitee.id)
-    .run();
+  const password_hash = await hashPassword(password);
+  const res = await orm(c.env.DB)
+    .update(users)
+    .set({ password_hash, status: 'active', invite_token_hash: null, invite_expires_at: null, updated_at: nowSql() })
+    .where(and(eq(users.id, invitee.id), eq(users.status, 'invited')));
   if (!res.meta.changes) return invalid();
   await recordAuditLog(c.env.DB, { user: invitee, action: '招待を受諾', category: 'security', target: invitee.email, request: c.req.raw });
   const session = await createSession(c.env.DB, invitee.id);

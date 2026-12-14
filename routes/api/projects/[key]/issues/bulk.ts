@@ -35,7 +35,7 @@ export const POST = defineHandler(async (c) => {
         content: { issue_key: issue.issue_key, summary: issue.summary },
         userId: user.id,
       });
-      await deleteStoredFiles(env, 'issue_id = ?', [issue.id]);
+      await deleteStoredFiles(env, 'issue_id', issue.id);
       await deleteSearchIndex(env.DB, 'issue', issue.id);
       await orm(env.DB).delete(issuesTable).where(eq(issuesTable.id, issue.id));
       dispatchProjectWebhooks(env, ctx, {

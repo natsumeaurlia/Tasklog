@@ -32,6 +32,9 @@ export async function sha256Hex(str: string): Promise<string> {
   return toHex(digest);
 }
 
+/** A new personal API key: `pk_` and 40 hex digits. */
+export const newApiKey = (): string => `pk_${randomHex(20)}`;
+
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomHex(16);
   const keyMaterial = await crypto.subtle.importKey('raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']);
@@ -208,21 +211,27 @@ export function refuseApiKey(request: Request): Response | null {
   return error('APIキーの確認・発行・削除は、ログインした画面の「個人設定 > APIの設定」から行ってください。', 403, 'SESSION_REQUIRED');
 }
 
+/** SHA-256 hash of the request's session token, or null when no session credential is presented. */
+export async function sessionTokenHash(request: Request): Promise<string | null> {
+  const token = sessionTokenFrom(request);
+  return token ? sha256Hex(token) : null;
+}
+
 /** The live session of `userId` the request presents, or null when it signed in with an API key instead. */
 export async function requestSession(
   request: Request,
   db: D1Database,
   userId: number
 ): Promise<Pick<SessionRow, 'id' | 'auth_method'> | null> {
-  const token = sessionTokenFrom(request);
-  if (!token) return null;
+  const hash = await sessionTokenHash(request);
+  if (!hash) return null;
   return db
     .prepare("SELECT id, auth_method FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > datetime('now')")
-    .bind(await sha256Hex(token), userId)
+    .bind(hash, userId)
     .first<Pick<SessionRow, 'id' | 'auth_method'>>();
 }
 
-const authUserColumns = {
+export const authUserColumns = {
   id: users.id,
   user_id: users.user_id,
   email: users.email,
@@ -325,6 +334,14 @@ export type AuthGuard = { denied: Response; user: null } | { denied: null; user:
 export function requireAuth(user: AuthUser | null): AuthGuard {
   if (!user) return { denied: error('ログインが必要です', 401, 'UNAUTHORIZED'), user: null };
   return { denied: null, user };
+}
+
+/** Signed in through a session rather than a personal API key, so a leaked key cannot mint or manage keys. */
+export function requireSession(user: AuthUser | null, request: Request): AuthGuard {
+  const guard = requireAuth(user);
+  if (guard.denied) return guard;
+  const keyRefused = refuseApiKey(request);
+  return keyRefused ? { denied: keyRefused, user: null } : guard;
 }
 
 /** Signed in as a space admin or member. Guests work only in the projects they are added to, so they cannot create one. */

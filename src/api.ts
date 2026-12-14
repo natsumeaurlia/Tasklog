@@ -335,6 +335,12 @@ export function priorityLabel(priorityId: number): string {
   return priorityId === 2 ? '高' : priorityId === 4 ? '低' : '中';
 }
 
+/** Category names of an issue, primary first, joined by `、`; empty when none are set. */
+export function categoryNamesHtml(issue: ApiData): string {
+  const list: ApiData[] = Array.isArray(issue?.categories) ? issue.categories : issue?.category_name ? [{ name: issue.category_name }] : [];
+  return list.map((c) => esc(c.name)).join('<span class="text-muted">、</span>');
+}
+
 export function safeColor(color: unknown, fallback = '#4655C4'): string {
   const s = typeof color === 'string' ? color.trim() : '';
   return /^#[0-9a-fA-F]{3}([0-9a-fA-F]{3}|[0-9a-fA-F]{5})?$/.test(s) ? s : fallback;

@@ -1,5 +1,7 @@
 import { defineHandler } from 'void';
-import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { applyPeopleHydration, peopleHydrationStatements } from '#server/assignees.ts';
+import type { HydratedIssue } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
@@ -32,12 +34,14 @@ type GanttIssue = Pick<
   issue_type_name: string | null;
   issue_type_color: string | null;
   assignee_id: number | null;
+  assignee_handle?: string | null;
   assignee_name: string | null;
   assignee_color: string | null;
   milestone_id: number | null;
   milestone_name: string | null;
   category_id: number | null;
   category_name: string | null;
+  categories_json?: string | null;
   child_count: number;
 };
 
@@ -85,8 +89,9 @@ export const GET = defineHandler(async (c) => {
     params.push(Number(issueTypeId));
   }
   if (categoryId) {
-    where.push('i.category_id = ?');
-    params.push(Number(categoryId));
+    const ids = JSON.stringify([Number(categoryId)]);
+    where.push(ANY_CATEGORY_SQL);
+    params.push(ids, ids);
   }
   if (milestoneId) {
     where.push('i.milestone_id = ?');
@@ -104,9 +109,10 @@ export const GET = defineHandler(async (c) => {
               p.project_key, p.name as project_name, p.icon_color as project_color,
               st.id as status_id, st.name as status_name, st.color as status_color, st.is_closed,
               it.id as issue_type_id, it.name as issue_type_name, it.color as issue_type_color,
-              u.id as assignee_id, u.name as assignee_name, u.avatar_color as assignee_color,
+              u.id as assignee_id, u.user_id as assignee_handle, u.name as assignee_name, u.avatar_color as assignee_color,
               m.id as milestone_id, m.name as milestone_name,
-              c.id as category_id, c.name as category_name`;
+              c.id as category_id, c.name as category_name,
+              ${CATEGORIES_JSON_COLUMN}`;
   const joins = `FROM issues i
        JOIN projects p ON p.id = i.project_id
        LEFT JOIN statuses st ON st.id = i.status_id
@@ -149,20 +155,25 @@ export const GET = defineHandler(async (c) => {
   const undatedCount = (batchRes[2].results[0] as { c: number } | undefined)?.c ?? 0;
   const milestones = projectKeys.length > 0 ? (batchRes[3].results as (MilestoneRow & { project_key: string })[]) : [];
 
-  const allShownIds = [...datedIssues, ...undatedIssues].map((i) => i.id);
+  const allShown = [...datedIssues, ...undatedIssues];
   const childCountMap = new Map<number, number>();
-  if (allShownIds.length > 0) {
-    const { results: childCounts } = await env.DB.prepare(
-      'SELECT parent_issue_id, COUNT(*) AS c FROM issues WHERE parent_issue_id IN (SELECT value FROM json_each(?)) GROUP BY parent_issue_id'
-    )
-      .bind(JSON.stringify(allShownIds))
-      .all<{ parent_issue_id: number; c: number }>();
-    for (const row of childCounts) childCountMap.set(row.parent_issue_id, row.c);
+  let hydratedAll: Omit<HydratedIssue<GanttIssue>, 'assignee_handle'>[] = [];
+  if (allShown.length > 0) {
+    const allShownIdsJson = JSON.stringify(allShown.map((i) => i.id));
+    const [childRes, roleRes, ballRes, categoryRes] = await env.DB.batch([
+      env.DB.prepare(
+        'SELECT parent_issue_id, COUNT(*) AS c FROM issues WHERE parent_issue_id IN (SELECT value FROM json_each(?)) GROUP BY parent_issue_id'
+      ).bind(allShownIdsJson),
+      ...peopleHydrationStatements(env.DB, allShownIdsJson),
+    ]);
+    for (const row of childRes.results as { parent_issue_id: number; c: number }[]) {
+      childCountMap.set(row.parent_issue_id, row.c);
+    }
+    for (const issue of allShown) issue.child_count = childCountMap.get(issue.id) ?? 0;
+    hydratedAll = (await applyPeopleHydration(env.DB, allShown, [roleRes, ballRes, categoryRes])).map(
+      ({ assignee_handle: _handle, ...rest }) => rest
+    );
   }
-  for (const issue of datedIssues) issue.child_count = childCountMap.get(issue.id) ?? 0;
-  for (const issue of undatedIssues) issue.child_count = childCountMap.get(issue.id) ?? 0;
-
-  const hydratedAll = await hydrateIssuesWithPeople(env.DB, [...datedIssues, ...undatedIssues]);
   const hydratedDated = hydratedAll.slice(0, datedIssues.length);
   const hydratedUndated = hydratedAll.slice(datedIssues.length);
 

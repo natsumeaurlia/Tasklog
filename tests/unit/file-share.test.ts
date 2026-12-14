@@ -220,7 +220,7 @@ describe('file share links', () => {
     const b = await w.upload('b.pdf');
     const prepare = w.DB.prepare.bind(w.DB);
     w.DB.prepare = (sql: string) => {
-      if (sql.startsWith('INSERT INTO file_share_links')) w.sqlite.prepare('DELETE FROM attachments WHERE id = ?').run(b);
+      if (/^insert into "?file_share_links"? /i.test(sql)) w.sqlite.prepare('DELETE FROM attachments WHERE id = ?').run(b);
       return prepare(sql);
     };
     const res = await w.shares('POST', '', { attachment_ids: [a, b] });

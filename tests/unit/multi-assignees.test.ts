@@ -567,8 +567,9 @@ describe('multi-assignees, reviewers, and explicit ball holder', () => {
     assert.equal(largeHydrated.length, 20);
     assert.equal(smallCounts.batchCalls, 1);
     assert.equal(largeCounts.batchCalls, 1);
-    assert.equal(smallCounts.preparedStatements, 2);
-    assert.equal(largeCounts.preparedStatements, 2);
+    // People, ball holders, and categories: three statements in the one batch.
+    assert.equal(smallCounts.preparedStatements, 3);
+    assert.equal(largeCounts.preparedStatements, 3);
     assert.ok(largeHydrated.every((i) => i.assignee_ids.length === 2 && i.reviewer_ids.length === 1 && i.ball_holder_id !== null));
   });
 });

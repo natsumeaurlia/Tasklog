@@ -211,7 +211,7 @@ async function planBundleUsers(
     const choice = resolvedChoices.get(u.ref);
     if (choice === null) continue;
     if (typeof choice === 'number') choiceIds.add(choice);
-    else if (validEmail(u.email)) lookupEmails.add(u.email);
+    else if (u.email) lookupEmails.add(u.email);
   }
 
   const preflightStmts: D1PreparedStatement[] = [
@@ -284,17 +284,16 @@ async function planBundleUsers(
     }
     const expectedChoice = resolvedExpectedChoices.get(u.ref);
     // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
-    const existing = validEmail(u.email) ? existingByEmail.get(u.email) : undefined;
+    const existing = existingByEmail.get(u.email);
     if (typeof expectedChoice === 'number' && existing !== expectedChoice) {
       throw new Error('表示されたメールアドレスの一致先が変更されたためインポートを中止しました');
     }
-    if (!validEmail(u.email)) continue;
     if (existing !== undefined) {
       byRef.set(u.ref, { kind: 'existing', id: existing });
       autoEmailPairs.set(existing, u.email);
       existingIds.add(existing);
       targetByRef.set(u.ref, { key: `id:${existing}`, isAdmin: existingAdminIds.has(existing) });
-    } else if (importer.role === 'admin') {
+    } else if (importer.role === 'admin' && validEmail(u.email)) {
       targetByRef.set(u.ref, { key: `email:${u.email}`, isAdmin: false });
       let invite = pendingByEmail.get(u.email);
       if (invite === undefined) {
@@ -377,6 +376,26 @@ async function planBundleUsers(
     },
     takenKeys,
   };
+}
+
+/** Rejects malformed or unknown `category_refs` before creating users or projects during JSON import. */
+export function validateBundleCategories(bundle: RequestBody): void {
+  // A category without a name is not created, as on main. A ref to it is known, and the issue goes in without it.
+  const declaredRefs = new Set<string>();
+  for (const cat of Array.isArray(bundle.categories) ? bundle.categories : []) {
+    if (cat && cat.ref !== undefined && cat.ref !== null) declaredRefs.add(String(cat.ref));
+  }
+  for (const item of Array.isArray(bundle.issues) ? bundle.issues : []) {
+    if (!item || item.category_refs === undefined) continue;
+    if (!Array.isArray(item.category_refs)) {
+      throw new Error('category_refs は配列で指定してください');
+    }
+    for (const rawRef of item.category_refs) {
+      if ((typeof rawRef !== 'string' && typeof rawRef !== 'number') || !declaredRefs.has(String(rawRef))) {
+        throw new Error(`不明なカテゴリー参照が含まれています: ${String(rawRef)}`);
+      }
+    }
+  }
 }
 
 /** Appends all SQL statements needed to insert one project bundle atomically inside a single `db.batch`. */
@@ -514,7 +533,14 @@ function queueProjectStatements(
 
   const typesToCreate = Array.isArray(bundle.issueTypes) && bundle.issueTypes.length > 0 ? bundle.issueTypes : DEFAULT_ISSUE_TYPES;
   const statusesToCreate = Array.isArray(bundle.statuses) && bundle.statuses.length > 0 ? bundle.statuses : DEFAULT_STATUSES;
-  const categoriesToCreate = (bundle.categories || []).filter((c: { name?: unknown }) => Boolean(c.name));
+  const categoriesToCreate: RequestBody[] = (bundle.categories || []).filter((c: RequestBody) => Boolean(c.name));
+  // Insert order identifies same-name categories before the batch has returned their new ids.
+  const categoryByRef = new Map<string, number>();
+  const categoryByName = new Map<string, number>();
+  categoriesToCreate.forEach((c, index) => {
+    categoryByName.set(c.name, index);
+    if (c.ref != null) categoryByRef.set(String(c.ref), index);
+  });
   const milestonesToCreate = (bundle.milestones || []).filter((m: { name?: unknown }) => Boolean(m.name));
   const seenCfNames = new Set<string>();
   const customFieldsToCreate: RequestBody[] = (Array.isArray(bundle.customFields) ? bundle.customFields : []).filter(
@@ -539,7 +565,7 @@ function queueProjectStatements(
         .bind(projectKey, String(s.name), isValidHexColor(s.color) ? s.color : '#3E63DD', i + 1, s.is_closed ? 1 : 0)
     )
   );
-  categoriesToCreate.forEach((c: { name: string }) =>
+  categoriesToCreate.forEach((c) =>
     stmts.push(db.prepare(`INSERT INTO categories (project_id, name) VALUES (${projectIdSql}, ?)`).bind(projectKey, String(c.name)))
   );
   milestonesToCreate.forEach((m: { name: string; description?: string; start_date?: string; release_due_date?: string }) =>
@@ -630,12 +656,18 @@ function queueProjectStatements(
           sql: `(SELECT id FROM statuses WHERE project_id = ${projectIdSql} ORDER BY id ASC LIMIT 1)`,
           params: [projectKey],
         };
-    const categoryExpr = item.category_name
-      ? {
-          sql: `(SELECT id FROM categories WHERE project_id = ${projectIdSql} AND name = ? ORDER BY id DESC LIMIT 1)`,
-          params: [projectKey, String(item.category_name)],
-        }
-      : { sql: '?', params: [null] };
+    const indices = Array.isArray(item.category_refs)
+      ? item.category_refs.map((r: unknown) => categoryByRef.get(String(r)))
+      : [item.category_name, ...list(item.category_names)].map((name) => categoryByName.get(name));
+    const others = [...new Set<number>(indices.filter((n: number | undefined) => n !== undefined))];
+    const primary = others.shift();
+    const categoryExpr =
+      primary === undefined
+        ? { sql: '?', params: [null] }
+        : {
+            sql: `(SELECT id FROM categories WHERE project_id = ${projectIdSql} ORDER BY id LIMIT 1 OFFSET ?)`,
+            params: [projectKey, primary],
+          };
     const milestoneExpr = item.milestone_name
       ? {
           sql: `(SELECT id FROM milestones WHERE project_id = ${projectIdSql} AND name = ? ORDER BY id DESC LIMIT 1)`,
@@ -686,6 +718,18 @@ function queueProjectStatements(
           updatedAt
         )
     );
+    if (others.length) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO issue_categories (issue_id, category_id)
+         SELECT (SELECT id FROM issues WHERE issue_key = ?), id
+         FROM (SELECT id, row_number() OVER (ORDER BY id) - 1 AS idx FROM categories WHERE project_id = ${projectIdSql})
+         WHERE idx IN (SELECT value FROM json_each(?))`
+          )
+          .bind(issueKey, projectKey, JSON.stringify(others))
+      );
+    }
   });
 
   const issueIdSql = '(SELECT id FROM issues WHERE issue_key = ?)';
@@ -865,6 +909,7 @@ export async function importTasklogBundles(
     throw new Error('expected_user_links の指定が不正です');
   }
   const expectedChoicesRecord = expectedChoices as Record<string, unknown>;
+  for (const bundle of bundles) validateBundleCategories(bundle);
   const overrideRefs = parseOverrideRefs(overrideChoices);
   const parsedBundles = bundles.map((b) => parseBundleUsers(b.users, b.authors, b.space_admins));
   const flatUsers = parsedBundles.flat();
