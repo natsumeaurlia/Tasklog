@@ -4,6 +4,7 @@ import { apiContext } from '#server/context.ts';
 import { error, json } from '#server/http.ts';
 import { diagramAccess, diagramsEnabled } from '#server/diagrams/access.ts';
 import { DiagramError } from '#server/diagrams/errors.ts';
+import { previousRoomPreview } from '#server/diagrams/preview-fallback.ts';
 import { getRevision, type Revision } from '#server/diagrams/revisions.ts';
 import { blobUrl, readManifest } from '#server/diagrams/storage.ts';
 import { parseAnchorTarget, type AnchorTarget } from '../../../spec/diagrams/anchor.ts';
@@ -130,14 +131,18 @@ export const POST = defineHandler(async (c) => {
       out.push(unavailable);
       continue;
     }
+    const previous = !item.rev ? await previousRoomPreview(env.DB, env.STORAGE, revision) : undefined;
+    const previousUrl = previous?.urls.get(page.pageId);
     out.push({
       state: 'ok',
       title: access.title,
       rev,
       head: access.head,
       page_id: page.pageId,
-      preview_url: page.previewId ? blobUrl(item.id, rev, page.previewId) : null,
-      thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : null,
+      preview_url: page.previewId ? blobUrl(item.id, rev, page.previewId) : (previousUrl ?? null),
+      thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : (previous?.thumbnails.get(page.pageId) ?? null),
+      preview_revision: previousUrl ? previous?.rev : undefined,
+      preview_pending: !!revision.preview_pending,
       world_bounds: page.worldBounds,
       pixel_width: page.pixelWidth,
       pixel_height: page.pixelHeight,

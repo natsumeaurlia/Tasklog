@@ -6,6 +6,8 @@ interface ResolveResponse {
     title?: string;
     preview_url?: string | null;
     thumbnail_url?: string | null;
+    preview_revision?: number;
+    preview_pending?: boolean;
     rev?: number;
     head?: number;
     last_seen_rev?: number;
@@ -76,7 +78,14 @@ function paint(element: HTMLElement, link: DiagramReference, item: ResolveRespon
   const a = element.querySelector('a');
   const src = item.thumbnail_url ?? item.preview_url;
   if (!a || item.state !== 'ok' || !item.rev || (link.rev && item.rev !== link.rev)) return;
-  const prefix = '/api/diagrams/' + encodeURIComponent(link.id) + '/revisions/' + item.rev + '/blobs/';
+  const older = item.preview_revision;
+  if (older !== undefined && (link.rev || !item.preview_pending || !Number.isSafeInteger(older) || older < 1 || older >= item.rev)) return;
+  if (item.preview_pending) {
+    const note = document.createElement('small');
+    note.textContent = older ? '最新版の画像を準備中。表示は版' + older + 'です。' : '表示用画像を準備中です。';
+    element.append(note);
+  }
+  const prefix = '/api/diagrams/' + encodeURIComponent(link.id) + '/revisions/' + (older ?? item.rev) + '/blobs/';
   if (!src?.startsWith(prefix) || !/^b_p_[0-9a-f]{64}$/.test(src.slice(prefix.length))) return;
   // Identical private URLs let the browser share an image request across anchors.
   // The original link opens the larger preview; do not prefetch it via srcset.

@@ -288,6 +288,14 @@ async function checkRoomBrowser() {
       assert.deepEqual(pending.pages[0].previous_preview, { rev: 1, url: detail.pages[0].preview_url });
       const pinned = await (await peer.request.get(base + '/api/diagrams/d_local?rev=2')).json();
       assert.equal(pinned.pages[0].previous_preview, undefined);
+      const embeds = await (
+        await peer.request.post(base + '/api/diagrams/resolve', { data: { items: [{ id: 'd_local' }, { id: 'd_local', rev: 2 }] } })
+      ).json();
+      assert.equal(embeds.items[0].rev, 2);
+      assert.equal(embeds.items[0].preview_revision, 1);
+      assert.equal(embeds.items[0].preview_url, detail.pages[0].preview_url);
+      assert.equal(embeds.items[1].preview_url, null);
+      assert.equal(embeds.items[1].preview_revision, undefined);
       await peer.goto(base + '/diagrams/d_local');
       await peer.getByText('最新の版の画像を準備中。表示は版1です。', { exact: true }).waitFor();
       unpause();

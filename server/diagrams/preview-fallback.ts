@@ -19,6 +19,11 @@ export async function previousRoomPreview(db: D1Database, storage: R2Bucket, cur
           page.previewId ? ([[page.pageId, blobUrl(current.diagram_id, previous.rev, page.previewId)]] as const) : []
         )
       ),
+      thumbnails: new Map(
+        manifest.pages.flatMap((page) =>
+          page.thumbnailId ? ([[page.pageId, blobUrl(current.diagram_id, previous.rev, page.thumbnailId)]] as const) : []
+        )
+      ),
     };
   } catch (err) {
     // An unavailable old image must not hide the available current source.
