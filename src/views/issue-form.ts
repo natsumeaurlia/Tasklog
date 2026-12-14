@@ -850,7 +850,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       const payload: Record<string, unknown> = Object.fromEntries(fd.entries());
       payload.assignee_ids = assigneePicker.getSelected();
       payload.reviewer_ids = reviewerPicker.getSelected();
-      payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
+      // Editing without touching the ball holder omits it (the server keeps the current
+      // holder when the field is absent), so overwriting after a conflict does not hand
+      // the ball back to whoever held it when this form loaded. A deliberate change --
+      // including clearing it to null -- differs from the loaded value and is sent.
+      if (existing && String(payload.ball_holder_id || '') === baseValues.ball_holder_id) delete payload.ball_holder_id;
+      else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.category_ids = withPrimary(Number(payload.category_id) || 0);
       payload.notify_user_ids = [...notifyUserIds];
       payload.custom_fields = takeCustomFieldValues(payload);

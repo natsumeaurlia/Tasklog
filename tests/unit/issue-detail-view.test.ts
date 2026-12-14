@@ -10,8 +10,106 @@ import { createRouteApp } from '../helpers/route-app.ts';
 
 // Computed path keeps the root type check out of client modules, which have their own tsconfig with DOM types.
 const issueDetailModulePath = '../../src/views/issue-detail.ts';
+const issueFormModulePath = '../../src/views/issue-form.ts';
+const draftsModulePath = '../../src/drafts.ts';
 const apiModulePath = '../../src/api.ts';
 const { renderIssueDetail } = await import(issueDetailModulePath);
+
+// The shared draft store resolves browser storage at import time, so swap in an
+// in-memory one to drive save/restore round trips from a test.
+async function installMemoryDraftStore() {
+  const { draftStore } = await import(draftsModulePath);
+  const original = {
+    save: draftStore.save,
+    saveSyncFallback: draftStore.saveSyncFallback,
+    load: draftStore.load,
+    clear: draftStore.clear,
+    pruneExpired: draftStore.pruneExpired,
+  };
+  const drafts = new Map<string, Record<string, unknown>>();
+  const save = (userId: unknown, scope: string, data: unknown, meta?: Record<string, unknown>) => {
+    const record = { key: scope, userId: String(userId ?? 'anon'), scope, data, savedAt: Date.now(), ...meta };
+    drafts.set(scope, record);
+    return record;
+  };
+  draftStore.save = async (...args: Parameters<typeof save>) => save(...args);
+  draftStore.saveSyncFallback = save;
+  draftStore.load = async (_userId: unknown, scope: string) => drafts.get(scope) ?? null;
+  draftStore.clear = async (_userId: unknown, scope: string) => {
+    drafts.delete(scope);
+  };
+  draftStore.pruneExpired = async () => 0;
+  return {
+    drafts,
+    restore: () => Object.assign(draftStore, original),
+  };
+}
+
+// TASK-1 with the space admin (not a project member) holding the ball, plus the
+// issue detail payload for it and another user to hand the ball to.
+async function seedNonMemberBallHolderIssue() {
+  const { DB, sqlite } = createMemoryDb();
+  await seedDemoDataIfEmpty({ DB });
+  const issue = sqlite.prepare("SELECT id FROM issues WHERE issue_key = 'TASK-1'").get() as { id: number };
+  const holder = sqlite.prepare("SELECT id, name FROM users WHERE user_id = 'admin'").get() as { id: number; name: string };
+  const other = sqlite.prepare("SELECT id, name FROM users WHERE user_id = 'sato'").get() as { id: number; name: string };
+  sqlite.prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)').run(issue.id, holder.id);
+  const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, { '/api/issues/:key': issueRoute });
+  const { data } = await app.request('/api/issues/TASK-1', { headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') } });
+  return { data, holder, other };
+}
+
+// Points the globals the client views read at a jsdom window; the returned
+// function puts fetch, FormData, DOMPurify and those globals back.
+function installWindowGlobals(window: InstanceType<typeof JSDOM>['window'], extra: Record<string, unknown> = {}) {
+  const fetch = globalThis.fetch;
+  const formData = Reflect.get(globalThis, 'FormData');
+  const sanitize = Object.getOwnPropertyDescriptor(DOMPurify, 'sanitize');
+  Object.assign(globalThis, { window, document: window.document, FormData: window.FormData, ...extra });
+  Object.defineProperty(DOMPurify, 'sanitize', Object.getOwnPropertyDescriptor(DOMPurify(window), 'sanitize')!);
+  return () => {
+    globalThis.fetch = fetch;
+    Reflect.set(globalThis, 'FormData', formData);
+    for (const key of ['window', 'document', ...Object.keys(extra)]) Reflect.deleteProperty(globalThis, key);
+    if (sanitize) Object.defineProperty(DOMPurify, 'sanitize', sanitize);
+    else Reflect.deleteProperty(DOMPurify, 'sanitize');
+  };
+}
+
+// Project meta whose only member is `other`, so the ball holder stays a non-member.
+function commentProjectMeta(data: { issue: { status_id: number } }, other: { id: number; name: string }) {
+  return {
+    project: {},
+    statuses: [{ id: data.issue.status_id, name: '未対応' }],
+    members: [other],
+    milestones: [],
+    customFields: [],
+  };
+}
+
+// Serves the issue detail and records comment submissions into `bodies`.
+function stubCommentFetch(data: unknown, bodies: Record<string, unknown>[]) {
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      bodies.push(JSON.parse(String(init.body)));
+      return Response.json({});
+    }
+    return Response.json(url === '/api/issues/TASK-1' ? data : { share: null });
+  }) as typeof fetch;
+}
+
+// A jsdom window plus the globals, project meta, draft store and fetch stub the
+// comment-form tests share; callers restore globals and drafts in a finally.
+async function setupCommentView(data: { issue: { status_id: number } }, other: { id: number; name: string }) {
+  const { window } = new JSDOM('<main></main>');
+  const { state } = await import(apiModulePath);
+  const memoryDrafts = await installMemoryDraftStore();
+  const restoreGlobals = installWindowGlobals(window);
+  state.projectMeta = commentProjectMeta(data, other);
+  const bodies: Record<string, unknown>[] = [];
+  stubCommentFetch(data, bodies);
+  return { window, state, memoryDrafts, restoreGlobals, bodies };
+}
 
 describe('the issue detail view', () => {
   it('shows hours stored as text as text', async () => {
@@ -45,13 +143,7 @@ describe('the issue detail view', () => {
   });
 
   it('keeps a non-member ball holder selected in the comment form', async () => {
-    const { DB, sqlite } = createMemoryDb();
-    await seedDemoDataIfEmpty({ DB });
-    const issue = sqlite.prepare("SELECT id FROM issues WHERE issue_key = 'TASK-1'").get() as { id: number };
-    const holder = sqlite.prepare("SELECT id, name FROM users WHERE user_id = 'admin'").get() as { id: number; name: string };
-    sqlite.prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)').run(issue.id, holder.id);
-    const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, { '/api/issues/:key': issueRoute });
-    const { data } = await app.request('/api/issues/TASK-1', { headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') } });
+    const { data, holder } = await seedNonMemberBallHolderIssue();
     assert.equal(data.issue.ball_holder_id, holder.id);
 
     const { window } = new JSDOM('<main></main>');
@@ -80,37 +172,9 @@ describe('the issue detail view', () => {
   });
 
   it('omits an untouched ball holder from the comment payload but sends an explicit change', async () => {
-    const { DB, sqlite } = createMemoryDb();
-    await seedDemoDataIfEmpty({ DB });
-    const issue = sqlite.prepare("SELECT id FROM issues WHERE issue_key = 'TASK-1'").get() as { id: number };
-    const holder = sqlite.prepare("SELECT id, name FROM users WHERE user_id = 'admin'").get() as { id: number; name: string };
-    const other = sqlite.prepare("SELECT id, name FROM users WHERE user_id = 'sato'").get() as { id: number; name: string };
-    sqlite.prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)').run(issue.id, holder.id);
-    const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, { '/api/issues/:key': issueRoute });
-    const { data } = await app.request('/api/issues/TASK-1', { headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') } });
+    const { data, other } = await seedNonMemberBallHolderIssue();
 
-    const { window } = new JSDOM('<main></main>');
-    const fetch = globalThis.fetch;
-    const formData = Reflect.get(globalThis, 'FormData');
-    const sanitize = Object.getOwnPropertyDescriptor(DOMPurify, 'sanitize');
-    const { state } = await import(apiModulePath);
-    Object.assign(globalThis, { window, document: window.document, FormData: window.FormData });
-    Object.defineProperty(DOMPurify, 'sanitize', Object.getOwnPropertyDescriptor(DOMPurify(window), 'sanitize')!);
-    state.projectMeta = {
-      project: {},
-      statuses: [{ id: data.issue.status_id, name: '未対応' }],
-      members: [other],
-      milestones: [],
-      customFields: [],
-    };
-    const bodies: Record<string, unknown>[] = [];
-    globalThis.fetch = (async (url: string, init?: RequestInit) => {
-      if (init?.method === 'POST') {
-        bodies.push(JSON.parse(String(init.body)));
-        return Response.json({});
-      }
-      return Response.json(url === '/api/issues/TASK-1' ? data : { share: null });
-    }) as typeof fetch;
+    const { window, state, memoryDrafts, restoreGlobals, bodies } = await setupCommentView(data, other);
     const tick = () => new Promise((r) => setTimeout(r, 10));
     const waitForBodies = async (count: number) => {
       for (let attempt = 0; attempt < 100 && bodies.length < count; attempt++) await tick();
@@ -146,13 +210,194 @@ describe('the issue detail view', () => {
       await waitForBodies(3);
       assert.equal(bodies[2].ball_holder_id, null);
     } finally {
-      globalThis.fetch = fetch;
-      Reflect.set(globalThis, 'FormData', formData);
       state.projectMeta = null;
-      Reflect.deleteProperty(globalThis, 'window');
-      Reflect.deleteProperty(globalThis, 'document');
-      if (sanitize) Object.defineProperty(DOMPurify, 'sanitize', sanitize);
-      else Reflect.deleteProperty(DOMPurify, 'sanitize');
+      memoryDrafts.restore();
+      restoreGlobals();
+    }
+  });
+
+  it('keeps an explicit ball-holder change through a comment draft restore', async () => {
+    const { data, holder, other } = await seedNonMemberBallHolderIssue();
+
+    const { window, state, memoryDrafts, restoreGlobals, bodies } = await setupCommentView(data, other);
+    const tick = () => new Promise((r) => setTimeout(r, 10));
+    const waitFor = async (check: () => boolean) => {
+      for (let attempt = 0; attempt < 200 && !check(); attempt++) await tick();
+      assert.ok(check());
+    };
+    const seedDraft = (content: string, ballHolderId: string, explicit: boolean) => {
+      memoryDrafts.drafts.set('issue-comment:TASK-1', {
+        key: 'issue-comment:TASK-1',
+        userId: 'anon',
+        scope: 'issue-comment:TASK-1',
+        savedAt: Date.now(),
+        data: {
+          content,
+          status_id: String(data.issue.status_id),
+          ball_holder_id: ballHolderId,
+          ball_holder_explicit: explicit,
+          resolution_id: '',
+          milestone_id: '',
+          due_date: '',
+          actual_hours: '',
+          notify_user_ids: [],
+        },
+      });
+    };
+    try {
+      const main = window.document.querySelector('main')!;
+      await renderIssueDetail(main, 'TASK-1');
+
+      // Pick another holder, then toggle the attribute display, which reloads the
+      // screen through the draft. The restored value is the deliberate pick, so
+      // submitting without touching the select again still sends it.
+      const form = main.querySelector('#detail-comment-form')!;
+      (form.querySelector('#comment-ta') as unknown as { value: string }).value = 'draft body';
+      const ball = form.querySelector('select[name="ball_holder_id"]') as unknown as { value: string; dispatchEvent: (e: Event) => void };
+      ball.value = String(other.id);
+      ball.dispatchEvent(new window.Event('change', { bubbles: true }));
+      (main.querySelector('#toggle-meta-btn') as unknown as { click: () => void }).click();
+      await waitFor(() => {
+        const restored = main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string } | null;
+        return restored?.value === String(other.id) && memoryDrafts.drafts.has('issue-comment:TASK-1');
+      });
+      const saved = memoryDrafts.drafts.get('issue-comment:TASK-1')!.data as Record<string, unknown>;
+      assert.equal(saved.ball_holder_id, String(other.id));
+      assert.equal(saved.ball_holder_explicit, true);
+
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 1 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[0].content, 'draft body');
+      assert.equal(bodies[0].ball_holder_id, other.id);
+
+      // A restored draft that never touched the holder still omits it, so the
+      // latest holder is kept even though the draft shows the previous one.
+      seedDraft('untouched draft', String(holder.id), false);
+      await renderIssueDetail(main, 'TASK-1');
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 2 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[1].content, 'untouched draft');
+      assert.ok(!('ball_holder_id' in bodies[1]));
+
+      // A restored draft that deliberately cleared the holder sends null.
+      seedDraft('cleared draft', '', true);
+      await renderIssueDetail(main, 'TASK-1');
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 3 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[2].content, 'cleared draft');
+      assert.equal(bodies[2].ball_holder_id, null);
+    } finally {
+      state.projectMeta = null;
+      memoryDrafts.restore();
+      restoreGlobals();
+    }
+  });
+
+  it('does not resend an untouched ball holder when overwriting after an edit conflict', async () => {
+    const { data, holder, other } = await seedNonMemberBallHolderIssue();
+    assert.equal(data.issue.ball_holder_id, holder.id);
+    const { renderIssueForm } = await import(issueFormModulePath);
+
+    // The jsdom types only declare the HTML argument, but the URL option is supported.
+    const { window } = Reflect.construct(JSDOM, [
+      '<main></main><div id="modal-root"></div><div id="toast-root"></div>',
+      { url: 'http://localhost/projects/TASK/edit/TASK-1' },
+    ]) as InstanceType<typeof JSDOM>;
+    const { state } = await import(apiModulePath);
+    const memoryDrafts = await installMemoryDraftStore();
+    const dialogProto = window.HTMLDialogElement.prototype as unknown as Record<string, unknown>;
+    dialogProto.showModal = function (this: { open: boolean }) {
+      this.open = true;
+    };
+    dialogProto.close = function (this: { open: boolean }) {
+      this.open = false;
+    };
+    const restoreGlobals = installWindowGlobals(window, {
+      location: window.location,
+      history: window.history,
+      HTMLDialogElement: window.HTMLDialogElement,
+      CustomEvent: window.CustomEvent,
+    });
+    state.projectMeta = {
+      project: { subtasking_enabled: false },
+      templates: [],
+      statuses: [{ id: data.issue.status_id, name: '未対応' }],
+      issueTypes: [{ id: data.issue.issue_type_id, name: 'タスク' }],
+      members: [other],
+      categories: [],
+      milestones: [],
+      customFields: [],
+    };
+    const bodies: Record<string, unknown>[] = [];
+    const latestUpdatedAt = '2099-01-01T00:00:00.000Z';
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        bodies.push(JSON.parse(String(init.body)));
+        if (bodies.length === 1) {
+          return Response.json(
+            {
+              error: 'conflict',
+              code: 'CONFLICT',
+              current: { ...data.issue, updated_at: latestUpdatedAt, updated_by_name: other.name },
+            },
+            { status: 409 }
+          );
+        }
+        return Response.json({ commentId: 1 });
+      }
+      return Response.json(url === '/api/issues/TASK-1' ? data : {});
+    }) as typeof fetch;
+    const tick = () => new Promise((r) => setTimeout(r, 10));
+    const waitFor = async (check: () => boolean) => {
+      for (let attempt = 0; attempt < 200 && !check(); attempt++) await tick();
+      assert.ok(check());
+    };
+    try {
+      const main = window.document.querySelector('main')!;
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      const ball = main.querySelector('#form-ball-sel') as unknown as { value: string };
+      assert.equal(ball.value, String(holder.id));
+
+      // Save without touching the holder: someone else took the ball meanwhile,
+      // so the version check conflicts. Overwriting must not send the loaded
+      // holder back at the latest version.
+      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => window.document.querySelector('#conflict-overwrite-btn') !== null);
+      assert.equal(bodies.length, 1);
+      assert.ok(!('ball_holder_id' in bodies[0]));
+      (window.document.querySelector('#conflict-overwrite-btn') as unknown as { click: () => void }).click();
+      await waitFor(() => bodies.length === 2 && window.location.pathname === '/view/TASK-1');
+      await tick();
+      assert.equal(bodies[1].expected_updated_at, latestUpdatedAt);
+      assert.ok(!('ball_holder_id' in bodies[1]));
+
+      // A deliberate change in the edit form is still sent.
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      (main.querySelector('#form-ball-sel') as unknown as { value: string }).value = String(other.id);
+      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 3 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[2].ball_holder_id, other.id);
+
+      // Deliberately clearing it is still sent as null.
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      (main.querySelector('#form-ball-sel') as unknown as { value: string }).value = '';
+      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 4 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[3].ball_holder_id, null);
+    } finally {
+      state.projectMeta = null;
+      memoryDrafts.restore();
+      restoreGlobals();
     }
   });
 });
