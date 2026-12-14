@@ -91,7 +91,7 @@ function makeLayer(host: HTMLElement, name: string) {
   layer.className = 'tld-plane tld-' + name;
   layer.setAttribute('aria-hidden', 'true');
   host.append(layer);
-  const ctx = layer.getContext('2d');
+  const ctx = layer.getContext('2d', { alpha: name !== 'still' });
   if (!ctx) throw new Error('このブラウザでは図を描画できません。');
   return ctx;
 }
@@ -193,9 +193,6 @@ export function mountCanvas(
     const [width, height] = size;
     const dpr = Math.min(2, window.devicePixelRatio, Math.sqrt(12_000_000 / ((width + 256) * (height + 256))));
     const { zoom, pan } = view;
-    const step = 20 * zoom * 2 ** Math.ceil(Math.log2(0.65 / zoom));
-    host.style.backgroundPosition = ((pan[0] - step / 2) % step) + 'px ' + ((pan[1] - step / 2) % step) + 'px';
-    host.style.backgroundSize = step + 'px ' + step + 'px';
     // Reuse the overdrawn static bitmap while panning. Repaint when its edges
     // would be exposed, zoom changes materially, or the gesture settles.
     if (previous && !dirty) {
@@ -218,6 +215,21 @@ export function mountCanvas(
       dirty = false;
       const visible: Box = [...toWorld([-overdraw, -overdraw]), (width + 2 * overdraw) / zoom, (height + 2 * overdraw) / zoom];
       reset(still, size, dpr, overdraw);
+      // Raster the grid with the static plane. During a gesture it shares
+      // the plane's transform instead of repainting the whole stage per event.
+      const step = 20 * zoom * 2 ** Math.ceil(Math.log2(0.65 / zoom));
+      still.fillStyle = '#fff';
+      still.fillRect(-overdraw, -overdraw, width + 2 * overdraw, height + 2 * overdraw);
+      still.fillStyle = '#d5dbea';
+      still.beginPath();
+      const offset = (position: number) => ((position + overdraw) % step) - overdraw;
+      for (let y = offset(pan[1]); y <= height + overdraw; y += step) {
+        for (let x = offset(pan[0]); x <= width + overdraw; x += step) {
+          still.moveTo(x + 1, y);
+          still.arc(x, y, 1, 0, 2 * Math.PI);
+        }
+      }
+      still.fill();
       still.canvas.style.transform = 'translate(-128px,-128px)';
       still.translate(...pan);
       still.scale(zoom, zoom);
