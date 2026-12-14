@@ -1,8 +1,11 @@
+import { eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAuth, requireNonGuest } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { initProjectDefaults } from '#server/db.ts';
 import { json, error, isValidHexColor, parseBody, sanitizeProjectKey } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { projects } from '#server/schema.ts';
 import { DEFAULT_THEME, isThemeId } from '#server/themes.ts';
 import type { ProjectRow, UserRole } from '#server/types.ts';
 
@@ -63,7 +66,12 @@ export const POST = defineHandler(async (c) => {
     return error('プロジェクト名と2文字以上の英大文字プロジェクトキーを入力してください', 400);
   }
 
-  const exists = await env.DB.prepare('SELECT id FROM projects WHERE project_key = UPPER(?)').bind(projectKey).first();
+  const db = orm(env.DB);
+  const exists = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(eq(projects.project_key, sql`UPPER(${projectKey})`))
+    .get();
   if (exists) return error(`プロジェクトキー ${projectKey} は既に使用されています`, 409);
 
   const colors = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D6336C', '#E03131', '#E8590C', '#495057'];
@@ -75,28 +83,26 @@ export const POST = defineHandler(async (c) => {
 
   const theme = isThemeId(body.theme) ? body.theme : DEFAULT_THEME;
 
-  const res = await env.DB.prepare(
-    `INSERT INTO projects (project_key, name, description, icon_color, theme, chart_enabled, subtasking_enabled, wiki_enabled, files_enabled, git_enabled, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(
-      projectKey,
+  const res = await db
+    .insert(projects)
+    .values({
+      project_key: projectKey,
       name,
-      String(body.description || ''),
-      iconColor,
+      description: String(body.description || ''),
+      icon_color: iconColor,
       theme,
-      body.chart_enabled === false ? 0 : 1,
-      body.subtasking_enabled === false ? 0 : 1,
-      body.wiki_enabled === false ? 0 : 1,
-      body.files_enabled === false ? 0 : 1,
-      body.git_enabled === false ? 0 : 1,
-      user.id
-    )
+      chart_enabled: body.chart_enabled === false ? 0 : 1,
+      subtasking_enabled: body.subtasking_enabled === false ? 0 : 1,
+      wiki_enabled: body.wiki_enabled === false ? 0 : 1,
+      files_enabled: body.files_enabled === false ? 0 : 1,
+      git_enabled: body.git_enabled === false ? 0 : 1,
+      created_by: user.id,
+    })
     .run();
 
   const projectId = res.meta.last_row_id;
   await initProjectDefaults(env.DB, projectId, user.id, name);
 
-  const project = await env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(projectId).first<ProjectRow>();
+  const project = (await db.select().from(projects).where(eq(projects.id, projectId)).get()) ?? null;
   return json({ project }, 201);
 });

@@ -2,57 +2,94 @@ import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
 
-/** The server could not be reached at all. */
+/** The server could not be reached, or sent the request on to another origin. */
 export class ConnectionError extends Error {
-  constructor(url: string, cause: unknown) {
-    const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
-    super(`サーバーに接続できません: ${url}（${reason}）`);
+  constructor(message: string);
+  constructor(url: string, cause: unknown);
+  constructor(urlOrMessage: string, ...rest: unknown[]) {
+    if (rest.length > 0) {
+      const cause = rest[0];
+      const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
+      super(`サーバーに接続できません: ${urlOrMessage}（${reason}）`);
+    } else {
+      super(urlOrMessage);
+    }
     this.name = 'ConnectionError';
   }
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 20;
+
 function headersFor(connection: Connection): Record<string, string> {
-  return { 'X-API-Key': connection.apiKey, 'User-Agent': `tasklog-cli/${VERSION}` };
+  const headers: Record<string, string> = { 'User-Agent': `tasklog-cli/${VERSION}` };
+  if (connection.apiKey) headers['X-API-Key'] = connection.apiKey;
+  return headers;
 }
 
-/** Sends a request to the server as it is, or rejects cross-origin redirects when `sameOriginOnly` is enabled. */
+function retryAfterOf(response: Response): number | undefined {
+  const raw = response.headers.get('Retry-After');
+  if (!raw) return undefined;
+  const delay = Number(raw);
+  const seconds = Number.isNaN(delay) ? (Date.parse(raw) - Date.now()) / 1000 : delay;
+  return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : undefined;
+}
+
+function toAnotherOrigin(from: URL, to: URL): ConnectionError {
+  const where = to.protocol === 'http:' || to.protocol === 'https:' ? to.origin : to.protocol;
+  return new ConnectionError(
+    `${from.origin} から別の origin（${where}）へ転送されました。API キーや認証コードを別の場所へ送らないよう、別の origin への転送には従いません。転送先が正しい Tasklog なら、TASKLOG_URL / --url を転送先の URL（例: http から https）に直してください`
+  );
+}
+
+/** Sends a request to the server, refusing credentials in URLs and redirects to other origins. */
 export async function fetchFrom(
   connection: Connection,
   path: string,
   init: RequestInit = {},
   options?: { sameOriginOnly?: boolean }
 ): Promise<Response> {
-  let target = new URL(path, connection.url);
-  const { origin } = new URL(connection.url);
+  const base = new URL(connection.url);
+  const start = new URL(path, connection.url);
   // A path such as `//other.example/x` names another host, and the API key goes only to the configured one.
-  if (target.origin !== origin) throw new ConnectionError(target.origin, new Error('設定したサーバー以外には送りません'));
-  const sameOriginOnly = Boolean(options?.sameOriginOnly);
-  for (let hops = 0; ; hops++) {
-    let res: Response;
+  if (start.origin !== base.origin) throw new ConnectionError(start.origin, new Error('設定したサーバー以外には送りません'));
+  if (base.username || base.password || start.username || start.password) {
+    throw new ConnectionError(start.origin, new Error('URL に認証情報が含まれています'));
+  }
+  const maxRedirects = options?.sameOriginOnly ? 3 : MAX_REDIRECTS;
+  let target = start;
+  let headers = { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) };
+  let request: RequestInit = { ...init, redirect: 'manual', headers };
+
+  for (let redirects = 0; ; redirects++) {
+    let response: Response;
     try {
-      res = await fetch(target, {
-        ...init,
-        ...(sameOriginOnly ? { redirect: 'manual' as const } : undefined),
-        headers: { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) },
-      });
+      response = await fetch(target, request);
     } catch (err) {
-      throw new ConnectionError(origin, err);
+      throw new ConnectionError(start.origin, err);
     }
-    if (!sameOriginOnly) return res;
-    const location = res.headers.get('Location');
-    if (res.status < 300 || res.status >= 400 || !location) return res;
-    // An unread body keeps the connection from being reused.
-    await res.body?.cancel();
+    const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get('Location') : null;
+    if (location === null) return response;
+    await response.body?.cancel();
     let next: URL;
     try {
       next = new URL(location, target);
-    } catch {
-      throw new ConnectionError(origin, new Error(`リダイレクト先 URL が不正です (${res.status})`));
+    } catch (err) {
+      throw new ConnectionError(start.origin, err);
     }
-    const method = (init.method ?? 'GET').toUpperCase();
-    const canRepeat = res.status === 307 || res.status === 308 || method === 'GET' || method === 'HEAD';
-    if (next.origin !== origin || !canRepeat || hops >= 3) {
-      throw new ConnectionError(origin, new Error(`リダイレクト先へ認証情報を転送できません (${res.status} -> ${next.origin})`));
+    if (next.origin !== start.origin) throw toAnotherOrigin(start, next);
+    if (next.username || next.password) {
+      throw new ConnectionError(start.origin, new Error('転送先の URL に認証情報が含まれています'));
+    }
+    if (redirects === maxRedirects) throw new ConnectionError(start.origin, new Error('redirect count exceeded'));
+    const method = (request.method ?? 'GET').toUpperCase();
+    const toGet =
+      response.status === 303
+        ? method !== 'GET' && method !== 'HEAD'
+        : (response.status === 301 || response.status === 302) && method === 'POST';
+    if (toGet) {
+      headers = Object.fromEntries(Object.entries(headers).filter(([k]) => !k.toLowerCase().startsWith('content-')));
+      request = { ...request, method: 'GET', body: undefined, headers };
     }
     target = next;
   }
@@ -62,18 +99,21 @@ export async function fetchFrom(
 export function httpTransport(connection: Connection, options?: { sameOriginOnly?: boolean }): Transport {
   return async (request) => {
     const query = new URLSearchParams(request.query).toString();
-    const init: RequestInit = { method: request.method, headers: { Accept: 'application/json' } };
+    const init: RequestInit = { method: request.method, headers: { Accept: 'application/json' }, signal: request.signal };
     if (request.body) {
       init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
       init.body = JSON.stringify(request.body);
     }
     const response = await fetchFrom(connection, query ? `${request.path}?${query}` : request.path, init, options);
-    const text = await response.text();
-    if (!(response.headers.get('Content-Type') ?? '').includes('application/json')) return { status: response.status, data: text };
+    const text = await response.text().catch((err: unknown) => {
+      throw new ConnectionError(new URL(connection.url).origin, err);
+    });
+    const meta = { status: response.status, retryAfter: retryAfterOf(response) };
+    if (!(response.headers.get('Content-Type') ?? '').includes('application/json')) return { ...meta, data: text };
     try {
-      return { status: response.status, data: JSON.parse(text) };
+      return { ...meta, data: JSON.parse(text) };
     } catch {
-      return { status: response.status, data: text };
+      return { ...meta, data: text };
     }
   };
 }

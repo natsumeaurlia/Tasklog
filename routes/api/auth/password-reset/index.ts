@@ -1,10 +1,13 @@
+import { and, eq, ne, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { accountPolicy, passwordSignInBlocked, randomHex, sha256Hex, sqlTime } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { readMailSettings, resolveMailTransport, sendMail } from '#server/email.ts';
 import { error, json, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '#server/rate-limit.ts';
+import { passwordResetTokens, users } from '#server/schema.ts';
 import type { Env, UserRow } from '#server/types.ts';
 
 const TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -25,7 +28,9 @@ async function mailResetLink(env: Env, request: Request, user: ResetUser): Promi
     .bind(tokenHash, user.id, sqlTime(now + TOKEN_TTL_MS), sqlTime(now), user.id, sqlTime(now - RESEND_INTERVAL_MS))
     .run();
   if (inserted.meta.changes === 0) return;
-  await env.DB.prepare('DELETE FROM password_reset_tokens WHERE user_id = ? AND token_hash != ?').bind(user.id, tokenHash).run();
+  await orm(env.DB)
+    .delete(passwordResetTokens)
+    .where(and(eq(passwordResetTokens.user_id, user.id), ne(passwordResetTokens.token_hash, tokenHash)));
   const link = `${new URL(request.url).origin}/reset-password?token=${token}`;
   const result = await sendMail(env, env.DB, {
     toEmail: user.email,
@@ -73,9 +78,11 @@ export const POST = defineHandler(async (c) => {
       'EMAIL_NOT_CONFIGURED'
     );
   }
-  const user = await env.DB.prepare("SELECT id, name, email, role FROM users WHERE LOWER(email) = ? AND status = 'active'")
-    .bind(email)
-    .first<ResetUser>();
+  const user = await orm(env.DB)
+    .select({ id: users.id, name: users.name, email: users.email, role: users.role })
+    .from(users)
+    .where(and(eq(sql`LOWER(${users.email})`, email), eq(users.status, 'active')))
+    .get();
   if (user && !passwordSignInBlocked(await accountPolicy(env.DB), user.role)) {
     ctx.waitUntil(mailResetLink(env, request, user).catch((err: unknown) => console.error('Password reset mail failed:', err)));
   }

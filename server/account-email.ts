@@ -1,7 +1,10 @@
+import { and, eq, gt, ne, sql } from 'drizzle-orm';
 import { sqlTime } from './auth.ts';
 import { sanitizeDisplayName, sendMail } from './email.ts';
 import type { EmailSendResult } from './email.ts';
-import type { Env, SpaceSettingsRow, UserRow } from './types.ts';
+import { orm } from './orm.ts';
+import { spaceSettings, users } from './schema.ts';
+import type { Env, UserRow } from './types.ts';
 
 type MailEnv = Parameters<typeof sendMail>[0] & Pick<Env, 'DB'>;
 type Person = Pick<UserRow, 'name' | 'email'>;
@@ -10,7 +13,7 @@ const singleLine = (value: string): string => value.replace(/[\r\n\0]+/g, ' ').t
 const PENDING_NOTIFY_WINDOW_MS = 5 * 60 * 1000;
 
 async function spaceName(db: D1Database): Promise<string> {
-  const row = await db.prepare('SELECT space_name FROM space_settings WHERE id = 1').first<Pick<SpaceSettingsRow, 'space_name'>>();
+  const row = await orm(db).select({ space_name: spaceSettings.space_name }).from(spaceSettings).where(eq(spaceSettings.id, 1)).get();
   return row?.space_name || 'Tasklog';
 }
 
@@ -73,16 +76,26 @@ export async function notifyAdminsOfPendingSignup(
   origin: string,
   user: Pick<UserRow, 'name' | 'email' | 'user_id'>
 ): Promise<EmailSendResult[]> {
-  const recentPending = await env.DB.prepare(
-    "SELECT 1 FROM users WHERE status = 'pending' AND LOWER(email) != LOWER(?) AND created_at > ? LIMIT 1"
-  )
-    .bind(user.email, sqlTime(Date.now() - PENDING_NOTIFY_WINDOW_MS))
-    .first();
+  const o = orm(env.DB);
+  const recentPending = await o
+    .select({ 1: sql`1` })
+    .from(users)
+    .where(
+      and(
+        eq(users.status, 'pending'),
+        ne(sql`LOWER(${users.email})`, sql`LOWER(${user.email})`),
+        gt(users.created_at, sqlTime(Date.now() - PENDING_NOTIFY_WINDOW_MS))
+      )
+    )
+    .limit(1)
+    .get();
   if (recentPending) return [];
 
-  const { results: admins } = await env.DB.prepare(
-    "SELECT email FROM users WHERE role = 'admin' AND status = 'active' AND email_notifications = 1 ORDER BY id"
-  ).all<Pick<UserRow, 'email'>>();
+  const admins = await o
+    .select({ email: users.email })
+    .from(users)
+    .where(and(eq(users.role, 'admin'), eq(users.status, 'active'), eq(users.email_notifications, 1)))
+    .orderBy(users.id);
   const space = await spaceName(env.DB);
   const safeName = sanitizeDisplayName(user.name);
   const results: EmailSendResult[] = [];

@@ -1,9 +1,12 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, requireProjectAdmin } from '#server/projects.ts';
-import type { AuthUser, Env, GithubRepoRow, ProjectRow } from '#server/types.ts';
+import { githubRepos } from '#server/schema.ts';
+import type { AuthUser, Env, ProjectRow } from '#server/types.ts';
 
 type GitRepoGuard =
   { denied: Response; user: null; project: null; id: null } | { denied: null; user: AuthUser; project: ProjectRow; id: number; env: Env };
@@ -26,9 +29,12 @@ export const PATCH = defineHandler(async (c) => {
   if (guard.denied) return guard.denied;
   const { env, user, project, id } = guard;
 
-  const existing = await env.DB.prepare('SELECT * FROM github_repos WHERE id = ? AND project_id = ?')
-    .bind(id, project.id)
-    .first<GithubRepoRow>();
+  const db = orm(env.DB);
+  const existing = await db
+    .select()
+    .from(githubRepos)
+    .where(and(eq(githubRepos.id, id), eq(githubRepos.project_id, project.id)))
+    .get();
   if (!existing) return error('リポジトリが見つかりません', 404, 'NOT_FOUND');
 
   const body = await parseBody(apiContext(c).request);
@@ -37,27 +43,34 @@ export const PATCH = defineHandler(async (c) => {
   if (!nextWebhookSecret && !(user.role === 'admin' && env.GITHUB_WEBHOOK_SECRET && existing.space_credentials)) {
     return error('Webhook Secret を空にすることはできません（省略できるのはスペース管理者のスペース共通設定リンクだけです）', 400);
   }
-  const [, selRes] = await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE github_repos SET display_name = ?, default_branch = ?, access_token = ?, webhook_secret = ?, auto_close_issues = ?
-         WHERE id = ?`
-    ).bind(
-      text(body.display_name, existing.display_name) || `${existing.owner}/${existing.repo}`,
-      text(body.default_branch, existing.default_branch) || existing.default_branch,
-      text(body.access_token, existing.access_token),
-      nextWebhookSecret,
-      body.auto_close_issues === undefined ? existing.auto_close_issues : body.auto_close_issues ? 1 : 0,
-      existing.id
-    ),
-    env.DB.prepare(
-      `SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues,
-                CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token,
-                CASE WHEN webhook_secret != '' THEN 1 ELSE 0 END as has_webhook_secret,
-                created_at
-         FROM github_repos WHERE id = ?`
-    ).bind(existing.id),
+  const [, [repo]] = await db.batch([
+    db
+      .update(githubRepos)
+      .set({
+        display_name: text(body.display_name, existing.display_name) || `${existing.owner}/${existing.repo}`,
+        default_branch: text(body.default_branch, existing.default_branch) || existing.default_branch,
+        access_token: text(body.access_token, existing.access_token),
+        webhook_secret: nextWebhookSecret,
+        auto_close_issues: body.auto_close_issues === undefined ? existing.auto_close_issues : body.auto_close_issues ? 1 : 0,
+      })
+      .where(eq(githubRepos.id, existing.id)),
+    db
+      .select({
+        id: githubRepos.id,
+        project_id: githubRepos.project_id,
+        owner: githubRepos.owner,
+        repo: githubRepos.repo,
+        display_name: githubRepos.display_name,
+        default_branch: githubRepos.default_branch,
+        auto_close_issues: githubRepos.auto_close_issues,
+        has_token: sql<number>`CASE WHEN ${githubRepos.access_token} != '' THEN 1 ELSE 0 END`,
+        has_webhook_secret: sql<number>`CASE WHEN ${githubRepos.webhook_secret} != '' THEN 1 ELSE 0 END`,
+        created_at: githubRepos.created_at,
+      })
+      .from(githubRepos)
+      .where(eq(githubRepos.id, existing.id)),
   ]);
-  return json({ repo: selRes.results[0] });
+  return json({ repo });
 });
 
 // Delete repo. Sign-in and the project are checked before the repo id.
@@ -65,6 +78,8 @@ export const DELETE = defineHandler(async (c) => {
   const guard = await requireGitRepoTarget(c);
   if (guard.denied) return guard.denied;
 
-  await guard.env.DB.prepare('DELETE FROM github_repos WHERE id = ? AND project_id = ?').bind(guard.id, guard.project.id).run();
+  await orm(guard.env.DB)
+    .delete(githubRepos)
+    .where(and(eq(githubRepos.id, guard.id), eq(githubRepos.project_id, guard.project.id)));
   return json({ ok: true });
 });

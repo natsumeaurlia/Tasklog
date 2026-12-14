@@ -1,4 +1,7 @@
+import { eq } from 'drizzle-orm';
 import { safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
+import { orgSettings } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
 /** A parsed address or rule. IPv4 lives in the IPv4-mapped range `::ffff:0:0/96`, so one comparison covers both families. */
@@ -122,9 +125,8 @@ export function evaluateIpRestriction(
 /** Enforces the organization's IP allowlist when `ip_restriction_enabled = 1`. */
 export async function checkIpRestriction(request: Request, env: Pick<Env, 'DB'>): Promise<{ allowed: boolean; clientIp?: string }> {
   try {
-    const org = await env.DB.prepare('SELECT ip_restriction_enabled, allowed_ips_json FROM org_settings WHERE id = 1').first<
-      Pick<OrgSettingsRow, 'ip_restriction_enabled' | 'allowed_ips_json'>
-    >();
+    const { ip_restriction_enabled, allowed_ips_json } = orgSettings;
+    const org = await orm(env.DB).select({ ip_restriction_enabled, allowed_ips_json }).from(orgSettings).where(eq(orgSettings.id, 1)).get();
     return evaluateIpRestriction(request, org);
   } catch (err) {
     console.error('IP restriction could not be checked, so the request is allowed:', err);

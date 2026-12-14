@@ -1,10 +1,13 @@
+import { and, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { claimInlineAttachments } from '#server/files.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled, upsertSearchIndex } from '#server/jp-search.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import { wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 import type { WikiRow } from '#server/types.ts';
 
@@ -98,9 +101,12 @@ export const POST = defineHandler(async (c) => {
   const problem = wikiNameProblem(name, guest);
   if (problem) return error(problem, 400);
 
-  const exists = await env.DB.prepare('SELECT id FROM wikis WHERE project_id = ? AND name = ?')
-    .bind(project.id, name)
-    .first<Pick<WikiRow, 'id'>>();
+  const db = orm(env.DB);
+  const exists = await db
+    .select({ id: wikis.id })
+    .from(wikis)
+    .where(and(eq(wikis.project_id, project.id), eq(wikis.name, name)))
+    .get();
   if (exists) return error('同名のWikiページが既に存在します', 409);
 
   const tags: string[] = Array.isArray(body.tags)
@@ -110,11 +116,20 @@ export const POST = defineHandler(async (c) => {
         .map((t) => t.trim())
         .filter(Boolean);
   const now = nowSql();
-  const res = await env.DB.prepare(
-    `INSERT INTO wikis (project_id, name, content, tags_json, version, is_internal, created_by, updated_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
-  )
-    .bind(project.id, name, String(body.content || ''), JSON.stringify(tags), isInternal ? 1 : 0, user.id, user.id, now, now)
+  const res = await db
+    .insert(wikis)
+    .values({
+      project_id: project.id,
+      name,
+      content: String(body.content || ''),
+      tags_json: JSON.stringify(tags),
+      version: 1,
+      is_internal: isInternal ? 1 : 0,
+      created_by: user.id,
+      updated_by: user.id,
+      created_at: now,
+      updated_at: now,
+    })
     .run();
 
   const wikiId = res.meta.last_row_id;
@@ -129,15 +144,11 @@ export const POST = defineHandler(async (c) => {
     isInternal: isInternal ? 1 : 0,
   });
   await claimInlineAttachments(env.DB, { projectId: project.id, userId: user.id, text: String(body.content || ''), wikiId });
-  const [, createdRes] = await env.DB.batch([
-    env.DB.prepare('INSERT INTO wiki_revisions (wiki_id, version, name, content, updated_by, created_at) VALUES (?, 1, ?, ?, ?, ?)').bind(
-      wikiId,
-      name,
-      String(body.content || ''),
-      user.id,
-      now
-    ),
-    env.DB.prepare('SELECT * FROM wikis WHERE id = ?').bind(wikiId),
+  const [, [created]] = await db.batch([
+    db
+      .insert(wikiRevisions)
+      .values({ wiki_id: wikiId, version: 1, name, content: String(body.content || ''), updated_by: user.id, created_at: now }),
+    db.select().from(wikis).where(eq(wikis.id, wikiId)),
   ]);
 
   await recordActivity(env.DB, {
@@ -156,7 +167,6 @@ export const POST = defineHandler(async (c) => {
     });
   }
 
-  const created = createdRes.results[0] as WikiRow | undefined;
   return json({ wiki: { ...created, tags } }, 201);
 });
 

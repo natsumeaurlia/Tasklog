@@ -1,14 +1,15 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { RESOLUTIONS } from '#server/db.ts';
 import { csvUnguard, json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
-import { insertEach } from '#server/orm.ts';
+import { insertEach, orm, rawBatchItem } from '#server/orm.ts';
 import { requireProject } from '#server/projects.ts';
-import { issues } from '#server/schema.ts';
+import { customFields, issues, issueTypes, milestones, projectMembers, projects, users } from '#server/schema.ts';
 import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
-import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
+import type { CategoryRow, StatusRow } from '#server/types.ts';
 
 function parseCsvRows(text: string): string[][] {
   const rows: string[][] = [];
@@ -108,22 +109,45 @@ export const POST = defineHandler(async (c) => {
   if (col.summary === -1) return error('CSVに「件名」または「Summary」列が必要です', 400);
 
   const db = env.DB;
-  const [types, statuses, categories, milestones, members, customFields] = await db.batch([
-    db.prepare('SELECT id, name FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
+  const q = orm(db);
+  const typeItem = rawBatchItem(
+    db,
+    q
+      .select({ id: issueTypes.id, name: issueTypes.name })
+      .from(issueTypes)
+      .where(eq(issueTypes.project_id, project.id))
+      .orderBy(issueTypes.display_order)
+  );
+  const milestoneItem = rawBatchItem(
+    db,
+    q.select({ id: milestones.id, name: milestones.name }).from(milestones).where(eq(milestones.project_id, project.id))
+  );
+  const memberItem = rawBatchItem(
+    db,
+    q
+      .select({ id: users.id, name: users.name, user_id: users.user_id })
+      .from(projectMembers)
+      .innerJoin(users, eq(users.id, projectMembers.user_id))
+      .where(eq(projectMembers.project_id, project.id))
+  );
+  const fieldItem = rawBatchItem(
+    db,
+    q.select().from(customFields).where(eq(customFields.project_id, project.id)).orderBy(customFields.display_order, customFields.id)
+  );
+  const [types, statuses, categories, milestoneRes, members, cfRes] = await db.batch([
+    typeItem.statement,
     db.prepare('SELECT id, name FROM statuses WHERE project_id = ? ORDER BY display_order').bind(project.id),
     db.prepare('SELECT id, name FROM categories WHERE project_id = ?').bind(project.id),
-    db.prepare('SELECT id, name FROM milestones WHERE project_id = ?').bind(project.id),
-    db
-      .prepare('SELECT u.id, u.name, u.user_id FROM project_members pm JOIN users u ON u.id = pm.user_id WHERE pm.project_id = ?')
-      .bind(project.id),
-    db.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order, id').bind(project.id),
+    milestoneItem.statement,
+    memberItem.statement,
+    fieldItem.statement,
   ]);
-  const typeRows = types.results as Pick<IssueTypeRow, 'id' | 'name'>[];
+  const typeRows = typeItem.rows(types);
   const statusRows = statuses.results as Pick<StatusRow, 'id' | 'name'>[];
   const categoryRows = categories.results as Pick<CategoryRow, 'id' | 'name'>[];
-  const milestoneRows = milestones.results as Pick<MilestoneRow, 'id' | 'name'>[];
-  const memberRows = members.results as Pick<UserRow, 'id' | 'name' | 'user_id'>[];
-  const cfRows = customFields.results as CustomFieldRow[];
+  const milestoneRows = milestoneItem.rows(milestoneRes);
+  const memberRows = memberItem.rows(members);
+  const cfRows = fieldItem.rows(cfRes);
   const byName = <T extends { id: number; name: string }>(list: T[]) => new Map(list.map((x) => [x.name, x.id]));
   const typeIds = byName(typeRows);
   const statusIds = byName(statusRows);
@@ -227,10 +251,12 @@ export const POST = defineHandler(async (c) => {
   const newIds = new Map<string, number>();
   if (prepared.length > 0) {
     // Reserve the keys in one step so a concurrent issue cannot take one of them.
-    const reserved = await db
-      .prepare('UPDATE projects SET issue_seq = issue_seq + ?, updated_at = ? WHERE id = ? RETURNING issue_seq')
-      .bind(prepared.length, now, project.id)
-      .first<Pick<ProjectRow, 'issue_seq'>>();
+    // A project deleted in between still fails on null.
+    const [reserved = null] = await q
+      .update(projects)
+      .set({ issue_seq: sql`${projects.issue_seq} + ${prepared.length}`, updated_at: now })
+      .where(eq(projects.id, project.id))
+      .returning({ issue_seq: projects.issue_seq });
     let seq = reserved!.issue_seq - prepared.length;
     const stamps = { created_by: user.id, updated_by: user.id, created_at: now, updated_at: now };
     const insertIssue = insertEach(db, issues);
@@ -251,13 +277,15 @@ export const POST = defineHandler(async (c) => {
   const unresolvedKeys = [...new Set(prepared.map((r) => r.parentKey).filter((k) => k && !newIds.has(k)))];
   const existingParents = new Map<string, number>();
   if (unresolvedKeys.length > 0 && project.subtasking_enabled) {
-    const { results } = await db
-      .prepare('SELECT id, issue_key FROM issues WHERE project_id = ? AND issue_key IN (SELECT value FROM json_each(?))')
-      .bind(project.id, JSON.stringify(unresolvedKeys))
-      .all<{ id: number; issue_key: string }>();
+    const results = await q
+      .select({ id: issues.id, issue_key: issues.issue_key })
+      .from(issues)
+      .where(
+        and(eq(issues.project_id, project.id), sql`${issues.issue_key} IN (SELECT value FROM json_each(${JSON.stringify(unresolvedKeys)}))`)
+      );
     for (const r of results) existingParents.set(r.issue_key, r.id);
   }
-  const parentUpdates: D1PreparedStatement[] = [];
+  const parentUpdates = [];
   for (const row of prepared) {
     if (!row.parentKey) continue;
     if (!project.subtasking_enabled) {
@@ -273,9 +301,12 @@ export const POST = defineHandler(async (c) => {
       parentProblems.push(`親課題「${row.parentKey}」を設定できませんでした: この課題自身やその子課題は親課題にできません`);
       continue;
     }
-    parentUpdates.push(db.prepare('UPDATE issues SET parent_issue_id = ? WHERE id = ?').bind(parentId, row.id));
+    parentUpdates.push(q.update(issues).set({ parent_issue_id: parentId }).where(eq(issues.id, row.id)));
   }
-  if (parentUpdates.length > 0) await db.batch(parentUpdates);
+  if (parentUpdates.length > 0) {
+    const [first, ...rest] = parentUpdates;
+    await q.batch([first, ...rest]);
+  }
 
   const read = new Set([...Object.values(col), ...Object.values(timeCol), ...fieldColumns.map((f) => f.at)]);
   const ignoredColumns = header.filter((h, i) => h && !read.has(i));

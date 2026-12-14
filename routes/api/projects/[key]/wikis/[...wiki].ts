@@ -1,3 +1,4 @@
+import { and, count, desc, eq, getTableColumns, inArray, ne, notInArray, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { apiContext, apiNotFound, rawParam } from '#server/context.ts';
@@ -5,9 +6,11 @@ import { recordActivity } from '#server/db.ts';
 import { claimInlineAttachments, deleteStoredFiles } from '#server/files.ts';
 import { conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import { activities, attachments as attachmentsTable, recentlyViewed, stars, users, wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
-import type { AttachmentRow, AuthUser, ProjectRow, UserRole, UserRow, WikiRevisionRow, WikiRow } from '#server/types.ts';
+import type { AuthUser, ProjectRow, UserRole, WikiRow } from '#server/types.ts';
 
 type WikiGuard =
   | { denied: Response; user: null; project: null; role: null; wiki: null }
@@ -49,36 +52,53 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, project, role, wiki } = await requireWiki(c);
   if (denied) return denied;
 
-  const stmts: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
-       VALUES (?, 'wiki', ?, ?)
-       ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
-    ).bind(user.id, wiki.id, nowSql()),
-    env.DB.prepare(
-      `SELECT r.*, u.name as updated_by_name
-         FROM wiki_revisions r LEFT JOIN users u ON u.id = r.updated_by
-         WHERE r.wiki_id = ?1 AND (?2 = 0 OR r.version NOT IN (SELECT COALESCE(json_extract(content_json, '$.version'), 1) FROM activities
-           WHERE project_id = ?3 AND wiki_id = ?1 AND type IN (5, 6) AND CASE WHEN json_valid(content_json) THEN json_extract(content_json, '$.is_internal') END = 1))
-         ORDER BY r.version DESC LIMIT 30`
-    ).bind(wiki.id, Number(isGuestRole(user, role)), project.id),
-    env.DB.prepare('SELECT * FROM attachments WHERE wiki_id = ? ORDER BY created_at DESC').bind(wiki.id),
-    env.DB.prepare("SELECT COUNT(*) as c FROM stars WHERE target_type = 'wiki' AND target_id = ?").bind(wiki.id),
-  ];
-  if (wiki.created_by) stmts.push(env.DB.prepare('SELECT name FROM users WHERE id = ?').bind(wiki.created_by));
-  if (wiki.updated_by) stmts.push(env.DB.prepare('SELECT name FROM users WHERE id = ?').bind(wiki.updated_by));
-  const batchRes = await env.DB.batch(stmts);
-  const revs = batchRes[1].results as (WikiRevisionRow & { updated_by_name: string | null })[];
-  const attachments = batchRes[2].results as AttachmentRow[];
-  const starRow = batchRes[3].results[0] as { c: number } | undefined;
-  let idx = 4;
-  const creator = wiki.created_by ? (batchRes[idx++].results[0] as Pick<UserRow, 'name'> | undefined) : null;
-  const updater = wiki.updated_by ? (batchRes[idx].results[0] as Pick<UserRow, 'name'> | undefined) : null;
+  const db = orm(env.DB);
+  const { content_json } = activities;
+  // A guest does not see the versions saved while the page was internal.
+  const internalVersions = db
+    .select({ version: sql`COALESCE(json_extract(${content_json}, '$.version'), 1)` })
+    .from(activities)
+    .where(
+      and(
+        eq(activities.project_id, project.id),
+        eq(activities.wiki_id, wiki.id),
+        inArray(activities.type, [5, 6]),
+        sql`CASE WHEN json_valid(${content_json}) THEN json_extract(${content_json}, '$.is_internal') END = 1`
+      )
+    );
+  const userName = (id: number) => db.select({ name: users.name }).from(users).where(eq(users.id, id));
+  const [, revs, attachments, [starRow], ...names] = await db.batch([
+    db
+      .insert(recentlyViewed)
+      .values({ user_id: user.id, target_type: 'wiki', target_id: wiki.id, viewed_at: nowSql() })
+      .onConflictDoUpdate({
+        target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
+        set: { viewed_at: sql`excluded.viewed_at` },
+      }),
+    db
+      .select({ ...getTableColumns(wikiRevisions), updated_by_name: sql<string | null>`${users.name}`.as('updated_by_name') })
+      .from(wikiRevisions)
+      .leftJoin(users, eq(users.id, wikiRevisions.updated_by))
+      .where(
+        and(eq(wikiRevisions.wiki_id, wiki.id), isGuestRole(user, role) ? notInArray(wikiRevisions.version, internalVersions) : undefined)
+      )
+      .orderBy(desc(wikiRevisions.version))
+      .limit(30),
+    db.select().from(attachmentsTable).where(eq(attachmentsTable.wiki_id, wiki.id)).orderBy(desc(attachmentsTable.created_at)),
+    db
+      .select({ c: count() })
+      .from(stars)
+      .where(and(eq(stars.target_type, 'wiki'), eq(stars.target_id, wiki.id))),
+    ...[wiki.created_by, wiki.updated_by].filter((id): id is number => !!id).map(userName),
+  ]);
+  let idx = 0;
+  const creator = wiki.created_by ? names[idx++][0] : null;
+  const updater = wiki.updated_by ? names[idx][0] : null;
   return json({
     wiki: {
       ...wiki,
       tags: safeJsonParse(wiki.tags_json, []),
-      star_count: starRow?.c || 0,
+      star_count: starRow.c,
       created_by_name: creator?.name || '',
       updated_by_name: updater?.name || '',
     },
@@ -108,6 +128,7 @@ export const PATCH = defineHandler(async (c) => {
   const { denied, user, project, role, wiki } = await requireWiki(c);
   if (denied) return denied;
 
+  const db = orm(env.DB);
   const body = await parseBody(request);
   const nextIsInternal = body.is_internal !== undefined ? (parseBoolFlag(body.is_internal) ? 1 : 0) : wiki.is_internal;
   if (nextIsInternal === 1 && isGuestRole(user, role)) {
@@ -126,9 +147,11 @@ export const PATCH = defineHandler(async (c) => {
   if (nextName !== wiki.name) {
     const problem = wikiNameProblem(nextName, isGuestRole(user, role));
     if (problem) return error(problem, 400);
-    const dup = await env.DB.prepare('SELECT 1 FROM wikis WHERE project_id = ? AND name = ? AND id != ?')
-      .bind(project.id, nextName, wiki.id)
-      .first();
+    const dup = await db
+      .select({ 1: sql`1` })
+      .from(wikis)
+      .where(and(eq(wikis.project_id, project.id), eq(wikis.name, nextName), ne(wikis.id, wiki.id)))
+      .get();
     if (dup) return error('同じ名前のWikiページが既にあります', 409);
   }
   const nextContent = body.content !== undefined ? String(body.content) : wiki.content;
@@ -144,28 +167,35 @@ export const PATCH = defineHandler(async (c) => {
   const nextVersion = (wiki.version || 1) + 1;
   const now = nextUpdatedAt(wiki.updated_at);
 
-  const conditions = ['id = ?'];
-  const updateBinds: unknown[] = [nextName, nextContent, JSON.stringify(nextTags), nextVersion, nextIsInternal, user.id, now, wiki.id];
-  if (expectedVersion !== null) {
-    conditions.push('version = ?');
-    updateBinds.push(expectedVersion);
-  }
-  if (expectedUpdatedAt !== null) {
-    conditions.push('updated_at = ?');
-    updateBinds.push(expectedUpdatedAt);
-  }
-
-  const updated = await env.DB.prepare(
-    `UPDATE wikis SET name = ?, content = ?, tags_json = ?, version = ?, is_internal = ?, updated_by = ?, updated_at = ? WHERE ${conditions.join(' AND ')} RETURNING *`
-  )
-    .bind(...updateBinds)
-    .first<WikiRow>();
+  const updated = (
+    await db
+      .update(wikis)
+      .set({
+        name: nextName,
+        content: nextContent,
+        tags_json: JSON.stringify(nextTags),
+        version: nextVersion,
+        // Bound even when undefined (a DB without the column), so it fails as before instead of Drizzle dropping the column.
+        is_internal: sql`${sql.param(nextIsInternal, wikis.is_internal)}`,
+        updated_by: user.id,
+        updated_at: now,
+      })
+      .where(
+        and(
+          eq(wikis.id, wiki.id),
+          expectedVersion !== null ? eq(wikis.version, expectedVersion) : undefined,
+          expectedUpdatedAt !== null ? eq(wikis.updated_at, expectedUpdatedAt) : undefined
+        )
+      )
+      .returning()
+  ).at(0);
   if (!updated) {
     return conflict(await loadWikiConflictSnapshot(env.DB, wiki.id, wiki));
   }
 
-  await env.DB.prepare('INSERT INTO wiki_revisions (wiki_id, version, name, content, updated_by, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(wiki.id, nextVersion, nextName, nextContent, user.id, now)
+  await db
+    .insert(wikiRevisions)
+    .values({ wiki_id: wiki.id, version: nextVersion, name: nextName, content: nextContent, updated_by: user.id, created_at: now })
     .run();
   if (body.content !== undefined) {
     await claimInlineAttachments(env.DB, { projectId: project.id, userId: user.id, text: String(body.content), wikiId: wiki.id });
@@ -205,9 +235,9 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, wiki } = await requireWiki(c);
   if (denied) return denied;
 
-  await deleteStoredFiles(env, 'wiki_id = ?', [wiki.id]);
+  await deleteStoredFiles(env, 'wiki_id', wiki.id);
   await deleteSearchIndex(env.DB, 'wiki', wiki.id);
-  await env.DB.prepare('DELETE FROM wikis WHERE id = ?').bind(wiki.id).run();
+  await orm(env.DB).delete(wikis).where(eq(wikis.id, wiki.id)).run();
   return json({ ok: true });
 });
 

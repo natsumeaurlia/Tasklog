@@ -31,7 +31,7 @@ npx wrangler login
 npx tasklog-cli@latest deploy
 ```
 
-- 最後に Worker の URL を表示します。最初に登録した人が管理者になるため、すぐ開いて登録します。
+- 最後に Worker の URL を表示します。最初に登録した人が管理者になるため、すぐ開いて登録します。すぐに登録できないときは、デプロイが終わったら登録より前に `npx wrangler secret put SETUP_TOKEN --name tasklog`（`--name` は Worker の名前）で [`SETUP_TOKEN`](#環境変数) を設定します。設定するまでの間は誰でも最初の管理者になれるので、設定後に開いた登録画面にトークンの欄があることを確かめます。
 - 更新も同じコマンドです。いまの D1・R2 のままマイグレーションを適用し、`workers.dev`・カスタムドメイン・ルート・cron は変えません。
 - 版固定は `npx tasklog-cli@<版> deploy`、名前変更は `--name`、確認省略は `--yes` を使います。
 - 失敗したら原因を直して再実行します。
@@ -56,6 +56,7 @@ npx tasklog-cli@latest deploy
   - 親子課題（サブタスク展開・進捗バッジ `X/Y`）、関連課題、Markdown ツールバー＋ライブプレビュー＋`@メンション`（課題とコメントで通知）＋`TASK-123` 自動リンク＋`mermaid` コードブロックの図表示（Wiki・ドキュメント・公開共有ページでも）
   - 課題一覧の右スライド詳細パネル、一括編集（まとめて操作）、**一括登録**、列表示設定、保存済みフィルタ、CSV 出力（絞り込みに合う全件、カスタム属性つき）
   - 開始日・期限日に時刻を付けられます（任意）。同じ日付の中では時刻順に並び、時刻の無い期限日はその日の最後に並びます。CSV では末尾の「開始時刻」「期限時刻」列になります
+  - 課題にカテゴリーを複数付けられます（1 つ目が主カテゴリー）。カテゴリーで絞り込むと、付いているどのカテゴリーにも当たります。CSV の出力と取り込みが扱うのは主カテゴリーだけです
 - **ボード（カンバン）**:
   - ステータス列ごとのドラッグ＆ドロップ状態更新、列内クイック課題追加、担当者／種別／カテゴリー／マイルストーン絞り込み
 - **ガントチャート（単体 & プロジェクト横断）**:
@@ -177,10 +178,13 @@ curl -X POST -H "X-API-Key: $TASKLOG_API_KEY" -H "Content-Type: application/json
 ```bash
 npm install -g tasklog-cli   # tasklog コマンドとして登録（npx tasklog-cli でも実行できます）
 
-tasklog auth login --url https://<your-tasklog-domain>   # API キーを入力して保存（~/.config/tasklog/config.json）
+tasklog auth login --url https://<your-tasklog-domain>   # ブラウザで許可すると API キーを発行して保存（~/.config/tasklog/config.json）
 ```
 
 リポジトリからビルドする場合は、`bun run build:cli` で `cli/dist/tasklog.mjs` を生成し、`npm install -g ./cli` で登録します（Releases に添付した `tasklog.mjs` も使えます）。
+
+- `tasklog auth login` はブラウザを開き、ターミナルと同じ確認コードが表示された画面で「この CLI を許可」を押すと、API キーを発行して保存します。有効期限は既定で 90 日で、許可する画面で 30 日・1 年・無期限にも変えられます。SSH 先などでは、表示された URL を手元のブラウザで開いて許可します。ブラウザでのログインに対応していない Tasklog では、今までどおり API キーを入力します。
+- API キーを自分で用意する場合は `tasklog auth login --url <URL> --with-token < key.txt` で標準入力から渡します。端末以外から実行するときは `--with-token` が必要です。
 
 `tasklog auth login` の代わりに、環境変数 `TASKLOG_URL` / `TASKLOG_API_KEY` / `TASKLOG_PROJECT` でも設定できます（CI や AI エージェント向け。環境変数が優先されます）。
 
@@ -328,7 +332,10 @@ GITHUB_TOKEN=...
 GITHUB_WEBHOOK_SECRET=...
 RESEND_API_KEY=...
 APP_URL=https://tasklog.example.com
+SETUP_TOKEN=...
 ```
+
+`SETUP_TOKEN` を設定すると、ユーザーがまだいないときの最初の登録（スペース管理者になるアカウント）で、この値の入力を求めます。公開した直後に第三者が先に管理者になるのを防ぐため、本番では設定してください。2人目以降の登録には使いません。
 
 `APP_URL` は、ブラウザーのリクエストなしで発火する Webhook（受信メールで登録した課題など）のリンクを絶対 URL にするときだけ使います。メール本文のリンクはリクエストの origin から作るので、`APP_URL` は要りません。メールの送信元は `.env` ではなく [メール送信の設定](#メール送信の設定) で決めます。
 
@@ -358,6 +365,7 @@ bunx void secret put GITHUB_TOKEN
 bunx void secret put GITHUB_WEBHOOK_SECRET
 bunx void secret put RESEND_API_KEY
 bunx void secret put APP_URL
+bunx void secret put SETUP_TOKEN
 ```
 
 Void がリソース ID を記録した `void.lock.json` が生成された場合はコミットしてください。

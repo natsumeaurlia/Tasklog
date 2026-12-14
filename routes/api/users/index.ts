@@ -1,9 +1,12 @@
+import { eq, or } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { sendAccountCreatedEmail } from '#server/account-email.ts';
 import { requireAuth, requireAdmin, hashPassword, passwordPolicyError } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { describeMailResult } from '#server/email.ts';
 import { json, error, isValidHexColor, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { users } from '#server/schema.ts';
 import { AVATAR_COLORS, validEmail } from '#server/users.ts';
 import type { UserRow } from '#server/types.ts';
 
@@ -50,7 +53,11 @@ export const POST = defineHandler(async (c) => {
   if (!validEmail(email)) return error('メールアドレスの形式が正しくありません', 400);
   const weakPassword = await passwordPolicyError(env.DB, password);
   if (weakPassword) return weakPassword;
-  const exists = await env.DB.prepare('SELECT id FROM users WHERE email = ? OR user_id = ?').bind(email, uid).first();
+  const exists = await orm(env.DB)
+    .select({ id: users.id })
+    .from(users)
+    .where(or(eq(users.email, email), eq(users.user_id, uid)))
+    .get();
   if (exists) return error('既に登録されているユーザーです', 409);
 
   const pwHash = await hashPassword(password);
@@ -59,14 +66,22 @@ export const POST = defineHandler(async (c) => {
       ? AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)]
       : String(body.avatar_color).trim();
   if (!isValidHexColor(color)) return error('アイコン色は #RRGGBB 形式で指定してください', 400);
-  const res = await env.DB.prepare('INSERT INTO users (user_id, email, name, password_hash, role, avatar_color) VALUES (?, ?, ?, ?, ?, ?)')
-    .bind(uid, email, name, pwHash, role, color)
-    .run();
-  const created = await env.DB.prepare(
-    'SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE id = ?'
-  )
-    .bind(res.meta.last_row_id)
-    .first<UserListItem>();
+  const res = await orm(env.DB).insert(users).values({ user_id: uid, email, name, password_hash: pwHash, role, avatar_color: color }).run();
+  const created =
+    (await orm(env.DB)
+      .select({
+        id: users.id,
+        user_id: users.user_id,
+        email: users.email,
+        name: users.name,
+        role: users.role,
+        avatar_color: users.avatar_color,
+        avatar_url: users.avatar_url,
+        created_at: users.created_at,
+      })
+      .from(users)
+      .where(eq(users.id, res.meta.last_row_id))
+      .get()) ?? null;
   const mail = await sendAccountCreatedEmail(env, {
     origin: new URL(request.url).origin,
     user: { name, email },

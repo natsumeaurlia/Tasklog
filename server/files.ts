@@ -1,8 +1,11 @@
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { requireAuth } from './auth.ts';
 import { parseByteRange } from './byte-range.ts';
 import { apiContext, apiNotFound, digitsParam } from './context.ts';
 import { error } from './http.ts';
+import { orm } from './orm.ts';
+import { attachments, projects, wikis } from './schema.ts';
 import { featureDisabled, isGuestRole, projectRole } from './projects.ts';
 import type { AttachmentRow, Env, ProjectRow } from './types.ts';
 
@@ -13,15 +16,25 @@ export async function requireAttachment(c: CloudContext): Promise<{ denied: Resp
   const { env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return { denied, att: null };
-  const att = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(Number(id)).first<AttachmentRow>();
+  const att = await orm(env.DB)
+    .select()
+    .from(attachments)
+    .where(eq(attachments.id, Number(id)))
+    .get();
   const role = att ? await projectRole(env.DB, user, att.project_id) : null;
   if (!att || !role) return { denied: error('ファイルが見つかりません', 404), att: null };
   if (att.wiki_id && isGuestRole(user, role)) {
-    const wiki = await env.DB.prepare('SELECT is_internal FROM wikis WHERE id = ?').bind(att.wiki_id).first<{ is_internal: number }>();
+    // Qualified, so a DB without the column fails as before instead of SQLite reading the name as a string.
+    const wiki = await orm(env.DB)
+      .select({ is_internal: sql`${wikis}.${wikis.is_internal}`.mapWith(wikis.is_internal) })
+      .from(wikis)
+      .where(eq(wikis.id, att.wiki_id))
+      .get();
     if (wiki?.is_internal === 1) return { denied: error('ファイルが見つかりません', 404), att: null };
   }
   if (att.is_shared_file) {
-    const project = await env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(att.project_id).first<ProjectRow>();
+    // A project deleted in between still fails on null.
+    const project: ProjectRow | null = (await orm(env.DB).select().from(projects).where(eq(projects.id, att.project_id)).get()) ?? null;
     const off = featureDisabled(project!, 'files');
     if (off) return { denied: off, att: null };
   }
@@ -56,14 +69,19 @@ export async function claimInlineAttachments(
 ): Promise<void> {
   const ids = [...new Set([...text.matchAll(/\/api\/attachments\/(\d+)\/download/g)].map((m) => Number(m[1])))];
   if (ids.length === 0) return;
-  await db
-    .prepare(
-      `UPDATE attachments SET issue_id = ?, wiki_id = ?
-       WHERE project_id = ? AND uploaded_by = ? AND is_shared_file = 0 AND issue_id IS NULL AND wiki_id IS NULL
-         AND id IN (SELECT value FROM json_each(?))`
-    )
-    .bind(issueId, wikiId, projectId, userId, JSON.stringify(ids))
-    .run();
+  await orm(db)
+    .update(attachments)
+    .set({ issue_id: issueId, wiki_id: wikiId })
+    .where(
+      and(
+        eq(attachments.project_id, projectId),
+        eq(attachments.uploaded_by, userId),
+        sql`${attachments.is_shared_file} = 0`,
+        isNull(attachments.issue_id),
+        isNull(attachments.wiki_id),
+        sql`${attachments.id} IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`
+      )
+    );
 }
 
 /** The path of the folder named `name` inside `parent`. */
@@ -72,16 +90,21 @@ export function joinFolder(parent: string | null, name: string): string {
 }
 
 /**
- * Removes from the bucket the stored files of the attachments the condition selects, before the rows go
- * with the project, issue or wiki page they belong to. `where` is SQL over `attachments` with `?` for `params`.
+ * Removes from the bucket the stored files of the attachments whose `owner` column is `id`, before the rows go
+ * with the project, issue or wiki page they belong to.
  */
-export async function deleteStoredFiles(env: Pick<Env, 'DB' | 'STORAGE'>, where: string, params: (string | number)[]): Promise<void> {
-  const { results } = await env.DB.prepare(`SELECT r2_key FROM attachments WHERE ${where} AND r2_key != ''`)
-    .bind(...params)
-    .all<{ r2_key: string }>();
+export async function deleteStoredFiles(
+  env: Pick<Env, 'DB' | 'STORAGE'>,
+  owner: 'project_id' | 'issue_id' | 'wiki_id',
+  id: number
+): Promise<void> {
+  const rows = await orm(env.DB)
+    .select({ r2_key: attachments.r2_key })
+    .from(attachments)
+    .where(and(eq(attachments[owner], id), sql`${attachments.r2_key} != ''`));
   await deleteStorageKeys(
     env,
-    results.map((r) => r.r2_key)
+    rows.flatMap((r) => r.r2_key ?? [])
   );
 }
 

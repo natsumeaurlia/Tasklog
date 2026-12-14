@@ -1,4 +1,7 @@
+import { sql } from 'drizzle-orm';
 import { nowSql } from './http.ts';
+import { orm } from './orm.ts';
+import { auditLogs } from './schema.ts';
 import type { AuthUser } from './types.ts';
 
 /** Every category an audit log row can carry, with the label the audit log screen and its CSV show. */
@@ -44,7 +47,7 @@ function cut(text: string): string {
 }
 
 /** "City, CC" from the edge data Cloudflare attaches to a request, or '' when the request carries none. */
-function requestLocation(request: Request | null): string {
+export function requestLocation(request: Request | null): string {
   const cf = request?.cf;
   if (!cf) return '';
   return [cf.city, cf.country].filter((part) => typeof part === 'string' && part !== '').join(', ');
@@ -56,26 +59,23 @@ export async function recordAuditLog(
 ): Promise<void> {
   try {
     const ip = request?.headers.get('CF-Connecting-IP') || request?.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '127.0.0.1';
-    await db
-      .prepare(
-        `INSERT INTO audit_logs (actor_id, actor_name, actor_email, action, category, target, details_json, ip_address, user_agent, location, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .bind(
-        user?.id || null,
-        cut(user?.name || 'System'),
-        cut(user?.email || ''),
-        cut(action),
-        cut(category),
+    await orm(db)
+      .insert(auditLogs)
+      .values({
+        actor_id: user?.id || null,
+        actor_name: cut(user?.name || 'System'),
+        actor_email: cut(user?.email || ''),
+        action: cut(action),
+        category: cut(category),
         // Some callers pass a request field as is, so the target can be a number (AI chat's projectKey).
-        cut(String(target)),
-        JSON.stringify(details),
-        ip,
-        cut(request?.headers.get('User-Agent') ?? ''),
-        requestLocation(request),
-        nowSql()
-      )
-      .run();
+        target: cut(String(target)),
+        // Bound as is: details that serialize to undefined fail as before instead of storing the default '{}'.
+        details_json: sql`${sql.param(JSON.stringify(details))}`,
+        ip_address: ip,
+        user_agent: cut(request?.headers.get('User-Agent') ?? ''),
+        location: requestLocation(request),
+        created_at: nowSql(),
+      });
   } catch (err) {
     console.error('Failed to record audit log:', err);
   }

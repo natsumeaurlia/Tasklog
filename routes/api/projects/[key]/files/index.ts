@@ -1,11 +1,11 @@
+import { and, asc, desc, eq, getTableColumns, like } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { normalizeFolder } from '#server/files.ts';
 import { json } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, requireProject } from '#server/projects.ts';
-import type { AttachmentRow } from '#server/types.ts';
-
-type SharedFileItem = AttachmentRow & { uploader_name: string | null };
+import { attachments, users } from '#server/schema.ts';
 
 // List shared files in folder (+ search & recently updated)
 export const GET = defineHandler(async (c) => {
@@ -19,36 +19,29 @@ export const GET = defineHandler(async (c) => {
   const q = (url.searchParams.get('q') || '').trim();
   const uploaderId = url.searchParams.get('uploaderId');
 
-  // A keyword searches every folder; without one the list shows the current folder, both narrowed to one uploader if asked.
-  const where = ['a.project_id = ?', 'a.is_shared_file = 1'];
-  const params: (string | number)[] = [project.id];
-  if (q) {
-    where.push('a.filename LIKE ?');
-    params.push(`%${q}%`);
-  } else {
-    where.push('a.folder_path = ?');
-    params.push(folder);
-  }
-  if (uploaderId) {
-    where.push('a.uploaded_by = ?');
-    params.push(Number(uploaderId));
-  }
-  const [itemsRes, recentRes] = await env.DB.batch([
-    env.DB.prepare(
-      `SELECT a.*, u.name as uploader_name
-         FROM attachments a
-         LEFT JOIN users u ON u.id = a.uploaded_by
-         WHERE ${where.join(' AND ')}
-         ORDER BY a.is_folder DESC, ${q ? 'a.created_at DESC LIMIT 100' : 'a.filename ASC'}`
-    ).bind(...params),
-    env.DB.prepare(
-      `SELECT a.*, u.name as uploader_name
-         FROM attachments a
-         LEFT JOIN users u ON u.id = a.uploaded_by
-         WHERE a.project_id = ? AND a.is_shared_file = 1 AND a.is_folder = 0
-         ORDER BY a.created_at DESC LIMIT 8`
-    ).bind(project.id),
+  const db = orm(env.DB);
+  const sharedFiles = () =>
+    db
+      .select({ ...getTableColumns(attachments), uploader_name: users.name })
+      .from(attachments)
+      .leftJoin(users, eq(users.id, attachments.uploaded_by));
+  const listed = sharedFiles()
+    .where(
+      and(
+        eq(attachments.project_id, project.id),
+        eq(attachments.is_shared_file, 1),
+        q ? like(attachments.filename, `%${q}%`) : eq(attachments.folder_path, folder),
+        uploaderId ? eq(attachments.uploaded_by, Number(uploaderId)) : undefined
+      )
+    )
+    .orderBy(desc(attachments.is_folder), q ? desc(attachments.created_at) : asc(attachments.filename));
+  const [items, recentFiles] = await db.batch([
+    q ? listed.limit(100) : listed,
+    sharedFiles()
+      .where(and(eq(attachments.project_id, project.id), eq(attachments.is_shared_file, 1), eq(attachments.is_folder, 0)))
+      .orderBy(desc(attachments.created_at))
+      .limit(8),
   ]);
 
-  return json({ folder, items: itemsRes.results as SharedFileItem[], recentFiles: recentRes.results as SharedFileItem[] });
+  return json({ folder, items, recentFiles });
 });

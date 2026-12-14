@@ -1,5 +1,8 @@
+import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import { parseCookies, error, nowSql } from './http.ts';
 import { checkIpRestriction, evaluateIpRestriction } from './ip-guard.ts';
+import { orm } from './orm.ts';
+import { apiKeys, orgSettings, sessions, users } from './schema.ts';
 import { ssoReady } from './sso.ts';
 import { constantTimeEqual } from './totp.ts';
 import type { AuthUser, Env, OrgSettingsRow, SessionRow, UserRole } from './types.ts';
@@ -28,6 +31,9 @@ export async function sha256Hex(str: string): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', enc.encode(str));
   return toHex(digest);
 }
+
+/** A new personal API key: `pk_` and 40 hex digits. */
+export const newApiKey = (): string => `pk_${randomHex(20)}`;
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = randomHex(16);
@@ -126,13 +132,21 @@ export function accountPolicyFromOrg(org: PolicyOrgRow | null | undefined): Acco
 }
 
 export async function accountPolicy(db: D1Database): Promise<AccountPolicy> {
-  const org = await db
-    .prepare(
-      `SELECT password_min_length, session_timeout_days, require_mfa,
-              sso_enabled, sso_enforce, sso_issuer, sso_login_url, sso_token_url, sso_client_id
-         FROM org_settings WHERE id = 1`
-    )
-    .first<PolicyOrgRow>();
+  const org = await orm(db)
+    .select({
+      password_min_length: orgSettings.password_min_length,
+      session_timeout_days: orgSettings.session_timeout_days,
+      require_mfa: orgSettings.require_mfa,
+      sso_enabled: orgSettings.sso_enabled,
+      sso_enforce: orgSettings.sso_enforce,
+      sso_issuer: orgSettings.sso_issuer,
+      sso_login_url: orgSettings.sso_login_url,
+      sso_token_url: orgSettings.sso_token_url,
+      sso_client_id: orgSettings.sso_client_id,
+    })
+    .from(orgSettings)
+    .where(eq(orgSettings.id, 1))
+    .get();
   return accountPolicyFromOrg(org);
 }
 
@@ -166,10 +180,7 @@ export async function createSession(db: D1Database, userId: number, authMethod: 
   const token = randomHex(32);
   const tokenHash = await sha256Hex(token);
   const expires = sqlTime(Date.now() + maxAgeSec * 1000);
-  await db
-    .prepare('INSERT INTO sessions (token_hash, user_id, expires_at, auth_method) VALUES (?, ?, ?, ?)')
-    .bind(tokenHash, userId, expires, authMethod)
-    .run();
+  await orm(db).insert(sessions).values({ token_hash: tokenHash, user_id: userId, expires_at: expires, auth_method: authMethod });
   return { token, expires, cookie: sessionCookieHeader(token, maxAgeSec) };
 }
 
@@ -200,19 +211,36 @@ export function refuseApiKey(request: Request): Response | null {
   return error('APIキーの確認・発行・削除は、ログインした画面の「個人設定 > APIの設定」から行ってください。', 403, 'SESSION_REQUIRED');
 }
 
+/** SHA-256 hash of the request's session token, or null when no session credential is presented. */
+export async function sessionTokenHash(request: Request): Promise<string | null> {
+  const token = sessionTokenFrom(request);
+  return token ? sha256Hex(token) : null;
+}
+
 /** The live session of `userId` the request presents, or null when it signed in with an API key instead. */
 export async function requestSession(
   request: Request,
   db: D1Database,
   userId: number
 ): Promise<Pick<SessionRow, 'id' | 'auth_method'> | null> {
-  const token = sessionTokenFrom(request);
-  if (!token) return null;
+  const hash = await sessionTokenHash(request);
+  if (!hash) return null;
   return db
     .prepare("SELECT id, auth_method FROM sessions WHERE token_hash = ? AND user_id = ? AND expires_at > datetime('now')")
-    .bind(await sha256Hex(token), userId)
+    .bind(hash, userId)
     .first<Pick<SessionRow, 'id' | 'auth_method'>>();
 }
+
+export const authUserColumns = {
+  id: users.id,
+  user_id: users.user_id,
+  email: users.email,
+  name: users.name,
+  role: users.role,
+  avatar_color: users.avatar_color,
+  avatar_url: users.avatar_url,
+  created_at: users.created_at,
+};
 
 export interface RequestGateResult {
   ipCheck: { allowed: boolean; clientIp?: string };
@@ -233,26 +261,26 @@ export async function resolveRequestGate(
 
   if (apiKey && apiKey.startsWith('pk_')) {
     const now = nowSql();
-    const [orgRes, keyRes] = await env.DB.batch([
-      env.DB.prepare('SELECT ip_restriction_enabled, allowed_ips_json FROM org_settings WHERE id = 1'),
-      env.DB.prepare(
-        `SELECT k.id AS key_id, u.id, u.user_id, u.email, u.name, u.role, u.avatar_color, u.avatar_url, u.created_at
-         FROM api_keys k
-         JOIN users u ON u.id = k.user_id
-         WHERE k.api_key = ? AND u.status = 'active' AND (k.expires_at IS NULL OR k.expires_at > ?)`
-      ).bind(apiKey, now),
+    const o = orm(env.DB);
+    const { ip_restriction_enabled, allowed_ips_json } = orgSettings;
+    const [orgRows, keyRows] = await o.batch([
+      o.select({ ip_restriction_enabled, allowed_ips_json }).from(orgSettings).where(eq(orgSettings.id, 1)),
+      o
+        .select({ key_id: sql<number>`${apiKeys.id}`.as('key_id'), ...authUserColumns })
+        .from(apiKeys)
+        .innerJoin(users, eq(users.id, apiKeys.user_id))
+        .where(and(eq(apiKeys.api_key, apiKey), eq(users.status, 'active'), or(isNull(apiKeys.expires_at), gt(apiKeys.expires_at, now)))),
     ]);
-    const ipCheck = checkIp
-      ? evaluateIpRestriction(request, orgRes.results[0] as Pick<OrgSettingsRow, 'ip_restriction_enabled' | 'allowed_ips_json'> | undefined)
-      : { allowed: true };
+    const ipCheck = checkIp ? evaluateIpRestriction(request, orgRows.at(0)) : { allowed: true };
     if (!ipCheck.allowed) return { ipCheck, user: null, mfaSetupRequired: false };
-    const row = keyRes.results[0] as (AuthUser & { key_id: number }) | undefined;
+    const row = keyRows.at(0);
     if (row) {
       const { key_id: keyId, ...user } = row;
       const minuteAgo = sqlTime(Date.now() - 60_000);
-      await env.DB.prepare('UPDATE api_keys SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)')
-        .bind(now, keyId, minuteAgo)
-        .run();
+      await o
+        .update(apiKeys)
+        .set({ last_used_at: now })
+        .where(and(eq(apiKeys.id, keyId), or(isNull(apiKeys.last_used_at), lte(apiKeys.last_used_at, minuteAgo))));
       return { ipCheck, user, mfaSetupRequired: false };
     }
     // Invalid `pk_*` key falls through to check a session token if present.
@@ -265,22 +293,20 @@ export async function resolveRequestGate(
   }
 
   const tokenHash = await sha256Hex(rawToken);
-  const row = await env.DB.prepare(
-    `SELECT o.ip_restriction_enabled, o.allowed_ips_json, o.require_mfa,
-            s.auth_method,
-            u.id, u.user_id, u.email, u.name, u.role, u.avatar_color, u.avatar_url, u.created_at, u.mfa_enabled_at
-     FROM org_settings o
-     LEFT JOIN sessions s ON s.token_hash = ? AND s.expires_at > datetime('now')
-     LEFT JOIN users u ON u.id = s.user_id AND u.status = 'active'
-     WHERE o.id = 1`
-  )
-    .bind(tokenHash)
-    .first<
-      Pick<OrgSettingsRow, 'ip_restriction_enabled' | 'allowed_ips_json' | 'require_mfa'> & {
-        auth_method: AuthMethod | null;
-        mfa_enabled_at: string | null;
-      } & Partial<AuthUser>
-    >();
+  const row = await orm(env.DB)
+    .select({
+      ip_restriction_enabled: orgSettings.ip_restriction_enabled,
+      allowed_ips_json: orgSettings.allowed_ips_json,
+      require_mfa: orgSettings.require_mfa,
+      auth_method: sessions.auth_method,
+      ...authUserColumns,
+      mfa_enabled_at: users.mfa_enabled_at,
+    })
+    .from(orgSettings)
+    .leftJoin(sessions, and(eq(sessions.token_hash, tokenHash), gt(sessions.expires_at, sql`datetime('now')`)))
+    .leftJoin(users, and(eq(users.id, sessions.user_id), eq(users.status, 'active')))
+    .where(eq(orgSettings.id, 1))
+    .get();
 
   const ipCheck = checkIp ? evaluateIpRestriction(request, row) : { allowed: true };
   if (!ipCheck.allowed || !row?.id) return { ipCheck, user: null, mfaSetupRequired: false };
@@ -308,6 +334,14 @@ export type AuthGuard = { denied: Response; user: null } | { denied: null; user:
 export function requireAuth(user: AuthUser | null): AuthGuard {
   if (!user) return { denied: error('ログインが必要です', 401, 'UNAUTHORIZED'), user: null };
   return { denied: null, user };
+}
+
+/** Signed in through a session rather than a personal API key, so a leaked key cannot mint or manage keys. */
+export function requireSession(user: AuthUser | null, request: Request): AuthGuard {
+  const guard = requireAuth(user);
+  if (guard.denied) return guard;
+  const keyRefused = refuseApiKey(request);
+  return keyRefused ? { denied: keyRefused, user: null } : guard;
 }
 
 /** Signed in as a space admin or member. Guests work only in the projects they are added to, so they cannot create one. */

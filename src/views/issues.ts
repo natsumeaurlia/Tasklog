@@ -15,6 +15,7 @@ import {
   flameIconHtml,
   optionsHtml,
   toggleAnchoredMenu,
+  categoryNamesHtml,
 } from '../api.ts';
 import type { ApiData } from '../api.ts';
 import { makeSearchable } from '../searchable-select.ts';
@@ -451,7 +452,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           <td style="width:104px;text-align:center;">
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '未対応')}</span>
           </td>
-          ${visibleCols.category ? `<td class="text-sm text-muted" style="white-space:nowrap;">${esc(i.category_name || '')}</td>` : ''}
+          ${visibleCols.category ? `<td class="text-sm text-muted"${(i.categories?.length ?? 0) > 1 ? '' : ' style="white-space:nowrap;"'}>${categoryNamesHtml(i)}</td>` : ''}
           ${visibleCols.priority ? `<td style="width:58px;text-align:center;">${priorityIconHtml(i.priority_id)}</td>` : ''}
           ${visibleCols.milestone ? `<td class="text-sm text-muted" style="white-space:nowrap;">${esc(i.milestone_name || '')}</td>` : ''}
           ${visibleCols.created ? `<td class="text-xs text-muted" style="white-space:nowrap;">${esc(formatDateShort(i.created_at))}</td>` : ''}

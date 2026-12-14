@@ -71,14 +71,15 @@ describe('checklist items in the gantt', () => {
 
     const qBefore = queries();
     const before = await gantt('projects=TASK');
-    assert.equal(queries() - qBefore, 6);
+    const baseline = queries() - qBefore;
+    assert.equal(baseline, 4);
     assert.deepEqual(await gantt('projects=TASK&checklistItems=false'), before);
     assert.deepEqual(Object.keys(before), ['issues', 'datedCount', 'truncated', 'undatedCount', 'undatedIssues', 'milestones']);
     assert.ok(hasKey(before.undatedIssues, itemDated));
 
     const qAfter = queries();
     const res = await gantt('projects=TASK&checklistItems=true');
-    assert.equal(queries() - qAfter, 6);
+    assert.equal(queries() - qAfter, baseline);
     const ours = res.checklistItems.filter((i: { issue_id: number }) => i.issue_id === first.id || i.issue_id === itemDated.id);
     assert.equal(res.checklistItemsTruncated, false);
     assert.deepEqual(contents(ours), ['資料を配る', '会議室を取る', '告知する']);

@@ -1,6 +1,9 @@
+import { and, eq, gt, lte, sql } from 'drizzle-orm';
 import { sqlTime } from './auth.ts';
 import { error } from './http.ts';
 import { getClientIp, rateLimitSubject } from './ip-guard.ts';
+import { orm, rawBatchItem } from './orm.ts';
+import { rateLimits } from './schema.ts';
 
 export interface RateLimitRule {
   key: string;
@@ -13,11 +16,6 @@ export interface RateLimitVerdict {
   count: number;
   remaining: number;
   retryAfterSec: number;
-}
-
-interface RateLimitRow {
-  count: number;
-  reset_at: string;
 }
 
 function parseSqlUtcMs(sqlTimestamp: string): number {
@@ -36,10 +34,11 @@ function secondsUntil(resetAt: string, nowMs: number): number {
  */
 export async function isRateLimited(db: D1Database, key: string, limit: number, nowMs = Date.now()): Promise<RateLimitVerdict> {
   const nowStr = sqlTime(nowMs);
-  const row = await db
-    .prepare('SELECT count, reset_at FROM rate_limits WHERE bucket_key = ? AND reset_at > ?')
-    .bind(key, nowStr)
-    .first<RateLimitRow>();
+  const row = await orm(db)
+    .select({ count: rateLimits.count, reset_at: rateLimits.reset_at })
+    .from(rateLimits)
+    .where(and(eq(rateLimits.bucket_key, key), gt(rateLimits.reset_at, nowStr)))
+    .get();
   if (!row) return { allowed: true, count: 0, remaining: limit, retryAfterSec: 0 };
   if (row.count >= limit) {
     return { allowed: false, count: row.count, remaining: 0, retryAfterSec: secondsUntil(row.reset_at, nowMs) };
@@ -57,19 +56,18 @@ export async function consumeRateLimit(
 ): Promise<RateLimitVerdict & { resetAt: string }> {
   const nowStr = sqlTime(nowMs);
   const nextReset = sqlTime(nowMs + rule.windowSec * 1000);
-  const row = await db
-    .prepare(
-      `INSERT INTO rate_limits (bucket_key, count, reset_at)
-       VALUES (?, 1, ?)
-       ON CONFLICT(bucket_key) DO UPDATE SET
-         count = CASE WHEN reset_at <= ? THEN 1 ELSE count + 1 END,
-         reset_at = CASE WHEN reset_at <= ? THEN ? ELSE reset_at END
-       RETURNING count, reset_at`
-    )
-    .bind(rule.key, nextReset, nowStr, nowStr, nextReset)
-    .first<RateLimitRow>();
-  const count = row?.count ?? 1;
-  const resetAt = row?.reset_at ?? nextReset;
+  const { count, reset_at: resetAt } = await orm(db)
+    .insert(rateLimits)
+    .values({ bucket_key: rule.key, count: 1, reset_at: nextReset })
+    .onConflictDoUpdate({
+      target: rateLimits.bucket_key,
+      set: {
+        count: sql`CASE WHEN ${rateLimits.reset_at} <= ${nowStr} THEN 1 ELSE ${rateLimits.count} + 1 END`,
+        reset_at: sql`CASE WHEN ${rateLimits.reset_at} <= ${nowStr} THEN ${nextReset} ELSE ${rateLimits.reset_at} END`,
+      },
+    })
+    .returning({ count: rateLimits.count, reset_at: rateLimits.reset_at })
+    .get();
   const allowed = count <= rule.limit;
   return {
     allowed,
@@ -83,18 +81,24 @@ export async function consumeRateLimit(
 /** Clears one or more buckets (for example after a successful sign-in). */
 export async function clearRateLimits(db: D1Database, keys: string[]): Promise<void> {
   if (keys.length === 0) return;
-  await db.batch(keys.map((key) => db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').bind(key)));
+  const o = orm(db);
+  await db.batch(keys.map((key) => rawBatchItem(db, o.delete(rateLimits).where(eq(rateLimits.bucket_key, key))).statement));
 }
 
 // Matched on `reset_at` too, so a slot taken just before a window ends cannot erase a request of the next window.
 export async function refundRateLimits(db: D1Database, slots: { key: string; resetAt: string }[]): Promise<void> {
-  const refund = db.prepare('UPDATE rate_limits SET count = count - 1 WHERE bucket_key = ? AND reset_at = ? AND count > 0');
-  await db.batch(slots.map(({ key, resetAt }) => refund.bind(key, resetAt)));
+  const update = orm(db).update(rateLimits);
+  const { bucket_key, count, reset_at } = rateLimits;
+  const refund = (key: string, resetAt: string) =>
+    update.set({ count: sql`${count} - 1` }).where(and(eq(bucket_key, key), eq(reset_at, resetAt), gt(count, 0)));
+  await db.batch(slots.map(({ key, resetAt }) => rawBatchItem(db, refund(key, resetAt)).statement));
 }
 
 /** Removes expired rate-limit rows. Called from the hourly cron trigger so the table stays tiny on D1 Free. */
 export async function pruneExpiredRateLimits(db: D1Database, nowMs = Date.now()): Promise<number> {
-  const res = await db.prepare('DELETE FROM rate_limits WHERE reset_at <= ?').bind(sqlTime(nowMs)).run();
+  const res = await orm(db)
+    .delete(rateLimits)
+    .where(lte(rateLimits.reset_at, sqlTime(nowMs)));
   return res.meta.changes;
 }
 

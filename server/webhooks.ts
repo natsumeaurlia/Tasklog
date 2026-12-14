@@ -1,5 +1,8 @@
+import { and, desc, eq, lt, sql } from 'drizzle-orm';
 import { nowSql, safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
 import { DEFAULT_EVENTS, isValidHttpUrl } from './project-webhooks.ts';
+import { projects, projectWebhooks, webhookDeliveries } from './schema.ts';
 import type { BackgroundContext } from './db.ts';
 import type { Env, ProjectRow, ProjectWebhookRow } from './types.ts';
 
@@ -187,22 +190,31 @@ export async function deliverSingleWebhook(
   const now = nowSql();
 
   try {
-    await env.DB.batch([
-      env.DB.prepare(`UPDATE project_webhooks SET last_status = ?, last_error = ?, last_triggered_at = ? WHERE id = ?`).bind(
-        statusCode,
-        ok ? '' : excerpt,
-        now,
-        webhook.id
-      ),
-      env.DB.prepare(
-        `INSERT INTO webhook_deliveries (webhook_id, event, status_code, ok, response_excerpt, duration_ms, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
-      ).bind(webhook.id, event, statusCode, ok ? 1 : 0, excerpt, durationMs, now),
-      env.DB.prepare(
-        `DELETE FROM webhook_deliveries
-         WHERE webhook_id = ?
-           AND id < COALESCE((SELECT id FROM webhook_deliveries WHERE webhook_id = ? ORDER BY id DESC LIMIT 1 OFFSET 49), 0)`
-      ).bind(webhook.id, webhook.id),
+    const db = orm(env.DB);
+    const fiftieth = db
+      .select({ id: webhookDeliveries.id })
+      .from(webhookDeliveries)
+      .where(eq(webhookDeliveries.webhook_id, webhook.id))
+      .orderBy(desc(webhookDeliveries.id))
+      .limit(1)
+      .offset(49);
+    await db.batch([
+      db
+        .update(projectWebhooks)
+        .set({ last_status: statusCode, last_error: ok ? '' : excerpt, last_triggered_at: now })
+        .where(eq(projectWebhooks.id, webhook.id)),
+      db.insert(webhookDeliveries).values({
+        webhook_id: webhook.id,
+        event,
+        status_code: statusCode,
+        ok: ok ? 1 : 0,
+        response_excerpt: excerpt,
+        duration_ms: durationMs,
+        created_at: now,
+      }),
+      db
+        .delete(webhookDeliveries)
+        .where(and(eq(webhookDeliveries.webhook_id, webhook.id), lt(webhookDeliveries.id, sql`coalesce(${fiftieth}, 0)`))),
     ]);
   } catch (err) {
     console.error('Failed to record webhook delivery:', err);
@@ -228,9 +240,11 @@ export function dispatchProjectWebhooks(
   const work = (async () => {
     try {
       const [project, hooksRes] = await Promise.all([
-        env.DB.prepare('SELECT id, project_key, name FROM projects WHERE id = ?')
-          .bind(projectId)
-          .first<Pick<ProjectRow, 'id' | 'project_key' | 'name'>>(),
+        orm(env.DB)
+          .select({ id: projects.id, project_key: projects.project_key, name: projects.name })
+          .from(projects)
+          .where(eq(projects.id, projectId))
+          .get(),
         env.DB.prepare('SELECT * FROM project_webhooks WHERE project_id = ? AND active = 1').bind(projectId).all<ProjectWebhookRow>(),
       ]);
       const hooks = hooksRes.results;

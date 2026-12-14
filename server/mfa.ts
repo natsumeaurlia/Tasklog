@@ -1,6 +1,9 @@
+import { and, eq, gt, isNull, lt, lte, or, sql } from 'drizzle-orm';
 import { randomHex, requestSession, sha256Hex, sqlTime } from './auth.ts';
 import { error, safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
 import { clearRateLimits, consumeRateLimit, isRateLimited, refundRateLimits } from './rate-limit.ts';
+import { mfaChallenges, users } from './schema.ts';
 import { matchTotp } from './totp.ts';
 import type { UserRow } from './types.ts';
 
@@ -9,13 +12,24 @@ export type MfaState = 'off' | 'pending' | 'on';
 
 export type MfaUser = Pick<UserRow, 'id' | 'mfa_secret' | 'mfa_enabled_at' | 'mfa_recovery_json' | 'mfa_last_counter'>;
 
-export const MFA_USER_COLUMNS = 'mfa_secret, mfa_enabled_at, mfa_recovery_json, mfa_last_counter';
+export const MFA_USER_COLUMNS = {
+  mfa_secret: users.mfa_secret,
+  mfa_enabled_at: users.mfa_enabled_at,
+  mfa_recovery_json: users.mfa_recovery_json,
+  mfa_last_counter: users.mfa_last_counter,
+};
 
 export type MfaAccount = MfaUser & Pick<UserRow, 'email' | 'name' | 'password_hash'>;
 
 /** The user's two-step verification columns, with what re-checking their password needs. */
 export async function loadMfaAccount(db: D1Database, userId: number): Promise<MfaAccount | null> {
-  return db.prepare(`SELECT id, email, name, password_hash, ${MFA_USER_COLUMNS} FROM users WHERE id = ?`).bind(userId).first<MfaAccount>();
+  const { id, email, name, password_hash } = users;
+  const account = await orm(db)
+    .select({ id, email, name, password_hash, ...MFA_USER_COLUMNS })
+    .from(users)
+    .where(eq(users.id, userId))
+    .get();
+  return account ?? null;
 }
 
 /**
@@ -36,11 +50,12 @@ export function mfaState(user: Pick<UserRow, 'mfa_secret' | 'mfa_enabled_at'>): 
 export async function clearMfa(db: D1Database, userId: number): Promise<void> {
   // First, so a reset that fails half way can be sent again: once the secret is gone, a retry is refused as not set up.
   await clearRateLimits(db, [dailyFailureKey(userId)]);
-  await db
-    .prepare('UPDATE users SET mfa_secret = NULL, mfa_enabled_at = NULL, mfa_recovery_json = NULL, mfa_last_counter = NULL WHERE id = ?')
-    .bind(userId)
-    .run();
-  await db.prepare('DELETE FROM mfa_challenges WHERE user_id = ?').bind(userId).run();
+  const o = orm(db);
+  await o
+    .update(users)
+    .set({ mfa_secret: null, mfa_enabled_at: null, mfa_recovery_json: null, mfa_last_counter: null })
+    .where(eq(users.id, userId));
+  await o.delete(mfaChallenges).where(eq(mfaChallenges.user_id, userId));
 }
 
 const RECOVERY_CODE_COUNT = 10;
@@ -76,19 +91,19 @@ export async function useSecondFactor(db: D1Database, user: MfaUser, code: strin
   if (!user.mfa_secret || !user.mfa_enabled_at || code.length > 64) return null;
   const counter = await matchTotp(user.mfa_secret, code, Date.now(), user.mfa_last_counter);
   if (counter !== null) {
-    const res = await db
-      .prepare('UPDATE users SET mfa_last_counter = ? WHERE id = ? AND (mfa_last_counter IS NULL OR mfa_last_counter < ?)')
-      .bind(counter, user.id, counter)
-      .run();
+    const res = await orm(db)
+      .update(users)
+      .set({ mfa_last_counter: counter })
+      .where(and(eq(users.id, user.id), or(isNull(users.mfa_last_counter), lt(users.mfa_last_counter, counter))));
     return res.meta.changes ? 'totp' : null;
   }
   const hash = await sha256Hex(normalizeRecoveryCode(code));
   const hashes = recoveryHashes(user);
-  if (!hashes.includes(hash)) return null;
-  const res = await db
-    .prepare('UPDATE users SET mfa_recovery_json = ? WHERE id = ? AND mfa_recovery_json = ?')
-    .bind(JSON.stringify(hashes.filter((h) => h !== hash)), user.id, user.mfa_recovery_json)
-    .run();
+  if (!user.mfa_recovery_json || !hashes.includes(hash)) return null;
+  const res = await orm(db)
+    .update(users)
+    .set({ mfa_recovery_json: JSON.stringify(hashes.filter((h) => h !== hash)) })
+    .where(and(eq(users.id, user.id), eq(users.mfa_recovery_json, user.mfa_recovery_json)));
   return res.meta.changes ? 'recovery_code' : null;
 }
 
@@ -120,12 +135,16 @@ export interface MfaChallenge extends ChallengeRow {
 async function mfaPaused(db: D1Database, userId: number): Promise<boolean> {
   if (!(await isRateLimited(db, dailyFailureKey(userId), USER_DAILY_FAILURE_LIMIT)).allowed) return true;
   const windowStart = sqlTime(Date.now() - USER_FAILURE_WINDOW_MS);
-  await db.prepare('DELETE FROM mfa_challenges WHERE created_at <= ?').bind(windowStart).run();
-  const recent = await db
-    .prepare('SELECT COALESCE(SUM(failed_attempts), 0) AS failures FROM mfa_challenges WHERE user_id = ? AND created_at > ?')
-    .bind(userId, windowStart)
-    .first<{ failures: number }>();
+  await orm(db).delete(mfaChallenges).where(lte(mfaChallenges.created_at, windowStart));
+  const recent = await failuresSince(db, userId, windowStart).get();
   return (recent?.failures ?? 0) >= USER_FAILURE_LIMIT;
+}
+
+function failuresSince(db: D1Database, userId: number, windowStart: string) {
+  return orm(db)
+    .select({ failures: sql<number>`COALESCE(SUM(${mfaChallenges.failed_attempts}), 0)` })
+    .from(mfaChallenges)
+    .where(and(eq(mfaChallenges.user_id, userId), gt(mfaChallenges.created_at, windowStart)));
 }
 
 /**
@@ -136,10 +155,9 @@ export async function issueMfaChallenge(db: D1Database, userId: number): Promise
   if (await mfaPaused(db, userId)) return null;
   const now = Date.now();
   const token = randomHex(32);
-  await db
-    .prepare('INSERT INTO mfa_challenges (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-    .bind(await sha256Hex(token), userId, sqlTime(now + CHALLENGE_TTL_MS), sqlTime(now))
-    .run();
+  await orm(db)
+    .insert(mfaChallenges)
+    .values({ token_hash: await sha256Hex(token), user_id: userId, expires_at: sqlTime(now + CHALLENGE_TTL_MS), created_at: sqlTime(now) });
   return token;
 }
 
@@ -155,10 +173,13 @@ export async function reserveMfaAttempt(db: D1Database, token: unknown): Promise
   const now = Date.now();
   const nowStr = sqlTime(now);
   const windowStart = sqlTime(now - USER_FAILURE_WINDOW_MS);
-  const lookup = await db
-    .prepare('SELECT id, user_id, failed_attempts FROM mfa_challenges WHERE token_hash = ? AND expires_at > ?')
-    .bind(await sha256Hex(token), nowStr)
-    .first<ChallengeRow>();
+  const o = orm(db);
+  const { id, user_id, failed_attempts, expires_at, created_at } = mfaChallenges;
+  const lookup = await o
+    .select({ id, user_id, failed_attempts })
+    .from(mfaChallenges)
+    .where(and(eq(mfaChallenges.token_hash, await sha256Hex(token)), gt(expires_at, nowStr)))
+    .get();
   if (!lookup) return { ok: false, reason: 'invalid' };
   const dailyKey = dailyFailureKey(lookup.user_id);
   const daily = await consumeRateLimit(db, { key: dailyKey, limit: USER_DAILY_FAILURE_LIMIT, windowSec: 24 * 60 * 60 });
@@ -168,19 +189,21 @@ export async function reserveMfaAttempt(db: D1Database, token: unknown): Promise
     return { ok: false, reason: 'locked' };
   }
 
-  await db.prepare('DELETE FROM mfa_challenges WHERE created_at <= ?').bind(windowStart).run();
-  const claimed = await db
-    .prepare(
-      `UPDATE mfa_challenges
-          SET failed_attempts = failed_attempts + 1
-        WHERE id = ?
-          AND expires_at > ?
-          AND failed_attempts < ?
-          AND (SELECT COALESCE(SUM(failed_attempts), 0) FROM mfa_challenges WHERE user_id = ? AND created_at > ?) < ?
-        RETURNING id, user_id, failed_attempts`
-    )
-    .bind(lookup.id, nowStr, CHALLENGE_MAX_FAILURES, lookup.user_id, windowStart, USER_FAILURE_LIMIT)
-    .first<ChallengeRow>();
+  await o.delete(mfaChallenges).where(lte(created_at, windowStart));
+  const claimed = (
+    await o
+      .update(mfaChallenges)
+      .set({ failed_attempts: sql`${failed_attempts} + 1` })
+      .where(
+        and(
+          eq(id, lookup.id),
+          gt(expires_at, nowStr),
+          lt(failed_attempts, CHALLENGE_MAX_FAILURES),
+          lt(failuresSince(db, lookup.user_id, windowStart), USER_FAILURE_LIMIT)
+        )
+      )
+      .returning({ id, user_id, failed_attempts })
+  ).at(0);
 
   if (!claimed) {
     await refundRateLimits(db, [dailySlot]);
@@ -195,7 +218,7 @@ export async function reserveMfaAttempt(db: D1Database, token: unknown): Promise
 
 /** Uses a challenge up after a valid code, removing the pre-reserved attempt count. */
 export async function consumeMfaChallenge(db: D1Database, challenge: MfaChallenge): Promise<boolean> {
-  const res = await db.prepare('DELETE FROM mfa_challenges WHERE id = ?').bind(challenge.id).run();
+  const res = await orm(db).delete(mfaChallenges).where(eq(mfaChallenges.id, challenge.id));
   // The code is already used up, so a failed refund must not stop the sign-in: it only leaves one wrong code counted.
   await refundRateLimits(db, [{ key: dailyFailureKey(challenge.user_id), resetAt: challenge.dailyResetAt }]).catch((err: unknown) =>
     console.error('A valid code could not be taken off the wrong-code count:', err)

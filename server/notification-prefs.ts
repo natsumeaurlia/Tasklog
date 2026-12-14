@@ -1,5 +1,17 @@
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
+import { union } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
-import type { NotificationMode, RequestBody, UserNotificationPrefRow } from './types.ts';
+import { orm } from './orm.ts';
+import {
+  issueAssignees,
+  issueBallHolders,
+  issueComments,
+  issueNotificationMutes,
+  issueWatchers,
+  notificationSnoozes,
+  userNotificationPrefs,
+} from './schema.ts';
+import type { NotificationMode, RequestBody } from './types.ts';
 
 export const NOTIFICATION_MODES = ['all', 'mentions_only'] as const;
 export const NOTIFICATION_TABS = ['active', 'snoozed', 'mentions'] as const;
@@ -104,31 +116,32 @@ export function resolveSnoozeTarget(body: RequestBody, now = new Date()): Snooze
 }
 
 export async function getUserNotificationMode(db: D1Database, userId: number): Promise<NotificationMode> {
-  const row = await db
-    .prepare('SELECT mode FROM user_notification_prefs WHERE user_id = ?')
-    .bind(userId)
-    .first<Pick<UserNotificationPrefRow, 'mode'>>();
+  const row = await orm(db)
+    .select({ mode: userNotificationPrefs.mode })
+    .from(userNotificationPrefs)
+    .where(eq(userNotificationPrefs.user_id, userId))
+    .get();
   return row?.mode === 'mentions_only' ? 'mentions_only' : 'all';
 }
 
 export async function setUserNotificationMode(db: D1Database, userId: number, mode: NotificationMode): Promise<NotificationMode> {
-  await db
-    .prepare(
-      `INSERT INTO user_notification_prefs (user_id, mode, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at`
-    )
-    .bind(userId, mode, nowSql())
-    .run();
+  await orm(db)
+    .insert(userNotificationPrefs)
+    .values({ user_id: userId, mode, updated_at: nowSql() })
+    .onConflictDoUpdate({
+      target: userNotificationPrefs.user_id,
+      set: { mode: sql`excluded.mode`, updated_at: sql`excluded.updated_at` },
+    });
   return mode;
 }
 
 export async function isIssueMuted(db: D1Database, issueId: number, userId: number): Promise<boolean> {
-  const row = await db
-    .prepare('SELECT 1 AS muted FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?')
-    .bind(issueId, userId)
-    .first<{ muted: number }>();
-  return row !== null;
+  const row = await orm(db)
+    .select({ muted: sql`1` })
+    .from(issueNotificationMutes)
+    .where(and(eq(issueNotificationMutes.issue_id, issueId), eq(issueNotificationMutes.user_id, userId)))
+    .get();
+  return row !== undefined;
 }
 
 export async function setIssueMute(db: D1Database, issueId: number, userId: number, muted: boolean): Promise<boolean> {
@@ -139,7 +152,9 @@ export async function setIssueMute(db: D1Database, issueId: number, userId: numb
       .run();
     return true;
   }
-  await db.prepare('DELETE FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?').bind(issueId, userId).run();
+  await orm(db)
+    .delete(issueNotificationMutes)
+    .where(and(eq(issueNotificationMutes.issue_id, issueId), eq(issueNotificationMutes.user_id, userId)));
   return false;
 }
 
@@ -150,17 +165,18 @@ export async function setNotificationSnooze(
   snoozedUntil: string | null
 ): Promise<void> {
   if (snoozedUntil === null) {
-    await db.prepare('DELETE FROM notification_snoozes WHERE notification_id = ? AND user_id = ?').bind(notificationId, userId).run();
+    await orm(db)
+      .delete(notificationSnoozes)
+      .where(and(eq(notificationSnoozes.notification_id, notificationId), eq(notificationSnoozes.user_id, userId)));
     return;
   }
-  await db
-    .prepare(
-      `INSERT INTO notification_snoozes (notification_id, user_id, snoozed_until, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(notification_id) DO UPDATE SET snoozed_until = excluded.snoozed_until, created_at = excluded.created_at`
-    )
-    .bind(notificationId, userId, snoozedUntil, nowSql())
-    .run();
+  await orm(db)
+    .insert(notificationSnoozes)
+    .values({ notification_id: notificationId, user_id: userId, snoozed_until: snoozedUntil, created_at: nowSql() })
+    .onConflictDoUpdate({
+      target: notificationSnoozes.notification_id,
+      set: { snoozed_until: sql`excluded.snoozed_until`, created_at: sql`excluded.created_at` },
+    });
 }
 
 export interface GatherParticipantsInput {
@@ -176,21 +192,22 @@ export interface GatherParticipantsInput {
  * creator, assignees, watchers, prior commenters, explicitly selected users, and mentioned users.
  */
 export async function gatherIssueParticipants(
-  db: D1Database,
+  d1: D1Database,
   { issueId, createdBy, assigneeIds = [], explicitNotifyIds = [], mentionedIds = [] }: GatherParticipantsInput
 ): Promise<number[]> {
-  const { results } = await db
-    .prepare(
-      `SELECT user_id FROM issue_watchers WHERE issue_id = ?
-       UNION
-       SELECT user_id FROM issue_assignees WHERE issue_id = ?
-       UNION
-       SELECT user_id FROM issue_ball_holders WHERE issue_id = ? AND user_id IS NOT NULL
-       UNION
-       SELECT created_by AS user_id FROM issue_comments WHERE issue_id = ? AND created_by IS NOT NULL`
-    )
-    .bind(issueId, issueId, issueId, issueId)
-    .all<{ user_id: number }>();
+  const db = orm(d1);
+  const results = await union(
+    db.select({ user_id: issueWatchers.user_id }).from(issueWatchers).where(eq(issueWatchers.issue_id, issueId)),
+    db.select({ user_id: issueAssignees.user_id }).from(issueAssignees).where(eq(issueAssignees.issue_id, issueId)),
+    db
+      .select({ user_id: sql<number>`${issueBallHolders.user_id}` })
+      .from(issueBallHolders)
+      .where(and(eq(issueBallHolders.issue_id, issueId), isNotNull(issueBallHolders.user_id))),
+    db
+      .select({ user_id: sql<number>`${issueComments.created_by}` })
+      .from(issueComments)
+      .where(and(eq(issueComments.issue_id, issueId), isNotNull(issueComments.created_by)))
+  );
 
   const combined = new Set<number>();
   for (const row of results) {
@@ -215,33 +232,30 @@ export interface FilterNotifiableInput {
  * - User `mentions_only` mode suppresses notifications except direct `@mention` (`'mention'`) or direct assignment (`'assign'`).
  */
 export async function filterNotifiableUsers(
-  db: D1Database,
+  d1: D1Database,
   { userIds, issueId, reason, reasonFor }: FilterNotifiableInput
 ): Promise<number[]> {
   if (userIds.length === 0) return [];
-  const encodedIds = JSON.stringify(userIds);
-  const stmts: D1PreparedStatement[] = [
-    db
-      .prepare(
-        `SELECT user_id FROM user_notification_prefs
-         WHERE mode = 'mentions_only' AND user_id IN (SELECT value FROM json_each(?))`
-      )
-      .bind(encodedIds),
-  ];
-  if (issueId !== null) {
-    stmts.push(
-      db
-        .prepare(
-          `SELECT user_id FROM issue_notification_mutes
-           WHERE issue_id = ? AND user_id IN (SELECT value FROM json_each(?))`
-        )
-        .bind(issueId, encodedIds)
-    );
-  }
-
-  const batchRes = await db.batch(stmts);
-  const mentionsOnlyUsers = new Set((batchRes[0].results as { user_id: number }[]).map((r) => r.user_id));
-  const mutedUsers = new Set(issueId !== null ? (batchRes[1].results as { user_id: number }[]).map((r) => r.user_id) : []);
+  const db = orm(d1);
+  // A toJSON that returns undefined must stay a binding, so D1 still rejects it.
+  const amongUsers = sql`IN (SELECT value FROM json_each(${sql.param(JSON.stringify(userIds))}))`;
+  const mentionsOnly = db
+    .select({ user_id: userNotificationPrefs.user_id })
+    .from(userNotificationPrefs)
+    .where(and(eq(userNotificationPrefs.mode, 'mentions_only'), sql`${userNotificationPrefs.user_id} ${amongUsers}`));
+  const [mentionsOnlyRows, mutedRows = []] = await db.batch(
+    issueId === null
+      ? [mentionsOnly]
+      : [
+          mentionsOnly,
+          db
+            .select({ user_id: issueNotificationMutes.user_id })
+            .from(issueNotificationMutes)
+            .where(and(eq(issueNotificationMutes.issue_id, issueId), sql`${issueNotificationMutes.user_id} ${amongUsers}`)),
+        ]
+  );
+  const mentionsOnlyUsers = new Set(mentionsOnlyRows.map((r) => r.user_id));
+  const mutedUsers = new Set(mutedRows.map((r) => r.user_id));
 
   return userIds.filter((uid) => {
     const effectiveReason = reasonFor?.(uid) ?? reason;

@@ -1,4 +1,5 @@
 import { DrizzleQueryError, fillPlaceholders, sql } from 'drizzle-orm';
+import type { Query } from 'drizzle-orm';
 import { D1PreparedQuery, drizzle } from 'drizzle-orm/d1';
 import type { SQLiteInsertValue, SQLiteTable } from 'drizzle-orm/sqlite-core';
 
@@ -16,8 +17,9 @@ query.queryWithCache = async function (...args) {
 
 /**
  * Drizzle on the bare binding, so reads reach the primary as raw queries do. D1 refuses BEGIN: write atomically with `batch`.
- * A query in `batch` must not return two columns of the same name, nor a column named by a number such as sql`1`:
- * Drizzle rebuilds batch rows from object keys, and JavaScript puts numeric keys first.
+ * A query read from a batch must not return two columns of one name, nor a column named by a number such as sql`1`; name
+ * them apart with sql`${column}`.as('name'). Drizzle rebuilds batch rows from object keys, which keep one value per name and
+ * put numeric names first: this `batch` returns such rows wrong with no error, the `rows` of `rawBatchItem` throws.
  */
 export const orm = (db: D1Database): Omit<ReturnType<typeof drizzle>, 'transaction'> => drizzle(db);
 
@@ -39,5 +41,31 @@ export function insertEach<T extends SQLiteTable>(db: D1Database, table: T): (ro
     }
     if (columns.length !== written.columns) throw new Error('A row of a batch insert gives other columns than its first row');
     return written.statement.bind(...fillPlaceholders(written.params, row));
+  };
+}
+
+/**
+ * A Drizzle select, insert, update or delete builder as a statement for a raw `db.batch`, which holds the raw statements with
+ * bound values that Drizzle's `batch` cannot. `rows` reads the rows of a select or a RETURNING as Drizzle's D1 `batch` does.
+ */
+export function rawBatchItem<T>(
+  db: D1Database,
+  built: { all(): Promise<T>; prepare(): { getQuery(): Query; mapAllResult(result: unknown, isFromBatch: boolean): unknown } }
+): { statement: D1PreparedStatement; rows: (result: T extends unknown[] ? D1Result : never) => T } {
+  const prepared = built.prepare();
+  const { sql: text, params } = prepared.getQuery();
+  // Drizzle reads a row by index once for each selected field, and decodes no null.
+  let columns = 0;
+  prepared.mapAllResult([new Proxy([], { get: () => (columns++, null) })], false);
+  return {
+    statement: db.prepare(text).bind(...fillPlaceholders(params, {})),
+    rows: (result) => {
+      // With no row there are no names to check, and no rows to come back wrong.
+      const names = Object.keys(result.results[0] ?? {});
+      if (names.length && (names.length !== columns || names.some((name) => /^\d+$/.test(name)))) {
+        throw new TypeError('A batch row has two columns of one name, or a column named by a number');
+      }
+      return prepared.mapAllResult(result, true) as T;
+    },
   };
 }

@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { sendSignupApprovedEmail } from '#server/account-email.ts';
@@ -6,6 +7,8 @@ import { requireAdmin } from '#server/auth.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { describeMailResult } from '#server/email.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { users } from '#server/schema.ts';
 import type { AuthUser, UserRow } from '#server/types.ts';
 import { deleteUserRow } from '#server/users.ts';
 
@@ -36,9 +39,12 @@ export const PATCH = defineHandler(async (c) => {
       .run();
     if (res.meta.changes) {
       await recordAuditLog(env.DB, { user, action: 'ユーザー登録を承認', category: 'user', target: `user#${targetId}`, request });
-      const approved = (await env.DB.prepare('SELECT name, email FROM users WHERE id = ?')
-        .bind(targetId)
-        .first<Pick<UserRow, 'name' | 'email'>>())!;
+      // A row deleted in between still fails on null.
+      const approved = ((await orm(env.DB)
+        .select({ name: users.name, email: users.email })
+        .from(users)
+        .where(eq(users.id, targetId))
+        .get()) ?? null)!;
       mail = describeMailResult(await sendSignupApprovedEmail(env, { origin: url.origin, user: approved }), approved.email);
     } else {
       const resumed = await env.DB.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ? AND status = 'suspended'")

@@ -14,7 +14,9 @@ export interface Field {
   type: FieldType;
   description: string;
   required?: boolean;
-  enum?: readonly string[];
+  enum?: readonly (string | number)[];
+  /** Also takes `null`, whose meaning the description gives, such as a key lifetime of null for one that never expires. */
+  nullable?: boolean;
   /** The name of the CLI flag and the tool argument, when it differs from the API field name. */
   arg?: string;
   /** The CLI and the tools also accept a name for this id, and send the id it resolves to. */
@@ -31,8 +33,11 @@ export interface Field {
 
 export type Fields = Record<string, Field>;
 
-/** Who may call an operation: anyone, a signed-in user, an administrator, or the holder of a credential of its own. */
-export type Access = 'public' | 'user' | 'admin' | 'token';
+/**
+ * Who may call an operation: anyone, a signed-in user, an administrator, the holder of a credential of its own,
+ * or a user signed in on the screen, whose personal API key is refused (`session`).
+ */
+export type Access = 'public' | 'user' | 'admin' | 'token' | 'session';
 
 export interface Operation {
   /** Unique id, also the OpenAPI `operationId`. */

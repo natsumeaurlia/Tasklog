@@ -5,7 +5,6 @@ import { requireAuth } from '#server/auth.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
 import { orgSettings } from '#server/schema.ts';
-import type { OrgSettingsRow } from '#server/types.ts';
 
 const TARGET_LABELS: Partial<Record<string, string>> = {
   issue: '課題の詳細',
@@ -27,8 +26,7 @@ export const POST = defineHandler(async (c) => {
   const spent = await spendAiRequest(c.env.DB, user.id);
   if (spent) return spent;
 
-  // The schema types ai_provider as any text; the row type narrows it, as the raw read's type argument did.
-  const org = (await orm(c.env.DB).select().from(orgSettings).where(eq(orgSettings.id, 1)).get()) as OrgSettingsRow | undefined;
+  const org = await orm(c.env.DB).select().from(orgSettings).where(eq(orgSettings.id, 1)).get();
   const llm = await callCloudflareOrExternalLLM(
     c.env,
     org ?? null,

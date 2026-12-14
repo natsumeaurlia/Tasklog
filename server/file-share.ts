@@ -1,8 +1,11 @@
+import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { sha256Hex } from './auth.ts';
 import { error, parseCookies } from './http.ts';
+import { orm } from './orm.ts';
 import { featureDisabled, isGuestRole } from './projects.ts';
 import type { ProjectGuard } from './projects.ts';
 import { clientRateKey, consumeRateLimit, isRateLimited, rateLimitError } from './rate-limit.ts';
+import { attachments, fileShareLinkItems, fileShareLinks, projects, users } from './schema.ts';
 import { decodeShareToken } from './share.ts';
 import { constantTimeEqual } from './totp.ts';
 import type { FileShareLinkRow } from './types.ts';
@@ -16,10 +19,14 @@ export interface OpenFileShare {
   link: Pick<FileShareLinkRow, 'id' | 'project_id' | 'password_hash'>;
 }
 
-/** The files of a link that are still shared files of its project, bound as `(linkId, projectId)`. */
-export const LINK_FILES = `FROM file_share_link_items it
-  JOIN attachments a ON a.id = it.attachment_id
-  WHERE it.link_id = ? AND a.project_id = ? AND a.is_shared_file = 1 AND a.is_folder = 0`;
+export const linkFiles = (link: OpenFileShare['link'], fileId?: number) =>
+  and(
+    eq(fileShareLinkItems.link_id, link.id),
+    eq(attachments.project_id, link.project_id),
+    eq(attachments.is_shared_file, 1),
+    eq(attachments.is_folder, 0),
+    fileId === undefined ? undefined : eq(attachments.id, fileId)
+  );
 
 export function shareManagersOnly(guard: ProjectGuard): ProjectGuard {
   if (guard.denied) return guard;
@@ -30,20 +37,23 @@ export function shareManagersOnly(guard: ProjectGuard): ProjectGuard {
 }
 
 export async function listFileShares(db: D1Database, projectId: number, linkId: number | null = null) {
-  const { results } = await db
-    .prepare(
-      `SELECT l.id, l.password_hash IS NOT NULL AS has_password, COUNT(a.id) AS file_count,
-              json_group_array(a.filename) FILTER (WHERE a.id IS NOT NULL) AS filenames, u.name AS created_by_name, l.created_at
-         FROM file_share_links l
-         LEFT JOIN users u ON u.id = l.created_by
-         LEFT JOIN file_share_link_items it ON it.link_id = l.id
-         LEFT JOIN attachments a ON a.id = it.attachment_id
-        WHERE l.project_id = ? AND (? IS NULL OR l.id = ?)
-        GROUP BY l.id
-        ORDER BY l.id DESC`
-    )
-    .bind(projectId, linkId, linkId)
-    .all<{ id: number; has_password: number; file_count: number; filenames: string; created_by_name: string | null; created_at: string }>();
+  const results = await orm(db)
+    .select({
+      id: fileShareLinks.id,
+      has_password: sql<number>`${fileShareLinks.password_hash} IS NOT NULL`,
+      file_count: count(attachments.id),
+      filenames: sql<string>`json_group_array(${attachments.filename}) FILTER (WHERE ${attachments.id} IS NOT NULL)`,
+      created_by_name: users.name,
+      created_at: fileShareLinks.created_at,
+    })
+    .from(fileShareLinks)
+    .leftJoin(users, eq(users.id, fileShareLinks.created_by))
+    .leftJoin(fileShareLinkItems, eq(fileShareLinkItems.link_id, fileShareLinks.id))
+    .leftJoin(attachments, eq(attachments.id, fileShareLinkItems.attachment_id))
+    // D1 binds NaN and Infinity as NULL, so the null check stays in the statement rather than in JavaScript.
+    .where(and(eq(fileShareLinks.project_id, projectId), sql`(${linkId} IS NULL OR ${fileShareLinks.id} = ${linkId})`))
+    .groupBy(fileShareLinks.id)
+    .orderBy(desc(fileShareLinks.id));
   return results.map((row) => ({ ...row, has_password: row.has_password === 1, filenames: JSON.parse(row.filenames) as string[] }));
 }
 
@@ -65,14 +75,12 @@ export async function openFileShare(
 
   const token = decodeShareToken(rawToken);
   const link = token
-    ? await db
-        .prepare(
-          `SELECT l.id, l.project_id, l.password_hash FROM file_share_links l
-             JOIN projects p ON p.id = l.project_id
-            WHERE l.token_hash = ? AND p.files_enabled = 1`
-        )
-        .bind(await sha256Hex(token))
-        .first<OpenFileShare['link']>()
+    ? await orm(db)
+        .select({ id: fileShareLinks.id, project_id: fileShareLinks.project_id, password_hash: fileShareLinks.password_hash })
+        .from(fileShareLinks)
+        .innerJoin(projects, eq(projects.id, fileShareLinks.project_id))
+        .where(and(eq(fileShareLinks.token_hash, await sha256Hex(token)), eq(projects.files_enabled, 1)))
+        .get()
     : null;
   if (token && link) return { refused: null, open: { token, link } };
   const miss = await consumeRateLimit(db, { key: missKey, limit: MISS_LIMIT, windowSec: 900 });

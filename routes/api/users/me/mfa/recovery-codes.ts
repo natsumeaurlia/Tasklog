@@ -1,10 +1,13 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { loadMfaAccount, mfaState, newRecoveryCodes, sessionOnlyError } from '#server/mfa.ts';
+import { orm } from '#server/orm.ts';
 import { recheckPassword } from '#server/password-recheck.ts';
+import { users } from '#server/schema.ts';
 
 /** Replaces every recovery code with ten new ones after re-checking the password, and returns them once. */
 export const POST = defineHandler(async (c) => {
@@ -22,7 +25,7 @@ export const POST = defineHandler(async (c) => {
   });
   if (wrong) return wrong;
   const { codes, hashesJson } = await newRecoveryCodes();
-  await env.DB.prepare('UPDATE users SET mfa_recovery_json = ? WHERE id = ?').bind(hashesJson, user.id).run();
+  await orm(env.DB).update(users).set({ mfa_recovery_json: hashesJson }).where(eq(users.id, user.id));
   await recordAuditLog(env.DB, { user, action: 'リカバリーコードを再発行', category: 'security', target: user.email, request });
   return json({ recovery_codes: codes });
 });

@@ -1,19 +1,13 @@
+import { and, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { createSession } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
-import {
-  consumeMfaChallenge,
-  MFA_PAUSED_MESSAGE,
-  MFA_USER_COLUMNS,
-  reserveMfaAttempt,
-  useSecondFactor,
-  type MfaUser,
-} from '#server/mfa.ts';
+import { consumeMfaChallenge, MFA_PAUSED_MESSAGE, MFA_USER_COLUMNS, reserveMfaAttempt, useSecondFactor } from '#server/mfa.ts';
+import { orm } from '#server/orm.ts';
+import { users } from '#server/schema.ts';
 import type { AuthUser } from '#server/types.ts';
-
-type ChallengedUser = AuthUser & MfaUser;
 
 const expired = () => error('確認の有効期限が切れました。もう一度ログインしてください。', 401, 'MFA_CHALLENGE_INVALID');
 
@@ -26,12 +20,12 @@ export const POST = defineHandler(async (c) => {
     return reserved.reason === 'locked' ? error(MFA_PAUSED_MESSAGE, 429, 'MFA_LOCKED') : expired();
   }
   const { challenge, attemptsLeft } = reserved;
-  const user = await env.DB.prepare(
-    `SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at, ${MFA_USER_COLUMNS}
-     FROM users WHERE id = ? AND status = 'active'`
-  )
-    .bind(challenge.user_id)
-    .first<ChallengedUser>();
+  const { id, user_id, email, name, role, avatar_color, avatar_url, created_at } = users;
+  const user = await orm(env.DB)
+    .select({ id, user_id, email, name, role, avatar_color, avatar_url, created_at, ...MFA_USER_COLUMNS })
+    .from(users)
+    .where(and(eq(users.id, challenge.user_id), eq(users.status, 'active')))
+    .get();
   if (!user) return expired();
 
   const method = await useSecondFactor(env.DB, user, String(body.code ?? '').trim());
