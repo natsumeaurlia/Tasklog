@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
@@ -48,6 +49,7 @@ type SearchHit = Pick<
   created_user_name: string | null;
   created_user_color: string | null;
   category_name: string | null;
+  categories_json?: string | null;
   milestone_name: string | null;
   parent_issue_key: string | null;
   child_count: number;
@@ -150,7 +152,7 @@ const HIT_BASE_COLUMNS = `i.id, i.project_id, i.key_id, i.issue_key, i.parent_is
   it.name AS issue_type_name, it.color AS issue_type_color,
   u.name AS assignee_name, u.avatar_color AS assignee_color,
   cu.name AS created_user_name, cu.avatar_color AS created_user_color,
-  c.name AS category_name, m.name AS milestone_name, pi.issue_key AS parent_issue_key`;
+  c.name AS category_name, ${CATEGORIES_JSON_COLUMN}, m.name AS milestone_name, pi.issue_key AS parent_issue_key`;
 
 const CHILD_COUNTS_JOIN = `LEFT JOIN (
   SELECT ch.parent_issue_id,
@@ -216,10 +218,11 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (ids.some((v) => !/^\d+$/.test(v)) || (!allowsNone && ids.length < values.length)) {
       return { value: null, problem: `${param} には${allowsNone ? '数値か none' : '数値'}を指定してください` };
     }
-    const terms = ids.length ? [`${column} ${IN_JSON_LIST}`] : [];
+    const isCategory = param === 'categoryId';
+    const terms = ids.length ? [isCategory ? ANY_CATEGORY_SQL : `${column} ${IN_JSON_LIST}`] : [];
     if (ids.length < values.length) terms.push(`${column} IS NULL`);
     where.push(`(${terms.join(' OR ')})`);
-    if (ids.length) params.push(JSON.stringify(ids.map(Number)));
+    if (ids.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(ids.map(Number))));
   }
 
   const assigneeValues = sp.getAll('assigneeId');

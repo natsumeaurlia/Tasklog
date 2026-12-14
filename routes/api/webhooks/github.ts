@@ -4,6 +4,8 @@ import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
 import type { ChangeLogEntry } from '#server/issues.ts';
+import { orm } from '#server/orm.ts';
+import { issueComments } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
@@ -107,10 +109,15 @@ export const POST = defineHandler(async (c) => {
             new_id: closedStatus.id,
           });
         }
-        const comment = await env.DB.prepare(
-          'INSERT INTO issue_comments (issue_id, content, change_log_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-        )
-          .bind(issue.id, commentBody, JSON.stringify(changeLog), nowSql(), nowSql())
+        const comment = await orm(env.DB)
+          .insert(issueComments)
+          .values({
+            issue_id: issue.id,
+            content: commentBody,
+            change_log_json: JSON.stringify(changeLog),
+            created_at: nowSql(),
+            updated_at: nowSql(),
+          })
           .run();
         if (changeLog.length > 0) {
           await recordActivity(env.DB, {

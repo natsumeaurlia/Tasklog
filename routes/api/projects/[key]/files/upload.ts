@@ -103,12 +103,19 @@ export const POST = defineHandler(async (c) => {
   const r2Key = `${project.project_key}/${Date.now()}-${randomHex(6)}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
   await env.STORAGE.put(r2Key, dataBuffer, { httpMetadata: { contentType } });
 
-  const res = await env.DB.prepare(
-    `INSERT INTO attachments (project_id, issue_id, wiki_id, folder_path, is_shared_file, is_folder, filename, content_type, size_bytes, r2_key, uploaded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(project.id, issueId, wikiId, folder, isShared, filename, contentType, dataBuffer.byteLength, r2Key, user.id, nowSql())
-    .run();
+  const res = await orm(env.DB).insert(attachments).values({
+    project_id: project.id,
+    issue_id: issueId,
+    wiki_id: wikiId,
+    folder_path: folder,
+    is_shared_file: isShared,
+    filename,
+    content_type: contentType,
+    size_bytes: dataBuffer.byteLength,
+    r2_key: r2Key,
+    uploaded_by: user.id,
+    created_at: nowSql(),
+  });
 
   if (isShared) {
     await recordActivity(env.DB, {

@@ -11,12 +11,16 @@ export interface ApiRequest {
   query: Record<string, string>;
   /** JSON body, or undefined when the request has none. */
   body?: Record<string, unknown>;
+  /** Stops the request, and the wait for its answer, when it aborts. */
+  signal?: AbortSignal;
 }
 
 export interface ApiResponse {
   status: number;
   /** Parsed JSON, or the text of a response that is not JSON. */
   data: unknown;
+  /** The seconds a `Retry-After` header asked the client to wait, when the answer had one. */
+  retryAfter?: number;
 }
 
 /** Sends one request to a Tasklog server and returns its answer, whatever the status. */
@@ -26,12 +30,15 @@ export type Transport = (request: ApiRequest) => Promise<ApiResponse>;
 export class ApiError extends Error {
   status: number;
   code: string;
+  /** The seconds the server asked the client to wait before trying again, when it said. */
+  retryAfter?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryAfter?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -73,7 +80,7 @@ export async function send(transport: Transport, request: ApiRequest): Promise<u
   const response = await transport(request);
   if (response.status < 400) return response.data;
   const failure = (response.data as { error?: { code?: string; message?: string } } | null)?.error;
-  throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`);
+  throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`, response.retryAfter);
 }
 
 const get = (transport: Transport, path: string): Promise<any> => send(transport, { method: 'GET', path, query: {} });

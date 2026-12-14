@@ -6,6 +6,7 @@ import type { PolicyOrgRow } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '#server/rate-limit.ts';
+import { constantTimeEqual } from '#server/totp.ts';
 import { AVATAR_COLORS, validEmail } from '#server/users.ts';
 import type { AuthUser, SpaceSettingsRow } from '#server/types.ts';
 
@@ -46,6 +47,9 @@ export const POST = defineHandler(async (c) => {
     return error(`パスワードは${policy.passwordMinLength}文字以上で入力してください`, 400, 'PASSWORD_TOO_SHORT');
   }
   const isFirst = ((countRes.results[0] as { cnt: number } | undefined)?.cnt || 0) === 0;
+  if (isFirst && env.SETUP_TOKEN && !constantTimeEqual(String(body.setup_token ?? ''), env.SETUP_TOKEN)) {
+    return error('初期セットアップ用のトークンが正しくありません', 403, 'SETUP_TOKEN_INVALID');
+  }
   const space = spaceRes.results[0] as Pick<SpaceSettingsRow, 'allow_signup'> | undefined;
   if (!isFirst && !space?.allow_signup) {
     return error('現在新規ユーザー登録は無効になっています', 403);
@@ -62,13 +66,15 @@ export const POST = defineHandler(async (c) => {
   const role = isFirst ? 'admin' : 'member';
   const status = isFirst ? 'active' : 'pending';
 
-  const created = (await env.DB.prepare(
+  // Two people can both see an empty space, so the admin row goes in only if the space is still empty when it is written.
+  const created = await env.DB.prepare(
     `INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+       SELECT ?, ?, ?, ?, ?, ?, ? WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM users)
      RETURNING id, user_id, email, name, role, avatar_color, avatar_url, created_at`
   )
-    .bind(rawUserId, email, name, pwHash, role, status, avatarColor)
-    .first<AuthUser>())!;
+    .bind(rawUserId, email, name, pwHash, role, status, avatarColor, isFirst ? 1 : 0)
+    .first<AuthUser>();
+  if (!created) return error('初期管理者は既に作成されています。ログインしてください。', 409, 'ALREADY_SET_UP');
 
   const newUserId = created.id;
   await recordAuditLog(env.DB, {

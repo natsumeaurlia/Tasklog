@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { randomHex, sha256Hex } from './auth.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
@@ -5,7 +6,9 @@ import { sanitizeDisplayName } from './email.ts';
 import { error, json, nowSql } from './http.ts';
 import { PRIORITY_MAP } from './issues.ts';
 import { reindexIssue } from './jp-search.ts';
+import { orm } from './orm.ts';
 import { parseBoolFlag } from './projects.ts';
+import { issueComments, issues } from './schema.ts';
 import type { Env, IssueShareLinkRow, IssueWatcherRow, RequestBody, ShareApprovalStatus } from './types.ts';
 
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
@@ -347,6 +350,15 @@ export async function handlePublicShareGet(db: D1Database, rawParamValue: string
   });
 }
 
+async function addClientComment(db: D1Database, issueId: number, content: string, authorName: string, now: string): Promise<number> {
+  const cmRes = await orm(db)
+    .insert(issueComments)
+    .values({ issue_id: issueId, content, guest_author_name: authorName, created_at: now, updated_at: now })
+    .run();
+  await orm(db).update(issues).set({ updated_at: now }).where(eq(issues.id, issueId)).run();
+  return cmRes.meta.last_row_id;
+}
+
 /** Public client comment submission for an active share token with `allow_comments = 1`. */
 export async function handlePublicShareComment(
   env: Env,
@@ -372,15 +384,7 @@ export async function handlePublicShareComment(
   }
 
   const now = nowSql();
-  const cmRes = await env.DB.prepare(
-    `INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, guest_author_name, created_by, created_at, updated_at)
-     VALUES (?, ?, '[]', 0, ?, NULL, ?, ?)`
-  )
-    .bind(link.issue_id, content, authorName, now, now)
-    .run();
-  const commentId = cmRes.meta.last_row_id;
-
-  await env.DB.prepare('UPDATE issues SET updated_at = ? WHERE id = ?').bind(now, link.issue_id).run();
+  const commentId = await addClientComment(env.DB, link.issue_id, content, authorName, now);
   await reindexIssue(env.DB, link.issue_id);
 
   await notifyShareStakeholders(env, ctx, origin, link, {
@@ -451,15 +455,7 @@ export async function handlePublicShareApprove(
     .bind(status, authorName, now, note, now, link.id)
     .run();
 
-  const cmRes = await env.DB.prepare(
-    `INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, guest_author_name, created_by, created_at, updated_at)
-     VALUES (?, ?, '[]', 0, ?, NULL, ?, ?)`
-  )
-    .bind(link.issue_id, summaryComment, authorName, now, now)
-    .run();
-  const commentId = cmRes.meta.last_row_id;
-
-  await env.DB.prepare('UPDATE issues SET updated_at = ? WHERE id = ?').bind(now, link.issue_id).run();
+  const commentId = await addClientComment(env.DB, link.issue_id, summaryComment, authorName, now);
   await reindexIssue(env.DB, link.issue_id);
 
   await notifyShareStakeholders(env, ctx, origin, link, {

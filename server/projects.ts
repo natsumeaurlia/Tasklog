@@ -5,9 +5,10 @@ import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import * as v from 'valibot';
 import { requireAuth } from './auth.ts';
+import { categoryRemovalStatements } from './categories.ts';
 import { apiContext, apiNotFound, digitsParam, rawParam } from './context.ts';
 import { getProjectByKeyOrId } from './db.ts';
-import { error, isValidHexColor, json, parseBody } from './http.ts';
+import { error, isValidHexColor, json, nowSql, parseBody } from './http.ts';
 import { projectMembers } from './schema.ts';
 import type { AuthUser, ProjectRow, RequestBody, UserRole } from './types.ts';
 
@@ -401,8 +402,9 @@ export async function deleteProjectResource(
     await remove.run();
     return json({ ok: true });
   }
-  const [, list] = await c.env.DB.batch([remove, listStatement(c.env.DB, table, guard.project.id)]);
-  return json({ ok: true, [table]: list.results });
+  const before = table === 'categories' ? categoryRemovalStatements(c.env.DB, guard.project.id, Number(id), guard.user.id, nowSql()) : [];
+  const results = await c.env.DB.batch([...before, remove, listStatement(c.env.DB, table, guard.project.id)]);
+  return json({ ok: true, [table]: results.at(-1)!.results });
 }
 
 // `.` and `..` are read as path steps in a page URL. Pages are looked up by name before id, so a guest's

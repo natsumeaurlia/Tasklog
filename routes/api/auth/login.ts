@@ -1,10 +1,12 @@
+import { eq, or, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { accountPolicy, createSession, passwordSignInBlocked, ssoRequiredError, verifyPassword } from '#server/auth.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { issueMfaChallenge, MFA_PAUSED_MESSAGE, mfaState } from '#server/mfa.ts';
+import { orm } from '#server/orm.ts';
 import { clearRateLimits, clientRateKey, consumeRateLimit, isRateLimited, rateLimitError, refundRateLimits } from '#server/rate-limit.ts';
-import type { UserRow } from '#server/types.ts';
+import { users } from '#server/schema.ts';
 
 const LOGIN_WINDOW_SEC = 900;
 const LOGIN_IP_LIMIT = 30;
@@ -54,9 +56,13 @@ export const POST = defineHandler(async (c) => {
     }
   }
 
-  const row = await c.env.DB.prepare('SELECT * FROM users WHERE LOWER(email) = ? OR LOWER(user_id) = ?')
-    .bind(login, login)
-    .first<UserRow>();
+  const { id, user_id, email, name, role, status, password_hash, avatar_color, avatar_url, created_at, mfa_secret, mfa_enabled_at } = users;
+  const row =
+    (await orm(c.env.DB)
+      .select({ id, user_id, email, name, role, status, password_hash, avatar_color, avatar_url, created_at, mfa_secret, mfa_enabled_at })
+      .from(users)
+      .where(or(eq(sql`LOWER(${email})`, login), eq(sql`LOWER(${user_id})`, login)))
+      .get()) ?? null;
   const passwordOk = await verifyPassword(password, row?.password_hash);
   if (!row || !passwordOk) {
     await recordAuditLog(c.env.DB, { user: row, action: 'ログイン失敗', category: 'auth', target: login, request: c.req.raw });

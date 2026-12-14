@@ -17,9 +17,10 @@ npx tasklog-cli --help       # インストールせずに実行
 tasklog auth login --url https://tasklog.example.com
 ```
 
-API キーを入力すると `~/.config/tasklog/config.json` に保存します。API キーは Tasklog の画面右上のメニュー「個人設定・APIキー」で確認できます。
+端末から実行するとブラウザが開き、ターミナルに表示された確認コードと同じコードが表示されます。内容を確かめて「この CLI を許可」を押すと、API キーが発行されて `~/.config/tasklog/config.json` に保存されます。SSH 先などブラウザを開けない環境では、表示された URL を手元のブラウザで開いて許可してください。
 
-- 標準入力から渡す場合は `tasklog auth login --url https://tasklog.example.com --with-token < key.txt` を使います。
+- API キーを自分で用意する場合は、標準入力から渡します: `tasklog auth login --url https://tasklog.example.com --with-token < key.txt`。API キーは Tasklog の画面右上のメニュー「個人設定・APIキー」で確認できます。端末以外から実行するときは `--with-token` が必要です。
+- 保存する接続先は 1 つです。別の Tasklog に `tasklog auth login` すると、保存した接続先と API キーを置き換えます。`tasklog auth logout` で削除します。
 - CI やスクリプトでは、環境変数 `TASKLOG_URL` / `TASKLOG_API_KEY` / `TASKLOG_PROJECT` でも設定できます。環境変数は保存した設定より優先されます。
 
 ## 使用例

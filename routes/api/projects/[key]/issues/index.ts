@@ -1,12 +1,16 @@
+import { asc, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.ts';
-import { PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
+import { IssueValidationError, PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { customFields as customFieldsTable } from '#server/schema.ts';
 import { dueTimeOrderSql, resolveTimes } from '#server/time-of-day.ts';
-import type { CustomFieldRow, IssueRow } from '#server/types.ts';
+import type { IssueRow } from '#server/types.ts';
 
 type IssueListItem = IssueRow & {
   project_key: string;
@@ -21,6 +25,7 @@ type IssueListItem = IssueRow & {
   creator_name: string | null;
   category_name: string | null;
   category_color: string | null;
+  categories_json?: string | null;
   milestone_name: string | null;
   child_count: number;
   child_closed_count: number;
@@ -61,12 +66,13 @@ export const GET = defineHandler(async (c) => {
     if (v) {
       const tokens = v.split(',');
       const nums = tokens.map(Number).filter(Boolean);
+      const isCategory = col === 'i.category_id';
+      const terms = nums.length ? [isCategory ? ANY_CATEGORY_SQL : `${col} IN (SELECT value FROM json_each(?))`] : [];
       // `none` stands for 未設定, as in the cross-project search.
-      const terms = nums.length ? [`${col} IN (SELECT value FROM json_each(?))`] : [];
-      if (col === 'i.category_id' && tokens.includes('none')) terms.push(`${col} IS NULL`);
+      if (isCategory && tokens.includes('none')) terms.push(`${col} IS NULL`);
       if (terms.length) {
         where.push(`(${terms.join(' OR ')})`);
-        if (nums.length) params.push(JSON.stringify(nums));
+        if (nums.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(nums)));
       }
     }
   }
@@ -178,6 +184,11 @@ export const GET = defineHandler(async (c) => {
   const countFrom = needsStatusInFilter ? 'FROM issues i LEFT JOIN statuses st ON st.id = i.status_id' : 'FROM issues i';
 
   if (isCsv) {
+    const { id, name, project_id, display_order } = customFieldsTable;
+    const cfItem = rawBatchItem(
+      env.DB,
+      orm(env.DB).select({ id, name }).from(customFieldsTable).where(eq(project_id, project.id)).orderBy(asc(display_order), asc(id))
+    );
     const [csvRes, cfRes] = await env.DB.batch([
       env.DB.prepare(
         `SELECT i.*, p.project_key,
@@ -187,6 +198,7 @@ export const GET = defineHandler(async (c) => {
                 cu.name as creator_name,
                 c.name as category_name,
                 c.color as category_color,
+                ${CATEGORIES_JSON_COLUMN},
                 m.name as milestone_name,
                 0 as child_count, 0 as child_closed_count, 0 as comment_count, 0 as attachment_count, 0 as star_count
            FROM issues i
@@ -200,10 +212,10 @@ export const GET = defineHandler(async (c) => {
            WHERE ${where.join(' AND ')}
            ORDER BY ${sortCol} ${orderDir}${timeSort}, i.key_id DESC`
       ).bind(...params),
-      env.DB.prepare('SELECT id, name FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
+      cfItem.statement,
     ]);
     const issues = await hydrateIssuesWithPeople(env.DB, csvRes.results as IssueListItem[]);
-    const customFields = cfRes.results as Pick<CustomFieldRow, 'id' | 'name'>[];
+    const customFields = cfItem.rows(cfRes);
     const headers = [
       'キー',
       '種別',
@@ -227,6 +239,7 @@ export const GET = defineHandler(async (c) => {
     const lines = [headers.map(csvEscape).join(',')];
     for (const r of issues) {
       const assigneeText = r.assignees.length > 0 ? r.assignees.map((a) => a.name).join(', ') : r.assignee_name || '';
+      const customValues = (customFields.length > 0 ? safeJsonParse(r.custom_fields_json, {}) : {}) as Record<string, unknown>;
       lines.push(
         [
           r.issue_key,
@@ -244,7 +257,7 @@ export const GET = defineHandler(async (c) => {
           r.actual_hours ?? '',
           r.created_at,
           r.updated_at,
-          ...customFields.map((f) => (safeJsonParse(r.custom_fields_json, {}) as Record<string, unknown>)[f.id] ?? ''),
+          ...customFields.map((f) => customValues[f.id] ?? ''),
           r.start_time,
           r.due_time,
         ]
@@ -283,6 +296,7 @@ export const GET = defineHandler(async (c) => {
               cu.name as creator_name,
               c.name as category_name,
               c.color as category_color,
+              ${CATEGORIES_JSON_COLUMN},
               m.name as milestone_name,
               COALESCE(chc.child_count, 0) as child_count,
               COALESCE(chc.child_closed_count, 0) as child_closed_count,
@@ -350,6 +364,11 @@ export const POST = defineHandler(async (c) => {
   const customFields = await mergeCustomFields(env.DB, project.id, body.custom_fields, {});
   if (customFields.error !== null) return error(customFields.error, 400);
   const origin = new URL(request.url).origin;
-  const issue = await createIssue(env, ctx, user, project, checked.input, origin, customFields.values, times.value);
-  return json({ issue }, 201);
+  try {
+    const issue = await createIssue(env, ctx, user, project, checked.input, origin, customFields.values, times.value);
+    return json({ issue }, 201);
+  } catch (err) {
+    if (err instanceof IssueValidationError) return error(err.message, 400);
+    throw err;
+  }
 });
