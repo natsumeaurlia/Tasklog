@@ -300,7 +300,10 @@ const SECTIONS = [
         action: reqStr('allow または deny'),
         userId: reqInt('確認画面のユーザー ID'),
         projects: f('integer[]', 'プロジェクト ID'),
-        write: bool('書き込み'),
+        write: bool('課題と公開コメントの書き込み'),
+        content: bool('Wiki、ドキュメント、共有ファイルの閲覧'),
+        contentWrite: bool('資料の作成・更新'),
+        delete: bool('書き込みを許可した対象の削除'),
         events: bool('イベント購読'),
       },
     }),
@@ -313,7 +316,7 @@ const SECTIONS = [
       access: 'session',
       params: { grant: id('接続') },
     }),
-    post('connector.mcp', '/api/connector/mcp', '選択したプロジェクトの課題ツールと MCP Events', {
+    post('connector.mcp', '/api/connector/mcp', '選択したプロジェクトの課題・資料ツールと MCP Events', {
       access: 'token',
       description: 'OAuth で許可した AI 連携専用。JSON-RPC 2.0 のリクエストを受け取る。',
     }),

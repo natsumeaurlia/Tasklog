@@ -41,6 +41,9 @@ const eventLabels = new Map([
 
 function grantCard(grant: Grant) {
   const canWatch = grant.scope.includes('events:subscribe');
+  const edits = grant.scope.includes('items:delete') ? '・編集・削除' : '・編集';
+  const permissions = ['課題の閲覧' + (grant.scope.includes('tasks:write') ? edits : '')];
+  if (grant.scope.includes('content:read')) permissions.push('資料の閲覧' + (grant.scope.includes('content:write') ? edits : ''));
   const projects = grant.projects
     .map((project) => {
       const events = grant.watches.filter((s) => s.project_id === project.id).map((s) => eventLabels.get(s.name) ?? s.name);
@@ -54,7 +57,7 @@ function grantCard(grant: Grant) {
     .join('');
   return `<article class="connector-grant">
     <strong>${esc(grant.client_name)}</strong>
-    <small>${grant.scope.includes('tasks:write') ? '閲覧・書き込み' : '閲覧のみ'} ・ ${new Date(grant.expires_at).toLocaleDateString('ja-JP')} まで</small>
+    <small>${permissions.join('、')} ・ ${new Date(grant.expires_at).toLocaleDateString('ja-JP')} まで</small>
     ${projects || '<p>共有中のプロジェクトはありません。</p>'}
     ${canWatch ? (grant.watches.length ? '' : '<p class="auth-notice mt-3">購読は許可済みです。通知を始めるには、連携先に対象と通知条件を一度伝えてください。</p>') : '<p>通知の購読は許可されていません。</p>'}
     <div class="connector-actions flex justify-end gap-2 mt-3"><button class="btn" data-edit="${grant.id}">プロジェクトを変更</button>
@@ -81,7 +84,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
     const option = (id: string, title: string, detail: string) =>
       `<label class="flex items-start gap-2 mb-2"><input type="checkbox" name="${id}"><span><strong>${title}</strong><small>${detail}</small></span></label>`;
     panel.innerHTML = `<h1>${esc(client)}${grant ? ' の共有範囲' : ' と連携'}</h1>
-      <p>${esc(data.account)} さんの権限で、選んだプロジェクトの課題と公開コメントを共有します。</p>
+      <p>${esc(data.account)} さんとして共有します。社内メモと社内限定 Wiki は対象外です。</p>
       <form>
         <div class="flex items-center justify-between gap-2"><h2>共有するプロジェクト</h2><span class="text-sm mt-3" id="chosen" role="status"></span></div>
         <input type="search" class="form-control" placeholder="プロジェクト名・キーで検索" aria-label="プロジェクトを検索">
@@ -98,8 +101,11 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
           grant
             ? '<p>選択を外したプロジェクトのイベント購読は停止します。</p>'
             : `<h2>許可する操作</h2>
-        <p class="flex items-center gap-2">${ICONS.check} 課題の検索・閲覧と担当者候補の確認</p>
-        ${scope.includes('tasks:write') ? option('write', '課題の作成・更新・コメント', '担当者や期限、状態を変更できます。削除はできません。') : ''}
+        <p class="flex items-center gap-2">${ICONS.check} 課題・公開コメントの閲覧と担当者候補の確認</p>
+        ${scope.includes('tasks:write') ? option('write', '課題と公開コメントの編集', '課題の作成、担当者・確認者の変更、ボールの受け渡し、コメントの投稿ができます。') : ''}
+        ${scope.includes('content:read') ? option('content', '資料の閲覧', 'Wiki、ドキュメント、共有ファイルを読めます。') : ''}
+        ${scope.includes('content:read') && scope.includes('content:write') ? option('contentWrite', '資料の編集', 'Wiki や文書の作成・更新、ファイルの追加や移動ができます。') : ''}
+        ${scope.includes('items:delete') && (scope.includes('tasks:write') || scope.includes('content:write')) ? option('delete', '削除を許可', '編集できる対象を1件ずつ削除できます。課題や Wiki を消すと、そのコメントや添付も消えます。') : ''}
         ${scope.includes('events:subscribe') ? option('events', '通知の購読を許可', '接続後、Dots などに対象と通知条件を一度伝えると、以降は自動で届きます。') : ''}`
         }
         <div class="connector-actions flex justify-end gap-2 mt-3"><button class="btn" type="button" id="deny">${grant ? 'キャンセル' : '拒否'}</button>
@@ -112,6 +118,15 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
     const deny = form.querySelector<HTMLButtonElement>('#deny')!;
     let busy = false;
     function refresh() {
+      const checked = (name: string) => !!form.querySelector<HTMLInputElement>('input[name="' + name + '"]:checked');
+      const enable = (name: string, allowed: boolean) => {
+        const box = form.querySelector<HTMLInputElement>('input[name="' + name + '"]');
+        if (!box) return;
+        box.disabled = !allowed;
+        if (!allowed) box.checked = false;
+      };
+      enable('contentWrite', checked('content'));
+      enable('delete', checked('write') || checked('contentWrite'));
       const count = projects.filter((p) => p.checked).length;
       panel.querySelector('#chosen')!.textContent = count + ' 件選択';
       submit.disabled = busy || !count;
@@ -143,7 +158,15 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
         } else {
           const result = await api(endpoint + query, {
             method: 'POST',
-            body: { ...body, action: allow ? 'allow' : 'deny', write: selection.has('write'), events: selection.has('events') },
+            body: {
+              ...body,
+              action: allow ? 'allow' : 'deny',
+              write: selection.has('write'),
+              content: selection.has('content'),
+              contentWrite: selection.has('contentWrite'),
+              delete: selection.has('delete'),
+              events: selection.has('events'),
+            },
           });
           if (current()) location.replace(result.redirect);
         }
@@ -171,7 +194,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
       <p>Web 版の <a href="https://chatgpt.com/plugins" target="_blank" rel="noopener noreferrer">ChatGPT Plugins ${ICONS.externalLink}</a> で「＋ → Add custom MCP server」を開きます。名前を Tasklog にして URL を貼り付け、OAuth の動的登録（DCR）を選んでください。</p>
       <p>追加後、Tasklog にログインし、共有するプロジェクトと許可する操作を選びます。Claude のカスタムコネクタにも同じ URL を使えます。</p>`;
     panel.innerHTML = `<h1>AI 連携</h1>
-      <p>ChatGPT や Dots から、タスクの登録や進捗の確認ができます。</p>
+      <p>ChatGPT や Dots から、タスクの受け渡しや資料の確認ができます。</p>
       ${data.enabled ? (connected ? '' : setup) : '<p class="auth-notice">AI 連携は未設定です。スペースの運用者が MCP_CONNECTOR_SECRET を設定すると接続できます。</p>'}
       ${
         connected
@@ -182,7 +205,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
       ${data.enabled && connected ? `<details class="mt-3"><summary>別のアプリを接続する</summary>${setup}</details>` : ''}
       <details class="mt-3"><summary>スマホから Dots に頼むには</summary>
         <p>Web 版で接続した後、スマホで Dots を開き、Tasklog を利用できることを確認します。</p>
-        <p>「今週が期限の自分のタスクを見せて」<br>「金曜までに見積書を送るタスクを作って」</p>
+        <p>「今週が期限の自分のタスクを見せて」<br>「金曜までに見積書を送るタスクを作って」<br>「自分がボールを持っている課題を見せて」<br>「最新の議事録を Wiki にまとめて」</p>
       </details>`;
     const reload = panel.querySelector<HTMLButtonElement>('#reload');
     if (reload) reload.onclick = () => void load();

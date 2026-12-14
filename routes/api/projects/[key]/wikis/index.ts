@@ -24,7 +24,7 @@ export const GET = defineHandler(async (c) => {
   const off = featureDisabled(project, 'wiki');
   if (off) return off;
 
-  const guest = isGuestRole(user, role);
+  const guest = !!user.connector || isGuestRole(user, role);
   const guestFilter = guest ? 'AND w.is_internal = 0' : '';
   const q = (url.searchParams.get('q') || '').trim();
   const tag = (url.searchParams.get('tag') || '').trim();
@@ -93,7 +93,7 @@ export const POST = defineHandler(async (c) => {
 
   const body = await parseBody(request);
   const isInternal = parseBoolFlag(body.is_internal);
-  const guest = isGuestRole(user, role);
+  const guest = !!user.connector || isGuestRole(user, role);
   if (isInternal && guest) {
     return error('ゲストユーザーは社内限定Wikiを作成できません', 403, 'FORBIDDEN');
   }

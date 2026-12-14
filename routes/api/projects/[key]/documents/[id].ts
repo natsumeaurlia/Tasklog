@@ -1,4 +1,4 @@
-import { and, eq, getTableColumns } from 'drizzle-orm';
+import { and, eq, getTableColumns, notExists } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { deleteAsGuest, parentProblem } from '#server/documents.ts';
@@ -110,7 +110,15 @@ export const DELETE = defineHandler(async (c) => {
   if (user.role === 'guest' && existing.created_by !== user.id) {
     return error('ゲストは他のメンバーが作成したドキュメントを削除できません', 403);
   }
-  if (user.role !== 'guest') {
+  if (user.connector) {
+    // Check in the DELETE itself so a concurrent move cannot turn one deletion into a subtree deletion.
+    const children = db.select({ id: documents.id }).from(documents).where(eq(documents.parent_id, docId));
+    const { meta } = await db
+      .delete(documents)
+      .where(and(target, notExists(children)))
+      .run();
+    if (!meta.changes) return error('子ドキュメントがある場合は削除できません。', 409);
+  } else if (user.role !== 'guest') {
     await db.delete(documents).where(target);
   } else if (!(await deleteAsGuest(env.DB, docId, user.id))) {
     return error('配下に他のメンバーが作成したドキュメントがあるため、ゲストは削除できません', 403);

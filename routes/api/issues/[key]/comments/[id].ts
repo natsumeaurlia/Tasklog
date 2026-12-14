@@ -23,7 +23,7 @@ async function requireOwnComment(
   const comment = await env.DB.prepare('SELECT * FROM issue_comments WHERE id = ? AND issue_id = ?')
     .bind(Number(id), issue.id)
     .first<IssueCommentRow>();
-  if (!comment || (comment.is_internal === 1 && isGuestRole(user, role))) {
+  if (!comment || (user.connector && !comment.content) || (comment.is_internal === 1 && (user.connector || isGuestRole(user, role)))) {
     return { denied: error('コメントが見つかりません', 404, 'NOT_FOUND'), comment: null };
   }
   if (comment.created_by !== user.id && role !== 'admin') {

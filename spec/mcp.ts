@@ -49,7 +49,7 @@ export interface McpOptions {
   operations?: readonly Operation[];
   instructions?: string;
   events?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
-  oauth?: boolean;
+  oauthScopes?: (op: Operation) => string[];
 }
 
 export interface JsonRpcResponse {
@@ -168,8 +168,8 @@ export function createMcpServer(options: McpOptions): (message: unknown) => Prom
       return {
         tools: operations.map((op) => {
           const tool = defineTool(op);
-          if (!options.oauth) return tool;
-          const securitySchemes = [{ type: 'oauth2', scopes: op.method === 'GET' ? ['tasks:read'] : ['tasks:read', 'tasks:write'] }];
+          if (!options.oauthScopes) return tool;
+          const securitySchemes = [{ type: 'oauth2', scopes: options.oauthScopes(op) }];
           return { ...tool, securitySchemes, _meta: { securitySchemes } };
         }),
       };

@@ -32,9 +32,10 @@ async function requireWiki(c: CloudContext): Promise<WikiGuard> {
     return { denied: error('Wikiページが見つかりません', 404), user: null, project: null, role: null, wiki: null };
   }
   // A page is named first; a number that names no page is taken as a page id.
-  const byName = await env.DB.prepare('SELECT * FROM wikis WHERE project_id = ? AND name = ?')
-    .bind(guard.project.id, wikiParam)
-    .first<WikiRow>();
+  // Connector tools take stable IDs, even if a different page has a numeric name.
+  const byName = guard.user.connector
+    ? null
+    : await env.DB.prepare('SELECT * FROM wikis WHERE project_id = ? AND name = ?').bind(guard.project.id, wikiParam).first<WikiRow>();
   const wiki =
     byName ??
     (/^\d+$/.test(wikiParam)
@@ -42,7 +43,7 @@ async function requireWiki(c: CloudContext): Promise<WikiGuard> {
           .bind(guard.project.id, Number(wikiParam))
           .first<WikiRow>()
       : null);
-  if (!wiki || (wiki.is_internal === 1 && isGuestRole(guard.user, guard.role))) {
+  if (!wiki || (wiki.is_internal === 1 && (guard.user.connector || isGuestRole(guard.user, guard.role)))) {
     return { denied: error('Wikiページが見つかりません', 404), user: null, project: null, role: null, wiki: null };
   }
   return { ...guard, wiki };
@@ -70,7 +71,7 @@ export const GET = defineHandler(async (c) => {
   const userName = (id: number) => db.select({ name: users.name }).from(users).where(eq(users.id, id));
   const [, revs, attachments, [starRow], ...names] = await db.batch([
     // A link's visit is not recorded: its place in the batch reads nothing.
-    user.link
+    user.link || user.connector
       ? db
           .select({ one: sql`1` })
           .from(recentlyViewed)

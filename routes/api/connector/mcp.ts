@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import { eventRequest } from '#server/connector/events.ts';
 import { challenge, connection as requireConnection } from '#server/connector/oauth.ts';
-import { connectorInstructions, scopedTransport, taskOperations } from '#server/connector/tools.ts';
+import { connectorInstructions, scopedTransport, taskOperations, toolScopes } from '#server/connector/tools.ts';
 import { json } from '#server/http.ts';
 import { createMcpServer, PARSE_ERROR } from '../../../spec/mcp.ts';
 import { VERSION } from '../../../spec/version.ts';
@@ -12,6 +12,16 @@ const routes = {
   'api/projects/[key]/issues/index.ts': () => import('../projects/[key]/issues/index.ts'),
   'api/issues/[key]/index.ts': () => import('../issues/[key]/index.ts'),
   'api/issues/[key]/comments/index.ts': () => import('../issues/[key]/comments/index.ts'),
+  'api/issues/[key]/comments/[id].ts': () => import('../issues/[key]/comments/[id].ts'),
+  'api/projects/[key]/wikis/index.ts': () => import('../projects/[key]/wikis/index.ts'),
+  'api/projects/[key]/wikis/[...wiki].ts': () => import('../projects/[key]/wikis/[...wiki].ts'),
+  'api/projects/[key]/documents/index.ts': () => import('../projects/[key]/documents/index.ts'),
+  'api/projects/[key]/documents/[id].ts': () => import('../projects/[key]/documents/[id].ts'),
+  'api/projects/[key]/files/index.ts': () => import('../projects/[key]/files/index.ts'),
+  'api/projects/[key]/files/folder.ts': () => import('../projects/[key]/files/folder.ts'),
+  'api/projects/[key]/files/upload.ts': () => import('../projects/[key]/files/upload.ts'),
+  'api/attachments/[id]/index.ts': () => import('../attachments/[id]/index.ts'),
+  'api/attachments/[id]/download.ts': () => import('../attachments/[id]/download.ts'),
 };
 
 export const POST = defineHandler(async (c) => {
@@ -27,7 +37,7 @@ export const POST = defineHandler(async (c) => {
   }
   const answer = createMcpServer({
     version: VERSION,
-    oauth: true,
+    oauthScopes: toolScopes,
     instructions: connectorInstructions(grant.scope),
     operations: taskOperations(grant.scope),
     transport: scopedTransport(c.env.DB, grant, inProcessTransport(c, grant.user, routes)),

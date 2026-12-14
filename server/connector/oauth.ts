@@ -6,7 +6,7 @@ import { constantTimeEqual } from '../totp.ts';
 import type { AuthUser, Env } from '../types.ts';
 
 export const RESOURCE_PATH = '/api/connector/mcp';
-const SCOPES = ['tasks:read', 'tasks:write', 'events:subscribe', 'offline_access'];
+const SCOPES = ['tasks:read', 'tasks:write', 'content:read', 'content:write', 'items:delete', 'events:subscribe', 'offline_access'];
 const CODE_MS = 5 * 60_000;
 const ACCESS_SECONDS = 3600;
 const REFRESH_MS = 90 * 86400_000;
@@ -146,9 +146,16 @@ export async function grantAccess(env: ConnectorEnv, request: Request, user: Aut
   }
   const projects = body.action === 'allow' && (await selectedProjects(env.DB, user, body.projects));
   if (!projects) return error('共有するプロジェクトを選び直してください。', 400);
-  const scope = client.scope
-    .filter((s) => (s === 'tasks:write' ? body.write === true : s === 'events:subscribe' ? body.events === true : true))
-    .join(' ');
+  const canWrite = client.scope.includes('tasks:write') && body.write === true;
+  const canReadContent = client.scope.includes('content:read') && body.content === true;
+  const canWriteContent = canReadContent && client.scope.includes('content:write') && body.contentWrite === true;
+  const allowed = new Set(['tasks:read', 'offline_access']);
+  if (canWrite) allowed.add('tasks:write');
+  if (canReadContent) allowed.add('content:read');
+  if (canWriteContent) allowed.add('content:write');
+  if ((canWrite || canWriteContent) && body.delete === true) allowed.add('items:delete');
+  if (body.events === true) allowed.add('events:subscribe');
+  const scope = client.scope.filter((s) => allowed.has(s)).join(' ');
   const code = randomHex(32);
   await env.DB.prepare(
     `INSERT INTO mcp_grants (user_id,client_id,client_name,redirect_uri,resource,project_ids,scope,auth_method,code_hash,challenge,access_until,expires_at)

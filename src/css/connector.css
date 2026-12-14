@@ -87,6 +87,13 @@
   cursor: pointer;
   font-size: 14px;
 }
+.connector label:has(input:disabled) {
+  color: var(--text-secondary);
+  cursor: default;
+}
+.connector label:has(input[name='delete']:enabled) strong {
+  color: var(--danger);
+}
 .connector-actions {
   flex-wrap: wrap;
 }

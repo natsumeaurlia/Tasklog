@@ -5,7 +5,7 @@ import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { createSession } from '../../server/auth.ts';
 import { retryEvents } from '../../server/connector/events.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp, loadApiRoutes } from '../helpers/route-app.ts';
 
 const origin = 'https://tasklog.example';
@@ -16,12 +16,19 @@ const redirect = 'https://chatgpt.com/connector_platform_oauth_redirect';
 const jsonrpc = '2.0';
 const endpoint = 'https://events.example';
 const callback = endpoint + '/receive';
+const fullAccess = { content: true, contentWrite: true, delete: true };
 const secret = () => 'whsec_' + randomBytes(32).toString('base64');
 
 async function setup(handle = 'admin', redirect_uri = redirect) {
   const { DB, sqlite } = createMemoryDb();
   await seedDemoDataIfEmpty({ DB });
-  const env = { DB, APP_URL: origin, MCP_CONNECTOR_SECRET: randomBytes(32).toString('hex'), MCP_EVENT_ORIGINS: endpoint } as unknown as Env;
+  const env = {
+    DB,
+    STORAGE: createMemoryBucket(),
+    APP_URL: origin,
+    MCP_CONNECTOR_SECRET: randomBytes(32).toString('hex'),
+    MCP_EVENT_ORIGINS: endpoint,
+  } as unknown as Env;
   const app = createRouteApp(env, await loadApiRoutes(), { origin });
   const userId = Number(sqlite.prepare('SELECT id FROM users WHERE user_id=?').get(handle)!.id);
   const headers = { Cookie: 'tasklog_session=' + (await createSession(DB, userId)).token };
@@ -46,8 +53,8 @@ async function setup(handle = 'admin', redirect_uri = redirect) {
   const redeem = (code: string, code_verifier = verifier) =>
     exchange({ grant_type: 'authorization_code', code, code_verifier, redirect_uri });
   const refresh = (refresh_token: string) => exchange({ grant_type: 'refresh_token', refresh_token });
-  const approve = async (write = true, events = true) => {
-    const result = await post(consent, { action: 'allow', userId, projects: [1], write, events }, headers);
+  const approve = async (write = true, events = true, options: object = {}) => {
+    const result = await post(consent, { action: 'allow', userId, projects: [1], write, events, ...options }, headers);
     assert.equal(result.status, 200);
     const location = new URL(result.data.redirect);
     assert.equal(location.searchParams.get('state'), 'return-to-chat');
@@ -56,8 +63,8 @@ async function setup(handle = 'admin', redirect_uri = redirect) {
   };
   const rpc = (token: string, method: string, params: object = {}) =>
     post(mcp, { jsonrpc, id: 1, method, params }, { Authorization: 'Bearer ' + token });
-  async function connect(write = true, events = true) {
-    const token = await redeem(await approve(write, events));
+  async function connect(write = true, events = true, options: object = {}) {
+    const token = await redeem(await approve(write, events, options));
     assert.equal(token.status, 200);
     const call = (method: string, params: object = {}) => rpc(token.data.access_token, method, params);
     const tool = async (name: string, args: object = {}) => {
@@ -65,7 +72,11 @@ async function setup(handle = 'admin', redirect_uri = redirect) {
       assert.ok(data.result && !data.result.isError, JSON.stringify(data));
       return JSON.parse(data.result.content[0].text);
     };
-    return { call, tool, token: token.data.access_token as string };
+    const rejected = async (name: string, args: object) => {
+      const { data } = await call('tools/call', { name, arguments: args });
+      assert.equal(data.result?.isError, true, JSON.stringify(data));
+    };
+    return { call, tool, rejected, token: token.data.access_token as string };
   }
   return { app, env, post, headers, userId, sqlite, consent, approve, redeem, refresh, rpc, connect };
 }
@@ -150,9 +161,9 @@ describe('Tasklog AI connections', () => {
     const h = await setup();
     const { tool, call } = await h.connect();
     const tools = (await call('tools/list')).data.result.tools;
-    assert.equal(tools.length, 7);
+    assert.equal(tools.length, 8);
     for (const entry of tools) {
-      const write = ['create_issue', 'update_issue', 'add_comment'].includes(entry.name);
+      const write = ['create_issue', 'update_issue', 'add_comment', 'update_comment'].includes(entry.name);
       const schemes = [{ type: 'oauth2', scopes: write ? ['tasks:read', 'tasks:write'] : ['tasks:read'] }];
       assert.deepEqual(entry.securitySchemes, schemes);
       assert.deepEqual(entry._meta.securitySchemes, schemes);
@@ -191,6 +202,164 @@ describe('Tasklog AI connections', () => {
       (await call('tools/call', { name: 'create_issue', arguments: { project: 'WEB', summary: 'not shared' } })).data.result.isError,
       true
     );
+  });
+
+  it('passes the ball independently of the assignees, leaves a handoff, and edits only public comments', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect(true, false, { delete: true });
+    const { issue } = await tool('create_issue', { project: 'TASK', summary: '原稿', assignees: ['me', 'sato'], ball_holder: 'me' });
+    const key = issue.issue_key;
+    assert.equal(issue.ball_holder_id, h.userId);
+    assert.equal(issue.assignees.length, 2);
+    const next = await tool('update_issue', {
+      issue: key,
+      expected_updated_at: issue.updated_at,
+      reviewers: ['sato'],
+      ball_holder: 'sato',
+      comment: '校正をお願いします',
+    });
+    const read = await tool('get_issue', { issue: key });
+    assert.equal(read.issue.ball_holder_id, read.issue.reviewers[0].id);
+    assert.equal(read.issue.assignee_id, h.userId);
+    assert.equal(read.comments[0].content, '校正をお願いします');
+    const { issues } = await tool('list_issues', { project: 'TASK', ball_holder: 'sato', reviewer: 'sato', keyword: '原稿' });
+    assert.equal(issues.find((i: { issue_key: string }) => i.issue_key === key).ball_holder_name, read.issue.ball_holder_name);
+    const cleared = await tool('update_issue', {
+      issue: key,
+      expected_updated_at: next.issue.updated_at,
+      assignee: 'sato',
+      reviewers: [],
+      ball_holder: 'unassigned',
+    });
+    assert.equal(cleared.issue.ball_holder_id, null);
+    assert.equal(cleared.issue.assignee_id, read.issue.ball_holder_id);
+    assert.deepEqual(cleared.issue.reviewers, []);
+    const target = { issue: key, comment: next.commentId };
+    await tool('update_comment', { ...target, body: '確認いただけますか' });
+    assert.equal((await tool('get_issue', { issue: key })).comments[0].content, '確認いただけますか');
+    const internal = await h.post('/api/issues/' + key + '/comments', { content: '社内メモ', is_internal: true }, h.headers);
+    const id = internal.data.commentId;
+    assert.ok(id);
+    await rejected('update_comment', { issue: key, comment: id, body: '非公開' });
+    await rejected('delete_comment', { issue: key, comment: id, confirm: key + '#' + id });
+    await rejected('delete_comment', { ...target, confirm: 'different' });
+    await tool('delete_comment', { ...target, confirm: key + '#' + next.commentId });
+    assert.deepEqual((await tool('get_issue', { issue: key })).comments, []);
+    await rejected('delete_issue', { issue: key });
+    await rejected('delete_issue', { issue: key, confirm: 'TASK-0' });
+    assert.equal((await tool('get_issue', { issue: key })).issue.issue_key, key);
+    await tool('delete_issue', { issue: key, confirm: key });
+    await rejected('get_issue', { issue: key });
+  });
+
+  it('requires separate consent for reading, writing and deleting project content', async () => {
+    const h = await setup();
+    const names = async (write: boolean, options: object) => {
+      const { call } = await h.connect(write, false, options);
+      const tools = (await call('tools/list')).data.result.tools;
+      return tools.map((t: { name: string }) => t.name) as string[];
+    };
+    assert.equal((await names(false, { contentWrite: true, delete: true })).length, 4);
+    const reader = await names(true, { content: true });
+    assert.ok(reader.includes('get_document') && !reader.includes('update_document') && !reader.includes('delete_issue'));
+    const writer = await names(false, fullAccess);
+    assert.ok(writer.includes('delete_wiki') && !writer.includes('delete_issue'));
+    const { call } = await h.connect(true, false, fullAccess);
+    const tools = (await call('tools/list')).data.result.tools;
+    assert.equal(tools.length, 26);
+    for (const t of tools) {
+      assert.equal(t.annotations.destructiveHint, t.name.startsWith('delete_'));
+      assert.equal(t.securitySchemes[0].scopes.includes('items:delete'), t.annotations.destructiveHint);
+      assert.deepEqual(t.securitySchemes, t._meta.securitySchemes);
+    }
+    assert.deepEqual(tools.find((t: { name: string }) => t.name === 'update_wiki').securitySchemes[0].scopes, [
+      'tasks:read',
+      'content:read',
+      'content:write',
+    ]);
+  });
+
+  it('edits public wikis and documents with version checks and never removes an entire document tree', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect(true, false, fullAccess);
+    const project = 'TASK';
+    const { wiki } = await tool('create_wiki', { project, name: '手順/初版', content: '準備', tags: ['手順'] });
+    const target = { project, wiki: wiki.id };
+    assert.equal((await tool('list_wikis', { project, keyword: '準備' })).wikis[0].id, wiki.id);
+    assert.equal((await tool('get_wiki', target)).wiki.content, '準備');
+    assert.equal(wiki.url, origin + '/projects/TASK/wiki?page=' + encodeURIComponent(wiki.name));
+    const edit = { ...target, content: '完成', expected_version: wiki.version };
+    await tool('update_wiki', edit);
+    await rejected('update_wiki', edit);
+    assert.equal((await tool('get_wiki', target)).wiki.content, '完成');
+    const hidden = await h.post(
+      '/api/projects/TASK/wikis',
+      { name: '秘密の手順', content: 'secret', is_internal: true, tags: ['hidden'] },
+      h.headers
+    );
+    assert.equal(hidden.status, 201);
+    assert.ok(!JSON.stringify(await tool('list_wikis', { project, fields: '*' })).includes('hidden'));
+    const internal = { project, wiki: hidden.data.wiki.id };
+    await rejected('get_wiki', internal);
+    await rejected('update_wiki', { ...internal, content: '変更', expected_version: 1 });
+    await rejected('delete_wiki', { ...internal, confirm: '秘密の手順' });
+    await rejected('get_wiki', { ...target, project: 'WEB' });
+    await rejected('delete_wiki', { ...target, confirm: '違うページ' });
+    await tool('delete_wiki', { ...target, confirm: wiki.name });
+    await rejected('get_wiki', target);
+    const parent = (await tool('create_document', { project, title: '資料' })).document;
+    const child = (await tool('create_document', { project, title: '仕様', parent: parent.id, content: '本文' })).document;
+    assert.equal(child.url, origin + '/projects/TASK/docs?doc=' + child.id);
+    const childTarget = { project, document: child.id };
+    assert.equal((await tool('get_document', childTarget)).document.parent_id, parent.id);
+    const patch = { ...childTarget, expected_updated_at: child.updated_at, content: '改訂版' };
+    await tool('update_document', patch);
+    await rejected('update_document', patch);
+    const delParent = { project, document: parent.id, confirm: parent.title };
+    await rejected('delete_document', delParent);
+    assert.equal((await tool('get_document', childTarget)).document.content, '改訂版');
+    await rejected('delete_document', { ...childTarget, project: 'WEB', confirm: child.title });
+    await tool('delete_document', { ...childTarget, confirm: child.title });
+    await tool('delete_document', delParent);
+    assert.ok(!(await tool('list_documents', { project })).documents.some((d: { id: number }) => d.id === parent.id));
+  });
+
+  it('uploads, reads, moves and deletes individual shared files, never folders or files outside consent', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect(false, false, fullAccess);
+    const project = 'TASK';
+    const { folder } = await tool('create_folder', { project, name: '成果物' });
+    const text = '進捗を共有します';
+    const { attachment } = await tool('upload_file', { project, filename: 'note.txt', text });
+    const target = { attachment: attachment.id };
+    assert.ok(attachment.id && !('r2_key' in attachment));
+    assert.equal((await tool('get_file', target)).text, text);
+    await tool('update_file', { ...target, filename: '改訂.txt', folder: '/成果物' });
+    const list = await tool('list_files', { project, folder: '/成果物', fields: '*' });
+    assert.equal(list.items[0].filename, '改訂.txt');
+    assert.ok(!JSON.stringify(list).includes('r2_key'));
+    const binary = await tool('upload_file', { project, filename: 'bytes.bin', content_base64: 'AP8=' });
+    assert.equal((await tool('get_file', { attachment: binary.attachment.id })).content_base64, 'AP8=');
+    const large = 'x'.repeat(48 * 1024 - 1) + '次の行';
+    const uploaded = await tool('upload_file', { project, filename: 'large.txt', text: large });
+    const ref = { attachment: uploaded.attachment.id };
+    const first = await tool('get_file', ref);
+    assert.equal(first.next_offset, 48 * 1024 - 1);
+    const second = await tool('get_file', { ...ref, offset: first.next_offset });
+    assert.equal(first.text + second.text, large);
+    assert.equal(second.next_offset, undefined);
+    await rejected('get_file', { ...ref, offset: -1 });
+    await rejected('delete_file', { attachment: folder.id, confirm: '成果物' });
+    await rejected('delete_file', { ...target, confirm: 'note.txt' });
+    assert.equal((await tool('get_file', target)).filename, '改訂.txt');
+    const other = await h.post('/api/projects/WEB/files/upload', { filename: 'other.txt', content_base64: 'YQ==' }, h.headers);
+    assert.equal(other.status, 201);
+    const outsider = { attachment: other.data.attachment.id };
+    await rejected('get_file', outsider);
+    await rejected('update_file', { ...outsider, filename: 'no' });
+    await rejected('delete_file', { ...outsider, confirm: 'other.txt' });
+    await tool('delete_file', { ...target, confirm: '改訂.txt' });
+    await rejected('get_file', target);
   });
 
   it('lets a subscribed assistant read a task created by a human and return a public comment to the board', async () => {
