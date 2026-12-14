@@ -18,12 +18,15 @@ const ERROR_INVALID_PARAMS = -32602;
 const ERROR_INTERNAL = -32603;
 
 /** A failure of the protocol itself, answered as a JSON-RPC error. */
-class RpcError extends Error {
+export class RpcError extends Error {
   code: number;
 
-  constructor(code: number, message: string) {
+  data?: { reason: string };
+
+  constructor(code: number, message: string, data?: { reason: string }) {
     super(message);
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -43,13 +46,17 @@ export interface McpOptions {
   toolsets?: readonly string[];
   /** Offer only the tools that read. */
   readOnly?: boolean;
+  operations?: readonly Operation[];
+  instructions?: string;
+  events?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  oauth?: boolean;
 }
 
 export interface JsonRpcResponse {
   jsonrpc: '2.0';
   id: string | number | null;
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: { reason: string } };
 }
 
 interface JsonSchema {
@@ -144,20 +151,29 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
  * which gets no answer.
  */
 export function createMcpServer(options: McpOptions): (message: unknown) => Promise<JsonRpcResponse | undefined> {
-  const operations = toolOperations(options);
+  const operations = options.operations ?? toolOperations(options);
 
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === 'initialize') {
       const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
       return {
         protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, ...(options.events ? { events: {} } : {}) },
         serverInfo: { name: 'tasklog', title: 'Tasklog', version: options.version },
-        instructions: INSTRUCTIONS,
+        instructions: options.instructions ?? INSTRUCTIONS,
       };
     }
     if (method === 'ping') return {};
-    if (method === 'tools/list') return { tools: operations.map(defineTool) };
+    if (method === 'tools/list')
+      return {
+        tools: operations.map((op) => {
+          const tool = defineTool(op);
+          if (!options.oauth) return tool;
+          const securitySchemes = [{ type: 'oauth2', scopes: op.method === 'GET' ? ['tasks:read'] : ['tasks:read', 'tasks:write'] }];
+          return { ...tool, securitySchemes, _meta: { securitySchemes } };
+        }),
+      };
+    if (options.events && method.startsWith('events/')) return options.events(method, params);
     if (method === 'tools/call') {
       const op = operations.find((candidate) => candidate.tool === params.name);
       if (!op) throw new RpcError(ERROR_INVALID_PARAMS, `Unknown tool: ${String(params.name)}`);
@@ -178,7 +194,15 @@ export function createMcpServer(options: McpOptions): (message: unknown) => Prom
       return { jsonrpc: '2.0', id, result: await dispatch(message.method, isObject(message.params) ? message.params : {}) };
     } catch (err) {
       const code = err instanceof RpcError ? err.code : ERROR_INTERNAL;
-      return { jsonrpc: '2.0', id, error: { code, message: err instanceof Error ? err.message : String(err) } };
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code,
+          message: err instanceof RpcError ? err.message : 'Internal error',
+          ...(err instanceof RpcError && err.data ? { data: err.data } : {}),
+        },
+      };
     }
   };
 }

@@ -33,6 +33,7 @@ const CATCH_ALL = ['api/[...path].ts', 'api/projects/[key]/[...].ts'];
 const UNDOCUMENTED = new Set(
   Object.entries({
     'api/health.ts': ['POST', 'PUT', 'PATCH', 'DELETE'],
+    'api/connector/mcp.ts': ['GET', 'DELETE'],
     'api/mcp.ts': ['GET', 'DELETE'],
     'api/projects/[key]/wikis/[...wiki].ts': ['POST', 'PUT'],
     'api/projects/[key]/wikis/index.ts': ['PUT', 'PATCH', 'DELETE'],

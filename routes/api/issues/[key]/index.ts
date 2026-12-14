@@ -187,7 +187,7 @@ export const GET = defineHandler(async (c) => {
     : -1;
   const hydrationStart = stmts.length;
   stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
-  if (!user.link) {
+  if (!user.link && !user.connector) {
     stmts.push(
       env.DB.prepare(
         `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)

@@ -147,8 +147,13 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
     if (issue === undefined) throw new UsageError('プロジェクトを特定できないため、名前では指定できません。ID を指定してください');
     const issueRef = scalarText(issue).trim();
     const prefix = issueRef.match(/^(.+)-\d+$/);
-    if (prefix) return prefix[1];
-    return (await get<{ issue: { project_key: string } }>(transport, `/api/issues/${encodeURIComponent(issueRef)}`)).issue.project_key;
+    if (prefix && !/^\d+$/.test(prefix[1])) return prefix[1];
+    // A numeric project key is also a potential ID of a different board.
+    const { issue: row } = await get<{ issue: { project_key: string; project_id?: number } }>(
+      transport,
+      `/api/issues/${encodeURIComponent(issueRef)}`
+    );
+    return /^\d+$/.test(row.project_key) && row.project_id !== undefined ? String(row.project_id) : row.project_key;
   }
 
   function fromStaticNames(names: Record<string, number | undefined>, label: string, value: unknown): number {

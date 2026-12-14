@@ -164,7 +164,7 @@ BACKLOG_API_KEY=... tasklog import backlog --domain example.backlog.com --all-pr
 
 ## API・CLI・AI エージェント連携
 
-REST API、`tasklog` CLI、MCP サーバーは、すべて同じ API 定義（`spec/operations.ts`）から作られています。認証にはユーザーごとの API キー（`pk_...`）を使います。API キーは画面右上のメニュー **個人設定・APIキー** で確認できます。
+REST API、`tasklog` CLI、MCP サーバーは、すべて同じ API 定義（`spec/operations.ts`）から作られています。通常の認証にはユーザーごとの API キー（`pk_...`）を使います。API キーは画面右上のメニュー **個人設定・APIキー** で確認できます。
 
 ### REST API
 
@@ -244,6 +244,12 @@ claude mcp add --transport http tasklog https://<your-tasklog-domain>/api/mcp \
 - ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
 - 読み取り専用にするには、URL に `?readOnly=1`、または `tasklog mcp --read-only` を指定します。
 - ツールは API キーの持ち主として実行されます。
+
+### ChatGPT・Dots・Claude との AI 連携
+
+右上の **AI 連携** から接続先 URL（`/api/connector/mcp`）をコピーし、Web 版 ChatGPT でカスタム MCP サーバーとして追加します。OAuth の確認画面で共有するプロジェクトを選びます。課題の検索・閲覧に加え、作成・更新・コメントと、Dots などへのイベント通知を個別に許可できます。
+
+[スマホから Dots に依頼する手順、通知の設定と確認、運用者向けの設定](docs/ai-connectors.md)
 
 ### Agent Skill
 

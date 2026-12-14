@@ -76,6 +76,7 @@ export interface UserRow {
 
 /** The user columns loaded for every authenticated request. */
 export type AuthUser = Pick<UserRow, 'id' | 'user_id' | 'email' | 'name' | 'role' | 'avatar_color' | 'avatar_url' | 'created_at'> & {
+  connector?: string;
   link?: { id: number; project_id: number; project_key: string };
 };
 
