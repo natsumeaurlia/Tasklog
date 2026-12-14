@@ -2,7 +2,13 @@
 import { GROUPS, OPERATIONS } from './operations.ts';
 import type { Access, Field, Operation } from './types.ts';
 
-const ACCESS_LABELS: Record<Access, string> = { public: '認証不要', user: '要認証', admin: '管理者のみ', token: '専用の認証' };
+const ACCESS_LABELS: Record<Access, string> = {
+  public: '認証不要',
+  user: '要認証',
+  admin: '管理者のみ',
+  token: '専用の認証',
+  session: '画面のログインのみ',
+};
 
 const STYLE = `
   :root { --accent: #3341a8; --line: #dfe1e8; --muted: #666b78; }

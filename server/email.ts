@@ -1,6 +1,9 @@
+import { eq } from 'drizzle-orm';
 import { sendEmail } from 'void/email';
 import type { SendEmailError, SendEmailErrorCode, SendEmailResult } from 'void/email';
 import { safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
+import { orgSettings } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
 /**
@@ -108,8 +111,8 @@ export async function resolveMailTransport(env: MailEnv, org: MailOrgSettings | 
   return { ready: true, provider, from: undefined, summary: PROVIDER_SUMMARIES[provider] };
 }
 
-export async function readMailSettings(db: D1Database): Promise<(MailOrgSettings & EmailContentSettings) | null> {
-  return db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>();
+export async function readMailSettings(db: D1Database): Promise<OrgSettingsRow | null> {
+  return (await orm(db).select().from(orgSettings).where(eq(orgSettings.id, 1)).get()) ?? null;
 }
 
 export interface MailInput {
@@ -133,8 +136,7 @@ export async function sendMail(
   if (!toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const safeSubject = sanitizeHeader(subject);
 
-  const org =
-    preloadedOrg === undefined ? await db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>() : preloadedOrg;
+  const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const allowedDomains: string[] = safeJsonParse(org?.email_allowed_domains_json, []);
   const domain = toEmail.split('@')[1]?.toLowerCase() || '';
   if (allowedDomains.length > 0 && !allowedDomains.some((d) => d.toLowerCase() === domain)) {
@@ -315,8 +317,7 @@ export async function sendNotificationEmail(
   preloadedOrg?: OrgSettingsRow | null
 ): Promise<EmailSendResult> {
   if (!input.toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
-  const org =
-    preloadedOrg === undefined ? await db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>() : preloadedOrg;
+  const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const { subject, text } = buildNotificationEmail(org, input);
   return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org);
 }

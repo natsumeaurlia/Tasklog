@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { aiAvailable } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
@@ -5,6 +6,8 @@ import { requireAdmin } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { getClientIp, invalidIpRules, ipAllowed } from '#server/ip-guard.ts';
+import { orm } from '#server/orm.ts';
+import { orgSettings } from '#server/schema.ts';
 import type { OrgSettingsRow } from '#server/types.ts';
 
 /** A request field turned into the value to store, left as stored (`keep`), or refused with a message. */
@@ -141,8 +144,8 @@ function orgView({
   };
 }
 
-function loadOrg(db: D1Database): Promise<OrgSettingsRow | null> {
-  return db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>();
+async function loadOrg(db: D1Database): Promise<OrgSettingsRow | null> {
+  return (await orm(db).select().from(orgSettings).where(eq(orgSettings.id, 1)).get()) ?? null;
 }
 
 /** The settings, the address this request comes from (what the IP allowlist must keep), and whether AI answers. */
@@ -199,15 +202,16 @@ export const PATCH = defineHandler(async (c) => {
   }
   if (updates.size > 0) {
     const columns = [...updates.keys()];
-    const [, selRes] = await env.DB.batch([
-      env.DB.prepare(`UPDATE org_settings SET ${columns.map((col) => `${col} = ?`).join(', ')}, updated_at = ? WHERE id = 1`).bind(
-        ...updates.values(),
-        nowSql()
-      ),
-      env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
+    const db = orm(env.DB);
+    const [, saved] = await db.batch([
+      db
+        .update(orgSettings)
+        .set({ ...Object.fromEntries(updates), updated_at: nowSql() })
+        .where(eq(orgSettings.id, 1)),
+      db.select().from(orgSettings).where(eq(orgSettings.id, 1)),
     ]);
     await recordAuditLog(env.DB, { user, action: '組織設定を更新', category: 'org', target: columns.join(', '), request });
-    return json({ org: orgView((selRes.results[0] as OrgSettingsRow | undefined) ?? row) });
+    return json({ org: orgView(saved[0] ?? row) });
   }
   return json({ org: orgView(row) });
 });

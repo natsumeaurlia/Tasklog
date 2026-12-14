@@ -68,23 +68,18 @@ export const PATCH = defineHandler(async (c) => {
   }
 
   const now = nextUpdatedAt(existing.updated_at);
-  const whereClause = expectedUpdatedAt !== null ? 'WHERE id = ? AND updated_at = ?' : 'WHERE id = ?';
-  const binds: unknown[] = [
-    body.title !== undefined ? String(body.title).trim() || existing.title : existing.title,
-    body.content !== undefined ? String(body.content) : existing.content,
-    body.icon !== undefined ? String(body.icon) : existing.icon,
-    parentId,
-    user.id,
-    now,
-    docId,
-  ];
-  if (expectedUpdatedAt !== null) binds.push(expectedUpdatedAt);
-
-  const updated = await env.DB.prepare(
-    `UPDATE documents SET title = ?, content = ?, icon = ?, parent_id = ?, updated_by = ?, updated_at = ? ${whereClause} RETURNING *`
-  )
-    .bind(...binds)
-    .first<DocumentRow>();
+  const [updated = null] = await orm(env.DB)
+    .update(documents)
+    .set({
+      title: body.title !== undefined ? String(body.title).trim() || existing.title : existing.title,
+      content: body.content !== undefined ? String(body.content) : existing.content,
+      icon: body.icon !== undefined ? String(body.icon) : existing.icon,
+      parent_id: parentId,
+      updated_by: user.id,
+      updated_at: now,
+    })
+    .where(and(eq(documents.id, docId), expectedUpdatedAt !== null ? eq(documents.updated_at, expectedUpdatedAt) : undefined))
+    .returning();
   if (!updated) {
     return conflict(await loadDocumentConflictSnapshot(env.DB, docId, existing));
   }
@@ -108,15 +103,15 @@ export const DELETE = defineHandler(async (c) => {
   const docId = Number(id);
   if (!docId) return apiNotFound(c);
 
-  const existing = await env.DB.prepare('SELECT id, created_by FROM documents WHERE id = ? AND project_id = ?')
-    .bind(docId, project.id)
-    .first<Pick<DocumentRow, 'id' | 'created_by'>>();
+  const db = orm(env.DB);
+  const target = and(eq(documents.id, docId), eq(documents.project_id, project.id));
+  const existing = await db.select({ id: documents.id, created_by: documents.created_by }).from(documents).where(target).get();
   if (!existing) return error('ドキュメントが見つかりません', 404);
   if (user.role === 'guest' && existing.created_by !== user.id) {
     return error('ゲストは他のメンバーが作成したドキュメントを削除できません', 403);
   }
   if (user.role !== 'guest') {
-    await env.DB.prepare('DELETE FROM documents WHERE id = ? AND project_id = ?').bind(docId, project.id).run();
+    await db.delete(documents).where(target);
   } else if (!(await deleteAsGuest(env.DB, docId, user.id))) {
     return error('配下に他のメンバーが作成したドキュメントがあるため、ゲストは削除できません', 403);
   }

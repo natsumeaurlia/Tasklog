@@ -1,3 +1,4 @@
+import { insertCategoriesByIssueKeyStatement } from './categories.ts';
 import { parseImportedChecklists } from './checklists.ts';
 import type { NormalizedImportChecklist } from './checklists.ts';
 import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
@@ -78,7 +79,7 @@ export async function linkBundleUsers(
       const choice = choices[u.ref];
       if (choice === null) continue;
       if (typeof choice === 'number') choiceIds.add(choice);
-      else if (validEmail(u.email)) lookupEmails.add(u.email);
+      else if (u.email) lookupEmails.add(u.email);
     }
   }
 
@@ -120,12 +121,10 @@ export async function linkBundleUsers(
         if (existingById.has(choice)) byBundle[groupIdx].set(u.ref, choice);
         continue;
       }
-      // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
-      if (!validEmail(u.email)) continue;
       const existing = existingByEmail.get(u.email);
       if (existing !== undefined) {
         byBundle[groupIdx].set(u.ref, existing);
-      } else if (importer.role === 'admin') {
+      } else if (importer.role === 'admin' && validEmail(u.email)) {
         let inviteIdx = pendingByEmail.get(u.email);
         if (inviteIdx === undefined) {
           const base =
@@ -181,6 +180,26 @@ function importedHours(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** Rejects malformed or unknown `category_refs` before creating users or projects during JSON import. */
+export function validateBundleCategories(bundle: RequestBody): void {
+  // A category without a name is not created, as on main. A ref to it is known, and the issue goes in without it.
+  const declaredRefs = new Set<string>();
+  for (const cat of Array.isArray(bundle.categories) ? bundle.categories : []) {
+    if (cat && cat.ref !== undefined && cat.ref !== null) declaredRefs.add(String(cat.ref));
+  }
+  for (const item of Array.isArray(bundle.issues) ? bundle.issues : []) {
+    if (!item || item.category_refs === undefined) continue;
+    if (!Array.isArray(item.category_refs)) {
+      throw new Error('category_refs は配列で指定してください');
+    }
+    for (const rawRef of item.category_refs) {
+      if ((typeof rawRef !== 'string' && typeof rawRef !== 'number') || !declaredRefs.has(String(rawRef))) {
+        throw new Error(`不明なカテゴリー参照が含まれています: ${String(rawRef)}`);
+      }
+    }
+  }
+}
+
 export async function importTasklogBundle(
   db: D1Database,
   importer: AuthUser,
@@ -188,6 +207,7 @@ export async function importTasklogBundle(
   byRef: Map<string, number>,
   parsedChecklists: NormalizedImportChecklist[][] = validateBundleChecklists(bundle)
 ): Promise<ImportedProject> {
+  validateBundleCategories(bundle);
   const userId = importer.id;
   let projectKey = sanitizeProjectKey(bundle.project?.project_key || 'IMPORT');
   if (projectKey.length < 2) projectKey = 'IMPORT';
@@ -276,7 +296,10 @@ async function populateImportedProject(
 
   const typesToCreate = Array.isArray(bundle.issueTypes) && bundle.issueTypes.length > 0 ? bundle.issueTypes : DEFAULT_ISSUE_TYPES;
   const statusesToCreate = Array.isArray(bundle.statuses) && bundle.statuses.length > 0 ? bundle.statuses : DEFAULT_STATUSES;
-  const categoriesToCreate = (bundle.categories || []).filter((c: { name?: unknown }) => Boolean(c.name));
+  const categoriesToCreate = (bundle.categories || []).filter((c: { name?: unknown }) => Boolean(c.name)) as {
+    ref?: string | number | null;
+    name: string;
+  }[];
   const milestonesToCreate = (bundle.milestones || []).filter((m: { name?: unknown }) => Boolean(m.name));
   const seenCfNames = new Set<string>();
   const customFieldsToCreate: RequestBody[] = (Array.isArray(bundle.customFields) ? bundle.customFields : []).filter(
@@ -309,9 +332,10 @@ async function populateImportedProject(
         .bind(projectId, s.name, isValidHexColor(s.color) ? s.color : '#3E63DD', i + 1, s.is_closed ? 1 : 0),
     (s) => s.name
   );
+  const catStart = setupStmts.length;
   const getCategoryMap = stageGroup(
     categoriesToCreate,
-    (c: { name: string }) => db.prepare('INSERT INTO categories (project_id, name) VALUES (?, ?)').bind(projectId, c.name),
+    (c) => db.prepare('INSERT INTO categories (project_id, name) VALUES (?, ?)').bind(projectId, c.name),
     (c) => c.name
   );
   const getMilestoneMap = stageGroup(
@@ -346,6 +370,10 @@ async function populateImportedProject(
   const typeMap = getTypeMap();
   const statusMap = getStatusMap();
   const categoryMap = getCategoryMap();
+  const categoryByRef = new Map<string, number>();
+  categoriesToCreate.forEach((c, i) => {
+    if (c.ref !== undefined && c.ref !== null) categoryByRef.set(String(c.ref), setupRes[catStart + i].meta.last_row_id);
+  });
   const milestoneMap = getMilestoneMap();
   const customFieldIds = new Map<string, number>(Object.entries(getCustomFieldMap()));
 
@@ -374,10 +402,32 @@ async function populateImportedProject(
     if (keyId > maxKeyId) maxKeyId = keyId;
     return { keyId, issueKey: `${projectKey}-${keyId}` };
   });
+  const issueCategoryIds = issueItems.map((item) => {
+    const ids: number[] = [];
+    const seen = new Set<number>();
+    const addId = (id: number | undefined) => {
+      if (id !== undefined && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    };
+    if (Array.isArray(item.category_refs)) {
+      for (const rawRef of item.category_refs) addId(categoryByRef.get(String(rawRef)));
+      return ids;
+    }
+    const names: unknown[] = [
+      ...(item.category_name ? [item.category_name] : []),
+      ...(Array.isArray(item.category_names) ? item.category_names : []),
+    ];
+    for (const rawName of names) {
+      if (typeof rawName === 'string') addId(categoryMap[rawName]);
+    }
+    return ids;
+  });
   const insertIssue = insertEach(db, issues);
   const issueInsertRes = issueItems.length
-    ? await db.batch(
-        issueItems.map((item, i) => {
+    ? await db.batch([
+        ...issueItems.map((item, i) => {
           const { keyId, issueKey } = issueKeys[i];
           const creatorId = author(item.created_by_ref) ?? userId;
           return insertIssue({
@@ -389,7 +439,7 @@ async function populateImportedProject(
             description: String(item.description || ''),
             status_id: (item.status_name && statusMap[item.status_name]) || defaultStatusId,
             priority_id: Number(item.priority_id) || 3,
-            category_id: (item.category_name && categoryMap[item.category_name]) || null,
+            category_id: issueCategoryIds[i][0] ?? null,
             milestone_id: (item.milestone_name && milestoneMap[item.milestone_name]) || null,
             assignee_id: linked(item.assignee_ref) ?? null,
             start_date: String(item.start_date || ''),
@@ -405,8 +455,11 @@ async function populateImportedProject(
             created_at: item.created_at || now,
             updated_at: now,
           });
-        })
-      )
+        }),
+        ...issueCategoryIds.flatMap((cids, i) =>
+          cids.length > 1 ? [insertCategoriesByIssueKeyStatement(db, issueKeys[i].issueKey, cids.slice(1))] : []
+        ),
+      ])
     : [];
 
   let importedComments = 0;

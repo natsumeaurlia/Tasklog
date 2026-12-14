@@ -6,4 +6,7 @@ export default defineEnv({
   GITHUB_TOKEN: string().optional(),
   GITHUB_WEBHOOK_SECRET: string().optional(),
   RESEND_API_KEY: string().optional(),
+  // Creating the first account, which becomes the space admin, asks for this value, so a stranger who reaches a new
+  // deployment first cannot claim it.
+  SETUP_TOKEN: string().optional(),
 });

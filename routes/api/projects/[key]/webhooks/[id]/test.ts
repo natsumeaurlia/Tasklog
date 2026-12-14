@@ -5,7 +5,6 @@ import { json, error } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
 import { projectFallback, requireProjectAdmin } from '#server/projects.ts';
 import { projectWebhooks } from '#server/schema.ts';
-import type { ProjectWebhookRow } from '#server/types.ts';
 import { deliverSingleWebhook } from '#server/webhooks.ts';
 
 export const POST = defineHandler(async (c) => {
@@ -24,8 +23,7 @@ export const POST = defineHandler(async (c) => {
     .where(and(eq(projectWebhooks.id, whId), eq(projectWebhooks.project_id, project.id)))
     .get();
   if (!hook) return error('Webhookが見つかりません', 404);
-  // The table's CHECK constraint holds payload_format to the names WebhookPayloadFormat lists.
-  const delivery = await deliverSingleWebhook(c.env, hook as ProjectWebhookRow, {
+  const delivery = await deliverSingleWebhook(c.env, hook, {
     event: 'webhook.test',
     project,
     actor: user,

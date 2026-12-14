@@ -1,9 +1,7 @@
 import { asc, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
-import type { CloudContext } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
-import { randomHex, refuseApiKey, requireAuth } from '#server/auth.ts';
-import type { AuthGuard } from '#server/auth.ts';
+import { newApiKey, requireSession } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
@@ -14,14 +12,6 @@ const MEMO_MAX_LENGTH = 100;
 const ISO_INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
 
 type ApiKeyFields = Pick<ApiKeyRow, 'id' | 'api_key' | 'memo' | 'expires_at' | 'last_used_at' | 'created_at'>;
-
-/** The caller, signed in through a session rather than through one of the keys this endpoint manages. */
-function sessionGuard(c: CloudContext): AuthGuard {
-  const guard = requireAuth(c.get('currentUser'));
-  if (guard.denied) return guard;
-  const keyRefused = refuseApiKey(c.req.raw);
-  return keyRefused ? { denied: keyRefused, user: null } : guard;
-}
 
 function present(row: ApiKeyFields, now: string): ApiKeyFields & { expired: boolean } {
   return { ...row, expired: row.expires_at !== null && row.expires_at <= now };
@@ -43,8 +33,8 @@ function parseIsoInstant(value: string): number | null {
 
 /** The caller's API keys, oldest first. */
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
-  const { denied, user } = sessionGuard(c);
+  const { request, env } = apiContext(c);
+  const { denied, user } = requireSession(c.get('currentUser'), request);
   if (denied) return denied;
   const { id, api_key, memo, expires_at, last_used_at, created_at } = apiKeys;
   const results = await orm(env.DB)
@@ -59,7 +49,7 @@ export const GET = defineHandler(async (c) => {
 /** Issues a key with `{ memo?, expires_at? }`; `expires_at` is null for no expiry or a future ISO instant. */
 export const POST = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
-  const { denied, user } = sessionGuard(c);
+  const { denied, user } = requireSession(c.get('currentUser'), request);
   if (denied) return denied;
   const body = await parseBody(request);
 
@@ -80,7 +70,7 @@ export const POST = defineHandler(async (c) => {
   }
 
   const now = nowSql();
-  const apiKey = `pk_${randomHex(20)}`;
+  const apiKey = newApiKey();
   const res = await env.DB.prepare('INSERT INTO api_keys (user_id, api_key, memo, expires_at, created_at) VALUES (?, ?, ?, ?, ?)')
     .bind(user.id, apiKey, memo, expiresAt, now)
     .run();

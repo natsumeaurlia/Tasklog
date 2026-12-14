@@ -1,9 +1,9 @@
 import type { Transport } from '../../spec/client.ts';
 
-/** The server a command talks to, and the API key it talks with. */
+/** The server a command talks to, and the API key it talks with. Signing in talks to it without one. */
 export interface Connection {
   url: string;
-  apiKey: string;
+  apiKey?: string;
 }
 
 /** How a program ended, and what it printed when its output was captured. */
@@ -38,4 +38,9 @@ export interface Io {
    * showing it. `env` adds variables to the ones the program inherits.
    */
   run(program: string, args: readonly string[], capture: boolean, env?: Readonly<Record<string, string>>): Ran;
+  /** Opens a web page in the browser of this machine. Answers whether a browser was started. */
+  openBrowser(url: string): Promise<boolean>;
+  sleep(ms: number): Promise<void>;
+  /** Milliseconds on a clock that only moves forward, for deadlines. */
+  now(): number;
 }

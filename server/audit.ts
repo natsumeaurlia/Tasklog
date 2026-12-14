@@ -47,7 +47,7 @@ function cut(text: string): string {
 }
 
 /** "City, CC" from the edge data Cloudflare attaches to a request, or '' when the request carries none. */
-function requestLocation(request: Request | null): string {
+export function requestLocation(request: Request | null): string {
   const cf = request?.cf;
   if (!cf) return '';
   return [cf.city, cf.country].filter((part) => typeof part === 'string' && part !== '').join(', ');

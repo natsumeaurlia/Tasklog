@@ -235,7 +235,7 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, wiki } = await requireWiki(c);
   if (denied) return denied;
 
-  await deleteStoredFiles(env, 'wiki_id = ?', [wiki.id]);
+  await deleteStoredFiles(env, 'wiki_id', wiki.id);
   await deleteSearchIndex(env.DB, 'wiki', wiki.id);
   await orm(env.DB).delete(wikis).where(eq(wikis.id, wiki.id)).run();
   return json({ ok: true });

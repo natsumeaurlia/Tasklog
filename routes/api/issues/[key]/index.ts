@@ -1,17 +1,18 @@
-import { eq } from 'drizzle-orm';
+import { and, count, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
-import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { applyPeopleHydration, hydrateIssuesWithPeople, peopleHydrationStatements } from '#server/assignees.ts';
+import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
-import { apiContext } from '#server/context.ts';
+import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
 import { json, nowSql, safeJsonParse } from '#server/http.ts';
 import { requireIssue, updateIssue } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
-import { orm } from '#server/orm.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, visibleProjects } from '#server/projects.ts';
-import { issues } from '#server/schema.ts';
-import type { AttachmentRow, GithubEventRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
+import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
+import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
 type StatusAndTypeColumns = {
@@ -33,6 +34,7 @@ type IssueDetail = IssueRow &
     creator_handle: string | null;
     creator_color: string | null;
     category_name: string | null;
+    categories_json?: string | null;
     milestone_name: string | null;
   };
 
@@ -51,10 +53,9 @@ type ChildIssueItem = IssueRow &
     assignee_color: string | null;
     creator_name: string | null;
     category_name: string | null;
+    categories_json?: string | null;
     milestone_name: string | null;
   };
-
-type WatcherItem = Pick<IssueWatcherRow, 'user_id'> & Pick<UserRow, 'name' | 'avatar_color'>;
 
 type RelationItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary'> & StatusAndTypeColumns & { relation_id: number; relation_type: string };
 
@@ -68,6 +69,31 @@ export const GET = defineHandler(async (c) => {
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
   const visible = visibleProjects(user, 'i.project_id');
+  const watchers = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
+      .from(issueWatchers)
+      .innerJoin(users, eq(users.id, issueWatchers.user_id))
+      .where(eq(issueWatchers.issue_id, issue.id))
+  );
+  const starCount = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ c: count().as('c') })
+      .from(stars)
+      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
+  );
+  const events = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select(getTableColumns(githubEvents))
+      .from(githubEventIssues)
+      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
+      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
+      .orderBy(desc(githubEvents.created_at))
+      .limit(20)
+  );
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
       `SELECT i.*, p.project_key, p.name as project_name,
@@ -76,6 +102,7 @@ export const GET = defineHandler(async (c) => {
               u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
               cu.name as creator_name, cu.user_id as creator_handle, cu.avatar_color as creator_color,
               c.name as category_name,
+              ${CATEGORIES_JSON_COLUMN},
               m.name as milestone_name
        FROM issues i
        JOIN projects p ON p.id = i.project_id
@@ -99,14 +126,14 @@ export const GET = defineHandler(async (c) => {
          GROUP BY target_id
        ) sc ON sc.target_id = cm.id
        WHERE cm.issue_id = ? ${commentVisibilitySql}
-       ORDER BY cm.created_at ASC`
+       ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
     env.DB.prepare(
       `WITH page AS (SELECT id FROM issues WHERE parent_issue_id = ?)
        SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color,
               u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
-              cu.name as creator_name, c.name as category_name, m.name as milestone_name, ${CHECKLIST_COUNT_COLUMNS}
+              cu.name as creator_name, c.name as category_name, ${CATEGORIES_JSON_COLUMN}, m.name as milestone_name, ${CHECKLIST_COUNT_COLUMNS}
        FROM issues i
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
@@ -123,16 +150,9 @@ export const GET = defineHandler(async (c) => {
        FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
        WHERE a.issue_id = ? ORDER BY a.created_at DESC`
     ).bind(issue.id),
-    env.DB.prepare(
-      `SELECT w.user_id, u.name, u.avatar_color FROM issue_watchers w JOIN users u ON u.id = w.user_id WHERE w.issue_id = ?`
-    ).bind(issue.id),
-    env.DB.prepare("SELECT COUNT(*) as c FROM stars WHERE target_type = 'issue' AND target_id = ?").bind(issue.id),
-    env.DB.prepare(
-      `SELECT ge.* FROM github_event_issues gei
-       JOIN github_events ge ON ge.id = gei.event_id
-       WHERE gei.project_id = ? AND gei.issue_key = UPPER(?)
-       ORDER BY ge.created_at DESC LIMIT 20`
-    ).bind(issue.project_id, issue.issue_key),
+    watchers.statement,
+    starCount.statement,
+    events.statement,
     env.DB.prepare(
       `SELECT r.id as relation_id, r.relation_type, i.id, i.issue_key, i.summary,
               st.name as status_name, st.color as status_color,
@@ -166,29 +186,35 @@ export const GET = defineHandler(async (c) => {
         )
       ) - 1
     : -1;
+  const hydrationStart = stmts.length;
+  stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
   stmts.push(
     env.DB.prepare(
       `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
-       VALUES (?, 'issue', ?, ?)
+       SELECT ?, 'issue', id, ? FROM issues WHERE id = ?
        ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
-    ).bind(user.id, issue.id, nowSql())
+    ).bind(user.id, nowSql(), issue.id)
   );
 
   const batchRes = await env.DB.batch(stmts);
   const detail = batchRes[0].results[0] as IssueDetail | undefined;
+  if (!detail) return apiNotFound(c);
   const comments = batchRes[1].results as IssueCommentItem[];
   const children = batchRes[2].results as ChildIssueItem[];
   const attachments = batchRes[3].results as (AttachmentRow & { uploader_name: string | null })[];
-  const watcherList = batchRes[4].results as WatcherItem[];
-  const starRow = batchRes[5].results[0] as { c: number } | undefined;
-  const ghEvents = batchRes[6].results as GithubEventRow[];
+  const watcherList = watchers.rows(batchRes[4]);
+  const starRow = starCount.rows(batchRes[5]).at(0);
+  const ghEvents = events.rows(batchRes[6]);
   const relations = batchRes[7].results as RelationItem[];
   const checklists = checklistsFromResult(batchRes[checklistIdx]);
   const isMuted = batchRes[muteIdx].results.length > 0;
   const parent =
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
 
-  const [hydratedDetail, ...hydratedChildren] = await hydrateIssuesWithPeople(env.DB, [detail!, ...children]);
+  const [[hydratedDetail], hydratedChildren] = await Promise.all([
+    applyPeopleHydration(env.DB, [detail], [batchRes[hydrationStart], batchRes[hydrationStart + 1], batchRes[hydrationStart + 2]]),
+    children.length > 0 ? hydrateIssuesWithPeople(env.DB, children) : Promise.resolve([]),
+  ]);
 
   return json({
     issue: {
@@ -232,7 +258,7 @@ export const DELETE = defineHandler(async (c) => {
     content: { issue_key: issue.issue_key, summary: issue.summary },
     userId: user.id,
   });
-  await deleteStoredFiles(env, 'issue_id = ?', [issue.id]);
+  await deleteStoredFiles(env, 'issue_id', issue.id);
   await deleteSearchIndex(env.DB, 'issue', issue.id);
   await orm(env.DB).delete(issues).where(eq(issues.id, issue.id));
   dispatchProjectWebhooks(env, ctx, {

@@ -1,11 +1,14 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { callCloudflareOrExternalLLM, handleLlmFailure, spendAiRequest } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
 import { getProjectByKeyOrId } from '#server/db.ts';
 import { json, error, parseBody } from '#server/http.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { projectRole, visibleInternalSql, visibleProjects } from '#server/projects.ts';
-import type { IssueRow, OrgSettingsRow, ProjectRow, WikiRow } from '#server/types.ts';
+import { orgSettings } from '#server/schema.ts';
+import type { IssueRow, ProjectRow, WikiRow } from '#server/types.ts';
 
 type ChatContextIssue = Pick<IssueRow, 'issue_key' | 'summary' | 'due_date' | 'start_date' | 'start_time' | 'due_time' | 'priority_id'> & {
   project_key: string;
@@ -52,9 +55,10 @@ export const POST = defineHandler(async (c) => {
   const visibleWikiInternal = visibleInternalSql(user, 'w.project_id', 'w.is_internal');
   const visibleProjectsQuery = visibleProjects(user, 'p.id');
 
+  const orgItem = rawBatchItem(c.env.DB, orm(c.env.DB).select().from(orgSettings).where(eq(orgSettings.id, 1)));
   // Open issues first via indexed `i.updated_at DESC` scan, then closed only if fewer than MAX_ISSUES open exist.
   const stmts: D1PreparedStatement[] = [
-    c.env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
+    orgItem.statement,
     c.env.DB.prepare(
       `SELECT i.issue_key, i.summary, i.due_date, i.start_date, i.start_time, i.due_time, i.priority_id,
                 p.project_key, p.name as project_name,
@@ -79,7 +83,7 @@ export const POST = defineHandler(async (c) => {
     );
   }
   const batchRes = await c.env.DB.batch(stmts);
-  const org = (batchRes[0].results[0] as OrgSettingsRow | undefined) ?? null;
+  const org = orgItem.rows(batchRes[0])[0] ?? null;
   const issues = [...(batchRes[1].results as ChatContextIssue[])];
   const wikis = batchRes[2].results as (Pick<WikiRow, 'name' | 'content'> & { project_key: string })[];
   const allowedProjectKeys = project ? [project.project_key] : (batchRes[3].results as { project_key: string }[]).map((r) => r.project_key);
