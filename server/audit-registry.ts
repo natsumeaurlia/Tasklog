@@ -107,6 +107,7 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/diagrams/:id/copy': proj('図を複製', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/preview': proj('図のプレビューを確定', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/restore': proj('図の版を復元', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'PUT /api/diagrams/:id/revisions/:rev/votes/:anchor': proj('図の投票を更新', () => '図の投票'),
   'POST /api/diagrams/:id/revisions': proj('図の版を保存', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'PATCH /api/diagram-spaces/:id': proj('図スペースの所有者を更新', (s) => numbered('図スペース', s.params.id)),
   'POST /api/diagram-spaces': proj('共有スペースを作成', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),

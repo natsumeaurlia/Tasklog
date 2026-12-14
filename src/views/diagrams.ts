@@ -50,6 +50,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
   const stillHere = () => !signal.aborted && host.isConnected;
   const listHref = options.project ? '/projects/' + encodeURIComponent(options.project.key) + '/diagrams' : '/diagrams';
   let disposeEditor: (() => void) | undefined;
+  let disposeVotes: (() => void) | undefined;
 
   function displayError(e: unknown): void {
     if (!stillHere()) return;
@@ -62,7 +63,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const search = new URLSearchParams(location.search);
       const rev = Number(search.get('rev'));
       const atRevision = Number.isSafeInteger(rev) && rev > 0 ? rev : undefined;
-      const detail = await readDiagram(id, atRevision);
+      const detail = await readDiagram(id, atRevision, search.get('archived') === '1');
       const pinnedAnchor = search.get('anchor');
       if (pinnedAnchor && !options.edit) {
         const resolved: { items: Array<{ page_id?: string; state: string }> } = await api('/api/diagrams/resolve', {
@@ -137,7 +138,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         list.querySelector('[data-more]')?.remove();
         for (const item of result.items) {
           const row = document.createElement('a');
-          const href = diagramHref(item.id);
+          const href = diagramHref(item.id) + (item.archived_at ? '?archived=1' : '');
           row.href = href;
           row.dataset.nav = href;
           row.className = 'diagram-list-row';
@@ -299,21 +300,23 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const requested = params.get('page');
     const page = detail.pages.find((item) => item.page_id === requested) ?? detail.pages.at(0);
     const preview = page?.preview_url;
-    const safePreview = preview && preview.startsWith(diagramsPath(diagram.id) + '/revisions/') ? preview : '';
+    const safePreview = !diagram.archived_at && preview && preview.startsWith(diagramsPath(diagram.id) + '/revisions/') ? preview : '';
+    const voteRevision = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at ? revision?.rev : undefined;
     host.innerHTML = `<section class="diagrams-page">
       <header class="diagrams-header"><div><a href="${esc(listHref)}" data-nav="${esc(listHref)}">図の一覧</a>
       <h1>${esc(diagram.title)}</h1><p>${revision ? '版' + revision.rev + (revision.rev < diagram.head ? '・最新版あり' : '') : 'まだ保存されていません'}</p></div>
       <div class="diagrams-bar">
       ${capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${revision && revision.rev < diagram.head ? '最新版で編集' : '編集'}</a>` : ''}
       ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
-      <button type="button" class="btn" data-history>履歴</button>
+      ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
       ${capabilities.can_manage ? `<button type="button" class="btn" data-archive>${diagram.archived_at ? 'アーカイブ解除' : 'アーカイブ'}</button>` : ''}
-      ${capabilities.can_manage && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
+      ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
       ${safePreview ? '<button type="button" class="btn" data-print>印刷・PDF</button>' : ''}
       </div></header>
       <nav class="diagrams-pages" aria-label="図のページ">${detail.pages
         .map((item) => {
           const query = new URLSearchParams({ page: item.page_id });
+          if (diagram.archived_at) query.set('archived', '1');
           if (revision && revision.rev !== diagram.head) query.set('rev', String(revision.rev));
           const pageHref = href + '?' + query;
           return `<a class="btn" href="${esc(pageHref)}" data-nav="${esc(pageHref)}" ${item === page ? 'aria-current="page"' : ''}>${esc(item.name)}</a>`;
@@ -325,8 +328,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           ? `<img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" />`
           : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
       }</div>
-      <div class="diagrams-bar"><button type="button" class="btn" data-links>関連課題</button>
-        <button type="button" class="btn" data-backlinks>参照元</button><button type="button" class="btn" data-review>レビュー</button></div>
+      ${
+        !diagram.archived_at
+          ? `<div class="diagrams-bar"><button type="button" class="btn" data-links>関連課題</button>
+        <button type="button" class="btn" data-backlinks>参照元</button><button type="button" class="btn" data-review>レビュー</button>
+        ${voteRevision ? '<button type="button" class="btn" data-votes>投票</button>' : ''}</div>`
+          : ''
+      }
+      <div data-vote-panel></div>
       <div data-inspector></div>
       <div data-history-panel></div>
       <div data-public-panel></div>
@@ -381,6 +390,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         if (stillHere()) await mountDiagramInspector(panel, detail, name, params.get('anchor') ?? 'whole');
       });
     }
+    action('[data-votes]', async () => {
+      const panel = host.querySelector<HTMLElement>('[data-vote-panel]');
+      if (!panel || !voteRevision) return;
+      const { mountDiagramVotes } = await import('../diagrams/votes.ts');
+      if (!stillHere()) return;
+      disposeVotes?.();
+      disposeVotes = mountDiagramVotes(panel, { id: diagram.id, rev: voteRevision, anchor: 'whole', canEdit: capabilities.can_edit });
+    });
     action('[data-public-crops]', async () => {
       if (!revision || !page || !capabilities.can_manage) return;
       const panel = host.querySelector<HTMLElement>('[data-public-panel]');
@@ -843,5 +860,6 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
   return () => {
     life.abort();
     disposeEditor?.();
+    disposeVotes?.();
   };
 }

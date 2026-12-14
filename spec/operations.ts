@@ -243,6 +243,15 @@ const SECTIONS = [
     del('diagram.unlink', DIAGRAM + '/links/{link}', '図と課題の関連付けを解除する', {
       params: { ...DIAGRAM_PARAMS, link: reqStr('関連ID') },
     }),
+    get('diagram.votes', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版・アンカーの票数を取得する', {
+      access: 'session',
+      params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
+    }),
+    put('diagram.vote', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版で自分の投票を設定する', {
+      access: 'session',
+      params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
+      body: { voted: bool('投票する。false は取消', { required: true }) },
+    }),
     get('diagram.threads', DIAGRAM + '/threads', '図に付いた指摘を一覧する', { params: DIAGRAM_PARAMS }),
     post('diagram.threadCreate', DIAGRAM + '/threads', '図の版に指摘を付ける', {
       params: DIAGRAM_PARAMS,
@@ -317,7 +326,7 @@ const SECTIONS = [
       cli: 'diagram get',
       tool: 'tasklog_get_diagram',
       params: DIAGRAM_PARAMS,
-      query: { rev: int('版番号。省略すると最新版') },
+      query: { rev: int('版番号。省略すると最新版'), archived: int('1 は所有者向けのアーカイブ確認') },
     }),
     get('diagram.revisions', DIAGRAM + '/revisions', '図の版履歴を取得する', {
       cli: 'diagram revisions',

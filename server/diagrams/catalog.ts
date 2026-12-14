@@ -110,7 +110,7 @@ function info(d: DiagramAccess) {
 
 export async function getDiagram(ctx: DiagramContext) {
   const { env, url, id } = ctx;
-  const d = await visibleDiagram(ctx, true);
+  const d = await visibleDiagram(ctx, url.searchParams.get('archived') === '1');
   const rev = url.searchParams.has('rev') ? numberParam(url.searchParams.get('rev')) : d.head;
   if (rev === 0) return json({ ...info(d), revision: null, pages: [] });
   const r = await requireRevision(env.DB, id, rev);

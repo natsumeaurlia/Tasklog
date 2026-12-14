@@ -41,8 +41,9 @@ describe('production build', () => {
     const manifest = await (await fetch(`${baseUrl}/.vite/manifest.json`)).json<Record<string, Chunk>>();
     const loaded = new Set(['index.html', 'src/markdown.ts', 'src/views/issue-detail.ts']);
     for (const key of loaded) for (const dep of manifest[key].imports ?? []) loaded.add(dep);
-    const eagerDiagrams = [...loaded].filter((key) =>
-      key.includes('mermaid') || key.startsWith('src/diagrams/') || key.startsWith('src/views/diagrams'));
+    const eagerDiagrams = [...loaded].filter(
+      (key) => key.includes('mermaid') || key.startsWith('src/diagrams/') || key.startsWith('src/views/diagrams')
+    );
     assert.deepEqual(eagerDiagrams, []);
     assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/mermaid-diagram.ts'));
     assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/diagrams/embeds.ts'));

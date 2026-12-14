@@ -11,6 +11,7 @@ export interface DiagramInfo {
   epoch: number;
   write_mode: 'single' | 'room';
   space_id: string;
+  kind?: 'personal' | 'team' | 'project';
   updated_at: string;
   archived_at?: string | null;
 }
@@ -82,8 +83,11 @@ export async function reserveDiagram(
   return result.diagram;
 }
 
-export async function readDiagram(id: string, rev?: number): Promise<DiagramDetail> {
-  return api(diagramsPath(id) + (rev ? '?rev=' + rev : ''));
+export async function readDiagram(id: string, rev?: number, archived = false): Promise<DiagramDetail> {
+  const query = new URLSearchParams();
+  if (rev) query.set('rev', String(rev));
+  if (archived) query.set('archived', '1');
+  return api(diagramsPath(id) + (query.size ? '?' + query : ''));
 }
 
 export async function loadOriginal(id: string, version: DiagramRevision, signal?: AbortSignal): Promise<Response> {

@@ -410,6 +410,10 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await patch({ title: '古い変更', updated_at: a.updated_at })).status).toBe(409);
     expect((await patch({ archived: true })).status).toBe(200);
     expect((await f.get(path)).status).toBe(404);
+    const archived = await f.get(path + '?archived=1');
+    expect(archived.status).toBe(200);
+    expect((await archived.json<{ capabilities: { can_edit: boolean } }>()).capabilities.can_edit).toBe(false);
+    expect((await f.get(path + '?archived=1', f.other)).status).toBe(404);
     expect((await (await f.get(root + '?archived=1')).json<Page>()).items.map((item) => item.id)).toEqual([a.id]);
     expect((await patch({ archived: false })).status).toBe(200);
     expect((await f.get(path)).status).toBe(200);
