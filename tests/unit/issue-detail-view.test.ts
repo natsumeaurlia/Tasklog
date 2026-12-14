@@ -248,6 +248,28 @@ describe('the issue detail view', () => {
       const main = window.document.querySelector('main')!;
       await renderIssueDetail(main, 'TASK-1');
 
+      // Changing the holder and changing it back is a cancelled operation: it
+      // must not leave a draft whose restored intent would later reassign the
+      // ball back to the original holder.
+      const cancelForm = main.querySelector('#detail-comment-form')!;
+      const cancelBall = cancelForm.querySelector('select[name="ball_holder_id"]') as unknown as {
+        value: string;
+        dispatchEvent: (e: Event) => void;
+      };
+      cancelBall.value = String(other.id);
+      cancelBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      cancelBall.value = String(holder.id);
+      cancelBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      (main.querySelector('#toggle-meta-btn') as unknown as { click: () => void }).click();
+      await tick();
+      await tick();
+      assert.equal(
+        (main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string }).value,
+        String(holder.id)
+      );
+      const cancelled = memoryDrafts.drafts.get('issue-comment:TASK-1')?.data as Record<string, unknown> | undefined;
+      assert.notEqual(cancelled?.ball_holder_explicit, true);
+
       // Pick another holder, then toggle the attribute display, which reloads the
       // screen through the draft. The restored value is the deliberate pick, so
       // submitting without touching the select again still sends it.
@@ -371,6 +393,8 @@ describe('the issue detail view', () => {
       await waitFor(() => window.document.querySelector('#conflict-overwrite-btn') !== null);
       assert.equal(bodies.length, 1);
       assert.ok(!('ball_holder_id' in bodies[0]));
+      assert.ok(window.document.body.textContent!.includes('ボール持ち'));
+      assert.ok(window.document.body.textContent!.includes('変更なし（現在の保持者を維持）'));
       (window.document.querySelector('#conflict-overwrite-btn') as unknown as { click: () => void }).click();
       await waitFor(() => bodies.length === 2 && window.location.pathname === '/view/TASK-1');
       await tick();
@@ -394,6 +418,19 @@ describe('the issue detail view', () => {
       await tick();
       await tick();
       assert.equal(bodies[3].ball_holder_id, null);
+
+      // Pressing "自分が持つ" while already holding the ball is an explicit
+      // take: the id is sent even though it matches the loaded value, so a
+      // conflict overwrite would apply it instead of keeping the new holder.
+      state.user = { id: holder.id };
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      assert.equal((main.querySelector('#form-ball-sel') as unknown as { value: string }).value, String(holder.id));
+      (main.querySelector('#ball-me-btn') as unknown as { click: () => void }).click();
+      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 5 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[4].ball_holder_id, holder.id);
     } finally {
       state.projectMeta = null;
       memoryDrafts.restore();

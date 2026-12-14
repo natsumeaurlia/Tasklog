@@ -774,7 +774,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         content: String(raw.content || ''),
         status_id: String(raw.status_id || ''),
         ball_holder_id: String(raw.ball_holder_id || ''),
-        ball_holder_explicit: ballHolderExplicit || String(raw.ball_holder_id || '') !== initialBallHolderId,
+        // A pick that ends back at the holder shown when this screen loaded is a
+        // cancelled operation, not a saved intent: persisting it would let a later
+        // restore reassign the ball back after someone else has taken it.
+        ball_holder_explicit:
+          (ballHolderExplicit || String(raw.ball_holder_id || '') !== initialBallHolderId) &&
+          String(raw.ball_holder_id || '') !== commentBase.ball_holder_id,
         resolution_id: String(raw.resolution_id || ''),
         milestone_id: String(raw.milestone_id || ''),
         due_date: String(raw.due_date || ''),
@@ -796,7 +801,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     cmForm.addEventListener('input', () => commentDraftSession?.schedule());
     cmForm.addEventListener('change', () => commentDraftSession?.schedule());
     ballHolderSelect?.addEventListener('change', () => {
-      ballHolderExplicit = true;
+      // Changing back to the loaded holder cancels the operation.
+      ballHolderExplicit = ballHolderSelect.value !== commentBase.ball_holder_id;
     });
     cmNotifyHost.addEventListener('click', () => commentDraftSession?.schedule());
 

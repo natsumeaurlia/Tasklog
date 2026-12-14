@@ -243,6 +243,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         localValue: findName(meta.milestones, payload.milestone_id),
         serverValue: findName(meta.milestones, current.milestone_id),
       },
+      {
+        label: 'ボール持ち',
+        localValue:
+          'ball_holder_id' in payload ? findName(meta.members, payload.ball_holder_id) : '変更なし（現在の保持者を維持）',
+        serverValue: current.ball_holder_name || findName(meta.members, current.ball_holder_id),
+      },
       { label: '開始日', localValue: String(payload.start_date || ''), serverValue: String(current.start_date || '') },
       { label: '開始時刻', localValue: String(payload.start_time || ''), serverValue: String(current.start_time || '') },
       { label: '期限日', localValue: String(payload.due_date || ''), serverValue: String(current.due_date || '') },
@@ -630,6 +636,17 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       if (dot && opt?.dataset.color) dot.style.background = opt.dataset.color;
     };
 
+    // Whether the ball holder was deliberately operated in this session. The
+    // "自分が持つ" button can pick the same id the form loaded with; that is still
+    // an explicit take and must be sent (e.g. applied on a conflict overwrite),
+    // unlike an untouched select, which is omitted below.
+    let ballHolderExplicit = false;
+    container.querySelector<HTMLSelectElement>('#form-ball-sel')?.addEventListener('change', (e) => {
+      // Changing back to the loaded holder cancels the operation; the
+      // "自分が持つ" button below sets the flag again for an explicit take.
+      ballHolderExplicit = (e.target as HTMLSelectElement).value !== baseValues.ball_holder_id;
+    });
+
     // "私が担当" and "自分が持つ" quick buttons
     container.querySelector<HTMLElement>('#assign-me-btn')!.onclick = () => {
       const uid = state.user?.id ? Number(state.user.id) : null;
@@ -644,6 +661,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       const sel = container.querySelector<HTMLSelectElement>('#form-ball-sel')!;
       if (state.user?.id) {
         sel.value = String(state.user.id);
+        ballHolderExplicit = true;
         session.schedule();
       }
     };
@@ -852,9 +870,11 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       payload.reviewer_ids = reviewerPicker.getSelected();
       // Editing without touching the ball holder omits it (the server keeps the current
       // holder when the field is absent), so overwriting after a conflict does not hand
-      // the ball back to whoever held it when this form loaded. A deliberate change --
-      // including clearing it to null -- differs from the loaded value and is sent.
-      if (existing && String(payload.ball_holder_id || '') === baseValues.ball_holder_id) delete payload.ball_holder_id;
+      // the ball back to whoever held it when this form loaded. A deliberate operation
+      // -- changing the select, clearing it to null, or pressing "自分が持つ" even when
+      // it picks the loaded value -- is sent.
+      if (existing && !ballHolderExplicit && String(payload.ball_holder_id || '') === baseValues.ball_holder_id)
+        delete payload.ball_holder_id;
       else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.category_ids = withPrimary(Number(payload.category_id) || 0);
       payload.notify_user_ids = [...notifyUserIds];
