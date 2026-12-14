@@ -14,6 +14,10 @@
 
 通常の PR 検査は `bun run quality`、`bun test`、`bun run build`、`bun run build:cli`、`bun run build:cli:server`。共同編集のローカル検証は [専用 Worker の手順](../workers/diagram-rooms/README.md)、外部編集の模擬ブラウザー試験は `scripts/check-drawio-editor.mjs` を使います。いずれも実環境の資格情報を使いません。
 
+## 性能の実測
+
+[Mac と Linux の測定表・生の集計](../tools/diagram-benchmark/CANVAS.md)。Mac の反復試験ではフレーム間隔 p95 は2条件とも17.5ms以下。入力から表示はパンとドラッグが32ms以内、ズームは約35.7msで未達。図なし課題の初期 gzip は +2,231 B、図 API 0。
+
 ## 数値を読むときの注意
 
 - 通常の課題画面では、図 API・エディター・同期のコードを取得しないことを、ビルドの依存関係とブラウザーで別々に確認します。

@@ -1,0 +1,196 @@
+{
+  "source": "b2127debd20e2644b8326540cc6f7fe3f6f85bdb",
+  "sourceDirty": false,
+  "node": "v26.12.1",
+  "bun": "1.4.4",
+  "playwright": "1.65.1",
+  "chromium": "158.0.8127.89",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "dpr": 1,
+  "mode": "single",
+  "full": false,
+  "completed": true,
+  "issue": {
+    "baseline": {
+      "files": [
+        "/assets/assignee-ui-CKqBDshN.js",
+        "/assets/custom-fields-CCPpewfr.js",
+        "/assets/drafts-DbP3aFLJ.js",
+        "/assets/index-_DCesL4f.js",
+        "/assets/issue-detail-CXyfiM45.js",
+        "/assets/markdown-BzVTXP_V.js"
+      ],
+      "gzip6": 81041,
+      "diagramEntries": [],
+      "stylesheets": [
+        "/assets/assignee-ui-BGGL-DS6.css",
+        "/assets/drafts-C6iQC9Xn.css",
+        "/assets/index-DZCi9hUZ.css",
+        "/assets/share-BR70pTiT.css"
+      ],
+      "cssGzip6": 18339,
+      "totalGzip6": 99380,
+      "diagramCalls": 0
+    },
+    "current": {
+      "files": [
+        "/assets/assignee-ui-CkXHxhFc.js",
+        "/assets/custom-fields-CVRuRPFY.js",
+        "/assets/drafts-CDH9SxpL.js",
+        "/assets/index-Dm83D8Rq.js",
+        "/assets/issue-detail-DalnOcb1.js",
+        "/assets/markdown-BnQz0c-Z.js",
+        "/assets/rolldown-runtime-9C0vUP4u.js"
+      ],
+      "gzip6": 83272,
+      "diagramEntries": [],
+      "stylesheets": [
+        "/assets/assignee-ui-BGGL-DS6.css",
+        "/assets/drafts-C6iQC9Xn.css",
+        "/assets/index-DZCi9hUZ.css",
+        "/assets/share-BR70pTiT.css"
+      ],
+      "cssGzip6": 18339,
+      "totalGzip6": 101611,
+      "diagramCalls": 0
+    },
+    "delta": 2231,
+    "totalDelta": 2231
+  },
+  "blank": {
+    "cold": {
+      "count": 1,
+      "p50": 46.6,
+      "p95": 46.6,
+      "max": 46.6
+    },
+    "warm": {
+      "count": 1,
+      "p50": 48.6,
+      "p95": 48.6,
+      "max": 48.6
+    },
+    "extra": {
+      "files": [
+        "/assets/editor-commands-Dm0p88j8.js",
+        "/assets/editor-CRaFB_Dj.js",
+        "/assets/editor-geometry-z9dRv9-4.js",
+        "/assets/editor-paint-DOTC0bnP.js"
+      ],
+      "gzip6": 26764,
+      "diagramEntries": ["src/diagrams/editor.ts"]
+    },
+    "total": {
+      "files": [
+        "/assets/client-CecUzaEs.js",
+        "/assets/diagrams-Cg4flBaq.js",
+        "/assets/editor-commands-Dm0p88j8.js",
+        "/assets/editor-CRaFB_Dj.js",
+        "/assets/editor-geometry-z9dRv9-4.js",
+        "/assets/editor-paint-DOTC0bnP.js",
+        "/assets/index-Dm83D8Rq.js",
+        "/assets/scene-CpntX-NZ.js"
+      ],
+      "gzip6": 75482,
+      "diagramEntries": ["src/diagrams/editor.ts", "src/views/diagrams.ts"]
+    },
+    "inserted": true
+  },
+  "smallEmbeds": {
+    "initial": {
+      "batches": [2],
+      "previews": 2,
+      "loaded": 2
+    },
+    "batches": [2, 8],
+    "previews": 10,
+    "sourceManifestAssetCalls": 0,
+    "widths": [640],
+    "previewBytes": {
+      "count": 10,
+      "p50": 8149,
+      "p95": 8149,
+      "max": 8149
+    },
+    "extra": {
+      "files": ["/assets/embeds-BJOl_7kw.js"],
+      "gzip6": 2042,
+      "diagramEntries": ["src/diagrams/embeds.ts"]
+    }
+  },
+  "saves": [
+    {
+      "elements": 2500,
+      "sourceBytes": 321824,
+      "saveMs": 217,
+      "sourceMatched": true
+    }
+  ],
+  "normalEmbeds": {
+    "initial": {
+      "batches": [2],
+      "previews": 2,
+      "loaded": 2
+    },
+    "batches": [2, 8],
+    "previews": 10,
+    "sourceManifestAssetCalls": 0,
+    "widths": [512],
+    "previewBytes": {
+      "count": 10,
+      "p50": 124763,
+      "p95": 124763,
+      "max": 124763
+    },
+    "extra": {
+      "files": ["/assets/embeds-BJOl_7kw.js"],
+      "gzip6": 2042,
+      "diagramEntries": ["src/diagrams/embeds.ts"]
+    }
+  },
+  "retention": [
+    {
+      "round": 0,
+      "heapBytes": 1967564,
+      "jsEventListeners": 49,
+      "nodes": 266,
+      "frames": 0,
+      "bitmaps": 0,
+      "closed": 0,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 1,
+      "heapBytes": 3224248,
+      "jsEventListeners": 62,
+      "nodes": 272,
+      "frames": 0,
+      "bitmaps": 200,
+      "closed": 200,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 2,
+      "heapBytes": 3293844,
+      "jsEventListeners": 62,
+      "nodes": 272,
+      "frames": 0,
+      "bitmaps": 400,
+      "closed": 400,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    }
+  ],
+  "listenersAfterWarm": 0
+}
