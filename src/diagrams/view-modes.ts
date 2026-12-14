@@ -21,6 +21,7 @@ export interface DiagramPin {
   anchor: string;
   label: string;
   row: HTMLElement;
+  relatedRows?: HTMLElement[];
 }
 
 export interface InspectorContext {
@@ -129,6 +130,7 @@ export function mountDiagramModes(
   let active = new AbortController();
   let pinGeneration = 0;
   let clickGeneration = 0;
+  let resolvingClick = -1;
   signal.addEventListener('abort', () => active.abort(), { once: true });
 
   function updateAddress() {
@@ -144,6 +146,8 @@ export function mountDiagramModes(
     selected = anchor;
     pending = next;
     updateAddress();
+    const detached = host.querySelector<HTMLElement>('[data-detached]');
+    if (detached) detached.hidden = true;
     const label = sidebar.querySelector('[data-selection]');
     if (label) label.textContent = !pending && selected === 'whole' ? '図全体' : '選択した位置';
     if (page && layer) {
@@ -154,14 +158,17 @@ export function mountDiagramModes(
   }
 
   async function resolveSelection() {
+    if (resolvingClick === clickGeneration) throw new Error('位置を確認中です。選択してからもう一度お試しください。');
     const saved = pending;
+    const generation = clickGeneration;
     if (!saved) return selected;
     const { anchor_id }: { anchor_id: string } = await api(diagramsPath(diagram.id) + '/anchors', {
       method: 'POST',
       headers: { 'Idempotency-Key': crypto.randomUUID() },
       body: { rev: revision?.rev, target: saved },
     });
-    if (pending === saved && !signal.aborted) select(anchor_id);
+    if (generation !== clickGeneration || signal.aborted) throw new Error('位置が変更されました。もう一度選択してください。');
+    select(anchor_id, undefined, saved.kind === 'region' ? saved.bounds : undefined);
     return anchor_id;
   }
 
@@ -182,13 +189,17 @@ export function mountDiagramModes(
     }
     for (const pin of pins) {
       const pos = cache.get(pin.anchor);
-      if (pos?.state === 'detached' && !pin.row.querySelector('[data-missing]')) {
-        const note = document.createElement('small');
-        note.dataset.missing = '';
-        note.innerHTML = 'この版に位置なし。' + lastSeen(pos, pin.anchor, diagram.id);
-        pin.row.append(note);
+      if (pos?.state === 'detached') {
+        for (const row of pin.relatedRows ?? [pin.row]) {
+          if (row.querySelector('[data-missing]')) continue;
+          const note = document.createElement('small');
+          note.dataset.missing = '';
+          note.innerHTML = 'この版に位置なし。' + lastSeen(pos, pin.anchor, diagram.id);
+          row.append(note);
+        }
       }
       if (pin.anchor !== 'whole' && (pos?.state !== 'ok' || pos.page_id !== page.page_id)) continue;
+      if (!pending && pin.anchor === selected && pos?.focus) focusRect(layer, page, pos.focus);
       const el = document.createElement('button');
       el.type = 'button';
       el.dataset.pin = pin.anchor;
@@ -221,6 +232,7 @@ export function mountDiagramModes(
     const bounds = img.getBoundingClientRect();
     if (!bounds.width || !bounds.height) return;
     const seq = ++clickGeneration;
+    resolvingClick = seq;
     const [left, top, width, height] = page.world_bounds;
     const x = left + ((event.clientX - bounds.left) * width) / bounds.width;
     const y = top + ((event.clientY - bounds.top) * height) / bounds.height;
@@ -256,7 +268,10 @@ export function mountDiagramModes(
 
   if (img)
     img.onclick = (event) => {
-      void clickPreview(event).catch((e: unknown) => {
+      const picking = clickPreview(event);
+      const request = clickGeneration;
+      void picking.catch((e: unknown) => {
+        if (request === resolvingClick) resolvingClick = -1;
         if (!signal.aborted) toast(e instanceof Error ? e.message : '位置を選択できません。', 'error');
       });
     };

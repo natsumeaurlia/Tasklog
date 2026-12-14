@@ -6,7 +6,7 @@ import { inputBody, nameField, numberParam, visibleDiagram, type DiagramContext 
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
 import { applyOnce, priorResult, receipt } from './requests.ts';
-import { attachBlobs, editableDiagram, requireRevision, restoreRevision, saveRevision, wholeAnchor } from './revisions.ts';
+import { attachBlobs, editableDiagram, headConflict, requireRevision, restoreRevision, saveRevision, wholeAnchor } from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, manifestId, objectKey, readBlob, readManifest, sha256, storeBlob } from './storage.ts';
 
@@ -47,14 +47,9 @@ export async function restore(ctx: DiagramContext) {
   return json(result, 201);
 }
 
-export async function anchor(ctx: DiagramContext) {
-  const { env, id, key, user } = ctx;
-  const d = await visibleDiagram(ctx);
-  if (!d.canComment) return forbidden();
-  const body = await inputBody(ctx);
-  const rev = numberParam(body.rev);
+async function checkedTarget({ env, id }: DiagramContext, rev: number, value: unknown) {
   const revision = await requireRevision(env.DB, id, rev);
-  const result = v.safeParse(anchorTargetSchema, body.target, { abortEarly: true });
+  const result = v.safeParse(anchorTargetSchema, value, { abortEarly: true });
   if (!result.success) return invalid('図の参照先が正しくありません');
   const target = result.output;
   if (target.kind !== 'whole') {
@@ -67,6 +62,16 @@ export async function anchor(ctx: DiagramContext) {
     )
       return invalid('図の参照先がこの版にありません');
   }
+  return target;
+}
+
+export async function anchor(ctx: DiagramContext) {
+  const { env, id, key, user } = ctx;
+  const d = await visibleDiagram(ctx);
+  if (!d.canComment) return forbidden();
+  const body = await inputBody(ctx);
+  const rev = numberParam(body.rev);
+  const target = await checkedTarget(ctx, rev, body.target);
   const normalized = JSON.stringify(target);
   const anchor_id = target.kind === 'whole' ? 'whole' : `a_${await sha256(normalized)}`;
   const token = await receipt(user.id, 'diagram.anchor', key, [id, rev, normalized]);
@@ -77,6 +82,54 @@ export async function anchor(ctx: DiagramContext) {
     ON CONFLICT(diagram_id,id) DO UPDATE SET target_json=excluded.target_json WHERE target_json=excluded.target_json`
   ).bind(anchor_id, normalized, rev, id, user.id);
   return json(await applyOnce(env.DB, token, [stmt], { anchor_id }), 201);
+}
+
+const positionId = v.pipe(v.string(), v.minLength(1), v.maxLength(128));
+const moveSchema = v.strictObject({
+  from_anchor_id: positionId,
+  anchor_id: positionId,
+  rev: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+  epoch: v.pipe(v.number(), v.safeInteger(), v.minValue(1)),
+});
+
+export async function reassignLink(ctx: DiagramContext) {
+  const { env, id, user, key, params } = ctx;
+  const d = await editableDiagram(env.DB, id, user.id);
+  if (d.project_id === null) return unavailable();
+  const input = v.safeParse(moveSchema, await inputBody(ctx));
+  if (!input.success) return invalid('変更前と変更後の位置、図の版を確認してください');
+  const { from_anchor_id: from, anchor_id: to, rev, epoch } = input.output;
+  const link = await env.DB.prepare(
+    `SELECT l.issue_id,l.role FROM diagram_issue_links l JOIN issues i ON i.id=l.issue_id
+     WHERE l.diagram_id=? AND l.id=? AND i.project_id=?`
+  )
+    .bind(id, params.link, d.project_id)
+    .first<{ issue_id: number; role: string }>();
+  if (!link) return unavailable();
+  const token = await receipt(user.id, 'diagram.reassign', key, [id, params.link, from, to, rev, epoch]);
+  const result = { link: { id: params.link, anchor_id: to } };
+  const prior = await priorResult<typeof result>(env.DB, token);
+  if (prior) return json(prior);
+  if (rev !== d.head || epoch !== d.epoch) return headConflict(d);
+  if (from === to) return invalid('別の位置を選択してください');
+  const anchor = await env.DB.prepare('SELECT target_json FROM diagram_anchors WHERE diagram_id=? AND id=? AND created_rev<=?')
+    .bind(id, to, rev)
+    .first<{ target_json: string }>();
+  if (!anchor) return unavailable();
+  // A saved destination can itself be detached. Validate against the reviewed head.
+  await checkedTarget(ctx, rev, JSON.parse(anchor.target_json));
+  // Compare-and-swap one explicit link. IGNORE turns a uniqueness race into a
+  // zero-change conflict, never a replacement/deletion of the competing link.
+  const move = env.DB.prepare(
+    `UPDATE OR IGNORE diagram_issue_links SET anchor_id=?
+     WHERE diagram_id=? AND id=? AND anchor_id=? AND issue_id=? AND role=?
+       AND EXISTS (SELECT 1 FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
+         JOIN issues i ON i.project_id=s.project_id
+         JOIN diagram_anchors a ON a.diagram_id=d.id AND a.id=? AND a.target_json=? AND a.created_rev<=d.head
+         WHERE d.id=? AND d.archived_at IS NULL AND d.head=? AND d.epoch=?
+           AND s.role IN ('owner','editor') AND s.project_id=? AND i.id=?)`
+  ).bind(to, id, params.link, from, link.issue_id, link.role, user.id, to, anchor.target_json, id, rev, epoch, d.project_id, link.issue_id);
+  return json(await applyOnce(env.DB, token, [move], result));
 }
 
 export async function copy(ctx: DiagramContext) {

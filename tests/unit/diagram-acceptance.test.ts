@@ -288,6 +288,7 @@ scenario('A05: a comment pins rev 7 while the present-day anchor reports its las
   const target = { id, anchor_id };
   for (let base = 1; base < 7; base++) await publish(id, model(), base);
   const { commentId } = await write(issue1 + '/comments', { content: ref(id, anchor_id, 7) });
+  const explicit = (await link(id, anchor_id, (await api(issue1)).issue.id)).link;
   const removed = model();
   removed.pages[0].elements.shift();
   await publish(id, removed, 7);
@@ -297,7 +298,13 @@ scenario('A05: a comment pins rev 7 while the present-day anchor reports its las
   expect(items[0].preview_url).toContain('/revisions/7/');
   expect((await f.local(items[0].preview_url)).status).toBe(200);
   expect(items[1]).toEqual({ state: 'detached', rev: 8, head: 8, last_seen_rev: 7 });
-  expect((await api(issue1 + '/diagrams')).mentions).toMatchObject([{ pinned_rev: 7, source_id: commentId, anchor_id }]);
+  const newPosition = await anchor(id, 'e_2', 8);
+  const reassignment = { from_anchor_id: anchor_id, anchor_id: newPosition, rev: 8, epoch: 1 };
+  await patch(path + '/links/' + explicit.id, reassignment);
+  expect(await api(issue1 + '/diagrams')).toMatchObject({
+    mentions: [{ pinned_rev: 7, source_id: commentId, anchor_id }],
+    explicit: [{ id: explicit.id, anchor_id: newPosition }],
+  });
   expect((await api(path + '/backlinks')).items).toMatchObject([{ source_type: 'comment', pinned_rev: 7 }]);
   await inMarkdown(ref(id, anchor_id, 7) + '\n\n' + ref(id, anchor_id), true, async (window) => {
     await displayed(window, 'small a');

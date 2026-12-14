@@ -2,7 +2,11 @@ import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext, rawParam } from '#server/context.ts';
 import { diagramAccess, diagramsEnabled } from '#server/diagrams/access.ts';
+import { diagramRoute } from '#server/diagrams/api.ts';
+import { reassignLink } from '#server/diagrams/writes.ts';
 import { error } from '#server/http.ts';
+
+export const PATCH = defineHandler((c) => diagramRoute(c, requireAuth(c.get('currentUser')), reassignLink));
 
 export const DELETE = defineHandler(async (c) => {
   const { env, request } = apiContext(c);

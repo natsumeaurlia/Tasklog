@@ -348,6 +348,84 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.get(path, f.other)).status).toBe(404);
   });
 
+  test('moves only the selected explicit link off a deleted shape, with current permission and optimistic guards', async () => {
+    const f = await fixture();
+    const { id } = await f.create({ title: '受付', project_id: f.project });
+    const path = root + '/' + id;
+    const issue_id = Number(f.sqlite.prepare('SELECT id FROM issues WHERE project_id=? LIMIT 1').get(f.project)?.id);
+    async function position(rev: number, elementId: string) {
+      const saved = await f.post(path + '/anchors', { rev, target: { kind: 'element', pageId: 'p_1', elementId } });
+      expect(saved.status).toBe(201);
+      return (await saved.json<{ anchor_id: string }>()).anchor_id;
+    }
+    async function link(anchor_id: string, role: string) {
+      const saved = await f.post(path + '/links', { anchor_id, issue_id, role });
+      expect(saved.status).toBe(201);
+      return (await saved.json<{ link: { id: string } }>()).link.id;
+    }
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const old = await position(1, 'e_1');
+    const moving = await link(old, 'work');
+    const sibling = await link(old, 'review');
+    expect((await f.post(path + '/threads', { rev: 1, anchor_id: old, body: '保存時の指摘' })).status).toBe(201);
+    const next = structuredClone(scene);
+    next.pages[0].elements[0].id = 'e_2';
+    const { payload } = await f.stage(id, next);
+    expect((await f.post(path + '/revisions', { ...payload, base_rev: 1 })).status).toBe(201);
+    const fresh = await position(2, 'e_2');
+    const page = await f.post(path + '/anchors', { rev: 2, target: { kind: 'page', pageId: 'p_1' } });
+    const third = (await page.json<{ anchor_id: string }>()).anchor_id;
+    const foreign = await f.create({ title: '別の図', project_id: f.project });
+    const other = await link(fresh, 'review');
+    const url = path + '/links/' + moving;
+    const input = { from_anchor_id: old, anchor_id: fresh, rev: 2, epoch: 1 };
+    expect((await f.call('PATCH', root + '/' + foreign.id + '/links/' + moving, input)).status).toBe(404);
+    const patch = (body: object, key?: string) => f.call('PATCH', url, body, f.actor, key);
+    const anchorOf = (link: string) => f.sqlite.prepare('SELECT anchor_id FROM diagram_issue_links WHERE id=?').get(link)?.anchor_id;
+    const historical = () =>
+      ['diagram_mentions', 'diagram_messages', 'diagram_threads', 'diagram_anchors'].map((table) =>
+        f.sqlite.prepare('SELECT * FROM ' + table + ' ORDER BY rowid').all()
+      );
+    const before = historical();
+    expect((await patch(input, '')).status).toBe(422);
+    expect((await patch({ ...input, issue_id })).status).toBe(422);
+    expect((await patch({ ...input, rev: 1 })).status).toBe(409);
+    expect((await patch({ ...input, epoch: 2 })).status).toBe(409);
+    expect((await patch({ ...input, anchor_id: 'a_unknown' })).status).toBe(404);
+    expect((await f.call('PATCH', path + '/links/' + sibling, input)).status).toBe(409);
+    expect([moving, sibling, other].map(anchorOf)).toEqual([old, old, fresh]);
+    const key = crypto.randomUUID();
+    const replies = await Promise.all([patch(input, key), patch(input, key)]);
+    for (const reply of replies) {
+      expect(reply.status).toBe(200);
+      expect(await reply.json()).toEqual({ link: { id: moving, anchor_id: fresh } });
+    }
+    expect((await patch({ ...input, anchor_id: 'whole' }, key)).status).toBe(409);
+    expect((await patch({ ...input, anchor_id: 'whole' })).status).toBe(409);
+    expect((await patch({ ...input, from_anchor_id: fresh, anchor_id: old })).status).toBe(422);
+    expect([moving, sibling, other].map(anchorOf)).toEqual([fresh, old, fresh]);
+    expect(historical()).toEqual(before);
+    const hit = await f.post(root + '/resolve', {
+      items: [
+        { id, anchor_id: old },
+        { id, anchor_id: old, rev: 1 },
+        { id, anchor_id: fresh },
+      ],
+    });
+    expect((await hit.json<{ items: { state: string }[] }>()).items.map((row) => row.state)).toEqual(['detached', 'ok', 'ok']);
+    const read = f.bucket.get.bind(f.bucket);
+    f.bucket.get = (...args) => {
+      f.sqlite.prepare("UPDATE project_members SET role='guest' WHERE project_id=? AND user_id=?").run(f.project, f.actor);
+      return read(...args);
+    };
+    // Access was revoked after validation started, before the guarded UPDATE.
+    expect((await patch({ ...input, from_anchor_id: fresh, anchor_id: third })).status).toBe(409);
+    expect((await patch(input, key)).status).toBe(403);
+    f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.actor);
+    expect((await patch(input, key)).status).toBe(404);
+    expect(anchorOf(moving)).toBe(fresh);
+  });
+
   test('project visibility and archive checks apply to lists, downloads and immutable copies', async () => {
     const f = await fixture();
     const { id } = await f.create({ title: '登録フロー', project_id: f.project }, f.admin);

@@ -121,6 +121,7 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'DELETE /api/diagrams/:id/public-crops/:cropId': proj('図の公開範囲を取り消す', (s) => numbered('図', s.params.id)),
   'POST /api/diagrams/:id/issues': issueEntry('図から課題を追加'),
   'POST /api/diagrams/:id/links': proj('図に課題を関連付ける', (s) => numbered('図', s.params.id)),
+  'PATCH /api/diagrams/:id/links/:link': proj('図と課題の関連位置を再指定する', (s) => numbered('図', s.params.id)),
   'DELETE /api/diagrams/:id/links/:link': proj('図の関連付けを解除する', (s) => numbered('図', s.params.id)),
   'POST /api/diagrams/:id/threads': proj('図に指摘を付ける', (s) => numbered('図', s.params.id)),
   'POST /api/diagrams/:id/threads/:thread/messages': proj('図の指摘に返信する', (s) => numbered('図', s.params.id)),

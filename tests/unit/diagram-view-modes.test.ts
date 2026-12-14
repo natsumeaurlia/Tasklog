@@ -63,7 +63,7 @@ async function withViewer(
           rev = Number(match[2] || 5);
         const base = '/api/diagrams/' + id + '/revisions/' + rev + '/blobs/';
         return Response.json({
-          diagram: { id, head: 5, kind: 'project', title: '受付フロー', format: 'scene' },
+          diagram: { id, head: 5, epoch: 2, kind: 'project', title: '受付フロー', format: 'scene' },
           revision: { rev, manifest_url: edit ? base + 'manifest' : undefined, source_url: edit ? base + 'original' : undefined },
           capabilities: { can_edit: edit, can_comment: true, can_manage: false, can_read_source: edit },
           pages: ['p_a', 'p_b'].map((page_id) => ({
@@ -276,6 +276,59 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.match(link, /anchor=a_old/);
         assert.match(link, /rev=3/);
         assert.match(link, /mode=diagram/);
+      }
+    );
+  });
+
+  it('reassigns only the clicked explicit link using the selected shape, never from a pinned view', async () => {
+    const rows = [issue(1, 'a_old', 0, 7), issue(2, 'a_old', 0, 7)];
+    await withViewer(
+      ({ path, method, body }) => {
+        if (path.endsWith('/issues')) return { items: rows };
+        if (path.endsWith('/resolve'))
+          return {
+            items: (body as { items: { anchor_id: string }[] }).items.map(({ anchor_id }) =>
+              anchor_id === 'a_old' ? { state: 'detached', last_seen_rev: 3 } : { state: 'ok', page_id: 'p_a', focus: [50, 20, 40, 10] }
+            ),
+          };
+        if (path.endsWith('/manifest')) return { pages: [{ pageId: 'p_a', elements: [{ id: 'e_new', bounds: [50, 20, 40, 10] }] }] };
+        if (path.endsWith('/anchors')) return { anchor_id: 'a_new' };
+        if (method === 'PATCH') rows[0].anchor_id = 'a_new';
+      },
+      async ({ window, calls, show, click, get }) => {
+        await show('?mode=links');
+        await until(() => window.document.querySelector('[data-missing]'));
+        assert.equal(window.document.querySelectorAll('[data-missing]').length, 2);
+        assert.ok(get('[data-missing] a').getAttribute('href')?.includes('rev=3'));
+        const move = '[data-reassign=l_1a_old]';
+        click(move);
+        await until(() => !get(move).hasAttribute('disabled'));
+        assert.ok(!calls.some((r) => r.method === 'PATCH'));
+        const img = get('.diagram-preview img');
+        Object.assign(img, { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 200 }) });
+        img.dispatchEvent(new window.MouseEvent('click', { clientX: 110, clientY: 45 }));
+        await until(() => window.document.querySelector('[data-diagram-focus]'));
+        click(move);
+        click(move);
+        await until(() => window.document.querySelector('[data-pin=a_new]'));
+        assert.deepEqual(calls.find((r) => r.path.endsWith('/anchors'))?.body, {
+          rev: 5,
+          target: { kind: 'element', pageId: 'p_a', elementId: 'e_new' },
+        });
+        assert.deepEqual(
+          calls.filter((r) => r.method === 'PATCH'),
+          [
+            {
+              method: 'PATCH',
+              path: '/api/diagrams/d_x/links/l_1a_old',
+              body: { from_anchor_id: 'a_old', anchor_id: 'a_new', rev: 5, epoch: 2 },
+            },
+          ]
+        );
+        assert.ok(get('[data-reassign=l_2a_old]').parentElement?.querySelector('[data-missing]'));
+        await show('?mode=links&rev=5');
+        await until(() => window.document.querySelector('.diagram-issue-list li'));
+        assert.ok(!window.document.querySelector('[data-reassign]'));
       }
     );
   });

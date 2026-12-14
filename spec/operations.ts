@@ -240,6 +240,15 @@ const SECTIONS = [
       params: DIAGRAM_PARAMS,
       body: { anchor_id: reqStr('対象ID'), issue_id: reqInt('課題ID'), role: reqStr('関連の種類') },
     }),
+    patch('diagram.reassign', DIAGRAM + '/links/{link}', '明示した課題リンクだけの位置を再指定する', {
+      params: { ...DIAGRAM_PARAMS, link: reqStr('関連ID') },
+      body: {
+        from_anchor_id: reqStr('変更前の対象ID'),
+        anchor_id: reqStr('選択した位置の対象ID'),
+        rev: reqInt('表示中の最新版'),
+        epoch: reqInt('編集世代'),
+      },
+    }),
     del('diagram.unlink', DIAGRAM + '/links/{link}', '図と課題の関連付けを解除する', {
       params: { ...DIAGRAM_PARAMS, link: reqStr('関連ID') },
     }),

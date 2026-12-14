@@ -169,6 +169,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
 
   if (panel === 'links' || panel === 'progress') {
     const progress = panel === 'progress';
+    const rev = revision.rev;
     const canEdit = !progress && !ctx.pinned && canLink(detail);
     let rows: Item[] = [];
     host.innerHTML = progress
@@ -225,15 +226,45 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           button.dataset.remove = item.id;
           button.textContent = '解除';
           button.onclick = () => {
-            button.disabled = true;
+            button.disabled = move.disabled = true;
             void write('/links/' + encodeURIComponent(item.id), 'DELETE')
               .then(reload)
               .catch(error)
               .finally(() => {
-                button.disabled = false;
+                button.disabled = move.disabled = false;
               });
           };
-          li.append(button);
+          const move = document.createElement('button');
+          move.type = 'button';
+          move.className = 'btn btn-sm';
+          move.dataset.reassign = item.id;
+          move.textContent = '位置を再指定';
+          move.setAttribute('aria-label', item.issue_key + '（' + label + '）の位置を再指定');
+          move.title = '図の新しい位置を選択してから、この関連だけを移動します';
+          move.onclick = () => {
+            move.disabled = button.disabled = true;
+            void ctx
+              .anchor()
+              .then(async (anchor_id) => {
+                if (!active() || !li.isConnected) return;
+                if (anchor_id === 'whole' || anchor_id === item.anchor_id)
+                  throw new Error('図をクリックして新しい位置を選択してください。');
+                if (rows.some((row) => row.issue_id === item.issue_id && row.role === item.role && row.anchor_id === anchor_id))
+                  throw new Error('この課題は選択した位置にすでに関連付けられています。');
+                await write('/links/' + encodeURIComponent(item.id), 'PATCH', {
+                  from_anchor_id: item.anchor_id,
+                  anchor_id,
+                  rev,
+                  epoch: diagram.epoch,
+                });
+                await reload();
+              })
+              .catch(error)
+              .finally(() => {
+                move.disabled = button.disabled = false;
+              });
+          };
+          li.append(move, button);
         }
         targets.set(progress ? item.issue_id : item.id, li);
         list.append(li);
@@ -246,7 +277,8 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           const label = progress
             ? '現在 · ' + (issues.length > 1 ? counts(issues) : [first.issue_key, extras(first, ctx)].filter(Boolean).join(' · '))
             : first.issue_key + (issues.length > 1 ? ' ほか' + (issues.length - 1) + '件' : '');
-          return { anchor, label, row: targets.get(progress ? first.issue_id : first.id)! };
+          const row = targets.get(progress ? first.issue_id : first.id)!;
+          return { anchor, label, row, relatedRows: progress ? undefined : linked.map((item) => targets.get(item.id)!) };
         })
       );
     }
