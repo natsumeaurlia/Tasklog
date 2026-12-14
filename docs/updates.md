@@ -8,14 +8,16 @@
 
 1. 署名付き更新に対応した公式 npm 版を使い、`npx tasklog-cli@latest deploy` で本体を配備します。新規デプロイでは、表示された URL を開き、CLI が発行した初回登録用の `SETUP_TOKEN` で管理者を登録します。
 2. CLI が「ワンクリック更新を有効にしますか？」と聞いたら `y` を選びます。既存環境なら、稼働中と同じ公式版の `npx tasklog-cli@<版> update --name <本体のWorker名>` で更新設定だけを追加できます。署名情報がない旧版からの初回アップグレードには通常の `deploy` が必要です。
-3. 必要に応じて公開 URL、Cloudflare のアカウント ID と、更新を任せるスペース管理者のログイン用ユーザー ID を入力します。URL は末尾にスラッシュのない HTTPS オリジンです。
+3. 必要に応じて公開 URL、Cloudflare のアカウント ID と、更新を任せるスペース管理者のログイン用ユーザー ID または登録済みメールアドレスを入力します。URL は末尾にスラッシュのない HTTPS オリジンです。
 4. 配備に使う `CLOUDFLARE_API_TOKEN` に既に [Account API Tokens Write](https://developers.cloudflare.com/api/accounts/tokens/methods/create/) があり、個別 Worker の編集権限を取得・検証できる場合、CLI が更新専用トークンを自動発行します。値は端末に表示しません。自動発行のためだけに配備用トークンの権限を広げる必要はありません。
 5. 通常の `wrangler login` などで発行権限がない場合は、Cloudflare で[個別の Worker に限定した API トークン](https://developers.cloudflare.com/workers/authorization/workers/)を作ります。対象は **Tasklog 本体の Worker だけ**、ロールは **Editor** です。CLI の非表示入力にこのトークンを渡します。初回の配備に使ったアカウント全体のトークンは使わないでください。
+
+**専用トークンの管理**　Editor には本体のコードを配備する権限があります。署名検証と管理者の承認は更新専用 Worker が行うため、トークン自体を使った直接配備には適用されません。本体から利用できる D1・R2 にも影響し得ます。手動で発行する場合は対象の Worker とロールを確認してください。漏えいが疑われるときは直ちに失効させ、配備履歴とデータへの影響を確認してください。
 
 CLI は本体のビルド ID、稼働中の版、D1・R2、管理者を照合してから、同じアカウントに `<本体名>-updates` を配備します。更新専用 Worker は公開 URL を持たず、本体と同じ D1 を使います。専用トークンはこの Worker のシークレットに保存します。CLI は専用トークンを標準入力で Wrangler に渡し、ローカルファイルには保存しません。トークンを変更するときも `update` を使います。新しいトークンへの切り替えを確認してから、使わなくなったトークンを Cloudflare で失効させてください。
 
 - 非対話で新規配備するときは、まず `deploy --yes` で本体を配備し、CLI が示す保存先の `SETUP_TOKEN` で管理者を登録します。自分で `SETUP_TOKEN` を指定した場合はその値を使います。その後、配備した版と同じ CLI で `update --yes` を実行します。管理者を登録済みの環境では `deploy --updates --yes` で本体の更新と設定をまとめて実行できます。
-- 非対話の更新設定には `CLOUDFLARE_ACCOUNT_ID`、`TASKLOG_ORIGIN`、`TASKLOG_UPDATE_OPERATOR` を環境変数で渡します。自動発行を使わない場合は `TASKLOG_UPDATE_TOKEN` も指定します。指定した値が優先されます。
+- 非対話の更新設定には `CLOUDFLARE_ACCOUNT_ID`、`TASKLOG_ORIGIN`、`TASKLOG_UPDATE_OPERATOR`（管理者のユーザー ID またはメールアドレス）を環境変数で渡します。自動発行を使わない場合は `TASKLOG_UPDATE_TOKEN` も指定します。指定した値が優先されます。
 - 本体の Worker 名は 55 文字以内です。追加の Worker と毎分の Cron Trigger が 1 つ必要です。配布物の検証と送信には CPU 時間を使います。[Workers の実行上限](https://developers.cloudflare.com/workers/platform/limits/) を確認し、事前に検証環境で試してください。特に Free プランの Cron は CPU 時間が短いため、上限に収まらない場合は手動で更新してください。
 - 複数の管理者を許可するときは対象 D1 の `users.id` を確認し、`INSERT OR IGNORE INTO update_operators(user_id) VALUES (<内部ID>)` を実行します。権限の取り消しは `DELETE FROM update_operators WHERE user_id = <内部ID>` です。管理者ロールだけでは更新できません。
 
@@ -74,6 +76,10 @@ DELETE FROM update_maintenance WHERE id = 1 AND owner = 'disable:<UUID>';
 旧版の CLI は、本体の `TASKLOG_VERSION_METADATA` を認識できず、ワンクリック更新が無効でも配備を中止することがあります。旧版へ戻すときは、先に上の手順で更新を無効にし、D1 のバックアップと旧版のスキーマ互換性を確認してください。対象タグの作業コピーで `void.config.ts` に現在の Worker 名、D1 の ID、R2 のバケット、ルート、`workers_dev`、`preview_urls` とその他のバインディングを引き継ぎます。`bun run deploy:dry-run` で確認してから `bun run deploy` します。コードを戻してもデータは元に戻りません。
 
 ## 失敗したとき
+
+管理者の権限が設定中に変わった場合、更新担当者と配備先の登録はどちらも確定しません。既存の登録は維持されます。有効な管理者を指定して `update` を実行し直してください。
+
+承認後、切り替え前にログアウトなどで権限の確認に失敗した場合、更新は自動で再開しません。許可された管理者がログインし、設定画面で同じパッチを改めて承認できます。
 
 設定時に Cron の登録に失敗しても、新しい更新専用 Worker がすでに稼働していることがあります。配備開始後は自動発行したトークンを残します。Cloudflare で配備履歴と Cron を確認し、必要に応じて同じ版の `update` で再設定してください。CLI が表示した名前のトークンは、使われていないことを確認してから失効させてください。
 

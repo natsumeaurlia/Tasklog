@@ -9,7 +9,8 @@ import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { configPath } from './config.ts';
 import type { Io, Ran } from './io.ts';
-import { UPDATE_HELP, UPDATER_TAG, setupUpdates, updaterAvailable, withMaintenance } from './update.ts';
+import { tables as TABLES } from './update-queries.ts';
+import { UPDATE_HELP, UPDATER_TAG, requireAdmin, updateCommand, setupUpdates, updaterAvailable, withMaintenance } from './update.ts';
 
 const HELP = [
   'この CLI に同梱した Tasklog を、自分の Cloudflare アカウントにデプロイします。同じコマンドで新しい版に更新できます。',
@@ -61,7 +62,6 @@ const TAG = 'tasklog-cli';
 const SCHEMA = ['issues', 'space_settings', 'wiki_revisions'];
 /** Where wrangler and Void record the migrations they applied. Without it, either would run every migration again. */
 const RECORD = 'd1_migrations';
-const TABLES = "SELECT name FROM sqlite_master WHERE type = 'table'";
 const MIGRATE = ['d1', 'migrations', 'apply', 'DB', '--remote'];
 /** wrangler names the bucket it creates `<name>-storage`, and R2 takes 63 characters. */
 const LONGEST_NEW_NAME = 55;
@@ -375,25 +375,20 @@ function executeSql(job: Job, statement: string) {
 }
 
 function update(job: Job, versionId?: string): string {
-  if (!job.supportsUpdates) return deployVersion(job);
+  // An older installation needs the lock table first. Never rely on that earlier survey to skip the lock.
+  if (!job.supportsUpdates) step(job, MIGRATE);
   return withMaintenance(
     (sql) => executeSql(job, sql),
     () => {
       if (fetchLive(job, true)?.versionId !== versionId) throw new Stop('配備先が変わりました。もう一度実行してください');
-      return deployVersion(job, versionId);
+      if (job.supportsUpdates) step(job, MIGRATE);
+      // Uploading a version preserves workers.dev, custom domains, routes and cron.
+      const uploaded = uploadVersion(job);
+      if (fetchLive(job, true)?.versionId !== versionId) throw new Stop('配備先が変わったため切り替えを中止しました');
+      switchVersion(job, uploaded);
+      return `Tasklog ${VERSION} に更新しました。`;
     }
   );
-}
-
-function deployVersion(job: Job, expected?: string): string {
-  // An update migrates first, so the new code never meets the old schema.
-  step(job, MIGRATE);
-  // `wrangler deploy` also resets how the Worker is reached: it turns workers.dev back on for someone who turned it
-  // off. Uploading a version and sending traffic to it leaves workers.dev, custom domains, routes and cron alone.
-  const versionId = uploadVersion(job);
-  if (expected && fetchLive(job, true)?.versionId !== expected) throw new Stop('配備先が変わったため切り替えを中止しました');
-  switchVersion(job, versionId);
-  return `Tasklog ${VERSION} に更新しました。`;
 }
 
 function uploadVersion(job: Job) {
@@ -493,6 +488,13 @@ export async function deploy(argv: readonly string[], io: Io, setupOnly = false)
       return 0;
     }
     const seen = survey(job);
+    if (yes && requested) {
+      if (seen.plan !== 'update')
+        throw new UsageError(
+          `初回は npx tasklog-cli@${VERSION} deploy --yes --name ${name} で配備し、管理者を登録してから ${updateCommand(name)} --yes を実行してください。`
+        );
+      requireAdmin((statement) => executeSql(job, statement), io.env.TASKLOG_UPDATE_OPERATOR);
+    }
     if (!yes) {
       if (!(await confirmed(job, seen.plan))) {
         io.err('中止しました');
@@ -509,7 +511,7 @@ export async function deploy(argv: readonly string[], io: Io, setupOnly = false)
       requested ||
       (offer && /^y(es)?$/i.test((await io.ask('更新専用 Worker を追加し、管理者のワンクリック更新を有効にしますか？ [y/N] ')).trim()))
     ) {
-      io.out('本体の配備は完了しました。更新設定だけをやり直す場合は tasklog update --name ' + name + ' を使ってください。');
+      io.out('本体の配備は完了しました。更新設定だけをやり直す場合は ' + updateCommand(name) + ' を使ってください。');
       await connectUpdater(job, !yes);
     }
     return 0;

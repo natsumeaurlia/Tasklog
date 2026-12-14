@@ -1,23 +1,21 @@
+import { and, between, desc, eq, exists, inArray, isNull, lt, notExists, sql } from 'drizzle-orm';
+import { sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { orm } from '../server/orm.ts';
+import { updateInstall as install, updateJobs as jobs } from '../server/schema.ts';
+import { authorized, available, fresh, now, running, runningJob } from '../server/update-queries.ts';
 import type { BUILD } from '../spec/build.ts';
-import { AVAILABLE_SQL, FRESH_SQL, OPERATOR_SQL, RUNNING_SQL, type Installation, type UpdateJob } from '../spec/updates.ts';
 import { cloudflare } from './cloudflare.ts';
 import { DEPLOYMENT_HEADER, deploymentHash, digest } from '../spec/deployment.ts';
 import { downloadBundle, findPatch, manifest } from './releases.ts';
 import type { UpdaterEnv, Release } from './types.ts';
 
-interface Job extends UpdateJob {
-  candidate_id: string;
-  actor: number;
-  session_id: number;
-  source_worker: string;
-  source_build: string;
-  target_build: string;
-  integrity: string;
-}
+type Job = typeof jobs.$inferSelect;
+type Installation = typeof install.$inferSelect;
+const migrations = sqliteTable('d1_migrations', { name: text().notNull() });
 
 type Sleep = (ms: number) => Promise<void>;
 interface Run {
-  query: <T>(sql: string, ...params: (string | number)[]) => Promise<T[]>;
+  db: ReturnType<typeof orm>;
   runId: string;
   runnerId: string;
 }
@@ -72,58 +70,107 @@ async function verify(
   return false;
 }
 
-const idle = `${AVAILABLE_SQL} AND NOT EXISTS (SELECT 1 FROM update_jobs WHERE ${RUNNING_SQL})`;
-const eligible = `created_at BETWEEN unixepoch()-1800 AND unixepoch() AND EXISTS (
-    SELECT 1 FROM update_install i WHERE i.id=1 AND i.runner_id=? AND ${FRESH_SQL}
-    AND i.worker_version=source_worker AND i.build_id=source_build AND i.candidate_id=update_jobs.candidate_id
-    AND i.target_version=update_jobs.target_version AND i.target_build=update_jobs.target_build AND i.integrity=update_jobs.integrity)`;
-async function claim({ query, runId, runnerId }: Run, job: Job) {
-  const pending = "status='queued' AND run_id IS NULL";
-  const id = job.id;
-  const claimed = (
-    await query<Job>(
-      `UPDATE update_jobs SET run_id=?,status='checking',reason=NULL,updated_at=unixepoch()
-    WHERE id=? AND ${pending} AND ${eligible} AND ${OPERATOR_SQL} RETURNING *`,
-      runId,
-      id,
-      runnerId,
-      job.actor,
-      job.session_id
+function eligible({ db, runnerId }: Run, job: Job) {
+  return and(
+    between(jobs.created_at, sql`${now} - 1800`, now),
+    authorized(job.actor, job.session_id),
+    exists(
+      db
+        .select({ id: install.id })
+        .from(install)
+        .where(
+          and(
+            eq(install.id, 1),
+            eq(install.runner_id, runnerId),
+            fresh,
+            eq(install.worker_version, jobs.source_worker),
+            eq(install.build_id, jobs.source_build),
+            eq(install.candidate_id, jobs.candidate_id),
+            eq(install.target_version, jobs.target_version),
+            eq(install.target_build, jobs.target_build),
+            eq(install.integrity, jobs.integrity)
+          )
+        )
     )
+  );
+}
+async function claim(run: Run, job: Job) {
+  const { db, runId, runnerId } = run;
+  const pending = and(eq(jobs.id, job.id), eq(jobs.status, 'queued'), isNull(jobs.run_id));
+  const claimed = (
+    await db
+      .update(jobs)
+      .set({ run_id: runId, status: 'checking', reason: null, updated_at: now })
+      .where(and(pending, eligible(run, job)))
+      .returning()
   ).at(0);
   if (!claimed)
-    await query(
-      `UPDATE update_jobs SET status='failed',reason='permission',updated_at=unixepoch() WHERE id=? AND ${pending} AND EXISTS (SELECT 1 FROM update_install WHERE runner_id=?)`,
-      id,
-      runnerId
-    );
+    await db
+      .update(jobs)
+      .set({ status: 'failed', reason: 'permission', updated_at: now })
+      .where(and(pending, exists(db.select({ id: install.id }).from(install).where(eq(install.runner_id, runnerId)))));
   return claimed;
 }
-async function checkMigrations({ query }: Run, names: string[]) {
-  const applied = await query<{ name: string }>('SELECT name FROM d1_migrations ORDER BY name');
+async function checkMigrations({ db }: Run, names: string[]) {
+  const applied = await db.select().from(migrations).orderBy(migrations.name);
   if (applied.length !== names.length || applied.some((row, i) => row.name !== names[i])) throw new Error('移行履歴が一致しません');
 }
-async function record(target: Run, source: Installation, reason: string | null, release?: Release) {
-  const candidate = release
-    ? await digest(
-        new TextEncoder().encode(
-          JSON.stringify([source.worker_version, source.build_id, release.version, release.buildId, release.integrity])
-        )
+
+async function candidateId(db: Run['db'], source: Installation, release: Release) {
+  // Reuse the replacement ID from renew_update_approval across subsequent checks of the same patch.
+  const retry = await db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(
+      and(
+        eq(jobs.source_worker, source.worker_version),
+        eq(jobs.source_build, source.build_id),
+        eq(jobs.target_version, release.version),
+        eq(jobs.target_build, release.buildId),
+        eq(jobs.integrity, release.integrity),
+        eq(jobs.status, 'failed'),
+        eq(jobs.reason, 'permission'),
+        isNull(jobs.target_worker)
       )
-    : null;
-  const set =
-    release && candidate
-      ? 'candidate_id=?,target_version=?,target_build=?,integrity=?,reason=NULL'
-      : "candidate_id=NULL,target_version=NULL,target_build=NULL,integrity=NULL,reason=NULLIF(?,'')";
-  const values = release && candidate ? [candidate, release.version, release.buildId, release.integrity] : [reason ?? ''];
-  await target.query(
-    `UPDATE update_install SET ${set},checked_at=unixepoch()
-    WHERE id=1 AND worker_version=? AND build_id=? AND runner_id=? AND ${idle}`,
-    ...values,
-    source.worker_version,
-    source.build_id,
-    target.runnerId
+    )
+    .orderBy(desc(sql`rowid`))
+    .limit(1)
+    .get();
+  return (
+    retry?.id ??
+    digest(
+      new TextEncoder().encode(
+        JSON.stringify([source.worker_version, source.build_id, release.version, release.buildId, release.integrity])
+      )
+    )
   );
+}
+
+async function record({ db, runnerId }: Run, source: Installation, reason: string | null, release?: Release) {
+  const candidate = release ? await candidateId(db, source, release) : null;
+  // A slower Cron invocation must not erase a newer observation or a renewed approval.
+  await db
+    .update(install)
+    .set({
+      candidate_id: candidate,
+      target_version: release?.version ?? null,
+      target_build: release?.buildId ?? null,
+      integrity: release?.integrity ?? null,
+      reason,
+      checked_at: now,
+    })
+    .where(
+      and(
+        eq(install.id, 1),
+        eq(install.worker_version, source.worker_version),
+        eq(install.build_id, source.build_id),
+        eq(install.runner_id, runnerId),
+        available,
+        notExists(runningJob),
+        source.checked_at === null ? isNull(install.checked_at) : eq(install.checked_at, source.checked_at),
+        source.candidate_id === null ? isNull(install.candidate_id) : eq(install.candidate_id, source.candidate_id)
+      )
+    );
 }
 
 export async function tick(
@@ -132,30 +179,25 @@ export async function tick(
 ) {
   const { origin, installer } = TARGET;
   const runId = crypto.randomUUID();
-  async function query<T>(sql: string, ...params: (string | number)[]) {
-    const statement = DB.prepare(sql);
-    const rows = await (params.length ? statement.bind(...params) : statement).all<T>();
-    return rows.results;
-  }
+  const db = orm(DB);
   const source = (
-    await query<Installation>(
-      `UPDATE update_install SET last_seen=unixepoch() WHERE id=1 AND runner_id IN (?,?) AND ${AVAILABLE_SQL} RETURNING *`,
-      TARGET.runnerId,
-      TARGET.previousRunnerId ?? TARGET.runnerId
-    )
+    await db
+      .update(install)
+      .set({ last_seen: now })
+      .where(and(eq(install.id, 1), inArray(install.runner_id, [TARGET.runnerId, TARGET.previousRunnerId ?? TARGET.runnerId]), available))
+      .returning()
   ).at(0);
   if (!source) return;
   // Pin this run to the registration it observed, even if setup finishes while a release is downloading.
   const runnerId = source.runner_id;
-  const target: Run = { query, runId, runnerId };
-  const pending = (await query<Job>(`SELECT * FROM update_jobs WHERE ${RUNNING_SQL} LIMIT 1`)).at(0);
+  const target: Run = { db, runId, runnerId };
+  const pending = await db.select().from(jobs).where(running).limit(1).get();
   if (pending && pending.status !== 'queued') {
     if (pending.status !== 'unknown')
-      await query(
-        "UPDATE update_jobs SET status='unknown',reason='timeout',updated_at=unixepoch() WHERE id=? AND status=? AND updated_at<unixepoch()-1200",
-        pending.id,
-        pending.status
-      );
+      await db
+        .update(jobs)
+        .set({ status: 'unknown', reason: 'timeout', updated_at: now })
+        .where(and(eq(jobs.id, pending.id), eq(jobs.status, pending.status), lt(jobs.updated_at, sql`${now} - 1200`)));
     return;
   }
   if (!pending && source.checked_at && Date.now() / 1000 - source.checked_at < (source.reason === 'check' ? 3600 : 86400)) return;
@@ -164,16 +206,13 @@ export async function tick(
   const worker = cloudflare(TARGET, UPDATE_TOKEN);
   let switching = false;
   let reason = 'check';
-  const finish = async (status: UpdateJob['status'], detail = '') => {
-    const rows = await query(
-      `UPDATE update_jobs SET status=?,reason=NULLIF(?,''),updated_at=unixepoch()
-      WHERE id=? AND run_id=? AND status IN ('checking','switching','verifying') RETURNING id`,
-      status,
-      detail,
-      job!.id,
-      runId
-    );
-    if (!rows.length) throw new Error('実行記録を保存できません');
+  const finish = async (status: Job['status'], detail: string | null = null) => {
+    const saved = await db
+      .update(jobs)
+      .set({ status, reason: detail, updated_at: now })
+      .where(and(eq(jobs.id, job!.id), eq(jobs.run_id, runId), inArray(jobs.status, ['checking', 'switching', 'verifying'])))
+      .returning({ id: jobs.id });
+    if (!saved.length) throw new Error('実行記録を保存できません');
   };
   try {
     const live = await liveBuild(origin, source.worker_version);
@@ -209,16 +248,11 @@ export async function tick(
     await worker.check(source.worker_version);
     // Claim the switch after the last Cloudflare read, immediately before the deployment POST.
     reason = 'permission';
-    const ready = await query(
-      `UPDATE update_jobs SET status='switching',target_worker=?,updated_at=unixepoch()
-      WHERE id=? AND run_id=? AND status='checking' AND ${eligible} AND ${OPERATOR_SQL} RETURNING id`,
-      uploaded,
-      job.id,
-      runId,
-      runnerId,
-      job.actor,
-      job.session_id
-    );
+    const ready = await db
+      .update(jobs)
+      .set({ status: 'switching', target_worker: uploaded, updated_at: now })
+      .where(and(eq(jobs.id, job.id), eq(jobs.run_id, runId), eq(jobs.status, 'checking'), eligible(target, job)))
+      .returning({ id: jobs.id });
     if (!ready.length) throw new Error('切り替えできません');
     switching = true;
     reason = 'verify';

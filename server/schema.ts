@@ -3,6 +3,7 @@
 // Drizzle writes a declared DEFAULT itself, so a column whose DEFAULT differs in older databases is declared without
 // one (see DEFAULT_DEPENDS_ON_DB_AGE in tests/unit/schema-parity.test.ts).
 import { sql } from 'drizzle-orm';
+import type { UpdateJob } from '../spec/updates.ts';
 import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
 import type {
   AiProvider,
@@ -593,3 +594,57 @@ export const issueWatchers = sqliteTable(
   },
   (t) => [primaryKey({ columns: [t.issue_id, t.user_id] })]
 );
+
+const epoch = sql`(unixepoch())`;
+
+export const updateOperators = sqliteTable('update_operators', {
+  user_id: integer().primaryKey(),
+});
+
+export const updateMaintenance = sqliteTable('update_maintenance', {
+  id: integer().primaryKey(),
+  owner: text().notNull(),
+  started_at: integer().notNull().default(epoch),
+});
+
+export const updateInstall = sqliteTable('update_install', {
+  id: integer().primaryKey(),
+  runner_id: text().notNull(),
+  last_seen: integer(),
+  worker_version: text().notNull(),
+  build_id: text().notNull(),
+  candidate_id: text(),
+  target_version: text(),
+  target_build: text(),
+  integrity: text(),
+  checked_at: integer(),
+  reason: text(),
+  registered_by: integer(),
+});
+
+export const updateNotices = sqliteTable(
+  'update_notices',
+  {
+    user_id: integer().notNull(),
+    target_version: text().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.user_id, t.target_version] })]
+);
+
+export const updateJobs = sqliteTable('update_jobs', {
+  id: text().primaryKey(),
+  candidate_id: text().notNull().unique(),
+  actor: integer().notNull(),
+  session_id: integer().notNull(),
+  source_worker: text().notNull(),
+  source_build: text().notNull(),
+  target_version: text().notNull(),
+  target_build: text().notNull(),
+  integrity: text().notNull(),
+  status: text().$type<UpdateJob['status']>().notNull(),
+  target_worker: text(),
+  run_id: text(),
+  reason: text(),
+  created_at: integer().notNull().default(epoch),
+  updated_at: integer().notNull().default(epoch),
+});

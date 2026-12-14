@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Io, Ran } from '../../cli/src/io.ts';
+import { tables as catalog } from '../../cli/src/update-queries.ts';
 import { main } from '../../cli/src/main.ts';
 import { UsageError } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
@@ -141,10 +142,14 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
       // wrangler moves into the folder, so a path that starts from here would lead it somewhere else.
       assert.equal(path.isAbsolute(dir), true, `${dir} starts from the folder of the caller`);
       // An argument with a space in it is quoted, so SQL that was split into words reads as another command.
-      const command = rest
-        .slice(0, at)
-        .map((arg) => (arg.includes(' ') ? JSON.stringify(arg) : arg))
-        .join(' ');
+      const statement = rest[at - 1];
+      const maintenance = statement.includes('update_maintenance') ? (statement.startsWith('DELETE') ? UNLOCK : LOCK) : undefined;
+      const command =
+        maintenance ??
+        rest
+          .slice(0, at)
+          .map((arg) => (arg.includes(' ') ? JSON.stringify(arg) : arg))
+          .join(' ');
       // Left to itself, wrangler takes its account and its target from the folder it runs in and from these variables.
       assert.deepEqual(rest.slice(at), ['--config', path.join(dir, 'wrangler.json'), '--cwd', dir], `${command} is not kept to its folder`);
       const config = JSON.parse(fs.readFileSync(rest[at + 1], 'utf8')) as Record<string, unknown>;
@@ -155,7 +160,7 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
       );
       calls.push({ command, config, dir, captured });
       if (options.broken) throw options.broken;
-      const answers = [options.wrangler?.[command] ?? OK].flat();
+      const answers = [options.wrangler?.[command] ?? (maintenance ? LOCK_RESULT : OK)].flat();
       const ran = answers[Math.min(calls.filter((call) => call.command === command).length, answers.length) - 1];
       const report = (options.reports ?? REPORTS)[command];
       if (ran.status === 0 && report !== undefined) {
@@ -173,7 +178,10 @@ const statusOf = (name: string) => `deployments status --name ${name} --json`;
 const viewOf = (name: string) => `versions view version-1 --name ${name} --json`;
 const STATUS_COMMAND = statusOf('tasklog');
 const VIEW_COMMAND = viewOf('tasklog');
-const TABLES_COMMAND = `d1 execute DB --remote --json --command "SELECT name FROM sqlite_master WHERE type = 'table'"`;
+const TABLES_COMMAND = `d1 execute DB --remote --json --command ${JSON.stringify(catalog)}`;
+const LOCK = 'acquire maintenance lock';
+const UNLOCK = 'release maintenance lock';
+const LOCK_RESULT = { ...OK, stdout: JSON.stringify([{ success: true, results: [{ id: 1 }] }]) };
 const tables = (...names: unknown[]): Ran => ({
   ...OK,
   stdout: JSON.stringify([{ results: names.map((name) => ({ name })), success: true }]),
@@ -186,6 +194,7 @@ const DEPLOY = 'deploy --tag tasklog-cli';
 const MIGRATE = 'd1 migrations apply DB --remote';
 const UPLOAD = 'versions upload';
 const SWITCH = 'versions deploy version-2@100% --yes';
+const LEGACY_UPDATE = [MIGRATE, LOCK, STATUS_COMMAND, VIEW_COMMAND, UPLOAD, STATUS_COMMAND, VIEW_COMMAND, SWITCH, UNLOCK];
 const existing = (bindings: unknown[] = TASKLOG_BINDINGS, name = 'tasklog') => ({
   [statusOf(name)]: STATUS,
   [viewOf(name)]: view(bindings),
@@ -265,6 +274,29 @@ describe('tasklog deploy', () => {
       assert.equal((await deploy(['--yes'], { wrangler: state, setup: 'never-rotate' })).setup, undefined);
   });
 
+  it('always checks the lock and live version, even if the initial survey predates update support', async () => {
+    const busy = await deploy(['--yes'], { wrangler: { ...existing(), [LOCK]: tables() } });
+    assert.equal(busy.code, 2);
+    assert.deepEqual(
+      busy.calls.map((call) => call.command),
+      [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, MIGRATE, LOCK]
+    );
+    const current = { ...existing(), [TABLES_COMMAND]: tables(RECORD, ...SCHEMA, 'update_maintenance') };
+    const changed = await deploy(['--yes'], { wrangler: { ...current, [STATUS_COMMAND]: [STATUS, STATUS, NO_WORKER] } });
+    assert.equal(changed.code, 1);
+    assert.match(changed.err, /切り替えを中止/);
+    assert.deepEqual(
+      changed.calls.map((call) => call.command),
+      [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, LOCK, STATUS_COMMAND, VIEW_COMMAND, MIGRATE, UPLOAD, STATUS_COMMAND, UNLOCK]
+    );
+    const stale = await deploy(['--yes'], { wrangler: { ...existing(), [STATUS_COMMAND]: [STATUS, NO_WORKER] } });
+    assert.equal(stale.code, 1);
+    assert.deepEqual(
+      stale.calls.map((call) => call.command),
+      [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, MIGRATE, LOCK, STATUS_COMMAND, UNLOCK]
+    );
+  });
+
   it('updates an install on the database and bucket it already uses, migrating before the upload', async () => {
     const run = await deploy(['--yes'], { wrangler: existing(), interactive: true });
 
@@ -273,11 +305,11 @@ describe('tasklog deploy', () => {
     // No `wrangler deploy` here: it would turn workers.dev back on for an install that turned it off.
     assert.deepEqual(
       run.calls.map((call) => call.command),
-      [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, MIGRATE, UPLOAD, SWITCH]
+      [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, ...LEGACY_UPDATE]
     );
     assert.deepEqual(
       run.calls.map((call) => call.captured),
-      [true, true, true, false, false, false]
+      [true, true, true, false, true, true, true, false, true, true, false, true]
     );
     // The lookups run before the database and the bucket are known.
     for (const call of run.calls.slice(0, 2)) {
@@ -345,7 +377,7 @@ describe('tasklog deploy', () => {
       // `wrangler deploy` ran to its end then. Again, it would turn workers.dev back on for someone who turned it off.
       assert.deepEqual(
         run.calls.map((call) => call.command),
-        [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, MIGRATE, UPLOAD, SWITCH]
+        [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, ...LEGACY_UPDATE]
       );
       assert.equal(run.out, `Tasklog ${VERSION} に更新しました。`);
     }
@@ -426,7 +458,7 @@ describe('tasklog deploy', () => {
       const run = await deploy(['--yes'], { wrangler: { ...existing(), [TABLES_COMMAND]: found } });
 
       assert.equal(run.code, 0);
-      assert.equal(run.calls.at(-1)!.command, SWITCH);
+      assert.equal(run.calls.at(-2)!.command, SWITCH);
     }
   });
 
@@ -468,7 +500,7 @@ describe('tasklog deploy', () => {
     });
     assert.equal(updated.code, 0);
     assert.deepEqual(updated.asked, [`Worker「team-tasklog」を Tasklog ${VERSION} に更新します。実行しますか？ [y/N] `]);
-    assert.equal(updated.calls.at(-1)!.command, SWITCH);
+    assert.equal(updated.calls.at(-2)!.command, SWITCH);
   });
 
   it('refuses a name Cloudflare would not take, before running wrangler', async () => {
@@ -728,7 +760,7 @@ describe('tasklog deploy', () => {
         assert.equal(run.code, 1, failing);
         if (run.setup) assert.ok(!run.out.includes(run.setup));
         else assert.equal(run.out, '', failing);
-        assert.equal(run.calls.at(-1)!.command, failing);
+        assert.equal(run.calls.at([UPLOAD, SWITCH].includes(failing) ? -2 : -1)!.command, failing);
         assert.match(run.err, said, failing);
       }
     }
@@ -782,7 +814,7 @@ describe('tasklog deploy', () => {
     const run = await deploy(['--yes'], { wrangler: existing(), reports: { [UPLOAD]: uploads } });
 
     assert.equal(run.code, 0);
-    assert.equal(run.calls.at(-1)!.command, SWITCH);
+    assert.equal(run.calls.at(-2)!.command, SWITCH);
   });
 
   it('sends no traffic to a version it cannot identify', async () => {
@@ -791,7 +823,7 @@ describe('tasklog deploy', () => {
       const run = await deploy(['--yes'], { wrangler: existing(), reports: report });
 
       assert.equal(run.code, 1);
-      assert.equal(run.calls.at(-1)!.command, UPLOAD);
+      assert.equal(run.calls.at(-2)!.command, UPLOAD);
       assert.match(run.err, /アップロードした版を読み取れませんでした/);
     }
   });
@@ -814,7 +846,7 @@ describe('tasklog deploy', () => {
       // It looks again once the person agrees, since the question can wait for minutes.
       assert.deepEqual(
         agreed.calls.map((call) => call.command),
-        [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, MIGRATE, UPLOAD, SWITCH]
+        [STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, STATUS_COMMAND, VIEW_COMMAND, TABLES_COMMAND, ...LEGACY_UPDATE]
       );
       // Looking again starts without the ids. The steps that follow must have them back.
       for (const call of agreed.calls.slice(-3)) {

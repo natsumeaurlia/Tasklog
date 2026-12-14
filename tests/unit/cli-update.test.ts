@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Io } from '../../cli/src/io.ts';
-import { withMaintenance } from '../../cli/src/update.ts';
+import { register } from '../../cli/src/update-queries.ts';
+import { requireAdmin, withMaintenance } from '../../cli/src/update.ts';
 import { issueUpdateToken } from '../../cli/src/update-token.ts';
 import { main } from '../../cli/src/main.ts';
 import { terminalIo } from '../../cli/src/terminal.ts';
@@ -222,6 +223,9 @@ async function fixture(failure?: Failure) {
   return {
     sqlite,
     runner,
+    login: () => {
+      headers.Cookie = sessionCookieFor(sqlite, actor);
+    },
     approve,
     switches,
     requests: () => requests,
@@ -299,6 +303,48 @@ describe('Cloudflare update Worker', () => {
       assert.equal(f.installed().worker_version, 'original');
     }
   });
+  it('does not let a slow failed check clear a newer successful candidate', async () => {
+    for (const checked of ['NULL', '1']) {
+      const f = await fixture();
+      f.sqlite.exec(`UPDATE update_install SET checked_at=${checked}`);
+      const fetch = globalThis.fetch;
+      let first = true;
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (first) {
+          first = false;
+          await f.run();
+          assert.ok(f.installed().candidate_id);
+          throw new Error('late failure');
+        }
+        return fetch(url, init);
+      }) as typeof fetch;
+      await assert.rejects(f.run(), /late failure/);
+      assert.equal(f.installed().reason, null);
+      await f.approve();
+    }
+  });
+  it('requires a new approval after losing the session, including after another check of the same patch', async () => {
+    const f = await fixture();
+    await f.run();
+    const first = f.installed().candidate_id;
+    await f.approve();
+    f.sqlite.exec('DELETE FROM sessions');
+    await f.run();
+    assert.equal(f.job().reason, 'permission');
+    const retry = f.installed().candidate_id;
+    assert.ok(retry);
+    assert.notEqual(retry, first);
+    f.sqlite.exec('UPDATE update_install SET checked_at=NULL');
+    await f.run();
+    assert.equal(f.installed().candidate_id, retry);
+    assert.deepEqual(f.switches, []);
+    f.login();
+    await f.approve();
+    await f.run();
+    assert.deepEqual(f.switches, ['uploaded']);
+    assert.equal(f.sqlite.prepare('SELECT count(*) AS n FROM update_jobs').get()!.n, 2);
+  });
+
   it('keeps the previous registration usable on a partial install but rejects stale results after reconfiguration', async () => {
     const f = await fixture();
     const next = { ...f.runner, TARGET: { ...target, runnerId: 'new', previousRunnerId: target.runnerId } };
@@ -375,6 +421,57 @@ describe('updater installation', () => {
     await f.run();
     await f.approve();
     assert.throws(() => withMaintenance(sql, () => assert.fail()), /配備が進行中/);
+  });
+
+  it('cleans up a committed lock on response loss without removing a different owner', async () => {
+    const { sqlite } = await seededEnv();
+    function loseReply(statement: string) {
+      const rows = sqlite.prepare(statement).all();
+      if (statement.startsWith('INSERT')) throw new Error('lost reply');
+      return rows;
+    }
+    assert.throws(() => withMaintenance(loseReply, () => assert.fail()), /lost reply/);
+    assert.equal(sqlite.prepare('SELECT owner FROM update_maintenance').get(), undefined);
+    sqlite.exec("INSERT INTO update_maintenance(id,owner) VALUES(1,'other')");
+    assert.throws(() => withMaintenance(loseReply, () => assert.fail()), /lost reply/);
+    assert.equal(sqlite.prepare('SELECT owner FROM update_maintenance').get()!.owner, 'other');
+    sqlite.exec('DELETE FROM update_maintenance');
+    assert.throws(
+      () =>
+        withMaintenance(
+          (statement) => {
+            if (statement.startsWith('DELETE')) throw new Error('unreachable');
+            return loseReply(statement);
+          },
+          () => assert.fail()
+        ),
+      (error: Error) => {
+        const { owner } = sqlite.prepare('SELECT owner FROM update_maintenance').get()!;
+        return error.message.includes(String(owner)) && error.message.includes('update_maintenance') && error.message.includes('削除');
+      }
+    );
+  });
+  it('finds an active admin by exact email even with an empty user ID', async () => {
+    const { sqlite } = await seededEnv();
+    const actor = userIdOf(sqlite, 'admin');
+    const sql = (statement: string) => sqlite.prepare(statement).all();
+    sqlite.prepare("UPDATE users SET user_id='',email=? WHERE id=?").run("管理者'例@example.com", actor);
+    assert.equal(requireAdmin(sql, "管理者'例@EXAMPLE.COM"), actor);
+    for (const login of ['', "a'OR'1'='1@example.com", '管理者@example.com', "admin' OR 1=1"]) {
+      assert.throws(() => requireAdmin(sql, login), /管理者/);
+    }
+    sqlite.prepare("UPDATE users SET role='member' WHERE id=?").run(actor);
+    assert.throws(() => requireAdmin(sql, "管理者'例@example.com"), /管理者/);
+  });
+  it('rolls the installation back when registering the operator fails', async () => {
+    const { sqlite } = await seededEnv();
+    const actor = userIdOf(sqlite, 'admin');
+    sqlite.exec("CREATE TRIGGER refuse_operator BEFORE INSERT ON update_operators BEGIN SELECT RAISE(ABORT, 'refused'); END;");
+    assert.throws(() => sqlite.prepare(register('new', 'v', 'build', actor)).all(), /refused/);
+    assert.equal(sqlite.prepare('SELECT * FROM update_install').get(), undefined);
+    sqlite.exec("INSERT INTO update_install(id,runner_id,worker_version,build_id) VALUES (1,'previous','old','old')");
+    assert.throws(() => sqlite.prepare(register('new', 'v', 'build', actor)).all(), /refused/);
+    assert.equal(sqlite.prepare('SELECT runner_id FROM update_install').get()!.runner_id, 'previous');
   });
 
   it('never issues an account-wide credential and revokes a token if its returned scope is wrong', async () => {
@@ -484,11 +581,16 @@ describe('updater installation', () => {
               resources: { bindings: [{ name: 'DB', type: 'd1', database_id: failAt === 'db' ? 'other' : 'database' }] },
             });
           }
+          if (command[0] === 'versions' && command[1] === 'upload') {
+            writeFileSync(env!.WRANGLER_OUTPUT_FILE_PATH, JSON.stringify({ type: 'version-upload', version_id: 'original' }));
+            return answerJson({});
+          }
+          if (command[0] === 'versions' && command[1] === 'deploy') return answerJson({});
           if (command[0] === 'd1' && command[1] === 'migrations' && !setupOnly) return answerJson({});
           if (command[0] === 'd1' && command[1] === 'execute') {
             const sql = command.at(-1)!;
             const results = sql.includes('sqlite_master')
-              ? ['issues', 'space_settings', 'wiki_revisions', 'd1_migrations'].map((name) => ({ name }))
+              ? ['issues', 'space_settings', 'wiki_revisions', 'd1_migrations', 'update_maintenance'].map((name) => ({ name }))
               : sqlite.prepare(sql).all();
             return answerJson([{ success: true, results }]);
           }
@@ -517,6 +619,13 @@ describe('updater installation', () => {
         return answer({ resources: { bindings } });
       }) as typeof fetch;
       try {
+        if (!setupOnly) {
+          assert.equal(await main(['deploy', '--updates', '--yes'], io), 2);
+          assert.equal(exists, false);
+          assert.ok(outputs.at(-1)?.includes(`npx tasklog-cli@${VERSION} deploy --yes`));
+          assert.ok(outputs.at(-1)?.includes(`npx tasklog-cli@${VERSION} update --name tasklog --yes`));
+          exists = true;
+        }
         assert.equal(await main(setupOnly ? ['update', '--yes'] : ['deploy', '--updates', '--yes'], io), 0, outputs.join());
         assert.ok(config);
         assert.equal(config.database, 'database');
@@ -536,9 +645,11 @@ describe('updater installation', () => {
           }
           failAt = '';
           assert.equal(await main(['update', '--yes'], io), 0, outputs.join());
+          const registered = sqlite.prepare('SELECT * FROM update_install').get();
           failAt = 'demote';
           assert.equal(await main(['update', '--yes'], io), 2);
           assert.match(outputs.at(-1)!, /更新担当者の登録/);
+          assert.deepEqual(sqlite.prepare('SELECT * FROM update_install').get(), registered);
           assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
         } else {
           for (failAt of ['preflight', 'cron']) {
@@ -546,6 +657,7 @@ describe('updater installation', () => {
             assert.equal(revoked, 1);
             assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
           }
+          assert.ok(outputs.at(-2)?.includes(`npx tasklog-cli@${VERSION} update --name tasklog`));
           assert.match(outputs.join(), /tasklog-updates-[0-9a-f]{8}.*失効/);
         }
         assert.doesNotMatch(outputs.join(), /worker-only|deploy-only/);

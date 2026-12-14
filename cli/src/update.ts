@@ -2,10 +2,10 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { UsageError } from '../../spec/client.ts';
 import { DEPLOYMENT_HEADER, deploymentHash } from '../../spec/deployment.ts';
-import { RUNNING_SQL } from '../../spec/updates.ts';
 import { VERSION } from '../../spec/version.ts';
 import { cloudflare } from '../../updater/cloudflare.ts';
 import type { Installer, Target } from '../../updater/types.ts';
+import { administrator, lock, pendingJob, register, registration, unlock } from './update-queries.ts';
 import { issueUpdateToken } from './update-token.ts';
 import type { Io } from './io.ts';
 
@@ -14,7 +14,7 @@ export const UPDATE_HELP = [
   '登録済みの Tasklog に更新専用 Worker を接続します。Tasklog 本体は配備しません。',
   '使い方: tasklog update [--name <Worker 名>] [--yes]',
   '稼働中の版と同じ公式 CLI を使ってください。配備先、許可する管理者、専用トークンを順に確認します。',
-  '非対話実行では CLOUDFLARE_ACCOUNT_ID、TASKLOG_ORIGIN、TASKLOG_UPDATE_OPERATOR を設定してください。',
+  '非対話実行では CLOUDFLARE_ACCOUNT_ID、TASKLOG_ORIGIN、TASKLOG_UPDATE_OPERATOR（管理者のユーザー ID またはメールアドレス）を設定してください。',
   'TASKLOG_UPDATE_TOKEN がないときは、配備用 API トークンに発行権限があれば本体専用トークンを作成します。',
 ].join('\n');
 
@@ -36,16 +36,42 @@ interface Installation {
   sql: (statement: string) => Record<string, unknown>[];
   prepare: (name: string, config: string) => (token: string) => void;
 }
+export function updateCommand(name: string) {
+  return `npx tasklog-cli@${VERSION} update --name ${name}`;
+}
+
 export function withMaintenance<T>(sql: Installation['sql'], work: () => T): T {
   const owner = crypto.randomUUID();
-  const lock = sql(`INSERT OR IGNORE INTO update_maintenance (id,owner)
-    SELECT 1,'${owner}' WHERE NOT EXISTS (SELECT 1 FROM update_jobs WHERE ${RUNNING_SQL}) RETURNING id`);
-  if (!lock.length) throw new UsageError('更新、無効化または手動配備が進行中です。update_jobs と update_maintenance を確認してください');
+  let acquired: boolean | undefined;
   try {
+    acquired = sql(lock(owner)).length === 1;
+    if (!acquired) throw new UsageError('更新、無効化または手動配備が進行中です。update_jobs と update_maintenance を確認してください');
     return work();
   } finally {
-    sql(`DELETE FROM update_maintenance WHERE id=1 AND owner='${owner}'`);
+    // A lost response can leave a committed INSERT. Only the owner generated here may be released.
+    if (acquired !== false) releaseMaintenance(sql, owner, acquired);
   }
+}
+
+function releaseMaintenance(sql: Installation['sql'], owner: string, acquired = false) {
+  const recovery = new UsageError(
+    `ロックの解放を確認できません。配備と更新が停止していることを確認し、D1 の update_maintenance で owner が ${owner} の行だけを削除してください。`
+  );
+  let released;
+  try {
+    released = sql(unlock(owner));
+  } catch {
+    throw recovery;
+  }
+  if (acquired && released.length !== 1) throw recovery;
+}
+
+export function requireAdmin(sql: Installation['sql'], operator: string | undefined) {
+  if (!operator || !(/^[\w.-]+$/.test(operator) || /^[^\s@\0]+@[^\s@\0]+$/.test(operator)))
+    throw new UsageError('TASKLOG_UPDATE_OPERATOR に管理者のユーザー ID またはメールアドレスを指定してください');
+  const actor = sql(administrator(operator)).at(0)?.id;
+  if (typeof actor !== 'number' || !Number.isSafeInteger(actor)) throw new UsageError('有効なスペース管理者を指定してください');
+  return actor;
 }
 
 export async function setupUpdates(install: Installation) {
@@ -63,11 +89,12 @@ export async function setupUpdates(install: Installation) {
   if (!origin.startsWith('https://') || new URL(origin).origin !== origin)
     throw new UsageError('末尾に / のない HTTPS オリジンを指定してください');
   const account = await input('CLOUDFLARE_ACCOUNT_ID', 'Cloudflare のアカウント ID');
-  const operator = await input('TASKLOG_UPDATE_OPERATOR', '管理者を登録してから、更新を許可する管理者のユーザー ID を入力してください。');
-  if (!/^[\w.-]+$/.test(operator)) throw new UsageError('ユーザー ID を確認してください');
-  const actor = sql(`SELECT id FROM users WHERE user_id='${operator}' AND role='admin' AND status='active'`).at(0)?.id;
-  if (typeof actor !== 'number' || !Number.isSafeInteger(actor)) throw new UsageError('有効なスペース管理者を指定してください');
-  if (sql(`SELECT id FROM update_jobs WHERE ${RUNNING_SQL} LIMIT 1`).length) throw new UsageError('前の更新の結果を確認してください');
+  const operator = await input(
+    'TASKLOG_UPDATE_OPERATOR',
+    '管理者を登録してから、更新を許可する管理者のユーザー ID またはメールアドレスを入力してください。'
+  );
+  const actor = requireAdmin(sql, operator);
+  if (sql(pendingJob).length) throw new UsageError('前の更新の結果を確認してください');
   const health = await fetch(origin + '/api/health', { redirect: 'error', signal: AbortSignal.timeout(15000) });
   if (!health.ok) throw new UsageError('稼働状態を確認できません');
   if (health.headers.get(DEPLOYMENT_HEADER) !== (await deploymentHash(versionId)))
@@ -97,7 +124,7 @@ export async function setupUpdates(install: Installation) {
     await cloudflare(target, token).check(versionId);
     withMaintenance(sql, () => {
       // Keep the currently enrolled identity valid even if D1 fails after Wrangler has replaced the Worker.
-      const previous = sql('SELECT runner_id FROM update_install WHERE id=1').at(0)?.runner_id;
+      const previous = sql(registration).at(0)?.runner_id;
       if (typeof previous === 'string') target.previousRunnerId = previous;
       const updater = name + '-updates';
       const config = path.join(dir, 'updater.json');
@@ -121,26 +148,15 @@ export async function setupUpdates(install: Installation) {
       state.started = true;
       deploy(token);
       if (issued) io.out('更新専用トークン「' + issued.label + '」を作成し、更新専用 Worker に設定しました。');
-      const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
-      const enrolled = sql(`INSERT INTO update_install(id,runner_id,worker_version,build_id)
-    SELECT 1,${quote(target.runnerId)},${quote(versionId)},${quote(build.buildId)}
-    WHERE NOT EXISTS (SELECT 1 FROM update_jobs WHERE ${RUNNING_SQL})
-    ON CONFLICT(id) DO UPDATE SET runner_id=excluded.runner_id,worker_version=excluded.worker_version,build_id=excluded.build_id,
-      candidate_id=NULL,target_version=NULL,target_build=NULL,integrity=NULL,checked_at=NULL,reason=NULL,last_seen=NULL RETURNING id`);
-      if (enrolled.length !== 1) throw new UsageError('実行中の更新を確認してください');
-      sql(`INSERT OR IGNORE INTO update_operators(user_id) SELECT id FROM users WHERE id=${actor} AND role='admin' AND status='active'`);
-      if (
-        !sql(`SELECT o.user_id FROM update_operators o JOIN users u ON u.id=o.user_id
-        WHERE u.id=${actor} AND u.role='admin' AND u.status='active'`).length
-      )
-        throw new UsageError('更新担当者の登録を確認できませんでした');
+      if (sql(register(target.runnerId, versionId, build.buildId, actor)).length !== 1)
+        throw new UsageError('更新担当者の登録を確認できませんでした。管理者の権限と実行中の更新を確認してください');
       io.out(`更新専用 Worker「${updater}」を設定しました。次の定期実行で更新を確認します。`);
     });
   } catch (err) {
     if (!state.started) await issued?.revoke();
     else if (issued)
       io.err(
-        `配備状況と Cron を確認し、tasklog update --name ${name} で再設定してください。専用トークン「${issued.label}」は未使用と確認できた場合だけ失効させてください。`
+        `配備状況と Cron を確認し、${updateCommand(name)} で再設定してください。専用トークン「${issued.label}」は未使用と確認できた場合だけ失効させてください。`
       );
     throw err;
   }
