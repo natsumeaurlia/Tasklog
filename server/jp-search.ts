@@ -496,18 +496,25 @@ export async function reindexIssue(db: D1Database, issueId: number): Promise<voi
   });
 }
 
-// The initial count and subsequent cache checks must see the same published rows.
+// Without an active import the rowid gives the boundary directly. Otherwise seek once
+// per published project, so a large unfinished import never becomes a scan of its rows.
+function publishedBound(table: 'issues' | 'wikis' | 'documents', aggregate: 'MIN' | 'MAX') {
+  return `CASE WHEN EXISTS (SELECT 1 FROM projects WHERE importing = 1)
+    THEN (SELECT ${aggregate}((SELECT ${aggregate}(id) FROM ${table} WHERE project_id = p.id)) FROM projects p WHERE p.importing = 0)
+    ELSE (SELECT ${aggregate}(id) FROM ${table}) END`;
+}
+
 const BACKFILL_BOUNDS = `
-  (SELECT id FROM issues WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS issue_min,
-  (SELECT id FROM issues WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS issue_max,
+  ${publishedBound('issues', 'MIN')} AS issue_min,
+  ${publishedBound('issues', 'MAX')} AS issue_max,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
-  (SELECT id FROM wikis WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS wiki_min,
-  (SELECT id FROM wikis WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS wiki_max,
+  ${publishedBound('wikis', 'MIN')} AS wiki_min,
+  ${publishedBound('wikis', 'MAX')} AS wiki_max,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
-  (SELECT id FROM documents WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS doc_min,
-  (SELECT id FROM documents WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS doc_max,
+  ${publishedBound('documents', 'MIN')} AS doc_min,
+  ${publishedBound('documents', 'MAX')} AS doc_max,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
   (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max,
   (SELECT import_epoch FROM space_settings WHERE id = 1) AS import_epoch`;
@@ -775,17 +782,36 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
     }
   }
 
+  // A second handle can fill the gap between the check and the read. Never cache the stale bounds.
+  verifiedDbs.delete(db);
+  if (!entries.length) return 0;
   if (hitLimit) {
-    verifiedDbs.delete(db);
-    await db.prepare('UPDATE space_settings SET import_epoch = import_epoch + 1 WHERE id = 1').run();
+    try {
+      await db.prepare('UPDATE space_settings SET import_epoch = import_epoch + 1 WHERE id = 1').run();
+    } catch (err) {
+      // A partial write without invalidation could hide the remaining gap from another handle.
+      console.warn('Search index backfill deferred:', err);
+      return 0;
+    }
   }
-  if (entries.length > 0) {
-    await upsertSearchIndexBatch(db, entries);
-  }
-  if (!hitLimit && entries.length === 0 && verifiedState !== undefined) {
-    verifiedDbs.set(db, verifiedState);
-  } else {
-    verifiedDbs.delete(db);
+  await upsertSearchIndexBatch(db, entries);
+  if (!hitLimit && verifiedState) {
+    const row = await db.prepare(`SELECT ${BACKFILL_BOUNDS}`).first<BoundaryCheckRow>();
+    if (
+      row &&
+      row.import_epoch === verifiedState.epoch &&
+      row.issue_min === verifiedState.issueMin &&
+      row.issue_max === verifiedState.issueMax &&
+      row.wiki_min === verifiedState.wikiMin &&
+      row.wiki_max === verifiedState.wikiMax &&
+      row.doc_min === verifiedState.docMin &&
+      row.doc_max === verifiedState.docMax &&
+      !boundaryMismatch(row.issue_min, row.issue_max, row.meta_issue_min, row.meta_issue_max) &&
+      !boundaryMismatch(row.wiki_min, row.wiki_max, row.meta_wiki_min, row.meta_wiki_max) &&
+      !boundaryMismatch(row.doc_min, row.doc_max, row.meta_doc_min, row.meta_doc_max)
+    ) {
+      verifiedDbs.set(db, verifiedFromBounds(row));
+    }
   }
   return entries.length;
 }

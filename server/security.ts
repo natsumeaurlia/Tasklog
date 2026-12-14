@@ -89,7 +89,7 @@ function isCsrfExemptPath(pathname: string): boolean {
  * The session cookie cancels them, since resolveRequestGate signs in with it when the key or token does not work.
  * It is matched on the raw header because parseCookies throws on a value it cannot decode.
  */
-function hasAuthHeaderWithoutSession(request: Request): boolean {
+export function hasAuthHeaderWithoutSession(request: Request): boolean {
   const header = request.headers.get('X-API-Key') || request.headers.get('Authorization');
   return Boolean(header) && !/(?:^|;)\s*tasklog_session\s*=/.test(request.headers.get('Cookie') ?? '');
 }

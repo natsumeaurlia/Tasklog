@@ -1,6 +1,6 @@
 import '../css/share.css';
 import '../css/drafts-conflict.css';
-import { api, bindStarButtons, copyText, esc, formatDateTime, ICONS, state, toast, toggleAnchoredMenu } from '../api.ts';
+import { api, bindStarButtons, copyText, esc, formatDateTime, ICONS, isShareLink, state, toast, toggleAnchoredMenu } from '../api.ts';
 import type { ApiData } from '../api.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
@@ -50,7 +50,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
     const wikis = listData.wikis || [];
     const tags = listData.tags || [];
 
-    if (linkedPageName && !wikis.some((w: ApiData) => w.name === linkedPageName)) {
+    if (linkedPageName && !isShareLink() && !wikis.some((w: ApiData) => w.name === linkedPageName)) {
       mode = 'new';
       newPageName = linkedPageName;
     }
@@ -191,19 +191,19 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
               <h2 style="margin:0;font-size:17px;font-weight:700;color:#222;">${esc(currentWiki.name)}</h2>
               ${currentWiki.is_internal ? `<span class="wiki-internal-badge">${ICONS.lock} 社内限定</span>` : ''}
               <button type="button" class="btn-circle" id="wiki-copy-btn" title="ページ名とURLをコピー">${ICONS.copy}</button>
-              <button type="button" class="star-btn ${currentWiki.star_count > 0 ? 'starred' : ''}" data-star-type="wiki" data-star-id="${currentWiki.id}">
+              <button type="button" class="star-btn ${currentWiki.star_count > 0 ? 'starred' : ''}" data-star-type="wiki" data-needs="member" data-star-id="${currentWiki.id}">
                 ${currentWiki.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${currentWiki.star_count || 0}</span>
               </button>
             </div>
           </div>
 
           <div class="flex justify-end items-center gap-2 mb-3" style="position:relative;">
-            <button type="button" class="btn-pill" id="wiki-edit-btn">${ICONS.edit} 編集</button>
-            <label class="btn-pill" style="cursor:pointer;">
+            <button type="button" class="btn-pill" id="wiki-edit-btn" data-needs="member">${ICONS.edit} 編集</button>
+            <label class="btn-pill" data-needs="member" style="cursor:pointer;">
               ${ICONS.paperclip} ファイルを添付
               <input type="file" id="wiki-attach-input" style="display:none;" />
             </label>
-            <button type="button" class="btn-circle" id="wiki-more-btn" title="履歴・削除">${ICONS.dots}</button>
+            <button type="button" class="btn-circle" id="wiki-more-btn" data-needs="member" title="履歴・削除">${ICONS.dots}</button>
           </div>
 
           <div class="card">
@@ -243,7 +243,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
         <div>
           <div class="bl-section-head">
             <strong style="font-size:15px;">Wiki</strong>
-            <button type="button" class="btn-pill" id="wiki-new-btn">+ Wikiの追加</button>
+            <button type="button" class="btn-pill" id="wiki-new-btn" data-needs="member">+ Wikiの追加</button>
           </div>
           ${mainHtml}
         </div>

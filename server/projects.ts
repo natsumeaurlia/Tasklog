@@ -22,6 +22,7 @@ export async function projectRole(db: D1Database, user: AuthUser, projectId: num
     .bind(user.id, projectId)
     .first<{ importing: number; role: UserRole | null }>();
   if (!row || row.importing) return null;
+  if (user.link) return user.link.project_id === projectId ? 'guest' : null;
   if (user.role === 'admin') return 'admin';
   if (!row.role) return null;
   // A stored `admin` can outlive the user's demotion to guest, or arrive with an import.
@@ -93,6 +94,7 @@ export function visibleInternalWhere(user: AuthUser, projectCol: SQLWrapper, int
 export function visibleProjectsWhere(user: AuthUser, column: SQLWrapper): SQL {
   const visible = alias(projects, 'visible_project');
   const published = qb.select({ id: visible.id }).from(visible).where(eq(visible.importing, 0));
+  if (user.link) return and(eq(column, user.link.project_id), inArray(column, published))!;
   if (user.role === 'admin') return inArray(column, published);
   return inArray(
     column,
@@ -201,13 +203,13 @@ export async function deleteProjectResource(
   c: CloudContext,
   guard: ProjectGuard,
   table: string,
-  { idCol = 'id', checkZeroId = false }: { idCol?: string; checkZeroId?: boolean } = {}
+  { idCol = 'id', checkZeroId = false, notFoundMessage }: { idCol?: string; checkZeroId?: boolean; notFoundMessage?: string } = {}
 ): Promise<Response> {
   if (guard.denied) return guard.denied;
   const id = digitsParam(c, 'id');
-  if (id === null || (checkZeroId && !Number(id))) return apiNotFound(c);
-  await c.env.DB.prepare(`DELETE FROM ${table} WHERE ${idCol} = ? AND project_id = ?`).bind(Number(id), guard.project.id).run();
-  return json({ ok: true });
+  if (id === null || (checkZeroId && !Number(id))) return notFoundMessage ? error(notFoundMessage, 404) : apiNotFound(c);
+  const res = await c.env.DB.prepare(`DELETE FROM ${table} WHERE ${idCol} = ? AND project_id = ?`).bind(Number(id), guard.project.id).run();
+  return notFoundMessage && !res.meta.changes ? error(notFoundMessage, 404) : json({ ok: true });
 }
 
 // `.` and `..` are read as path steps in a page URL. Pages are looked up by name before id, so a guest's

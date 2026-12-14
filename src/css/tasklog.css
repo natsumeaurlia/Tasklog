@@ -2882,6 +2882,38 @@ textarea.form-control {
   flex-shrink: 0;
   text-align: center;
 }
+/* Checklist items under their issue: a fold button on the issue, and a thin grey bar per item */
+.gantt-item-fold {
+  border: none;
+  background: none;
+  padding: 0 4px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.gantt-row-status-empty {
+  min-width: 68px;
+  flex-shrink: 0;
+}
+.gantt-left .gantt-row.is-checklist-item {
+  font-size: 12px;
+}
+.gantt-row.is-checklist-item .gantt-row-title svg {
+  vertical-align: -2px;
+}
+.gantt-row.is-checklist-item.is-done .gantt-row-title {
+  color: var(--text-muted);
+}
+.gantt-bar.gantt-item-bar {
+  top: 12px;
+  height: 13px;
+  padding: 0;
+  background: #ced4da;
+  border: 1px solid #adb5bd;
+}
+.gantt-bar.gantt-item-bar.is-done {
+  opacity: 0.5;
+}
 .gantt-group-row {
   height: 34px;
   background: #f5f5f5;
@@ -2941,7 +2973,7 @@ textarea.form-control {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 7px;
+  width: min(7px, 25%);
   cursor: ew-resize;
 }
 .gantt-bar-handle.left {
@@ -4047,6 +4079,15 @@ dialog.lightbox-dialog::backdrop {
 .auth-sso-note {
   margin: 10px 0 16px;
   text-align: center;
+}
+
+/* A share link session sees one project: no space navigation, no personal tools, and nothing it may not call. */
+body[data-share-link] .topbar-left > :not(.space-logo-btn),
+body[data-share-link] .topbar-right > :not(#link-exit-btn),
+body[data-share-link] .sidebar-footer,
+body[data-share-link] .sidebar-item[href$='/git'],
+body[data-share-link] [data-needs='member'] {
+  display: none !important;
 }
 
 /* CLI sign-in approval */

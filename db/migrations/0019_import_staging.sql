@@ -34,3 +34,7 @@ CREATE INDEX IF NOT EXISTS idx_recurring_issues_type ON recurring_issues(issue_t
 CREATE INDEX IF NOT EXISTS idx_recurring_issues_category ON recurring_issues(category_id);
 CREATE INDEX IF NOT EXISTS idx_recurring_issues_milestone ON recurring_issues(milestone_id);
 CREATE INDEX IF NOT EXISTS idx_issue_templates_type ON issue_templates(issue_type_id);
+CREATE INDEX IF NOT EXISTS idx_checklist_items_assignee ON issue_checklist_items(assignee_id);
+CREATE INDEX IF NOT EXISTS idx_issues_project ON issues(project_id);
+CREATE INDEX IF NOT EXISTS idx_documents_project_id ON documents(project_id);
+CREATE INDEX IF NOT EXISTS idx_project_share_links_created_by ON project_share_links(created_by);

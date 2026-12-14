@@ -1,7 +1,5 @@
 import { describe, expect, it } from 'bun:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as commentsRoute from '../../routes/api/issues/[key]/comments/index.ts';
@@ -19,44 +17,15 @@ import { recordAuditLog } from '../../server/audit.ts';
 import { AUDIT_EXEMPT_ROUTES, AUDIT_EXEMPT_TREES, AUDIT_ROUTES, auditExemption } from '../../server/audit-registry.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryDb } from '../helpers/memory-db.ts';
-import { createRouteApp } from '../helpers/route-app.ts';
+import { createRouteApp, loadApiRoutes } from '../helpers/route-app.ts';
 
-const ROUTES_DIR = path.join(import.meta.dirname, '../../routes');
-const MUTATING_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'];
-
-/** The URL pattern Void serves a route file at: `api/projects/[key]/wikis/[...wiki].ts` is `/api/projects/:key/wikis/:wiki{.+}`. */
-function routePattern(relativePath: string): string {
-  const segments = relativePath.replace(/\.(ts|tsx|js|jsx|mts|mjs)$/, '').split('/');
-  segments[segments.length - 1] = segments.at(-1)!.replace(/\.(dev|prod)$/, '');
-  if (segments.at(-1) === 'index') segments.pop();
-  const parts = segments
-    .filter((s) => !(s.startsWith('(') && s.endsWith(')')))
-    .map((s) => {
-      if (s === '[...]') return '*';
-      if (s.startsWith('[...')) return `:${s.slice(4, -1)}{.+}`;
-      if (s.startsWith('[')) return `:${s.slice(1, -1)}`;
-      return s;
-    });
-  return `/${parts.join('/')}`;
-}
-
-/** `METHOD pattern` of every POST, PUT, PATCH and DELETE handler exported under routes/api. */
-async function mutatingRoutes(): Promise<string[]> {
-  const files = fs
-    .readdirSync(path.join(ROUTES_DIR, 'api'), { recursive: true, encoding: 'utf8' })
-    .map((file) => `api/${file.split(path.sep).join('/')}`)
-    .filter((file) => /\.(ts|tsx|js|jsx|mts|mjs)$/.test(file) && !file.split('/').some((s) => s.startsWith('_') || s.startsWith('.')));
-  const routes: string[] = [];
-  for (const file of files.sort()) {
-    const module: Record<string, unknown> = await import(path.join(ROUTES_DIR, file));
-    for (const method of MUTATING_METHODS) if (module[method]) routes.push(`${method} ${routePattern(file)}`);
-  }
-  return routes;
-}
+const MUTATING_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE'] as const;
 
 describe('audit registry', () => {
   it('covers every state-changing API handler with an entry or an exemption, and lists nothing else', async () => {
-    const routes = await mutatingRoutes();
+    const routes = Object.entries(await loadApiRoutes()).flatMap(([pattern, mod]) =>
+      MUTATING_METHODS.filter((m) => mod[m]).map((m) => `${m} ${pattern}`)
+    );
     const patterns = new Set(routes.map((route) => route.slice(route.indexOf(' ') + 1)));
     expect(routes).toContain('POST /api/projects');
     expect(routes).toContain('PATCH /api/projects/:key/wikis/:wiki{.+}');

@@ -49,6 +49,14 @@ export interface ChangeLogEntry {
 
 type NameRow = { name: string };
 
+/** SQL over `issue_comments` aliased `cm` that keeps the comments the reader is shown. */
+export function visibleCommentsSql(user: AuthUser, role: UserRole | null): string {
+  if (!isGuestRole(user, role)) return '';
+  // What the GitHub webhook writes names a commit or pull request of the repository, which a link is not shown.
+  const fromGithub = "cm.content LIKE '**GitHub Commit `%`**: %' OR cm.content LIKE '**GitHub PR #% (%)**: %'";
+  return `AND cm.is_internal = 0 ${user.link ? `AND NOT (${fromGithub})` : ''}`;
+}
+
 /** Custom field values of one issue, keyed by the custom field id as a string. */
 export type CustomFieldValues = Partial<Record<string, string | number>>;
 

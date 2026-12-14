@@ -127,8 +127,12 @@ export const GET = defineHandler(async (c) => {
   const guestActJoin = guest
     ? 'LEFT JOIN issue_comments cm_vis ON cm_vis.id = a.comment_id LEFT JOIN wikis w_vis ON w_vis.id = a.wiki_id'
     : '';
+  // The flag recorded with an activity wins: the text it copied stays internal after the note is deleted or the page made public.
+  // SQLite raises on JSON nested deeper than it reads, so such an activity is judged by the current flags alone.
+  const recorded = (path: string) => `CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '${path}') END`;
   const guestActWhere = guest
-    ? "AND COALESCE(CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.is_internal') END, cm_vis.is_internal, w_vis.is_internal, 0) = 0"
+    ? `AND COALESCE(${recorded('$.is_internal')}, cm_vis.is_internal, w_vis.is_internal, 0) = 0
+       ${user.link ? `AND NOT ${buildActivityTypeClause('git')} AND ${recorded('$.via')} IS NOT 'github'` : ''}`
     : '';
 
   const activityFilter = url.searchParams.get('activityFilter') || 'all';
@@ -246,7 +250,7 @@ export const GET = defineHandler(async (c) => {
     milestoneStats: msList,
     categoryStats,
     uncategorized,
-    members: membersRes.results as HomeMember[],
+    members: user.link ? [] : (membersRes.results as HomeMember[]),
     burndown,
     activities: (activitiesRes.results as ActivityFeedRow[]).map((a) => ({
       ...a,
