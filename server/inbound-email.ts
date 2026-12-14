@@ -1,12 +1,16 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { Parser } from 'htmlparser2';
+import { authUserColumns } from './auth.ts';
 import { recordActivity } from './db.ts';
 import { nowSql, extractIssueKeys } from './http.ts';
 import { reindexIssue, upsertSearchIndex } from './jp-search.ts';
+import { orm, rawBatchItem } from './orm.ts';
 import { projectRole } from './projects.ts';
 import { consumeRateLimit } from './rate-limit.ts';
+import { users } from './schema.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type { ParsedEmail } from 'void/email';
-import type { AuthUser, Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
+import type { Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
 
 /** An inbound message with its subject and body already decoded by `parseEmail` from `void/email`. */
 export interface InboundEmail {
@@ -131,16 +135,16 @@ export async function handleInboundEmail(
 
   const localPart = toEmail.split('@')[0] || '';
   const candidateKey = (localPart.includes('+') ? localPart.split('+').pop()! : localPart).toUpperCase();
+  const activeSender = and(eq(sql`LOWER(${users.email})`, fromEmail), eq(users.status, 'active'));
+  const senderQuery = rawBatchItem(env.DB, orm(env.DB).select(authUserColumns).from(users).where(activeSender));
   const [projRes, senderRes] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM projects WHERE project_key = UPPER(?)').bind(candidateKey),
-    env.DB.prepare(
-      "SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE LOWER(email) = ? AND status = 'active'"
-    ).bind(fromEmail),
+    senderQuery.statement,
   ]);
   const project = projRes.results[0] as ProjectRow | undefined;
   if (!project) return { refused: 'unknown_project' };
 
-  const sender = senderRes.results[0] as AuthUser | undefined;
+  const sender = senderQuery.rows(senderRes).at(0);
   if (!sender) return { refused: 'unknown_sender' };
   if (!(await projectRole(env.DB, sender, project.id))) return { refused: 'not_a_member' };
   const quota = await consumeRateLimit(env.DB, { key: `inbound:sender:${sender.id}`, limit: SENDER_HOURLY_LIMIT, windowSec: 3600 });

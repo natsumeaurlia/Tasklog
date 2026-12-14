@@ -4,8 +4,8 @@ import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
-import { orm } from './orm.ts';
-import { projects } from './schema.ts';
+import { insertEach, orm } from './orm.ts';
+import { activities, issueTypes, projects, wikiRevisions, wikis } from './schema.ts';
 import type { Env, ProjectRow, UserRow } from './types.ts';
 
 export interface ActivityInput {
@@ -92,12 +92,9 @@ export async function initProjectDefaults(
   creatorId: number | null | undefined,
   projectName: string
 ): Promise<void> {
+  const insertType = insertEach(db, issueTypes);
   const stmts: D1PreparedStatement[] = [
-    ...DEFAULT_ISSUE_TYPES.map((t) =>
-      db
-        .prepare('INSERT INTO issue_types (project_id, name, color, display_order) VALUES (?, ?, ?, ?)')
-        .bind(projectId, t.name, t.color, t.display_order)
-    ),
+    ...DEFAULT_ISSUE_TYPES.map(({ name, color, display_order }) => insertType({ project_id: projectId, name, color, display_order })),
     ...DEFAULT_STATUSES.map((s) =>
       db
         .prepare('INSERT INTO statuses (project_id, name, color, display_order, is_closed) VALUES (?, ?, ?, ?, ?)')
@@ -125,16 +122,22 @@ export async function initProjectDefaults(
 - リポジトリや設計ドキュメント
 - 定例メモ・運用手順
 `;
-  const wikiRes = await db
-    .prepare('INSERT INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, ?, ?, ?, 1, ?, ?)')
-    .bind(projectId, 'Home', welcomeContent, '["ドキュメント"]', creatorId || null, creatorId || null)
-    .run();
+  const wikiRes = await orm(db)
+    .insert(wikis)
+    .values({
+      project_id: projectId,
+      name: 'Home',
+      content: welcomeContent,
+      tags_json: '["ドキュメント"]',
+      version: 1,
+      created_by: creatorId || null,
+      updated_by: creatorId || null,
+    });
 
   if (wikiRes.meta.last_row_id) {
-    await db
-      .prepare('INSERT INTO wiki_revisions (wiki_id, version, name, content, updated_by) VALUES (?, 1, ?, ?, ?)')
-      .bind(wikiRes.meta.last_row_id, 'Home', welcomeContent, creatorId || null)
-      .run();
+    await orm(db)
+      .insert(wikiRevisions)
+      .values({ wiki_id: wikiRes.meta.last_row_id, version: 1, name: 'Home', content: welcomeContent, updated_by: creatorId || null });
     await upsertSearchIndex(db, {
       entityType: 'wiki',
       entityId: wikiRes.meta.last_row_id,
@@ -156,13 +159,19 @@ export async function recordActivity(
   db: D1Database,
   { projectId, type, issueId = null, wikiId = null, commentId = null, content = {}, userId = null }: ActivityInput
 ): Promise<number | null> {
-  const res = await db
-    .prepare(
-      `INSERT INTO activities (project_id, type, issue_id, wiki_id, comment_id, content_json, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(projectId, type, issueId, wikiId, commentId, JSON.stringify(content), userId, nowSql())
-    .run();
+  const res = await orm(db)
+    .insert(activities)
+    .values({
+      project_id: projectId,
+      type,
+      issue_id: issueId,
+      wiki_id: wikiId,
+      comment_id: commentId,
+      // Bound as is: content that serializes to undefined fails as before instead of storing the default '{}'.
+      content_json: sql`${sql.param(JSON.stringify(content))}`,
+      created_by: userId,
+      created_at: nowSql(),
+    });
   return res.meta.last_row_id || null;
 }
 
@@ -208,20 +217,47 @@ async function notifyUsers(
     ).results.map((row) => row.id);
   }
   const unique = await filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
-  if (unique.length > 0) {
-    const now = nowSql();
-    await db.batch(
-      unique.map((uid) =>
-        db
-          .prepare(
-            `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)`
-          )
-          .bind(uid, projectId, issueId, commentId, activityId, reasonFor?.(uid) ?? reason, senderId, now)
-      )
-    );
-  }
-  return unique;
+  if (unique.length === 0) return [];
+  const now = nowSql();
+  const res = await db.batch(
+    unique.map((uid) =>
+      db
+        .prepare(
+          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at)
+           SELECT u.id, ?, ?, ?, ?, ?, 0,
+                  CASE WHEN ? IS NULL OR EXISTS (SELECT 1 FROM users s WHERE s.id = ?) THEN ? ELSE NULL END,
+                  ?
+             FROM users u
+            WHERE u.id = ?
+              AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?))
+              AND (? IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = ?))
+              AND (? IS NULL OR EXISTS (SELECT 1 FROM issue_comments cm WHERE cm.id = ?))
+              AND (? IS NULL OR EXISTS (SELECT 1 FROM activities a WHERE a.id = ?))
+           RETURNING user_id`
+        )
+        .bind(
+          projectId,
+          issueId,
+          commentId,
+          activityId,
+          reasonFor?.(uid) ?? reason,
+          senderId,
+          senderId,
+          senderId,
+          now,
+          uid,
+          projectId,
+          projectId,
+          issueId,
+          issueId,
+          commentId,
+          commentId,
+          activityId,
+          activityId
+        )
+    )
+  );
+  return res.flatMap((r) => (r.results as { user_id: number }[]).map((row) => row.user_id));
 }
 
 /**

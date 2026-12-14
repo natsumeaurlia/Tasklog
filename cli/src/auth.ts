@@ -1,4 +1,8 @@
-import { UsageError, send } from '../../spec/client.ts';
+import * as v from 'valibot';
+import { hostname } from 'node:os';
+import { ApiError, UsageError, send } from '../../spec/client.ts';
+import type { Transport } from '../../spec/client.ts';
+import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { configPath, loadConfig, removeConfig, resolveSettings, saveConfig } from './config.ts';
 import type { Io } from './io.ts';
@@ -16,15 +20,125 @@ const HELP = [
   '  --with-token       API キーを標準入力から読み込む（例: tasklog auth login --url <URL> --with-token < key.txt）',
   '  --project <キー>   -p を省略したときに使うプロジェクト',
   '',
+  '端末から --with-token なしで login すると、ブラウザで許可して API キーを発行します。',
   'API キーは画面右上のメニュー「個人設定・APIキー」で確認できます。',
   '環境変数 TASKLOG_URL / TASKLOG_API_KEY / TASKLOG_PROJECT を設定している場合は、そちらが優先されます。',
 ].join('\n');
+
+const EXPIRED = '時間切れです。もう一度 tasklog auth login を実行してください';
+const START_TIMEOUT_MS = 30_000;
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 interface Me {
   user: { user_id: string; name: string; role: string } | null;
 }
 
+const Text = v.pipe(v.string(), v.nonEmpty());
+const UserCode = v.pipe(v.string(), v.regex(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/));
+const Positive = v.pipe(v.number(), v.finite(), v.gtValue(0));
+
+const Started = v.object({ device_code: Text, user_code: UserCode, verification_path: Text, expires_in: Positive, interval: Positive });
+type Started = v.InferOutput<typeof Started>;
+
+/** A key or an expiry that is not text is read as absent. */
+const Collected = v.object({
+  status: v.picklist(['pending', 'approved', 'denied', 'expired']),
+  api_key: v.fallback(v.optional(v.string()), undefined),
+  expires_at: v.fallback(v.nullish(v.string(), null), null),
+});
+
+/** How a browser sign-in ended: with a key, refused with a message, or not offered by the server at all. */
+type BrowserLogin = { apiKey: string; expiresAt: string | null } | { failed: string } | { unsupported: true };
+
 const maskKey = (key: string): string => `${key.slice(0, 7)}${'*'.repeat(8)}`;
+
+/** Polls a sign-in until the browser decides or the request lapses by monotonic or wall-clock time. */
+async function pollLogin(transport: Transport, io: Io, started: Started, startMono: number, startWall: number): Promise<BrowserLogin> {
+  const intervalSec = Math.max(1, started.interval);
+  const expiresMs = started.expires_in * 1000;
+  const remainingMs = () => expiresMs - Math.max(io.now() - startMono, Date.now() - startWall, 0);
+  let waitMs = intervalSec * 1000;
+  for (;;) {
+    if (remainingMs() <= waitMs) return { failed: EXPIRED };
+    await io.sleep(waitMs);
+    const left = remainingMs();
+    if (left <= 0) return { failed: EXPIRED };
+    waitMs = intervalSec * 1000;
+    let rawAnswer: unknown;
+    try {
+      rawAnswer = await send(transport, {
+        method: 'POST',
+        path: '/api/cli-auth/token',
+        query: {},
+        body: { device_code: started.device_code },
+        // Node takes whole milliseconds only.
+        signal: AbortSignal.timeout(Math.max(1, Math.ceil(left))),
+      });
+    } catch (err) {
+      // Whatever stopped the poll, the request it asked about is gone by now.
+      if (remainingMs() <= 0) return { failed: EXPIRED };
+      if (err instanceof ApiError && err.status === 404) return { failed: EXPIRED };
+      if (!(err instanceof ApiError && err.status === 429)) throw err;
+      waitMs = Math.max(1, err.retryAfter ?? intervalSec) * 1000;
+      continue;
+    }
+    const answer = v.safeParse(Collected, rawAnswer);
+    if (remainingMs() <= 0) return { failed: EXPIRED };
+    if (!answer.success) return { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
+    const { status, api_key, expires_at } = answer.output;
+    if (status === 'approved') {
+      return api_key ? { apiKey: api_key, expiresAt: expires_at } : { failed: 'サーバーから正しい認証応答を受け取れませんでした' };
+    }
+    if (status === 'denied') return { failed: 'ブラウザで拒否されました' };
+    if (status === 'expired') return { failed: EXPIRED };
+  }
+}
+
+/** Starts a sign-in, shows where to approve it, and polls until the browser decides or the request lapses. */
+async function browserLogin(url: string, io: Io): Promise<BrowserLogin> {
+  const transport = io.connect({ url });
+  let rawStarted: unknown;
+  try {
+    rawStarted = await send(transport, {
+      method: 'POST',
+      path: '/api/cli-auth/requests',
+      query: {},
+      body: { client_name: hostname(), client_version: VERSION },
+      signal: AbortSignal.timeout(START_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return { unsupported: true };
+    throw err;
+  }
+  const parsed = v.safeParse(Started, rawStarted);
+  if (!parsed.success) return { failed: 'サーバーから正しいログイン開始応答を受け取れませんでした' };
+  const started = parsed.output;
+  // Measure both monotonic and wall time from when the server answered so system suspend cannot stretch the deadline.
+  const startMono = io.now();
+  const startWall = Date.now();
+
+  let target: URL;
+  try {
+    target = new URL(started.verification_path, `${url}/`);
+  } catch {
+    return { failed: 'サーバーが不正な確認先 URL を返したため、中止しました' };
+  }
+  if (
+    target.origin !== new URL(url).origin ||
+    target.pathname !== '/cli-auth' ||
+    target.search !== `?code=${started.user_code}` ||
+    target.username ||
+    target.password ||
+    target.hash
+  ) {
+    return { failed: 'サーバーが不正な確認先 URL を返したため、中止しました' };
+  }
+  io.err('ブラウザで次の URL を開き、表示された確認コードが一致することを確かめて許可してください。');
+  io.err(`  ${target.href}`);
+  io.err(`確認コード: ${started.user_code}`);
+  if (!io.env.SSH_CONNECTION && !io.env.SSH_TTY) await io.openBrowser(target.href);
+  return pollLogin(transport, io, started, startMono, startWall);
+}
 
 async function login(argv: readonly string[], io: Io): Promise<number> {
   const parsed = parseArgs(argv, [{ name: 'url' }, { name: 'with-token', boolean: true }, { name: 'project', short: 'p' }]);
@@ -37,17 +151,42 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   url = url.replace(/\/+$/, '');
 
   let apiKey: string;
+  let expiresAt: string | null = null;
   if (flagOn(parsed, 'with-token')) apiKey = (await io.readInput()).trim();
-  else if (io.interactive) apiKey = (await io.ask('API キー（入力は表示されません）: ', true)).trim();
-  else throw new UsageError('端末以外から実行するときは --with-token を付けて、API キーを標準入力から渡してください');
+  else if (io.interactive) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(url);
+    } catch {
+      throw new UsageError(`Tasklog の URL が正しくありません: ${url}`);
+    }
+    if (parsedUrl.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsedUrl.hostname)) {
+      io.err('この接続は暗号化されません。API キーが盗聴されるおそれがあります');
+    }
+    const result = await browserLogin(url, io);
+    if ('failed' in result) {
+      io.err(`エラー: ${result.failed}`);
+      return 1;
+    }
+    if ('unsupported' in result) {
+      io.err('この Tasklog はブラウザでのログインに対応していません。API キーを入力してください');
+      apiKey = (await io.ask('API キー（入力は表示されません）: ', true)).trim();
+    } else {
+      ({ apiKey, expiresAt } = result);
+    }
+  } else throw new UsageError('端末以外から実行するときは --with-token を付けて、API キーを標準入力から渡してください');
   if (!apiKey) throw new UsageError('API キーが空です');
 
   const me = (await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} })) as Me;
   if (!me.user) throw new UsageError('API キーが正しくありません。画面右上のメニュー「個人設定・APIキー」で確認してください');
 
-  saveConfig(io.env, { url, apiKey, project: flagValue(parsed, 'project') ?? saved.project });
+  // Approving in the browser can take minutes, and another login may have saved meanwhile. Its project is kept when
+  // it is for this server. There is no lock; as in tasklog 2.2, the last one to save wins.
+  const latest = loadConfig(io.env);
+  saveConfig(io.env, { url, apiKey, project: flagValue(parsed, 'project') ?? (latest.url === url ? latest : saved).project });
   io.out(`${url} に ${me.user.name}（${me.user.user_id}）としてログインしました`);
   io.out(`設定を保存しました: ${configPath(io.env)}`);
+  if (expiresAt) io.out(`API キーの有効期限: ${expiresAt.slice(0, 10)}`);
   return 0;
 }
 

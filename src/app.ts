@@ -38,6 +38,7 @@ let mfaSetupRequired = false;
 let ssoEnforced = false;
 /** This deployment can send mail, so a password reset link can reach its owner. */
 let passwordResetByMail = false;
+let setupTokenRequired = false;
 
 const AUTH_BRAND = `
   <div class="auth-brand">
@@ -99,6 +100,14 @@ async function renderAuthScreen(initialNotice = '') {
                   : `<input class="form-control" name="password" type="password" required minlength="${passwordMinLength}" autocomplete="new-password" placeholder="${passwordMinLength}文字以上" />`
               }
             </div>
+            ${
+              mode === 'register' && setupTokenRequired
+                ? `<div class="form-group">
+                    <label class="form-label">セットアップトークン *</label>
+                    <input class="form-control" name="setup_token" type="password" required autocomplete="off" />
+                  </div>`
+                : ''
+            }
             <button type="submit" class="btn btn-primary" style="width:100%;height:38px;font-size:14px;">
               ${mode === 'login' ? 'ログイン' : state.needsSetup ? '初期管理者アカウントを作成' : 'アカウントを作成'}
             </button>
@@ -116,7 +125,7 @@ async function renderAuthScreen(initialNotice = '') {
           ${
             state.needsSetup
               ? `<div class="auth-hint">
-                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。
+                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。${setupTokenRequired ? 'デプロイ時に設定した SETUP_TOKEN を入力してください。' : ''}
                 </div>`
               : ''
           }
@@ -1428,6 +1437,20 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
   return false;
 }
 
+const RETURN_TO_KEY = 'tasklog_return_to';
+const RETURN_TO_RE = /^\/cli-auth(\?code=[A-Za-z0-9-]{1,16})?$/;
+
+function takeReturnTo(): string | null {
+  try {
+    const target = sessionStorage.getItem(RETURN_TO_KEY);
+    if (target !== null) sessionStorage.removeItem(RETURN_TO_KEY);
+    return target && RETURN_TO_RE.test(target) ? target : null;
+  } catch (err) {
+    console.error('Failed to read return-to path:', err);
+    return null;
+  }
+}
+
 async function route() {
   const seq = ++navSeq;
   closeDropdowns();
@@ -1440,7 +1463,30 @@ async function route() {
     return;
   }
   if (!state.user) {
+    const target = location.pathname + location.search;
+    if (RETURN_TO_RE.test(target)) {
+      try {
+        sessionStorage.setItem(RETURN_TO_KEY, target);
+      } catch (err) {
+        console.error('Failed to save return-to path:', err);
+      }
+    }
     await renderAuthScreen();
+    return;
+  }
+  if (location.pathname === '/') {
+    const target = takeReturnTo();
+    if (target) {
+      // Load as a fresh document so /cli-auth response headers (no-referrer, no-store) apply.
+      location.replace(target);
+      return;
+    }
+  }
+  if (location.pathname === '/cli-auth') {
+    takeReturnTo();
+    const { renderCliAuth } = await import('./views/cli-auth.ts');
+    if (seq !== navSeq) return;
+    await renderCliAuth(appEl, () => seq === navSeq);
     return;
   }
 
@@ -1623,6 +1669,7 @@ async function bootstrap() {
     mfaSetupRequired = !!me.mfaSetupRequired;
     ssoEnforced = !!me.ssoEnforced;
     passwordResetByMail = !!me.passwordResetByMail;
+    setupTokenRequired = !!me.setupTokenRequired;
     document.body.toggleAttribute('data-share-link', !!state.user?.link);
     if (state.user && !state.user.link && !mfaSetupRequired) {
       const projRes = await api('/api/projects');

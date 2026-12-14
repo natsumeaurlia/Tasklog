@@ -2,7 +2,7 @@ import { and, eq, gt, lte, sql } from 'drizzle-orm';
 import { sqlTime } from './auth.ts';
 import { error } from './http.ts';
 import { getClientIp, rateLimitSubject } from './ip-guard.ts';
-import { orm } from './orm.ts';
+import { orm, rawBatchItem } from './orm.ts';
 import { rateLimits } from './schema.ts';
 
 export interface RateLimitRule {
@@ -81,13 +81,17 @@ export async function consumeRateLimit(
 /** Clears one or more buckets (for example after a successful sign-in). */
 export async function clearRateLimits(db: D1Database, keys: string[]): Promise<void> {
   if (keys.length === 0) return;
-  await db.batch(keys.map((key) => db.prepare('DELETE FROM rate_limits WHERE bucket_key = ?').bind(key)));
+  const o = orm(db);
+  await db.batch(keys.map((key) => rawBatchItem(db, o.delete(rateLimits).where(eq(rateLimits.bucket_key, key))).statement));
 }
 
 // Matched on `reset_at` too, so a slot taken just before a window ends cannot erase a request of the next window.
 export async function refundRateLimits(db: D1Database, slots: { key: string; resetAt: string }[]): Promise<void> {
-  const refund = db.prepare('UPDATE rate_limits SET count = count - 1 WHERE bucket_key = ? AND reset_at = ? AND count > 0');
-  await db.batch(slots.map(({ key, resetAt }) => refund.bind(key, resetAt)));
+  const update = orm(db).update(rateLimits);
+  const { bucket_key, count, reset_at } = rateLimits;
+  const refund = (key: string, resetAt: string) =>
+    update.set({ count: sql`${count} - 1` }).where(and(eq(bucket_key, key), eq(reset_at, resetAt), gt(count, 0)));
+  await db.batch(slots.map(({ key, resetAt }) => rawBatchItem(db, refund(key, resetAt)).statement));
 }
 
 /** Removes expired rate-limit rows. Called from the hourly cron trigger so the table stays tiny on D1 Free. */

@@ -211,7 +211,8 @@ export async function createUser(db: D1Database, changes: UserChanges, request: 
  */
 export async function updateUser(db: D1Database, user: ScimUser, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
   const email = changes.email?.toLowerCase();
-  if (email !== undefined && !validEmail(email)) return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
+  if (email !== undefined && email !== user.email && !validEmail(email))
+    return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
   if (email && email !== user.email && (await emailTaken(db, email, user.id))) {
     return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
   }

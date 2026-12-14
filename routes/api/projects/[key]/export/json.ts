@@ -19,6 +19,7 @@ type ExportedIssue = Pick<
   | 'estimated_hours'
   | 'actual_hours'
   | 'assignee_id'
+  | 'category_id'
   | 'created_by'
   | 'created_at'
   | 'resolution_id'
@@ -45,16 +46,17 @@ export const GET = defineHandler(async (c) => {
   const cmInternalFilter = guest ? 'AND cm.is_internal = 0' : '';
   const wikiInternalFilter = guest ? 'AND is_internal = 0' : '';
 
-  const [issueTypes, statuses, categories, milestones, issues, comments, wikis, memberIds, customFields, relations] = await env.DB.batch([
-    env.DB.prepare('SELECT name, color, display_order FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
-    env.DB.prepare('SELECT name, color, display_order, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order').bind(
-      project.id
-    ),
-    env.DB.prepare('SELECT name FROM categories WHERE project_id = ?').bind(project.id),
-    env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
-    env.DB.prepare(
-      `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date, i.start_time, i.due_time,
-                i.estimated_hours, i.actual_hours, i.assignee_id, i.created_by, i.created_at, i.resolution_id, i.custom_fields_json,
+  const [issueTypes, statuses, categories, milestones, issues, comments, wikis, memberIds, customFields, relations, issueCategories] =
+    await env.DB.batch([
+      env.DB.prepare('SELECT name, color, display_order FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
+      env.DB.prepare('SELECT name, color, display_order, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order').bind(
+        project.id
+      ),
+      env.DB.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY id ASC').bind(project.id),
+      env.DB.prepare('SELECT name, description, start_date, release_due_date FROM milestones WHERE project_id = ?').bind(project.id),
+      env.DB.prepare(
+        `SELECT i.key_id, i.issue_key, i.summary, i.description, i.priority_id, i.start_date, i.due_date, i.start_time, i.due_time,
+                i.estimated_hours, i.actual_hours, i.assignee_id, i.category_id, i.created_by, i.created_at, i.resolution_id, i.custom_fields_json,
                 it.name as issue_type_name, st.name as status_name, c.name as category_name, m.name as milestone_name,
                 pi.issue_key as parent_issue_key
          FROM issues i
@@ -64,26 +66,35 @@ export const GET = defineHandler(async (c) => {
          LEFT JOIN milestones m ON m.id = i.milestone_id
          LEFT JOIN issues pi ON pi.id = i.parent_issue_id
          WHERE i.project_id = ? ORDER BY i.key_id ASC`
-    ).bind(project.id),
-    env.DB.prepare(
-      `SELECT i.issue_key, cm.content, cm.change_log_json, cm.created_by, cm.created_at,
+      ).bind(project.id),
+      env.DB.prepare(
+        `SELECT i.issue_key, cm.content, cm.change_log_json, cm.created_by, cm.created_at,
               COALESCE(NULLIF(cm.guest_author_name, ''), u.name) as author_name
          FROM issue_comments cm
          JOIN issues i ON i.id = cm.issue_id
          LEFT JOIN users u ON u.id = cm.created_by
          WHERE i.project_id = ? ${cmInternalFilter} ORDER BY cm.created_at ASC`
-    ).bind(project.id),
-    env.DB.prepare(`SELECT name, content, tags_json, created_at, updated_at FROM wikis WHERE project_id = ? ${wikiInternalFilter}`).bind(
-      project.id
-    ),
-    env.DB.prepare('SELECT user_id FROM project_members WHERE project_id = ?').bind(project.id),
-    env.DB.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
-    env.DB.prepare(
-      `SELECT a.issue_key AS issue_key, b.issue_key AS related_issue_key FROM issue_relations r
+      ).bind(project.id),
+      env.DB.prepare(`SELECT name, content, tags_json, created_at, updated_at FROM wikis WHERE project_id = ? ${wikiInternalFilter}`).bind(
+        project.id
+      ),
+      env.DB.prepare('SELECT user_id FROM project_members WHERE project_id = ?').bind(project.id),
+      env.DB.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
+      env.DB.prepare(
+        `SELECT a.issue_key AS issue_key, b.issue_key AS related_issue_key FROM issue_relations r
          JOIN issues a ON a.id = r.issue_id JOIN issues b ON b.id = r.related_issue_id
          WHERE a.project_id = ?1 AND b.project_id = ?1`
-    ).bind(project.id),
-  ]);
+      ).bind(project.id),
+      env.DB.prepare(
+        `SELECT i.issue_key, c.id, c.name
+         FROM issues i
+         JOIN categories c
+           ON c.id = i.category_id
+           OR c.id IN (SELECT ic.category_id FROM issue_categories ic WHERE ic.issue_id = i.id)
+         WHERE i.project_id = ?
+         ORDER BY i.key_id ASC, c.id = i.category_id DESC, c.name ASC, c.id ASC`
+      ).bind(project.id),
+    ]);
 
   const userIdSet = new Set<number>();
   for (const row of memberIds.results as { user_id: number }[]) userIdSet.add(row.user_id);
@@ -120,6 +131,13 @@ export const GET = defineHandler(async (c) => {
       created_at: c.created_at,
     });
   }
+  const categoriesByIssue = new Map<string, { ref: string; name: string }[]>();
+  for (const row of issueCategories.results as { issue_key: string; id: number; name: string }[]) {
+    const list = categoriesByIssue.get(row.issue_key);
+    const entry = { ref: String(row.id), name: row.name };
+    if (list) list.push(entry);
+    else categoriesByIssue.set(row.issue_key, [entry]);
+  }
   const bundleUsers: BundleUser[] = users.results.map((u) => ({
     ref: String(u.id),
     name: u.name,
@@ -152,21 +170,31 @@ export const GET = defineHandler(async (c) => {
     relations: relations.results,
     issueTypes: issueTypes.results,
     statuses: statuses.results,
-    categories: categories.results,
+    categories: (categories.results as { id: number; name: string }[]).map((c) => ({ ref: String(c.id), name: c.name })),
     milestones: milestones.results,
     users: bundleUsers,
-    issues: (issues.results as ExportedIssue[]).map(({ assignee_id, created_by, custom_fields_json, ...i }) => ({
-      ...i,
-      // Keyed by field name, since the field ids of the importing space differ.
-      custom_fields: Object.fromEntries(
-        Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
-          .filter(([id]) => fieldNames.has(id))
-          .map(([id, value]) => [fieldNames.get(id), value])
-      ),
-      assignee_ref: ref(assignee_id),
-      created_by_ref: ref(created_by),
-      comments: commentsByIssue[i.issue_key] || [],
-    })),
+    issues: (issues.results as ExportedIssue[]).map(({ category_id, assignee_id, created_by, custom_fields_json, ...i }) => {
+      const catList = categoriesByIssue.get(i.issue_key) ?? [];
+      const primaryRef = category_id === null ? null : String(category_id);
+      const ordered =
+        primaryRef && i.category_name
+          ? [{ ref: primaryRef, name: i.category_name }, ...catList.filter((c) => c.ref !== primaryRef)]
+          : catList;
+      return {
+        ...i,
+        category_names: ordered.map((c) => c.name),
+        category_refs: ordered.map((c) => c.ref),
+        // Keyed by field name, since the field ids of the importing space differ.
+        custom_fields: Object.fromEntries(
+          Object.entries(safeJsonParse(custom_fields_json, {}) as Record<string, unknown>)
+            .filter(([id]) => fieldNames.has(id))
+            .map(([id, value]) => [fieldNames.get(id), value])
+        ),
+        assignee_ref: ref(assignee_id),
+        created_by_ref: ref(created_by),
+        comments: commentsByIssue[i.issue_key] || [],
+      };
+    }),
     wikis: (wikis.results as Pick<WikiRow, 'name' | 'content' | 'tags_json' | 'created_at' | 'updated_at'>[]).map((w) => ({
       name: w.name,
       content: w.content,

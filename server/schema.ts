@@ -13,6 +13,7 @@ import type {
   ShareApprovalStatus,
   UserRole,
   UserStatus,
+  WebhookPayloadFormat,
 } from './types.ts';
 
 const now = sql`(datetime('now'))`;
@@ -396,7 +397,7 @@ export const projectWebhooks = sqliteTable('project_webhooks', {
   name: text().notNull(),
   url: text().notNull(),
   secret: text().default(''),
-  payload_format: text().notNull().default('json'),
+  payload_format: text().$type<WebhookPayloadFormat>().notNull().default('json'),
   events_json: text()
     .notNull()
     .default('["issue.created","issue.updated","issue.commented","issue.deleted","wiki.created","wiki.updated","file.uploaded"]'),
@@ -527,6 +528,15 @@ export const issueBallHolders = sqliteTable('issue_ball_holders', {
   user_id: integer(),
   updated_at: text().notNull().default(now),
 });
+
+export const issueCategories = sqliteTable(
+  'issue_categories',
+  {
+    issue_id: integer().notNull(),
+    category_id: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.issue_id, t.category_id] })]
+);
 
 export const issueComments = sqliteTable('issue_comments', {
   id: integer().primaryKey({ autoIncrement: true }),

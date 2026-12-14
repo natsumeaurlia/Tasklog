@@ -112,6 +112,15 @@ describe('project share links', () => {
             const headers = link ? (await w.link()).headers : { Origin: ORIGIN, 'CF-Connecting-IP': '203.0.113.1' };
             const body = method === 'GET' || method === 'DELETE' ? undefined : {};
             const res = await w.app.request(concrete(pattern), { method, headers, body });
+            // Starting CLI sign-in always generates a fresh pair, even for anonymous callers.
+            if (route === 'POST /api/cli-auth/requests') {
+              assert.equal(res.status, 201);
+              const { device_code, user_code, verification_path, ...rest } = res.data;
+              assert.match(device_code, /^[a-f0-9]{64}$/);
+              assert.match(user_code, /^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+              assert.equal(verification_path, '/cli-auth?code=' + user_code);
+              return JSON.stringify(rest);
+            }
             return `${res.status} ${JSON.stringify(res.data)}`;
           };
           const [anon, link] = [await answer(false), await answer(true)];

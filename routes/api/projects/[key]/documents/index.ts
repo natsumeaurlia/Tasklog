@@ -35,12 +35,19 @@ export const POST = defineHandler(async (c) => {
   const problem = parentId === null ? null : await parentProblem(env.DB, project.id, parentId);
   if (problem) return error(problem, 400);
   const now = nowSql();
-  const res = await env.DB.prepare(
-    `INSERT INTO documents (project_id, parent_id, title, content, icon, created_by, updated_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(project.id, parentId, title, String(body.content || ''), String(body.icon || 'file'), user.id, user.id, now, now)
-    .run();
+  const res = await orm(env.DB)
+    .insert(documents)
+    .values({
+      project_id: project.id,
+      parent_id: parentId,
+      title,
+      content: String(body.content || ''),
+      icon: String(body.icon || 'file'),
+      created_by: user.id,
+      updated_by: user.id,
+      created_at: now,
+      updated_at: now,
+    });
   const created = (await orm(env.DB).select().from(documents).where(eq(documents.id, res.meta.last_row_id)).get()) ?? null;
   if (created) {
     await upsertSearchIndex(env.DB, {

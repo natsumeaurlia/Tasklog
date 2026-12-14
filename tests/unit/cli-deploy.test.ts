@@ -118,6 +118,9 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
     },
     connect: refuse,
     fetch: refuse,
+    openBrowser: refuse,
+    sleep: refuse,
+    now: refuse,
     run(program, args, captured, env) {
       assert.equal(program, 'npx');
       assert.deepEqual(args.slice(0, 2), ['--yes', 'wrangler@4.142.0']);
