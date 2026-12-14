@@ -1135,7 +1135,7 @@ function* populateImportedProject(
     return { keyId, issueKey: `${projectKey}-${keyId}` };
   });
   const lookupName = (map: Map<string, number>, name: unknown, fallback: number | null) =>
-    name !== undefined && name !== null ? (map.get(String(name)) ?? fallback) : fallback;
+    typeof name === 'string' || typeof name === 'number' ? (map.get(String(name)) ?? fallback) : fallback;
   const importedTime = (date: unknown, time: unknown) => (isIssueDate(date) && isTimeOfDay(time) ? time : '');
   const issueCategoryIds = issueItems.map((item) => {
     const ids = Array.isArray(item.category_refs)
