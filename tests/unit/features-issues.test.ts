@@ -223,7 +223,7 @@ describe('bulk edit and batch create', () => {
     const commentsBefore = (sqlite.prepare('SELECT COUNT(*) AS c FROM issue_comments WHERE issue_id = ?').get(before.id) as { c: number })
       .c;
 
-    for (const bad of [{ summary: [before.summary] }, { summary: { bad: 1 } }, { description: { bad: 1 } }]) {
+    for (const bad of [{ summary: [before.summary] }, { summary: { bad: 1 } }, { description: { bad: 1 } }, { category_id: 'abc' }]) {
       const res = await app.request('/api/issues/TASK-1', { method: 'PATCH', headers: admin, body: bad });
       assert.equal(res.status, 400, JSON.stringify(bad));
     }
@@ -232,17 +232,6 @@ describe('bulk edit and batch create', () => {
     const commentsAfter = (sqlite.prepare('SELECT COUNT(*) AS c FROM issue_comments WHERE issue_id = ?').get(before.id) as { c: number }).c;
     assert.equal(after.summary, before.summary);
     assert.equal(commentsAfter, commentsBefore);
-
-    // Invalid non-numeric category_id logs 未設定 rather than NaN in change_log_json.
-    const cat = sqlite.prepare('SELECT id FROM categories WHERE project_id = 1 LIMIT 1').get() as { id: number };
-    await app.request('/api/issues/TASK-1', { method: 'PATCH', headers: admin, body: { category_id: cat.id } });
-    const badCat = await app.request('/api/issues/TASK-1', { method: 'PATCH', headers: admin, body: { category_id: 'abc' } });
-    assert.equal(badCat.status, 200);
-    const lastLog = sqlite
-      .prepare("SELECT change_log_json FROM issue_comments WHERE issue_id = ? AND change_log_json != '[]' ORDER BY id DESC LIMIT 1")
-      .get(before.id) as { change_log_json: string };
-    const parsedLog = JSON.parse(lastLog.change_log_json) as { field: string; new: string }[];
-    assert.equal(parsedLog.find((c) => c.field === 'category_id')?.new, '未設定');
   });
 });
 

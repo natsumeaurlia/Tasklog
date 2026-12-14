@@ -32,6 +32,7 @@
           {
             "guards": [
               "requireAuth",
+              "requireSession",
               "requireAdmin",
               "requireNonGuest",
               "requireProject",
@@ -54,6 +55,8 @@
               "routes/api/auth/sso/callback.ts",
               "routes/api/auth/sso/login.ts",
               "routes/api/bootstrap.ts",
+              "routes/api/cli-auth/requests/index.ts",
+              "routes/api/cli-auth/token.ts",
               "routes/api/docs.ts",
               "routes/api/health.ts",
               "routes/api/openapi.json.ts",

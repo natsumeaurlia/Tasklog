@@ -4,6 +4,7 @@ import {
   state,
   esc,
   safeColor,
+  categoryNamesHtml,
   toast,
   openModal,
   navigate,
@@ -195,7 +196,7 @@ const COLUMNS: Record<ColumnKey, Column> = {
         ? `<span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name)}</span>`
         : '',
   },
-  category: { label: 'カテゴリー', className: 'issue-search-nowrap', cell: (i) => esc(i.category_name || '') },
+  category: { label: 'カテゴリー', className: 'issue-search-nowrap', cell: (i) => categoryNamesHtml(i) },
   priority: { label: '優先度', className: 'issue-search-center', cell: (i) => priorityIconHtml(i.priority_id) },
   milestone: { label: 'マイルストーン', className: 'issue-search-nowrap', cell: (i) => esc(i.milestone_name || '') },
   created: { label: '登録日', className: 'issue-search-nowrap', cell: (i) => esc(formatDateShort(i.created_at)) },

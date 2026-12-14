@@ -89,13 +89,6 @@ export async function matchTotp(secret: string, code: string, nowMs: number, las
 
 /** The URI authenticator apps read from the enrolment QR code. */
 export function otpauthUri({ secret, account, issuer }: { secret: string; account: string; issuer: string }): string {
-  const label = `${encodeURIComponent(issuer)}:${encodeURIComponent(account)}`;
-  const query = [
-    `secret=${secret}`,
-    `issuer=${encodeURIComponent(issuer)}`,
-    'algorithm=SHA1',
-    `digits=${TOTP_DIGITS}`,
-    `period=${TOTP_STEP_SECONDS}`,
-  ];
-  return `otpauth://totp/${label}?${query.join('&')}`;
+  const encodedIssuer = encodeURIComponent(issuer);
+  return `otpauth://totp/${encodedIssuer}:${encodeURIComponent(account)}?secret=${secret}&issuer=${encodedIssuer}&algorithm=SHA1&digits=${TOTP_DIGITS}&period=${TOTP_STEP_SECONDS}`;
 }

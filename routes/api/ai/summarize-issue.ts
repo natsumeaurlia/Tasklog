@@ -1,10 +1,13 @@
+import { and, asc, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { callCloudflareOrExternalLLM, handleLlmFailure, spendAiRequest } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
 import { json, error, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { isGuestRole, projectRole } from '#server/projects.ts';
-import type { IssueCommentRow, IssueRow, OrgSettingsRow } from '#server/types.ts';
+import { issueComments, orgSettings, users } from '#server/schema.ts';
+import type { IssueRow } from '#server/types.ts';
 
 type SummarizedIssue = IssueRow & {
   status_name: string | null;
@@ -12,7 +15,6 @@ type SummarizedIssue = IssueRow & {
   assignee_name: string | null;
   milestone_name: string | null;
 };
-type SummarizedComment = Pick<IssueCommentRow, 'content' | 'created_at'> & { user_name: string | null };
 
 export const POST = defineHandler(async (c) => {
   const { denied, user } = requireAuth(c.get('currentUser'));
@@ -36,18 +38,18 @@ export const POST = defineHandler(async (c) => {
   if (!issue || !role) return error('課題が見つかりません', 404);
   const spent = await spendAiRequest(c.env.DB, user.id);
   if (spent) return spent;
-  const commentFilter = isGuestRole(user, role) ? 'AND cm.is_internal = 0' : '';
-
-  const [commentsRes, orgRes] = await c.env.DB.batch([
-    c.env.DB.prepare(
-      `SELECT cm.content, cm.created_at, COALESCE(NULLIF(cm.guest_author_name, ''), u.name) as user_name
-         FROM issue_comments cm LEFT JOIN users u ON u.id = cm.created_by
-         WHERE cm.issue_id = ? ${commentFilter} ORDER BY cm.created_at ASC`
-    ).bind(issue.id),
-    c.env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
+  const db = orm(c.env.DB);
+  const { content, created_at, guest_author_name } = issueComments;
+  const user_name = sql<string | null>`COALESCE(NULLIF(${guest_author_name}, ''), ${users.name})`.as('user_name');
+  const [comments, [org = null]] = await db.batch([
+    db
+      .select({ content, created_at, user_name })
+      .from(issueComments)
+      .leftJoin(users, eq(users.id, issueComments.created_by))
+      .where(and(eq(issueComments.issue_id, issue.id), isGuestRole(user, role) ? eq(issueComments.is_internal, 0) : undefined))
+      .orderBy(asc(created_at)),
+    db.select().from(orgSettings).where(eq(orgSettings.id, 1)),
   ]);
-  const comments = commentsRes.results as SummarizedComment[];
-  const org = (orgRes.results[0] as OrgSettingsRow | undefined) ?? null;
   const dueText = issue.due_date ? `${issue.due_date}${issue.due_time ? ` ${issue.due_time}` : ''}` : '未設定';
   const contextText = `課題: ${issue.issue_key} ${issue.summary}\n状態: ${issue.status_name}\n担当: ${issue.assignee_name || '未設定'}\n期限: ${dueText}\n詳細:\n${issue.description || '(なし)'}\n\nコメント(${comments.length}件):\n${comments.map((c) => `- ${c.user_name}: ${c.content}`).join('\n')}`;
 

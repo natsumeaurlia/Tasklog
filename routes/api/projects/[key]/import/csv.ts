@@ -5,11 +5,11 @@ import { RESOLUTIONS } from '#server/db.ts';
 import { csvUnguard, json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
-import { insertEach, orm } from '#server/orm.ts';
+import { insertEach, orm, rawBatchItem } from '#server/orm.ts';
 import { requireProject } from '#server/projects.ts';
-import { issues, projects } from '#server/schema.ts';
+import { customFields, issues, issueTypes, milestones, projectMembers, projects, users } from '#server/schema.ts';
 import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
-import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, StatusRow, UserRow } from '#server/types.ts';
+import type { CategoryRow, StatusRow } from '#server/types.ts';
 
 function parseCsvRows(text: string): string[][] {
   const rows: string[][] = [];
@@ -110,22 +110,44 @@ export const POST = defineHandler(async (c) => {
 
   const db = env.DB;
   const q = orm(db);
-  const [types, statuses, categories, milestones, members, customFields] = await db.batch([
-    db.prepare('SELECT id, name FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
+  const typeItem = rawBatchItem(
+    db,
+    q
+      .select({ id: issueTypes.id, name: issueTypes.name })
+      .from(issueTypes)
+      .where(eq(issueTypes.project_id, project.id))
+      .orderBy(issueTypes.display_order)
+  );
+  const milestoneItem = rawBatchItem(
+    db,
+    q.select({ id: milestones.id, name: milestones.name }).from(milestones).where(eq(milestones.project_id, project.id))
+  );
+  const memberItem = rawBatchItem(
+    db,
+    q
+      .select({ id: users.id, name: users.name, user_id: users.user_id })
+      .from(projectMembers)
+      .innerJoin(users, eq(users.id, projectMembers.user_id))
+      .where(eq(projectMembers.project_id, project.id))
+  );
+  const fieldItem = rawBatchItem(
+    db,
+    q.select().from(customFields).where(eq(customFields.project_id, project.id)).orderBy(customFields.display_order, customFields.id)
+  );
+  const [types, statuses, categories, milestoneRes, members, cfRes] = await db.batch([
+    typeItem.statement,
     db.prepare('SELECT id, name FROM statuses WHERE project_id = ? ORDER BY display_order').bind(project.id),
     db.prepare('SELECT id, name FROM categories WHERE project_id = ?').bind(project.id),
-    db.prepare('SELECT id, name FROM milestones WHERE project_id = ?').bind(project.id),
-    db
-      .prepare('SELECT u.id, u.name, u.user_id FROM project_members pm JOIN users u ON u.id = pm.user_id WHERE pm.project_id = ?')
-      .bind(project.id),
-    db.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order, id').bind(project.id),
+    milestoneItem.statement,
+    memberItem.statement,
+    fieldItem.statement,
   ]);
-  const typeRows = types.results as Pick<IssueTypeRow, 'id' | 'name'>[];
+  const typeRows = typeItem.rows(types);
   const statusRows = statuses.results as Pick<StatusRow, 'id' | 'name'>[];
   const categoryRows = categories.results as Pick<CategoryRow, 'id' | 'name'>[];
-  const milestoneRows = milestones.results as Pick<MilestoneRow, 'id' | 'name'>[];
-  const memberRows = members.results as Pick<UserRow, 'id' | 'name' | 'user_id'>[];
-  const cfRows = customFields.results as CustomFieldRow[];
+  const milestoneRows = milestoneItem.rows(milestoneRes);
+  const memberRows = memberItem.rows(members);
+  const cfRows = fieldItem.rows(cfRes);
   const byName = <T extends { id: number; name: string }>(list: T[]) => new Map(list.map((x) => [x.name, x.id]));
   const typeIds = byName(typeRows);
   const statusIds = byName(statusRows);

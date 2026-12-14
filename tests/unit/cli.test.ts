@@ -1,9 +1,12 @@
-import { afterAll, describe, it } from 'bun:test';
+import { afterAll, describe, it, setSystemTime } from 'bun:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createServer } from 'node:http';
+import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { flagOn, parseArgs } from '../../cli/src/args.ts';
+import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
 import type { Connection, Io } from '../../cli/src/io.ts';
 import { main } from '../../cli/src/main.ts';
 import { describe as describeValue, displayWidth, renderTable } from '../../cli/src/output.ts';
@@ -11,6 +14,7 @@ import type { ApiRequest, ApiResponse } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
 import { VERSION } from '../../spec/version.ts';
 
+const DEVICE_CODE_FOR_REDIRECT = 'e'.repeat(64);
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'tasklog-cli-test-'));
 afterAll(() => fs.rmSync(scratch, { recursive: true, force: true }));
 
@@ -31,6 +35,10 @@ interface Run {
   err: string;
   requests: ApiRequest[];
   connections: Connection[];
+  /** The pages the command opened in the browser. */
+  opened: string[];
+  /** Every sleep duration requested by the command, in milliseconds. */
+  slept: number[];
 }
 
 interface RunOptions {
@@ -40,6 +48,12 @@ interface RunOptions {
   /** Answers to the questions the command asks, in order. */
   answers?: string[];
   respond?: (request: ApiRequest) => ApiResponse | undefined;
+  /** Stands in for waiting, such as between polls; by default the wait is over at once. */
+  sleep?: (ms: number) => Promise<void>;
+  /** The clock the command reads; by default one that only the sleeps move forward. */
+  now?: () => number;
+  /** Stands in for opening the browser, after the page is recorded as opened. */
+  openBrowser?: (url: string) => Promise<boolean>;
 }
 
 /** Runs the CLI against a stand-in server, with the terminal and the config file under the control of the test. */
@@ -48,7 +62,10 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
   const err: string[] = [];
   const requests: ApiRequest[] = [];
   const connections: Connection[] = [];
+  const opened: string[] = [];
+  const slept: number[] = [];
   const answers = [...(options.answers ?? [])];
+  let clock = 0;
   const io: Io = {
     env: {
       TASKLOG_CONFIG: path.join(scratch, 'config.json'),
@@ -82,9 +99,19 @@ async function run(argv: string[], options: RunOptions = {}): Promise<Run> {
     run: () => {
       throw new Error('This test runs no program');
     },
+    openBrowser(url) {
+      opened.push(url);
+      return options.openBrowser ? options.openBrowser(url) : Promise.resolve(true);
+    },
+    sleep(ms) {
+      slept.push(ms);
+      clock += ms;
+      return options.sleep ? options.sleep(ms) : Promise.resolve();
+    },
+    now: options.now ?? (() => clock),
   };
   const code = await main(argv, io);
-  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections };
+  return { code, out: out.join('\n'), err: err.join('\n'), requests, connections, opened, slept };
 }
 
 const ISSUES = {
@@ -452,13 +479,18 @@ describe('tasklog CLI: login', () => {
     assert.equal(piped.code, 2);
     assert.match(piped.err, /--with-token/);
 
+    // A server older than browser sign-in answers 404, and the terminal asks for the key instead.
     const typed = await run(['auth', 'login'], {
       env: { ...env, TASKLOG_CONFIG: path.join(scratch, 'typed.json') },
       interactive: true,
       answers: ['http://localhost:8787', 'pk_typed'],
+      respond: (request) =>
+        request.path === '/api/cli-auth/requests' ? { status: 404, data: { error: { code: 'NOT_FOUND', message: 'なし' } } } : undefined,
     });
     assert.equal(typed.code, 0);
-    assert.deepEqual(typed.connections, [{ url: 'http://localhost:8787', apiKey: 'pk_typed' }]);
+    assert.match(typed.err, /ブラウザでのログインに対応していません/);
+    assert.ok(!typed.err.includes('暗号化されません'));
+    assert.deepEqual(typed.connections.at(-1), { url: 'http://localhost:8787', apiKey: 'pk_typed' });
   });
 
   it('forgets the login on logout', async () => {
@@ -467,6 +499,362 @@ describe('tasklog CLI: login', () => {
     const status = await run(['auth', 'status'], { env });
     assert.deepEqual([status.code, status.err], [1, 'ログインしていません。tasklog auth login を実行してください']);
   });
+
+  const DEVICE_CODE = 'd'.repeat(64);
+  const fresh = (name: string) => ({ ...env, TASKLOG_CONFIG: path.join(scratch, 'browser', `${name}.json`) });
+  const APPROVED = {
+    status: 'approved',
+    api_key: 'pk_browser',
+    expires_at: '2027-03-08 12:00:00',
+    user: { user_id: 'admin', name: '管理者 太郎' },
+  };
+
+  function browserServer(polls: Record<string, unknown>[], start: Record<string, unknown> = {}) {
+    const queue = [...polls];
+    return (request: ApiRequest): ApiResponse | undefined => {
+      if (request.path === '/api/cli-auth/requests') {
+        return {
+          status: 201,
+          data: {
+            device_code: DEVICE_CODE,
+            user_code: 'WDJB-MJHT',
+            verification_path: '/cli-auth?code=WDJB-MJHT',
+            expires_in: 600,
+            interval: 3,
+            ...start,
+          },
+        };
+      }
+      if (request.path === '/api/cli-auth/token') return { status: 200, data: queue.shift() ?? { status: 'pending' } };
+      return undefined;
+    };
+  }
+
+  it('signs in via browser, preserves concurrent project edits, skips browser over SSH, and refuses unsafe URLs', async () => {
+    const file = fresh('approved');
+    fs.mkdirSync(path.dirname(file.TASKLOG_CONFIG), { recursive: true });
+    fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'OLD' }));
+    const server = browserServer([{ status: 'pending' }, APPROVED]);
+    const login = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
+      env: file,
+      interactive: true,
+      respond: (req) => {
+        if (req.path === '/api/cli-auth/token') {
+          fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_other', project: 'NEW' }));
+        }
+        return server(req);
+      },
+    });
+    assert.equal(login.code, 0, login.err);
+    assert.deepEqual(login.opened, ['https://tasklog.test/cli-auth?code=WDJB-MJHT']);
+    assert.ok(login.err.includes('確認コード: WDJB-MJHT') && !login.out.includes(DEVICE_CODE) && !login.err.includes(DEVICE_CODE));
+    assert.ok(login.out.includes('API キーの有効期限: 2027-03-08'));
+    assert.deepEqual(JSON.parse(fs.readFileSync(file.TASKLOG_CONFIG, 'utf8')), {
+      url: 'https://tasklog.test',
+      apiKey: 'pk_browser',
+      project: 'NEW',
+    });
+    assert.ok(login.requests[0].signal, 'the start request can be given up on');
+
+    // A login to another server that saved during the wait does not hand its project to this one.
+    fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify({ url: 'https://tasklog.test', apiKey: 'pk_old', project: 'OLD' }));
+    const elsewhere = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
+      env: file,
+      interactive: true,
+      respond: (req) => {
+        if (req.path === '/api/cli-auth/token') {
+          fs.writeFileSync(file.TASKLOG_CONFIG, JSON.stringify({ url: 'https://other.test', apiKey: 'pk_other', project: 'THEIRS' }));
+        }
+        return browserServer([APPROVED])(req);
+      },
+    });
+    assert.equal(elsewhere.code, 0, elsewhere.err);
+    assert.equal(JSON.parse(fs.readFileSync(file.TASKLOG_CONFIG, 'utf8')).project, 'OLD');
+
+    const ssh = await run(['auth', 'login', '--url', 'http://tasklog.test'], {
+      env: { ...fresh('ssh'), SSH_TTY: '/dev/pts/0' },
+      interactive: true,
+      respond: browserServer([APPROVED]),
+    });
+    assert.equal(ssh.code, 0);
+    assert.match(ssh.err, /この接続は暗号化されません/);
+    assert.deepEqual(ssh.opened, []);
+
+    for (const targetPath of [
+      'https://evil.example/cli-auth?code=WDJB-MJHT',
+      '/other',
+      '/cli-auth/evil?code=WDJB-MJHT',
+      '/cli-auth?code=ZZZZ-ZZZZ',
+      '/cli-auth?code=WDJB-MJHT#frag',
+      'https://user:pw@tasklog.test/cli-auth?code=WDJB-MJHT',
+    ]) {
+      const bad = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
+        env: fresh('elsewhere'),
+        interactive: true,
+        respond: browserServer([APPROVED], { verification_path: targetPath }),
+      });
+      assert.equal(bad.code, 1, targetPath);
+      assert.deepEqual(bad.opened, []);
+      assert.ok(!bad.err.includes('pw') && !bad.err.includes('evil.example'), bad.err);
+    }
+    const ctrl = await run(['auth', 'login', '--url', 'https://tasklog.test'], {
+      env: fresh('elsewhere'),
+      interactive: true,
+      respond: browserServer([APPROVED], { user_code: 'WDJB-\x1b[31m' }),
+    });
+    assert.deepEqual([ctrl.code, ctrl.opened], [1, []]);
+  });
+
+  it('handles browser denial, expiry, 429 Retry-After backoff, and deadline cap', async () => {
+    const lapsed = (respond: (request: ApiRequest) => ApiResponse | undefined, extra: Partial<RunOptions> = {}) =>
+      run(['auth', 'login', '--url', 'https://tasklog.test'], { env: fresh('ended'), interactive: true, respond, ...extra });
+
+    const denied = await lapsed(browserServer([{ status: 'denied' }]));
+    assert.deepEqual([denied.code, denied.err.split('\n').at(-1)], [1, 'エラー: ブラウザで拒否されました']);
+    assert.match((await lapsed(browserServer([{ status: 'expired' }]))).err, /時間切れです/);
+    assert.match((await lapsed(browserServer([{ status: 'approved', api_key: '' }]))).err, /正しい認証応答/);
+
+    let limited = true;
+    const retried = await lapsed((req) => {
+      if (req.path === '/api/cli-auth/token' && limited) {
+        limited = false;
+        return { status: 429, data: { error: { code: 'RATE_LIMITED', message: '待って' } }, retryAfter: 5 };
+      }
+      return browserServer([APPROVED])(req);
+    });
+    assert.equal(retried.code, 0, retried.err);
+    assert.deepEqual(retried.slept, [3000, 5000]);
+    fs.rmSync(fresh('ended').TASKLOG_CONFIG, { force: true });
+
+    const tooLong = await lapsed((req) =>
+      req.path === '/api/cli-auth/token'
+        ? { status: 429, data: { error: { code: 'RATE_LIMITED', message: '待って' } }, retryAfter: 900 }
+        : browserServer([], { expires_in: 10 })(req)
+    );
+    assert.deepEqual([tooLong.code, tooLong.slept], [1, [3000]]);
+
+    let clock = 0;
+    const sentAt: number[] = [];
+    const server = browserServer([], { expires_in: 2, interval: 1 });
+    const timedOut = await lapsed(
+      (req) => {
+        if (req.path === '/api/cli-auth/token') {
+          sentAt.push(clock);
+          clock += 1200;
+        }
+        return server(req);
+      },
+      {
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        now: () => clock,
+      }
+    );
+    assert.deepEqual([timedOut.code, sentAt], [1, [1000]]);
+
+    // System suspend freezes monotonic time while wall clock advances past expires_in (during sleep or during a poll):
+    // polling stops and even an approved response arriving past wall-clock expiry is rejected.
+    const realDateNow = Date.now;
+    let wall = 10_000;
+    Date.now = () => wall;
+    try {
+      const suspended = await lapsed(server, {
+        sleep: async () => {
+          wall += 5000;
+        },
+        now: () => 0,
+      });
+      assert.equal(suspended.code, 1);
+      assert.deepEqual(
+        suspended.requests.map((r) => r.path),
+        ['/api/cli-auth/requests']
+      );
+
+      wall = 10_000;
+      const lateApprove = browserServer([APPROVED], { expires_in: 2, interval: 1 });
+      const jumpedDuringPoll = await lapsed(
+        (req) => {
+          if (req.path === '/api/cli-auth/token') wall += 5000;
+          return lateApprove(req);
+        },
+        { sleep: async () => {}, now: () => 0 }
+      );
+      assert.equal(jumpedDuringPoll.code, 1);
+      assert.match(jumpedDuringPoll.err, /時間切れです/);
+      assert.equal(fs.existsSync(fresh('ended').TASKLOG_CONFIG), false);
+    } finally {
+      Date.now = realDateNow;
+    }
+  });
+});
+
+describe('tasklog CLI: HTTP', () => {
+  interface Seen {
+    method: string;
+    url: string;
+    headers: IncomingHttpHeaders;
+    body: string;
+  }
+
+  async function listen(handle: (seen: Seen) => { status: number; headers?: Record<string, string>; body?: string } | null) {
+    const seen: Seen[] = [];
+    const server: Server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk: Buffer) => (body += chunk.toString()));
+      req.on('end', () => {
+        const entry = { method: req.method ?? '', url: req.url ?? '', headers: req.headers, body };
+        seen.push(entry);
+        const answer = handle(entry);
+        if (!answer) return;
+        res.writeHead(answer.status, { 'Content-Type': 'application/json', ...answer.headers });
+        res.end(answer.body ?? '{}');
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    return {
+      url: `http://127.0.0.1:${port}`,
+      seen,
+      close: () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    };
+  }
+
+  const realIo = (cfgName: string, extra: Partial<Io> = {}): { io: Io; errors: string[] } => {
+    const errors: string[] = [];
+    return {
+      errors,
+      io: {
+        env: { TASKLOG_CONFIG: path.join(scratch, cfgName, 'config.json'), TASKLOG_URL: '', TASKLOG_API_KEY: '' },
+        out: () => {},
+        err: (text) => void errors.push(text),
+        interactive: false,
+        readInput: () => Promise.resolve(''),
+        inputLines: async function* () {},
+        ask: () => Promise.resolve(''),
+        connect: httpTransport,
+        fetch: fetchFrom,
+        openBrowser: () => Promise.resolve(false),
+        sleep: () => Promise.resolve(),
+        now: () => performance.now(),
+        run: () => {
+          throw new Error('This test runs no program');
+        },
+        ...extra,
+      },
+    };
+  };
+
+  it('parses Retry-After, refuses URL credentials, follows same-origin redirects, and blocks cross-origin redirects', async () => {
+    let retryAfter = '';
+    const elsewhere = await listen(() => ({ status: 200 }));
+    const server = await listen((seen): { status: number; headers?: Record<string, string>; body?: string } | null => {
+      const [pathname, query] = seen.url.split('?');
+      if (pathname === '/retry') return { status: 429, headers: { 'Retry-After': retryAfter } };
+      if (pathname === '/creds') return { status: 302, headers: { Location: `http://user:pw@${seen.headers.host}/next?sig=secret` } };
+      if (pathname === '/moved') return { status: Number(query), headers: { Location: '/landed' } };
+      if (pathname === '/hop') return { status: 302, headers: { Location: '/away' } };
+      if (pathname === '/away' || pathname === '/api/auth/me') {
+        return { status: 307, headers: { Location: `${elsewhere.url}/next?sig=secret#part` } };
+      }
+      if (pathname === '/loop') return { status: 302, headers: { Location: '/loop' } };
+      return { status: 200, body: JSON.stringify({ method: seen.method, body: seen.body }) };
+    });
+    const send = (method: 'GET' | 'POST', pathname: string, body?: Record<string, unknown>) =>
+      httpTransport({ url: server.url, apiKey: 'pk_test' })({ method, path: pathname, query: {}, body });
+    try {
+      retryAfter = '10';
+      assert.equal((await send('POST', '/retry')).retryAfter, 10);
+      const at = Date.parse('2026-01-01T00:00:00Z');
+      setSystemTime(new Date(at));
+      retryAfter = new Date(at + 30_000).toUTCString();
+      assert.equal((await send('POST', '/retry')).retryAfter, 30);
+      setSystemTime();
+      retryAfter = 'soon';
+      assert.equal((await send('POST', '/retry')).retryAfter, undefined);
+
+      const noLeak = (err: Error) => /URL に認証情報が含まれています/.test(err.message) && !/pw|secret/.test(err.message);
+      await assert.rejects(
+        httpTransport({ url: `http://user:pw@${new URL(server.url).host}`, apiKey: 'pk_test' })({
+          method: 'GET',
+          path: '/next',
+          query: {},
+        }),
+        noLeak
+      );
+      await assert.rejects(send('GET', '/creds'), noLeak);
+
+      assert.deepEqual((await send('POST', '/moved?302', { a: 1 })).data, { method: 'GET', body: '' });
+      assert.deepEqual((await send('POST', '/moved?307', { a: 1 })).data, { method: 'POST', body: '{"a":1}' });
+      assert.equal(server.seen.at(-1)!.headers['x-api-key'], 'pk_test');
+
+      await assert.rejects(send('GET', '/hop'), (err: Error) => {
+        assert.match(err.message, /別の origin（http:\/\/127\.0\.0\.1:\d+）へ転送されました/);
+        return !/secret|part|next/.test(err.message);
+      });
+      await assert.rejects(send('GET', '/loop'), /redirect count exceeded/);
+
+      const { io, errors } = realIo('redirect', { readInput: () => Promise.resolve('pk_secret\n') });
+      assert.equal(await main(['auth', 'login', '--url', server.url, '--with-token'], io), 1);
+      assert.match(errors.join('\n'), /別の origin/);
+      await assert.rejects(
+        httpTransport({ url: server.url, apiKey: 'pk_secret' })({ method: 'GET', path: `//${new URL(elsewhere.url).host}/x`, query: {} }),
+        /設定したサーバー以外/
+      );
+      const apiAttack = realIo('api-attack');
+      assert.equal(
+        await main(['api', `/foo/..//${new URL(elsewhere.url).host}/x`], {
+          ...apiAttack.io,
+          env: { ...apiAttack.io.env, TASKLOG_URL: server.url, TASKLOG_API_KEY: 'pk_secret' },
+        }),
+        2
+      );
+      assert.match(apiAttack.errors.join('\n'), /\/api\/ で始めて/);
+      await assert.rejects(
+        httpTransport({ url: server.url })({ method: 'POST', path: '/away', query: {}, body: { device_code: DEVICE_CODE_FOR_REDIRECT } }),
+        /別の origin/
+      );
+      assert.deepEqual(elsewhere.seen, []);
+    } finally {
+      setSystemTime();
+      await Promise.all([server.close(), elsewhere.close()]);
+    }
+  });
+
+  it('aborts a hanging poll once the sign-in expires', async () => {
+    const server = await listen((seen) =>
+      seen.url === '/api/cli-auth/requests'
+        ? {
+            status: 201,
+            body: JSON.stringify({
+              device_code: DEVICE_CODE_FOR_REDIRECT,
+              user_code: 'WDJB-MJHT',
+              verification_path: '/cli-auth?code=WDJB-MJHT',
+              expires_in: 1.5,
+              interval: 1,
+            }),
+          }
+        : null
+    );
+    try {
+      const { io, errors } = realIo('hang', { interactive: true });
+      const started = performance.now();
+      assert.equal(await main(['auth', 'login', '--url', server.url], io), 1);
+      const took = performance.now() - started;
+      assert.match(errors.join('\n'), /時間切れです/);
+      assert.ok(took >= 1400 && took < 3000, `ended after ${Math.round(took)} ms`);
+      assert.deepEqual(
+        server.seen.map((seen) => seen.url),
+        ['/api/cli-auth/requests', '/api/cli-auth/token']
+      );
+    } finally {
+      await server.close();
+    }
+  }, 10_000);
 });
 
 describe('tasklog CLI: MCP over standard input and output', () => {

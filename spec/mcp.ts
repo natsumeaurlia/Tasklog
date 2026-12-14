@@ -55,7 +55,7 @@ export interface JsonRpcResponse {
 interface JsonSchema {
   type: string;
   description?: string;
-  enum?: readonly string[];
+  enum?: readonly (string | number)[];
   items?: { type: string };
 }
 
