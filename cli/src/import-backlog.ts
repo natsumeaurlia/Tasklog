@@ -2,10 +2,11 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sumBy, uniq } from 'es-toolkit';
 import * as v from 'valibot';
 import { ApiError, UsageError, callOperation, send } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
-import { isRecord } from '../../spec/values.ts';
+import { asText, isRecord } from '../../spec/values.ts';
 import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import type { FlagSpec } from './args.ts';
@@ -111,10 +112,8 @@ type ProjectBundle = NonNullable<Awaited<ReturnType<typeof exportProject>>>;
 
 const asArray = (val: unknown): unknown[] => (Array.isArray(val) ? val : []);
 const asNumber = (val: unknown): number | null => (typeof val === 'number' && Number.isFinite(val) ? val : null);
-const asString = (val: unknown): string =>
-  typeof val === 'string' ? val : typeof val === 'number' || typeof val === 'boolean' ? String(val) : '';
-const named = (val: unknown): string => (isRecord(val) ? asString(val.name).trim() : asString(val).trim());
-const displayName = (u: Record<string, unknown>, fb = ''): string => asString(u.name).trim() || asString(u.userId).trim() || fb;
+const named = (val: unknown): string => asText(isRecord(val) ? val.name : val).trim();
+const displayName = (u: Record<string, unknown>, fb = ''): string => asText(u.name).trim() || asText(u.userId).trim() || fb;
 const bTime = (val: unknown): string =>
   typeof val === 'string' ? (/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})/.exec(val)?.slice(1, 3).join(' ') ?? '') : '';
 const bDate = (val: unknown): string => (typeof val === 'string' ? (/^\d{4}-\d{2}-\d{2}/.exec(val)?.[0] ?? '') : '');
@@ -215,7 +214,7 @@ function createBacklogClient(origin: string, apiKey: string, io: Io, deps: Backl
         try {
           const parsed: unknown = JSON.parse(text);
           const first = isRecord(parsed) ? asArray(parsed.errors).at(0) : undefined;
-          if (isRecord(first)) msg = asString(first.message).trim();
+          if (isRecord(first)) msg = asText(first.message).trim();
         } catch {
           msg = '';
         }
@@ -240,7 +239,7 @@ function buildCustomFieldMapper(rawDefs: unknown[], projectKey: string, notes: s
   const byId = new Map<string, (typeof definitions)[number]>();
   const byName = new Map<string, (typeof definitions)[number]>();
   for (const item of rawDefs.filter(isRecord)) {
-    const [id, name, t] = [asNumber(item.id), asString(item.name).trim(), asNumber(item.typeId) ?? 1];
+    const [id, name, t] = [asNumber(item.id), asText(item.name).trim(), asNumber(item.typeId) ?? 1];
     if (id === null || !name) continue;
     if (byName.has(name)) {
       notes.push(`${projectKey}: 重複するカスタム属性「${name}」の別定義（ID ${id}）は除外しました`);
@@ -252,7 +251,7 @@ function buildCustomFieldMapper(rawDefs: unknown[], projectKey: string, notes: s
     const def = {
       name,
       field_type: fieldType,
-      options: fieldType === 'select' ? [...new Set(asArray(item.items).map(named).filter(Boolean))] : [],
+      options: fieldType === 'select' ? uniq(asArray(item.items).map(named).filter(Boolean)) : [],
       required: Boolean(item.required) && asArray(item.applicableIssueTypes).length === 0 ? 1 : 0,
     };
     definitions.push(def);
@@ -266,7 +265,7 @@ function extractCustomFields(rawFields: unknown[], mapper: ReturnType<typeof bui
   const out: Record<string, string | number> = {};
   for (const raw of rawFields.filter(isRecord)) {
     const id = asNumber(raw.id);
-    const def = id !== null ? mapper.byId.get(String(id)) : mapper.byName.get(asString(raw.name).trim());
+    const def = id !== null ? mapper.byId.get(String(id)) : mapper.byName.get(asText(raw.name).trim());
     if (!def) continue;
     if (def.field_type === 'number') {
       const n = asNumber(raw.value) ?? (typeof raw.value === 'string' && raw.value.trim() ? Number(raw.value) : Number.NaN);
@@ -281,7 +280,7 @@ function extractCustomFields(rawFields: unknown[], mapper: ReturnType<typeof bui
         out[def.name] = selected;
       }
     } else {
-      const other = asString(raw.otherValue).trim();
+      const other = asText(raw.otherValue).trim();
       if (!Array.isArray(raw.value) && typeof raw.value === 'string' && !other) {
         if (raw.value.length > 0) out[def.name] = raw.value;
       } else {
@@ -304,7 +303,7 @@ function mapNamedItems<T>(
   const items: T[] = [];
   const nameById = new Map<string, string>();
   for (const row of rows) {
-    const name = asString(row.name).trim();
+    const name = asText(row.name).trim();
     if (!name) continue;
     const id = asNumber(row.id);
     if (id !== null) nameById.set(String(id), name);
@@ -348,7 +347,7 @@ function buildMembers(
       seen.add(ref);
       const [name, email, rt] = [
         displayName(u, ref),
-        asString(u.mailAddress).trim().toLowerCase(),
+        asText(u.mailAddress).trim().toLowerCase(),
         asNumber(u.roleType) ?? (fromAdmin ? 1 : null),
       ];
       if (rt === 1 || adminRefs.has(ref))
@@ -433,7 +432,7 @@ async function exportProject(
   const projId = isRecord(rawProj) ? asNumber(rawProj.id) : null;
   if (!isRecord(rawProj) || projId === null)
     throw new ApiError(502, 'BACKLOG_API_ERROR', `Backlog API (/projects/${encKey}): プロジェクト情報を取得できませんでした`);
-  const actualKey = asString(rawProj.projectKey).trim() || sourceKey;
+  const actualKey = asText(rawProj.projectKey).trim() || sourceKey;
   if (seenProjIds.has(projId)) {
     notes.push(`${sourceKey}: プロジェクト ${actualKey} (ID: ${projId}) は指定重複のためスキップしました`);
     return null;
@@ -483,13 +482,13 @@ async function exportProject(
   let archivedMilestones = 0;
   const { items: milestones, nameById: milestoneNameById } = mapNamedItems(rawVersions, (ver, name) => {
     if (ver.archived === true) archivedMilestones++;
-    return { name, description: asString(ver.description), start_date: bDate(ver.startDate), release_due_date: bDate(ver.releaseDueDate) };
+    return { name, description: asText(ver.description), start_date: bDate(ver.startDate), release_due_date: bDate(ver.releaseDueDate) };
   });
 
   if (archivedMilestones > 0) notes.push(`${actualKey}: アーカイブ済みマイルストーン ${archivedMilestones} 件も有効として取り込みます`);
   if (rawProj.useResolvedForChart === true)
     notes.push(`${actualKey}: 「処理済みを完了として扱う」は完了状態（is_closed=1）のみ消化扱いとします`);
-  if (asString(rawProj.textFormattingRule) === 'backlog')
+  if (asText(rawProj.textFormattingRule) === 'backlog')
     notes.push(`${actualKey}: Backlog 記法のプロジェクトです。変換せずそのまま取り込むため表示が崩れる場合があります`);
 
   const cfMapper = buildCustomFieldMapper(rawCustomFields, actualKey, notes);
@@ -520,13 +519,13 @@ async function exportProject(
 
   const idToKey = new Map<string, string>();
   for (const { id, row } of allIssues) {
-    const ikey = asString(row.issueKey).trim();
+    const ikey = asText(row.issueKey).trim();
     if (ikey) idToKey.set(String(id), ikey);
     members.recordName(row.assignee);
     members.recordName(row.createdUser);
     for (const f of asArray(row.customFields).filter(isRecord)) {
       const def = asNumber(f.id) !== null ? cfMapper.byId.get(String(f.id)) : undefined;
-      if (def?.field_type === 'select' && asString(f.otherValue).trim()) {
+      if (def?.field_type === 'select' && asText(f.otherValue).trim()) {
         def.field_type = 'text';
         def.options = [];
       }
@@ -553,7 +552,7 @@ async function exportProject(
 
   for (let idx = 0; idx < allIssues.length; idx++) {
     const { id: issueId, row: issue } = allIssues[idx];
-    const issueKey = asString(issue.issueKey).trim() || `${actualKey}-${asNumber(issue.keyId) ?? idx + 1}`;
+    const issueKey = asText(issue.issueKey).trim() || `${actualKey}-${asNumber(issue.keyId) ?? idx + 1}`;
     const comments: {
       content: string;
       change_log: { field: string; label: string; old: string; new: string }[];
@@ -576,14 +575,14 @@ async function exportProject(
             const changeLog = asArray(c.changeLog)
               .filter(isRecord)
               .map((entry) => {
-                const rawField = asString(entry.field).trim();
+                const rawField = asText(entry.field).trim();
                 const attrId = isRecord(entry.attributeInfo) ? asNumber(entry.attributeInfo.id) : null;
                 const mapped = attrId === null ? CHANGE_LOG_FIELDS[rawField] : undefined;
                 const valField = attrId === null ? rawField : '';
-                const [rawOld, rawNew] = [asString(entry.originalValue).trim(), asString(entry.newValue).trim()];
+                const [rawOld, rawNew] = [asText(entry.originalValue).trim(), asText(entry.newValue).trim()];
                 const info =
-                  (isRecord(entry.attachmentInfo) ? asString(entry.attachmentInfo.name).trim() : '') ||
-                  (isRecord(entry.notificationInfo) ? asString(entry.notificationInfo.type).trim() : '');
+                  (isRecord(entry.attachmentInfo) ? asText(entry.attachmentInfo.name).trim() : '') ||
+                  (isRecord(entry.notificationInfo) ? asText(entry.notificationInfo.type).trim() : '');
                 return {
                   field: mapped?.[0] ?? 'custom_fields_json',
                   label: mapped?.[1] ?? (attrId !== null ? `${rawField || 'カスタム属性'} (ID:${attrId})` : rawField || '変更'),
@@ -592,7 +591,7 @@ async function exportProject(
                 };
               });
             const hasLinkableEmail = authorRef !== null && Boolean(members.users.get(authorRef)?.email);
-            const rawContent = asString(c.content);
+            const rawContent = asText(c.content);
             const content =
               !hasLinkableEmail && authorName
                 ? rawContent
@@ -637,14 +636,14 @@ async function exportProject(
     const creatorLabel = members.nonMemberLabel(issue.createdUser);
     const extTags = [assigneeLabel ? `元担当者: ${assigneeLabel}` : '', creatorLabel ? `元登録者: ${creatorLabel}` : ''].filter(Boolean);
     if (extTags.length > 0) counts.unlinkedUsers++;
-    const rawDesc = asString(issue.description);
+    const rawDesc = asText(issue.description);
     const resId = isRecord(issue.resolution) ? asNumber(issue.resolution.id) : null;
 
     issues.push({
       key_id: asNumber(issue.keyId) ?? idx + 1,
       issue_key: issueKey,
       parent_issue_key: parentIssueKey,
-      summary: asString(issue.summary) || '(件名なし)',
+      summary: asText(issue.summary) || '(件名なし)',
       description: extTags.length > 0 ? (rawDesc ? `[${extTags.join(' / ')}]\n\n${rawDesc}` : `[${extTags.join(' / ')}]`) : rawDesc,
       issue_type_name: named(issue.issueType) || null,
       status_name: named(issue.status) || null,
@@ -687,20 +686,20 @@ async function exportProject(
     if (wid === null) throw new ApiError(502, 'BACKLOG_API_ERROR', 'Backlog API (/wikis): Wiki ID が不正です');
     try {
       const detail = await bGet(`/wikis/${wid}`);
-      const name = isRecord(detail) ? asString(detail.name).trim() : '';
+      const name = isRecord(detail) ? asText(detail.name).trim() : '';
       if (!isRecord(detail) || !name || typeof detail.content !== 'string')
         throw new ApiError(502, 'BACKLOG_API_ERROR', `Backlog API (/wikis/${wid}): Wiki 詳細の形式が不正です`);
       if (asArray(detail.attachments).length > 0 || asArray(detail.sharedFiles).length > 0) wikiFiles++;
       wikis.push({
         name,
-        content: asString(detail.content),
+        content: asText(detail.content),
         tags: asArray(detail.tags).map(named).filter(Boolean),
         created_at: bTime(detail.created),
         updated_at: bTime(detail.updated),
       });
     } catch (err) {
       if (err instanceof ApiError && (err.status === 403 || err.status === 404))
-        warnings.push(`${actualKey}: Wiki「${asString(w.name).trim() || wid}」を取得できませんでした（${err.message}）`);
+        warnings.push(`${actualKey}: Wiki「${asText(w.name).trim() || wid}」を取得できませんでした（${err.message}）`);
       else throw err;
     }
   }
@@ -713,7 +712,7 @@ async function exportProject(
     source: origin,
     project: {
       project_key: projectKey,
-      name: opts.targetName ?? (asString(rawProj.name).trim() || projectKey),
+      name: opts.targetName ?? (asText(rawProj.name).trim() || projectKey),
       description: `Backlog (${origin}/${actualKey}) からインポート`,
       icon_color: '#4655C4',
       chart_enabled: rawProj.chartEnabled === false ? 0 : 1,
@@ -804,7 +803,7 @@ function parseImportResult(res: unknown) {
   const { project, counts, users } = parsed.output;
   const u = isRecord(users) ? users : {};
   return {
-    project: { id: project.id, project_key: project.project_key, name: asString(project.name) },
+    project: { id: project.id, project_key: project.project_key, name: asText(project.name) },
     counts,
     users: { linked: asNumber(u.linked) ?? 0, invited: asNumber(u.invited) ?? 0 },
   };
@@ -849,6 +848,11 @@ function toImportBody(b: ProjectBundle, nonAdminImporterEmail?: string) {
   };
 }
 
+function parseProjectKeys(raw = ''): string[] {
+  const keys = raw.split(',').map((key) => key.trim());
+  return uniq(keys.filter(Boolean));
+}
+
 /** Runs `tasklog import backlog`. Returns 0 on success, or throws UsageError/ApiError/ConnectionError. */
 export async function importBacklog(argv: readonly string[], io: Io, deps: BacklogImportDeps = defaultDeps): Promise<number> {
   const parsed = parseArgs(argv, FLAGS, { strict: true });
@@ -880,14 +884,7 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
   ];
   const inviteRole = (flagValue(parsed, 'invite-role') ?? 'guest').trim().toLowerCase();
   if (inviteRole !== 'guest' && inviteRole !== 'member') throw new UsageError('--invite-role には guest または member を指定してください');
-  const projectKeys = [
-    ...new Set(
-      (parsed.flags.get('project') ?? [])
-        .flatMap((val) => String(val).split(','))
-        .map((s) => s.trim())
-        .filter(Boolean)
-    ),
-  ];
+  const projectKeys = parseProjectKeys(parsed.flags.get('project')?.join(','));
   const targetKey = rawTargetKey !== undefined ? rawTargetKey.trim().toUpperCase() : undefined;
 
   const pushExplicitFalse = parsed.flags.has('push') && !pushFlag;
@@ -906,13 +903,7 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
     dryRun ||
     rawTargetKey !== undefined ||
     rawTargetName !== undefined;
-  if (!listProjects && !allProjects && projectKeys.length === 0) {
-    const envKeys = (io.env.BACKLOG_PROJECT_KEY ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (envKeys.length > 0) projectKeys.push(...new Set(envKeys));
-  }
+  if (!listProjects && !allProjects && !hasCliProjects) projectKeys.push(...parseProjectKeys(io.env.BACKLOG_PROJECT_KEY));
   for (const [bad, msg] of [
     [listProjects && hasExportOpts, '--list-projects には -d / --api-key / --json 以外の移行オプションを同時に指定できません'],
     [dryRun && (outPath !== undefined || pushFlag), '--dry-run は --out / --push と同時に指定できません'],
@@ -962,8 +953,8 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
     const me = await send(io.connect(connection, { sameOriginOnly: true }), { method: 'GET', path: '/api/auth/me', query: {} });
     if (!isRecord(me) || !isRecord(me.user))
       throw new ApiError(401, 'UNAUTHORIZED', 'Tasklog サーバーの認証確認に失敗しました（URL と API キーを確認してください）');
-    importerRole = asString(me.user.role);
-    importerEmail = asString(me.user.email).trim().toLowerCase();
+    importerRole = asText(me.user.role);
+    importerEmail = asText(me.user.email).trim().toLowerCase();
     supportsProjectGuest = me.importProjectGuest === true;
     if (importerRole === 'guest') throw new UsageError('Tasklog のゲストアカウントではプロジェクトをインポートできません');
     if (importerRole !== 'admin' && !allowPartial) {
@@ -990,9 +981,9 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
     requireArr(await bGet('/projects'), '/projects')
       .filter(isRecord)
       .flatMap((p) => {
-        const [id, projectKey] = [asNumber(p.id), asString(p.projectKey).trim()];
+        const [id, projectKey] = [asNumber(p.id), asText(p.projectKey).trim()];
         return id !== null && projectKey
-          ? [{ id, projectKey, name: asString(p.name).trim() || projectKey, archived: Boolean(p.archived) }]
+          ? [{ id, projectKey, name: asText(p.name).trim() || projectKey, archived: Boolean(p.archived) }]
           : [];
       });
   if (listProjects) {
@@ -1108,7 +1099,7 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
     project_key: b.project.project_key,
     name: b.project.name,
     issues: b.issues.length,
-    comments: b.issues.reduce((n, i) => n + i.comments.length, 0),
+    comments: sumBy(b.issues, (issue) => issue.comments.length),
     wikis: b.wikis.length,
     users: b.users.length,
   }));
@@ -1178,7 +1169,7 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
       projects: succeeded.map((s) => s.item),
       users: {
         linked: bundles.length === 1 ? succeeded[0].item.users.linked : null,
-        invited: succeeded.reduce((s, e) => s + e.item.users.invited, 0),
+        invited: sumBy(succeeded, ({ item }) => item.users.invited),
       },
     };
   }
@@ -1209,7 +1200,7 @@ export async function importBacklog(argv: readonly string[], io: Io, deps: Backl
       io.out(`  ${s.project_key} (${s.name}): 課題 ${s.issues}件 / コメント ${s.comments}件 / Wiki ${s.wikis}件 / ユーザー ${s.users}名`);
   }
   if (outPath !== undefined) {
-    const sum = (k: 'issues' | 'comments' | 'wikis') => summaries.reduce((acc, s) => acc + s[k], 0);
+    const sum = (key: 'issues' | 'comments' | 'wikis') => sumBy(summaries, (summary) => summary[key]);
     io.out(
       `保存しました: ${outPath}（${bundles.length}プロジェクト / 課題 ${sum('issues')}件 / コメント ${sum('comments')}件 / Wiki ${sum('wikis')}件）`
     );
