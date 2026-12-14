@@ -4,7 +4,7 @@ import { requireAuth } from '#server/auth.ts';
 import { error, json } from '#server/http.ts';
 import { parseNotificationTab } from '#server/notification-prefs.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { visibleProjects } from '#server/projects.ts';
+import { visibleNotifications } from '#server/projects.ts';
 import { userNotificationPrefs as prefs } from '#server/schema.ts';
 import type { NotificationMode, NotificationRow } from '#server/types.ts';
 
@@ -34,8 +34,7 @@ export const GET = defineHandler(async (c) => {
     return error('tab は active, snoozed, mentions のいずれかを指定してください', 400, 'INVALID_QUERY');
   }
 
-  const visible = visibleProjects(user, 'n.project_id');
-  const scope = `n.user_id = ? AND (n.project_id IS NULL OR ${visible.sql})`;
+  const { sql: scope, params } = visibleNotifications(user);
   const activeFilter = "(ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))";
   const snoozedFilter = "ns.snoozed_until IS NOT NULL AND ns.snoozed_until > datetime('now')";
 
@@ -62,19 +61,19 @@ export const GET = defineHandler(async (c) => {
          WHERE ${scope} AND ${tabWhere}
          ORDER BY ${orderBy}
          LIMIT 50`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND n.is_read = 0 AND ${activeFilter}`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND ${snoozedFilter}`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     prefQuery.statement,
   ]);
 

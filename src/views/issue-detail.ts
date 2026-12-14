@@ -383,6 +383,15 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 </button>
                 <button type="button" class="btn-circle" style="width:26px;height:26px;" data-needs="member" data-cm-quote="${esc(c.content || '')}" title="このコメントを引用">${ICONS.quote}</button>
                 ${
+                  !isGuest &&
+                  !isShareLink() &&
+                  !isInternal &&
+                  c.content &&
+                  (c.created_by === state.user?.id || canManageProject(state.projectMeta?.project))
+                    ? `<button type="button" class="btn-circle" style="width:26px;height:26px;" data-needs="member" data-cm-internal="${c.id}" title="社内メモに変更" aria-label="社内メモに変更">${ICONS.lock}</button>`
+                    : ''
+                }
+                ${
                   c.created_by === state.user?.id || canManageProject(state.projectMeta?.project)
                     ? `<button type="button" class="btn-circle" style="width:26px;height:26px;color:#888;" data-needs="member" data-cm-del="${c.id}" title="コメントを削除">${ICONS.close}</button>`
                     : ''
@@ -1059,6 +1068,29 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       void reloadPreservingDrafts();
     };
 
+    container.querySelectorAll<HTMLButtonElement>('[data-cm-internal]').forEach((button) => {
+      button.onclick = async () => {
+        if (
+          !confirm(
+            'このコメントを社内メモに変更しますか？\nゲストと外部共有ページからは見えなくなります。公開には戻せません。送信済みのメールや外部通知は取り消せません。'
+          )
+        )
+          return;
+        button.disabled = true;
+        try {
+          await api(`/api/issues/${encodeURIComponent(i.issue_key)}/comments/${button.dataset.cmInternal}`, {
+            method: 'PATCH',
+            body: { is_internal: true },
+          });
+          toast('社内メモに変更しました');
+          await reloadPreservingDrafts();
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        } finally {
+          button.disabled = false;
+        }
+      };
+    });
     container.querySelectorAll<HTMLElement>('[data-cm-del]').forEach((b) => {
       b.onclick = async () => {
         if (!confirm('このコメントを削除しますか？')) return;

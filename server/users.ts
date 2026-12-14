@@ -9,7 +9,7 @@ import { PRIORITIES, RESOLUTIONS } from './db.ts';
 import { resolveMailTransport } from './email.ts';
 import { json } from './http.ts';
 import { orm, rawBatchItem } from './orm.ts';
-import { visibleProjects } from './projects.ts';
+import { visibleNotifications } from './projects.ts';
 import { orgSettings, projects, spaceSettings, users } from './schema.ts';
 import { ssoReady } from './sso.ts';
 import { DEFAULT_THEME } from './themes.ts';
@@ -54,7 +54,7 @@ export async function bootstrapResponse({
   let pendingUsers = 0;
   let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
   if (user) {
-    const visible = visibleProjects(user, 'n.project_id');
+    const visible = visibleNotifications(user);
     const { email_notifications } = users;
     const mailItem = rawBatchItem(env.DB, db.select({ email_notifications }).from(users).where(eq(users.id, user.id)));
     const cnt = count().as('cnt');
@@ -64,11 +64,9 @@ export async function bootstrapResponse({
         `SELECT COUNT(*) as cnt
          FROM notifications n
          LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
-         WHERE n.user_id = ?
-           AND n.is_read = 0
-           AND (n.project_id IS NULL OR ${visible.sql})
+         WHERE ${visible.sql} AND n.is_read = 0
            AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
-      ).bind(user.id, ...visible.params),
+      ).bind(...visible.params),
       mailItem.statement
     );
     if (pendingItem) stmts.push(pendingItem.statement);

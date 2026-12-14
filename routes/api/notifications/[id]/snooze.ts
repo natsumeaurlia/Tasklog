@@ -1,11 +1,9 @@
-import { and, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
 import { resolveSnoozeTarget, setNotificationSnooze } from '#server/notification-prefs.ts';
-import { orm } from '#server/orm.ts';
-import { notifications } from '#server/schema.ts';
+import { visibleNotifications } from '#server/projects.ts';
 
 export const POST = defineHandler(async (c) => {
   const id = digitsParam(c, 'id');
@@ -14,11 +12,10 @@ export const POST = defineHandler(async (c) => {
   if (denied) return denied;
 
   const notificationId = Number(id);
-  const owned = await orm(c.env.DB)
-    .select({ id: notifications.id })
-    .from(notifications)
-    .where(and(eq(notifications.id, notificationId), eq(notifications.user_id, user.id)))
-    .get();
+  const visible = visibleNotifications(user);
+  const owned = await c.env.DB.prepare('SELECT n.id FROM notifications n WHERE n.id=? AND ' + visible.sql)
+    .bind(notificationId, ...visible.params)
+    .first();
   if (!owned) return error('お知らせが見つかりません', 404, 'NOT_FOUND');
 
   const body = await parseBody(c.req.raw);

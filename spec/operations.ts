@@ -986,7 +986,11 @@ const SECTIONS = [
     }),
     patch('comments.update', `${ISS}/comments/{comment}`, 'コメントを編集する', {
       params: P_COMMENT,
-      body: { content: reqStr('コメント本文（Markdown）', { arg: 'body' }) },
+      description: '本文の編集または社内メモへの変更。社内メモを公開には戻せない。',
+      body: {
+        content: str('コメント本文（Markdown）。省略時は本文を維持', { arg: 'body' }),
+        is_internal: bool('true で社内メモに変更（投稿者または管理者のみ。ゲスト不可）'),
+      },
       tool: 'update_comment',
     }),
     del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),

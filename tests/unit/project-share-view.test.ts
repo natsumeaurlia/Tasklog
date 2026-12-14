@@ -59,6 +59,7 @@ const HIDDEN = [
   '#file-new-folder',
   '#file-upload-input',
   '[data-cm-quote]',
+  '[data-cm-internal]',
   '[data-cm-del]',
   '[data-del-rel]',
   '#detail-upload-input',
@@ -73,7 +74,7 @@ const HIDDEN = [
 ];
 // Calls that write, per view a link opens. A change here means a control to check for `data-needs`.
 // The two of the file share links in `files` are drawn for members only (`canShare`).
-const WRITES = { issues: 6, 'issue-detail': 15, board: 2, gantt: 1, wiki: 4, files: 6, documents: 3, 'project-home': 0 };
+const WRITES = { issues: 6, 'issue-detail': 16, board: 2, gantt: 1, wiki: 4, files: 6, documents: 3, 'project-home': 0 };
 
 describe('the project share entry', () => {
   it('tells a signed-in visitor outside the project why it cannot open, and opens the link after signing them out', async () => {
@@ -200,6 +201,7 @@ describe('the project share entry', () => {
         ['false']
       );
       await render('issue-detail', 'renderIssueDetail', 'TASK-1', '/view/TASK-1');
+      assert.equal(main.querySelector('[data-cm-internal]'), null);
       assert.equal(main.querySelector('[data-cl-check]')!.hasAttribute('disabled'), true);
       const status = main.querySelector('#inline-status-btn')!;
       assert.deepEqual([status.hasAttribute('disabled'), status.hasAttribute('title')], [true, false]);

@@ -375,18 +375,47 @@ scenario('A07: guest references, search and previews respect both comment visibi
   await patch(pathOf(hidden.id), { title: secret });
   const privateDetail = await readDiagram(hidden.id);
   const projectSource = (await readDiagram(id)).revision.source_url;
-  const comment = await write(issue1 + '/comments', { content: ref(id) });
+  const content = [secret, ref(id), ref(hidden.id)].join('\n\n');
+  const comment = await write(issue1 + '/comments', { content, notify_user_ids: [f.guest, f.member] });
+  const path = issue1 + '/comments/' + comment.commentId;
+  const share = (await write(issue1 + '/share', { allow_comments: true })).token;
+  const shared = async () => JSON.stringify(await api('/api/share/' + share));
+  expect(await shared()).toContain(secret);
+  const activities = async () =>
+    JSON.stringify([(await api('/api/dashboard')).activities, (await api('/api/projects/TASK/home')).activities]);
+  const listCount = async () =>
+    (await api('/api/projects/TASK/issues')).issues.find((row: { issue_key: string }) => row.issue_key === 'TASK-1').comment_count;
+  const notice = async () =>
+    (await api('/api/notifications')).notifications.find((row: { comment_id: number }) => row.comment_id === comment.commentId);
   f.as(f.guest);
   expect((await api(pathOf(id) + '/backlinks')).items).toMatchObject([{ source_id: comment.commentId }]);
+  const publicCount = await listCount();
+  const unread = (await api('/api/auth/me')).unreadNotifications;
+  const guestNotice = await notice();
+  expect(guestNotice).toBeDefined();
+  expect(await activities()).toContain(secret);
+  expect((await api('/api/search/issues?keyword=' + secret)).issues).toHaveLength(1);
+  f.as(f.member);
+  await assert.rejects(patch(path, { is_internal: true }), { status: 403 });
   f.as(f.owner);
-  // The comment editor changes content only. Simulate an existing visibility
-  // change independently, then exercise the actual edit and indexing paths.
-  f.sqlite.prepare('UPDATE issue_comments SET is_internal=1 WHERE id=?').run(comment.commentId);
-  const content = [secret, ref(id), ref(hidden.id)].join('\n\n');
-  await patch(issue1 + '/comments/' + comment.commentId, { content });
+  expect(await patch(path, { is_internal: true })).toEqual({ ok: true });
+  expect((await api(issue1)).comments).toContainEqual(expect.objectContaining({ id: comment.commentId, is_internal: 1, content }));
+  await assert.rejects(patch(path, { is_internal: false, content: '公開不可' }), { status: 422 });
   expect((await api(issue1 + '/diagrams')).mentions).toHaveLength(2);
   expect((await api(pathOf(id) + '/backlinks')).items).toHaveLength(1);
+  f.as(f.member);
+  expect(await notice()).toBeDefined();
   f.as(f.guest);
+  expect(await listCount()).toBe(publicCount - 1);
+  expect(await shared()).not.toContain(secret);
+  expect(await notice()).toBeUndefined();
+  expect((await api('/api/auth/me')).unreadNotifications).toBe(unread - 1);
+  expect((await api('/api/notifications')).unreadCount).toBe(unread - 1);
+  await assert.rejects(write('/api/notifications/' + guestNotice.id + '/snooze', { preset: '1h' }), { status: 404 });
+  expect(await activities()).not.toContain(secret);
+  expect((await api('/api/search/issues?keyword=' + secret)).issues).toEqual([]);
+  expect(JSON.stringify(await api('/api/projects/TASK/export/json'))).not.toContain(secret);
+  await assert.rejects(patch(path, { is_internal: true }), { status: 404 });
   expect(await api(issue1 + '/diagrams')).toEqual({ mentions: [], explicit: [] });
   expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
   expect((await api(root + '?q=' + secret)).items).toEqual([]);
@@ -402,6 +431,69 @@ scenario('A07: guest references, search and previews respect both comment visibi
   f.as(f.owner);
   await write(issue1 + '/comments/' + comment.commentId, {}, 'DELETE');
   expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
+  f.as(f.guest);
+  expect(await activities()).not.toContain(secret);
+});
+
+scenario('A07: members can restrict their own comment, admins can restrict another, and neither guest role can do so', async (f) => {
+  const id = await f.create();
+  const open = async (title: string) =>
+    issue1 + '/comments/' + (await write(issue1 + '/comments', { content: title + '\n\n' + ref(id) })).commentId;
+  f.as(f.member);
+  const own = await open('本人投稿');
+  expect(await patch(own, { is_internal: true })).toEqual({ ok: true });
+  expect(await patch(own, { is_internal: true })).toEqual({ ok: true });
+  await patch(own, { content: '本文を編集' });
+  expect((await api(issue1)).comments).toContainEqual(expect.objectContaining({ is_internal: 1, content: '本文を編集' }));
+  const another = await open('管理者による変更');
+  f.as(f.owner);
+  await patch(another, { is_internal: true });
+  f.as(f.guest);
+  const guestComment = await open('ゲスト投稿');
+  await assert.rejects(patch(guestComment, { is_internal: true }), { status: 403 });
+  f.sqlite.prepare("UPDATE users SET role='guest' WHERE id=?").run(f.guest);
+  f.sqlite.prepare("UPDATE project_members SET role='admin' WHERE user_id=? AND project_id=?").run(f.guest, f.project);
+  await assert.rejects(patch(guestComment, { is_internal: true }), { status: 403 });
+  await assert.rejects(patch(another, { content: '別内容' }), { status: 404 });
+  expect((await api(pathOf(id) + '/backlinks')).items).toMatchObject([{ source_id: Number(guestComment.split('/').at(-1)) }]);
+  const detail = JSON.stringify(await api(issue1));
+  expect(detail).toContain('ゲスト投稿');
+  expect(detail).not.toContain('管理者による変更');
+  expect(detail).not.toContain('本文を編集');
+});
+
+scenario('A07: the visibility change and the activity copy commit together; snoozed alerts follow current access', async (f) => {
+  const message = 'activityVisibilityMarker';
+  const { commentId } = await write(issue1 + '/comments', { content: message, notify_user_ids: [f.guest] });
+  const path = issue1 + '/comments/' + commentId;
+  f.as(f.guest);
+  const notification = (await api('/api/notifications')).notifications.find((n: { comment_id: number }) => n.comment_id === commentId);
+  await write('/api/notifications/' + notification.id + '/snooze', { preset: '1h' });
+  const alerts = () => api('/api/notifications?tab=snoozed');
+  const count = (await alerts()).snoozedCount;
+  expect(count).toBeGreaterThan(0);
+  f.as(f.owner);
+  f.sqlite.exec(
+    "CREATE TRIGGER abort_snapshot BEFORE UPDATE OF content_json ON activities BEGIN SELECT RAISE(ABORT,'synthetic activity failure'); END"
+  );
+  const logged = spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await assert.rejects(patch(path, { is_internal: true }), { status: 500 });
+    expect(logged.mock.calls.flat().some((e) => e instanceof Error && e.message.includes('synthetic activity failure'))).toBe(true);
+  } finally {
+    logged.mockRestore();
+  }
+  f.as(f.guest);
+  expect(JSON.stringify(await api(issue1))).toContain(message);
+  expect((await alerts()).snoozedCount).toBe(count);
+  f.as(f.owner);
+  f.sqlite.exec('DROP TRIGGER abort_snapshot');
+  await patch(path, { is_internal: true });
+  f.as(f.guest);
+  expect((await alerts()).snoozedCount).toBe(count - 1);
+  expect((await alerts()).notifications).not.toContainEqual(expect.objectContaining({ comment_id: commentId }));
+  expect(JSON.stringify(await api(issue1))).not.toContain(message);
+  expect(JSON.stringify(await api('/api/dashboard'))).not.toContain(message);
 });
 
 scenario('Wiki and document edits replace only their own mentions; stale writes and deletes preserve unrelated links', async (f) => {

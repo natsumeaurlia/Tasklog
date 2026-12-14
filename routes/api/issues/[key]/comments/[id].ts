@@ -6,15 +6,15 @@ import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
-import { orm } from '#server/orm.ts';
-import { isGuestRole } from '#server/projects.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
+import { isGuestRole, parseBoolFlag } from '#server/projects.ts';
 import { issueComments } from '#server/schema.ts';
 import type { IssueCommentRow } from '#server/types.ts';
 
 /** The comment named by `:id` on the issue, when the signed-in user wrote it or administers its project. */
 async function requireOwnComment(
   c: CloudContext
-): Promise<{ denied: Response; comment: null } | { denied: null; comment: IssueCommentRow }> {
+): Promise<{ denied: Response; comment: null } | { denied: null; comment: IssueCommentRow; guest: boolean }> {
   const id = digitsParam(c, 'id');
   // Id 0 is not an id, and this path needs one.
   if (id === null || !Number(id)) return { denied: apiNotFound(c), comment: null };
@@ -30,20 +30,49 @@ async function requireOwnComment(
   if (comment.created_by !== user.id && role !== 'admin') {
     return { denied: error('コメントを変更できるのは投稿者とプロジェクト管理者だけです', 403, 'FORBIDDEN'), comment: null };
   }
-  return { denied: null, comment };
+  return { denied: null, comment, guest: isGuestRole(user, role) };
 }
 
 // Comment edit
 export const PATCH = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
-  const { denied, comment } = await requireOwnComment(c);
-  if (denied) return denied;
+  const access = await requireOwnComment(c);
+  if (access.denied) return access.denied;
+  const { comment, guest } = access;
   const body = await parseBody(request);
-  await orm(env.DB)
+  const restrict = body.is_internal !== undefined;
+  if (restrict && guest) return error('ゲストユーザーは社内メモに変更できません', 403, 'FORBIDDEN');
+  if (restrict && !parseBoolFlag(body.is_internal)) return error('社内メモを公開コメントには戻せません', 422, 'INVALID_BODY');
+  if (!restrict && body.content === undefined) return error('コメント本文を指定してください', 400, 'INVALID_BODY');
+
+  const change = orm(env.DB)
     .update(issueComments)
-    .set({ content: String(body.content || ''), updated_at: nowSql() })
-    .where(eq(issueComments.id, comment.id))
-    .run();
+    .set({
+      ...(body.content !== undefined ? { content: String(body.content ?? '') } : {}),
+      ...(restrict ? { is_internal: 1 } : {}),
+      updated_at: nowSql(),
+    })
+    .where(eq(issueComments.id, comment.id));
+  if (restrict) {
+    // Feeds can outlive the comment (ON DELETE SET NULL). Mark their snapshots
+    // in the same transaction, and retire public search material before rebuilding.
+    await env.DB.batch([
+      rawBatchItem(env.DB, change).statement,
+      env.DB.prepare(
+        `UPDATE activities SET content_json=CASE
+        WHEN json_valid(content_json) AND substr(ltrim(content_json),1,1)='{'
+          THEN json_set(content_json,'$.is_internal',1) ELSE '{"is_internal":1}' END
+        WHERE comment_id=?`
+      ).bind(comment.id),
+      env.DB.prepare(
+        `DELETE FROM search_index_fts WHERE rowid IN
+          (SELECT id FROM search_index_meta WHERE entity_type='issue' AND entity_id=?)`
+      ).bind(comment.issue_id),
+      env.DB.prepare("DELETE FROM search_index_meta WHERE entity_type='issue' AND entity_id=?").bind(comment.issue_id),
+    ]);
+  } else {
+    await change.run();
+  }
   const currentUser = c.get('currentUser');
   if (currentUser) await refreshDiagramMentions(env, 'comment', comment.id, currentUser.id, new URL(request.url).origin);
   await reindexIssue(env.DB, comment.issue_id);
