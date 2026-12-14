@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { diagramRefs, parseDiagramLink } from '../../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink, selectedMermaidSource } from '../../spec/diagrams/markdown.ts';
 
 const origin = 'https://tasklog.example';
 describe('diagram references', () => {
@@ -28,5 +28,23 @@ describe('diagram references', () => {
     expect(parseDiagramLink('/diagrams/d_1?rev=0', origin)).toBeUndefined();
     expect(parseDiagramLink('https://elsewhere.example/diagrams/d_1', origin)).toBeUndefined();
     expect(parseDiagramLink('/diagrams/d_1?view=embed&foo=1', origin)).toBeUndefined();
+  });
+});
+
+describe('selected Mermaid fence', () => {
+  test('recognizes one complete top-level block and preserves source whitespace', () => {
+    expect(selectedMermaidSource('```mermaid\nflowchart LR\n  a-->b \n```\n')).toBe('flowchart LR\n  a-->b \n');
+    expect(selectedMermaidSource('~~~mermaid\r\nflowchart LR\r\n~~~~')).toBe('flowchart LR\r\n');
+  });
+  test('rejects quoted, unfinished, empty, mixed or nested code examples', () => {
+    for (const selection of [
+      '> ```mermaid\n> graph LR\n> ```',
+      '```mermaid\ngraph LR',
+      '```mermaid\n  \n```',
+      '```mermaid\ngraph LR\n```\nAfter',
+      '````md\n```mermaid\ngraph LR\n```\n````',
+      '```mermaid\ngraph LR\n````~',
+    ])
+      expect(selectedMermaidSource(selection)).toBeUndefined();
   });
 });

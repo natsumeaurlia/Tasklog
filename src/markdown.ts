@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { diagramRefs, parseDiagramLink } from '../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink, selectedMermaidSource } from '../spec/diagrams/markdown.ts';
 import DOMPurify from 'dompurify';
 import { api, asText, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
 import { isImeComposing } from './ime.ts';
@@ -526,9 +526,32 @@ export function bindMarkdownToolbar(
       if (act === 'image') fileIn?.click();
       else if (act === 'mention') mentionCtrl.openPicker();
       else if (act === 'diagram' && state.diagramsEnabled) {
+        const { value, selectionStart: start, selectionEnd: end } = ta;
+        const selected = value.slice(start, end);
+        const source =
+          (start === 0 || value[start - 1] === '\n') && (end === value.length || selected.endsWith('\n') || value[end] === '\n')
+            ? selectedMermaidSource(selected)
+            : undefined;
         void import('./diagrams/picker.ts')
           .then(({ openDiagramPicker }) => {
-            if (ta.isConnected) openDiagramPicker(projectKey, prefix === 'cm', (value) => insertMarkdownSyntax(ta, value));
+            if (!ta.isConnected) return;
+            openDiagramPicker(
+              projectKey,
+              prefix === 'cm',
+              (markdown) => insertMarkdownSyntax(ta, markdown),
+              source
+                ? {
+                    source,
+                    apply(markdown, replace) {
+                      if (!ta.isConnected || value !== ta.value) return false;
+                      const link = '\n\n' + markdown + '\n\n';
+                      ta.setRangeText(link, replace ? start : end, end, 'end');
+                      ta.dispatchEvent(new Event('input', { bubbles: true }));
+                      return true;
+                    },
+                  }
+                : undefined
+            );
           })
           .catch((e: unknown) => toast(e instanceof Error ? e.message : '図の一覧を開けません', 'error'));
       } else {

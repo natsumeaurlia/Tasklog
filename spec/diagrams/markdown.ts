@@ -36,6 +36,20 @@ export function parseDiagramLink(href: string, base: string): DiagramReference |
   return { id, anchor_id, rev, view: rawView === 'embed' ? 'embed' : 'link' };
 }
 
+/** The selection must be one complete, top-level Mermaid fence, never a code example or a partial selection. */
+export function selectedMermaidSource(selection: string): string | undefined {
+  const block = /^(?: {0,3})(`{3,}|~{3,})mermaid[ \t]*\r?\n/i.exec(selection.trimEnd());
+  if (!block) return;
+  const trimmed = selection.trimEnd();
+  const end = trimmed.slice(0, trimmed.lastIndexOf('\n') + 1);
+  const close = trimmed.slice(end.length).trim();
+  if (close.length < block[1].length || close !== block[1][0].repeat(close.length)) return;
+  const tokens = marked.lexer(trimmed).filter((token) => token.type !== 'space');
+  if (tokens.length !== 1 || tokens[0].type !== 'code' || tokens[0].lang?.toLowerCase() !== 'mermaid') return;
+  const source = end.slice(block[0].length);
+  return source.trim() ? source : undefined;
+}
+
 export function diagramRefs(markdown: string, origin: string): DiagramReference[] {
   const refs: DiagramReference[] = [];
   function findInline(tokens: Token[], standalone: boolean): void {

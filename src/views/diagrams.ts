@@ -1,4 +1,4 @@
-import { api, esc, navigate, state, toast } from '../api.ts';
+import { api, esc, navigate, openModal, state, toast } from '../api.ts';
 import { createBlankScene, parseScene, type Box, type Scene } from '../../spec/diagrams/scene.ts';
 import {
   blobPath,
@@ -234,11 +234,25 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div data-preview></div>`;
     host.replaceChildren(detail);
     const notice = detail.querySelector<HTMLElement>('.diagram-notice')!;
-    if (scope === 'mermaid') {
-      const { renderMermaidPreview } = await import('../diagrams/formats/index.ts');
-      await renderMermaidPreview(detail.querySelector<HTMLElement>('[data-preview]')!, new TextDecoder().decode(imported.source));
+    const mermaid = scope === 'mermaid' ? await import('../diagrams/mermaid-share.ts') : undefined;
+    let mermaidSave:
+      { snapshot: import('../diagrams/mermaid-share.ts').MermaidSnapshot; key: string; reserve: string; diagram?: DiagramInfo } | undefined;
+    if (mermaid) {
+      mermaidSave = {
+        snapshot: await mermaid.prepareMermaidSnapshot(imported, detail.querySelector<HTMLElement>('[data-preview]')!),
+        key: crypto.randomUUID(),
+        reserve: crypto.randomUUID(),
+      };
     }
     const startImport = async (convert: boolean): Promise<void> => {
+      if (mermaid && mermaidSave) {
+        const { key, reserve, snapshot } = mermaidSave;
+        mermaidSave.diagram ??= await reserveDiagram(title, 'mermaid', options.project?.id, false, reserve);
+        const { id, epoch } = mermaidSave.diagram;
+        await mermaid.publishMermaidSnapshot(id, 0, epoch, title, key, snapshot);
+        if (stillHere()) navigate(diagramHref(id));
+        return;
+      }
       let info = await reserveDiagram(title, scope, options.project?.id);
       await publishDiagramRevision(
         info.id,
@@ -249,7 +263,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         crypto.randomUUID(),
         [],
         'import',
-        new Blob([imported.source], { type: scope === 'drawio' ? 'application/xml' : 'text/plain' }),
+        new Blob([imported.source], { type: 'application/xml' }),
         imported.manifest
       );
       if (!stillHere()) return;
@@ -308,6 +322,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div class="diagrams-bar">
       ${capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${revision && revision.rev < diagram.head ? '最新版で編集' : '編集'}</a>` : ''}
       ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-git-file>Git用に取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
+      ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
       ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
       ${capabilities.can_manage ? `<button type="button" class="btn" data-archive>${diagram.archived_at ? 'アーカイブ解除' : 'アーカイブ'}</button>` : ''}
       ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
@@ -414,6 +429,72 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         body: { archived, expected_updated_at: diagram.updated_at },
       });
       if (stillHere()) navigate(listHref);
+    });
+    action('[data-mermaid-revise]', async () => {
+      if (
+        !revision ||
+        revision.rev !== diagram.head ||
+        !capabilities.can_edit ||
+        !capabilities.can_read_source ||
+        diagram.format !== 'mermaid'
+      )
+        return;
+      const original = await loadOriginal(diagram.id, revision, signal);
+      const previousSource = await original.text();
+      if (!stillHere()) return;
+      openModal(
+        'Mermaidの原本を編集',
+        `<form><label>Mermaidの原本 <textarea name="source" required maxlength="200000"></textarea></label>
+        <button type="submit" class="btn btn-primary">新しい版として保存</button><p role="status"></p><div data-preview></div></form>`,
+        (dialog, close) => {
+          const form = dialog.querySelector<HTMLFormElement>('form')!;
+          const source = form.querySelector<HTMLTextAreaElement>('textarea')!;
+          source.value = previousSource;
+          const button = form.querySelector<HTMLButtonElement>('button')!;
+          const status = form.querySelector<HTMLElement>('[role=status]')!;
+          const preview = form.querySelector<HTMLElement>('[data-preview]')!;
+          const open = () => stillHere() && dialog.isConnected && dialog.open;
+          let attempt: { text: string; key: string; snapshot?: import('../diagrams/mermaid-share.ts').MermaidSnapshot } | undefined;
+          form.onsubmit = (event) => {
+            event.preventDefault();
+            const text = source.value;
+            if (button.disabled) return;
+            if (text === previousSource) {
+              status.textContent = '原本は変更されていません。';
+              return;
+            }
+            if (attempt?.text !== text) attempt = { text, key: crypto.randomUUID() };
+            const pending = attempt;
+            button.disabled = true;
+            status.textContent = '図を検証しています…';
+            void (async () => {
+              const [{ importDiagram }, { prepareMermaidSnapshot, publishMermaidSnapshot }] = await Promise.all([
+                import('../diagrams/formats/index.ts'),
+                import('../diagrams/mermaid-share.ts'),
+              ]);
+              pending.snapshot ??= await prepareMermaidSnapshot(await importDiagram(new File([text], 'diagram.mmd'), signal), preview);
+              if (!open()) return;
+              const rev = await publishMermaidSnapshot(
+                diagram.id,
+                revision.rev,
+                diagram.epoch,
+                diagram.title,
+                pending.key,
+                pending.snapshot
+              );
+              if (!open()) return;
+              close();
+              navigate(href + '?rev=' + rev);
+            })()
+              .catch((err: unknown) => {
+                if (open()) status.textContent = message(err).split('\n')[0];
+              })
+              .finally(() => {
+                button.disabled = false;
+              });
+          };
+        }
+      );
     });
     action('[data-download]', async () => {
       if (!revision) return;
