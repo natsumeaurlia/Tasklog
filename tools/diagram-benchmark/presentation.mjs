@@ -19,7 +19,7 @@ export function presentation(events, kind, onPair) {
     matched++;
     if (frames.has(event.ts)) {
       samples.push((event.ts - start.ts) / 1000);
-      onPair?.(start.ts, event.ts);
+      onPair?.(start.ts, event.ts, key);
     }
   }
   return { samples, unmatched: matched - samples.length };

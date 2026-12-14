@@ -6,7 +6,7 @@ import { arch, cpus, platform, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { summary } from './fixture.mjs';
 import { presentation } from './presentation.mjs';
-import { wheelCorrelation, wheelEvent } from './wheel.mjs';
+import { wheelCorrelation, wheelEvent, wheelStages } from './wheel.mjs';
 
 const output = resolve(process.argv[2]);
 const require = createRequire(join(output, 'package.json'));
@@ -175,13 +175,15 @@ async function measure(page, cdp, op, trace) {
   await ended;
   cdp.off('Tracing.dataCollected', collect);
   const primary = new Map();
-  const { samples, unmatched } = presentation(
-    events,
-    op === 'zoom' ? 'MOUSE_WHEEL' : 'MOUSE_DRAGGED',
-    diagnostic ? (start, end) => primary.set(start, end) : undefined
-  );
+  const matched = [];
+  function record(start, end, key) {
+    primary.set(start, end);
+    matched.push({ start, end, key });
+  }
+  const { samples, unmatched } = presentation(events, op === 'zoom' ? 'MOUSE_WHEEL' : 'MOUSE_DRAGGED', diagnostic ? record : undefined);
   if (diagnostic) {
     const { samples: alternate, ...counts } = wheelCorrelation(events, primary);
+    counts.stages = wheelStages(events, matched);
     trace.wheelDiagnostics ??= { samples: [], runs: [] };
     trace.wheelDiagnostics.samples.push(...alternate);
     trace.wheelDiagnostics.runs.push({ ...counts, display: summary(alternate) });

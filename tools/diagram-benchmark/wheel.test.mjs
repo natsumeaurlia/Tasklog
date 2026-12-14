@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { wheelCorrelation } from './wheel.mjs';
+import { presentation } from './presentation.mjs';
+import { wheelCorrelation, wheelEvent, wheelStages } from './wheel.mjs';
 
 await test('wheel correlation requires the complete original-to-presentation chain', () => {
   const frame = { id: '3def007c007c0001', begin_frame_id: { source_id: 1, sequence_number: 42 } };
@@ -41,4 +42,39 @@ await test('wheel correlation requires the complete original-to-presentation cha
   assert.equal(wheelCorrelation([...events, events[2]]).samples.length, 0);
   assert.equal(wheelCorrelation(events.with(4, { ...events[4], args: { ...frame, id: '3def007c007c0002' } })).samples.length, 0);
   assert.equal(wheelCorrelation(events.with(5, { ...events[5], ts: 5001 })).samples.length, 0);
+});
+
+await test('wheel stages stay on the matched PID and track, reject missing or ambiguous processing', () => {
+  const event = (name, ph, ts, pid = 1) => ({ name, ph, ts, pid, id2: { local: '0x1' } });
+  const wheel = (ts) => ({
+    ...event('EventLatency', 'b', ts),
+    args: { event_latency: { event_type: 'MOUSE_WHEEL', display_trace_id: 'x' } },
+  });
+  const main = (ts, pid) => [event('RendererMainProcessing', 'b', ts, pid), event('RendererMainProcessing', 'e', ts + 100, pid)];
+  const events = [
+    wheel(1000),
+    event('GenerationToBrowserMain', 'b', 1000),
+    event('GenerationToBrowserMain', 'e', 17000),
+    ...main(33000),
+    ...main(31000, 2),
+    event('EventLatency', 'e', 36000),
+    { name: 'Display::FrameDisplayed', ts: 36000 },
+    wheel(37000),
+    ...main(38000),
+    event('EventLatency', 'e', 40000),
+    wheel(41000),
+    event('EventLatency', 'e', 42000),
+    { name: 'Display::FrameDisplayed', ts: 42000 },
+  ].toReversed();
+  const pairs = [];
+  const result = presentation(events, 'MOUSE_WHEEL', (start, end, key) => pairs.push({ start, end, key }));
+  assert.deepEqual(result, { samples: [35, 1], unmatched: 1 });
+  const stages = wheelStages(events.filter(wheelEvent), pairs);
+  assert.equal(stages.matched, 2);
+  assert.equal(stages.missing, 1);
+  assert.equal(stages.generationToBrowser.p95, 16);
+  assert.equal(stages.generationToRendererMain.p95, 32);
+  assert.equal(stages.rendererMainProcessing.p95, 0.1);
+  assert.equal(stages.rendererMainEndToDisplay.p95, 2.9);
+  assert.equal(wheelStages([...events, ...main(31000)], pairs).generationToRendererMain, null);
 });

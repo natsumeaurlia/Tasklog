@@ -1,7 +1,10 @@
 // Alternate, opt-in wheel presentation evidence for Chromium builds where
 // EventLatency lacks display markers. Never use the input ACK, a submit or a
 // swap as the end time. Numeric 64-bit trace IDs are not safe to join in JS.
-const names = new Set(['InputLatency::MouseWheel', 'AnimationFrame', 'AnimationFrame::Presentation', 'EventDispatch']);
+import { summary } from './fixture.mjs';
+
+const stages = new Set(['GenerationToBrowserMain', 'RendererMainProcessing']);
+const names = new Set(['InputLatency::MouseWheel', 'AnimationFrame', 'AnimationFrame::Presentation', 'EventDispatch', ...stages]);
 export const wheelEvent = (e) => names.has(e.name) && (e.name !== 'EventDispatch' || e.args?.data?.type === 'wheel');
 
 export function wheelCorrelation(events, primary = new Map()) {
@@ -62,4 +65,46 @@ export function wheelCorrelation(events, primary = new Map()) {
     }
   }
   return { samples, eventStarts, withDisplay, dispatches: dispatched.length, inputsWithSwap, agreed, disagreed };
+}
+
+// Chromium records each breakdown on the same local async track as
+// EventLatency. Never use a neighboring dispatch or a phase-ended wheel;
+// the enclosing slice must already have passed presentation()'s Display join.
+export function wheelStages(events, matched) {
+  const tracks = new Map();
+  for (const e of events) {
+    if (!stages.has(e.name) || !e.id2?.local || (e.ph !== 'b' && e.ph !== 'e')) continue;
+    const key = e.pid + ':' + e.id2.local;
+    if (!tracks.has(key)) tracks.set(key, []);
+    tracks.get(key).push(e);
+  }
+  const before = [],
+    processing = [],
+    after = [],
+    browser = [];
+  for (const { start, end, key } of matched) {
+    const track = tracks.get(key) ?? [];
+    const bounds = (name) => {
+      const part = track.filter((e) => e.name === name && start <= e.ts && e.ts <= end);
+      if (part.length !== 2) return;
+      const begin = part.find((e) => e.ph === 'b'),
+        finish = part.find((e) => e.ph === 'e');
+      if (begin && finish && begin.ts <= finish.ts) return [begin.ts, finish.ts];
+    };
+    const main = bounds('RendererMainProcessing');
+    if (!main) continue;
+    before.push((main[0] - start) / 1000);
+    processing.push((main[1] - main[0]) / 1000);
+    after.push((end - main[1]) / 1000);
+    const first = bounds('GenerationToBrowserMain');
+    if (first && first[0] === start && first[1] <= main[0]) browser.push((first[1] - start) / 1000);
+  }
+  return {
+    matched: matched.length,
+    missing: matched.length - before.length,
+    generationToBrowser: summary(browser),
+    generationToRendererMain: summary(before),
+    rendererMainProcessing: summary(processing),
+    rendererMainEndToDisplay: summary(after),
+  };
 }
