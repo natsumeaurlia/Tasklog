@@ -272,6 +272,12 @@ const SECTIONS = [
     del('diagram.memberRemove', '/api/diagram-spaces/{space}/members/{user}', '図スペースの共有権限を解除する', {
       params: { space: reqStr('共有スペースID'), user: reqInt('ユーザーID') },
     }),
+    get('diagram.drawioEditor', DIAGRAM + '/drawio-editor', 'draw.io の外部編集の同意画面を開く', {
+      access: 'session',
+      params: DIAGRAM_PARAMS,
+      produces: 'text/html',
+      description: '管理者が外部編集を許可した環境で、原本の取得権・編集権を持つ利用者だけが開ける専用画面。',
+    }),
     get('diagram.room', DIAGRAM + '/room', '図の共同編集室へ WebSocket 接続する', { access: 'session', params: DIAGRAM_PARAMS }),
     post('diagram.roomPreview', DIAGRAM + '/preview', '共同編集の確定版のプレビューを登録する', {
       params: DIAGRAM_PARAMS,

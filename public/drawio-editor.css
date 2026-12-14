@@ -1,0 +1,109 @@
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100dvh;
+  color: #1e293b;
+  background: #f4f6fb;
+  font:
+    1rem/1.65 system-ui,
+    sans-serif;
+  display: flex;
+  flex-direction: column;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  background: white;
+  border-bottom: 1px solid #dbe1eb;
+  padding: 0.75rem 1.25rem;
+}
+#name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#download {
+  margin-inline-start: auto;
+}
+header a,
+button {
+  flex-shrink: 0;
+}
+a {
+  color: #3341a8;
+}
+button {
+  border: 1px solid #4655c4;
+  border-radius: 0.45rem;
+  min-height: 44px;
+  padding: 0.4rem 0.85rem;
+  background: white;
+  color: #3341a8;
+  font: inherit;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+button:focus-visible,
+a:focus-visible {
+  outline: 3px solid #fb923c;
+  outline-offset: 2px;
+}
+#start {
+  background: #4655c4;
+  color: white;
+  font-weight: 600;
+}
+#status {
+  margin: 0;
+  padding: 0.5rem 1.25rem;
+  background: #eef0fa;
+  overflow-wrap: anywhere;
+}
+main {
+  display: flex;
+  flex: 1;
+}
+section {
+  margin: auto;
+  width: min(42rem, 100%);
+  padding: clamp(1rem, 5vw, 2.5rem);
+  background: white;
+  border-radius: 0.75rem;
+  overflow-wrap: anywhere;
+}
+h1 {
+  margin-top: 0;
+  font-size: 1.4rem;
+  line-height: 1.4;
+}
+#recovery > div {
+  margin-top: 1rem;
+  border-top: 1px solid #dbe1eb;
+}
+#recovery button {
+  margin: 0 0.5rem 0.5rem 0;
+}
+iframe {
+  width: 100%;
+  flex: 1;
+  border: 0;
+  background: white;
+}
+body:has(iframe) {
+  height: 100dvh;
+}
+@media (max-width: 600px) {
+  header {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  #name {
+    max-width: 60vw;
+  }
+}

@@ -174,12 +174,24 @@ describe('Optional draw.io editor protocol', () => {
     };
     const results: string[] = [];
     let closed = false;
+    const backups: string[] = [];
     const protocol = createEditorProtocol(access, frame, model(''), {
-      commit: async (xml: string, data: Uint8Array) => {
-        assert.deepEqual(Buffer.from(data), Buffer.from(png, 'base64'));
-        results.push(xml);
+      authorize: async () => {},
+      prepare: async (xml: string) => ({
+        pageIds: [''],
+        preview: async (index: number, data: Uint8Array) => {
+          assert.equal(index, 0);
+          assert.deepEqual(Buffer.from(data), Buffer.from(png, 'base64'));
+        },
+        commit: async () => {
+          results.push(xml);
+        },
+      }),
+      saved: () => {},
+      failed: (error: unknown) => {
+        throw error;
       },
-      backupLocally: (xml: string) => results.push('backup:' + xml),
+      backupLocally: (xml: string) => backups.push(xml),
       confirmDiscard: () => false,
       close: () => {
         closed = true;
@@ -194,17 +206,18 @@ describe('Optional draw.io editor protocol', () => {
     assert.deepEqual(posts[0], { action: 'load', xml: model(''), autosave: 1 });
     const xml = model(rect);
     await send({ event: 'autosave', xml });
+    assert.deepEqual(backups, [xml]);
     protocol.disconnect();
-    assert.deepEqual(results, ['backup:' + xml]);
+    assert.deepEqual(backups, [xml, xml]);
     await send({ event: 'exit', modified: true });
     assert.equal(closed, false);
     await send({ event: 'save', xml, exit: true });
     assert.equal(posts[1].action, 'export');
     const reply = { event: 'export', format: 'png', data: 'data:image/png;base64,' + png };
     await send(reply);
-    assert.equal(results.length, 1);
+    assert.equal(results.length, 0);
     await send({ ...reply, message: posts[1] });
-    assert.deepEqual(results, ['backup:' + xml, xml]);
+    assert.deepEqual(results, [xml]);
     assert.equal(closed, true);
   });
 });

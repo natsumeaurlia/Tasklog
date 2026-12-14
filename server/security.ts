@@ -3,7 +3,23 @@ import { bodyLimit } from 'hono/body-limit';
 import { csrf } from 'hono/csrf';
 import { HTTPException } from 'hono/http-exception';
 import { secureHeaders } from 'hono/secure-headers';
+import { DRAWIO_ORIGIN } from '../spec/diagrams/drawio.ts';
 import { error } from './http.ts';
+
+/** Only the authenticated external-editor document sets this header. The default SPA/API policy stays unchanged. */
+export const DRAWIO_DOCUMENT_POLICY = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "worker-src 'self'",
+  "style-src 'self'",
+  "connect-src 'self'",
+  "img-src 'self' blob: data:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'none'",
+  'frame-src ' + DRAWIO_ORIGIN,
+].join('; ');
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|diagrams\/[^/]+\/blobs|projects\/[^/]+\/(files\/upload|import\/csv))$/;

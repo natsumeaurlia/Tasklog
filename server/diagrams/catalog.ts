@@ -10,6 +10,7 @@ import {
   type DiagramAccess,
 } from './access.ts';
 import { inputBody, nameField, numberParam, pageSize, visibleDiagram, type DiagramContext } from './api.ts';
+import { canOpenDrawioEditor } from './drawio-editor.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
 import { applyOnce, priorResult, receipt } from './requests.ts';
@@ -141,7 +142,12 @@ export async function getDiagram(ctx: DiagramContext) {
     pixel_height: page.pixelHeight,
     preview_url: page.previewId ? blobUrl(id, rev, page.previewId) : null,
   }));
-  return json({ ...info(d), revision, pages });
+  return json({
+    ...info(d),
+    revision,
+    pages,
+    ...(canOpenDrawioEditor(ctx, d) ? { drawio_editor: { actor_id: ctx.user.id } } : {}),
+  });
 }
 
 export async function patchDiagram(ctx: DiagramContext) {

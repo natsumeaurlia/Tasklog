@@ -14,6 +14,15 @@ export default defineConfig({
   plugins: [
     voidPlugin(persistTo ? { persistTo } : {}),
     {
+      name: 'tasklog-drawio-editor',
+      apply: 'build',
+      buildStart() {
+        // A separate client entry for the session-guarded HTML. Do not import it into the SPA.
+        if (this.environment.name === 'client')
+          this.emitFile({ type: 'chunk', id: '/src/diagrams/formats/editor-page.ts', fileName: 'drawio-editor.js' });
+      },
+    },
+    {
       name: 'tasklog-build',
       transformIndexHtml() {
         return [{ tag: 'meta', attrs: { name: 'tasklog-build', content: build.buildId } }];

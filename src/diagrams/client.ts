@@ -35,6 +35,8 @@ export interface DiagramRevision {
   source_blob?: string;
   source_url?: string;
   manifest_url?: string;
+  manifest_blob?: string;
+  sha256?: string;
   purpose?: string;
   created_at?: string;
 }
@@ -43,6 +45,7 @@ export interface DiagramDetail {
   diagram: DiagramInfo;
   revision: DiagramRevision | null;
   pages: PreviewPage[];
+  drawio_editor?: { actor_id: number };
   capabilities: { can_edit: boolean; can_comment: boolean; can_manage: boolean; can_read_source: boolean };
   write_mode?: 'single' | 'room';
   epoch?: number;
@@ -163,7 +166,7 @@ export async function commitDiagramRevision(
   id: string,
   base_rev: number,
   epoch: number,
-  title: string,
+  title: string | undefined,
   key: string,
   purpose: 'auto' | 'manual' | 'import',
   blobs: DiagramBlobs

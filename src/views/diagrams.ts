@@ -8,7 +8,6 @@ import {
   diagramsPath,
   listDiagrams,
   loadOriginal,
-  publishDiagramRevision,
   readDiagram,
   reserveDiagram,
   uploadDiagramBlob,
@@ -206,7 +205,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
   }
 
   async function importFile(file: File): Promise<void> {
-    const { importDiagram, remapImportedAssets } = await import('../diagrams/formats/index.ts');
+    const { importDiagram } = await import('../diagrams/formats/index.ts');
     const imported = await importDiagram(file, signal);
     if (!stillHere()) return;
     const title = file.name.replace(/\.[^.]+$/, '').slice(0, 200) || '取り込んだ図';
@@ -234,76 +233,48 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div data-preview></div>`;
     host.replaceChildren(detail);
     const notice = detail.querySelector<HTMLElement>('.diagram-notice')!;
-    const mermaid = scope === 'mermaid' ? await import('../diagrams/mermaid-share.ts') : undefined;
-    let mermaidSave:
-      { snapshot: import('../diagrams/mermaid-share.ts').MermaidSnapshot; key: string; reserve: string; diagram?: DiagramInfo } | undefined;
-    if (mermaid) {
-      mermaidSave = {
-        snapshot: await mermaid.prepareMermaidSnapshot(imported, detail.querySelector<HTMLElement>('[data-preview]')!),
-        key: crypto.randomUUID(),
-        reserve: crypto.randomUUID(),
+    const preview = detail.querySelector<HTMLElement>('[data-preview]')!;
+    const reservation = crypto.randomUUID();
+    let startImport: (convert: boolean) => Promise<void>;
+    if (scope === 'mermaid') {
+      const { prepareMermaidSnapshot, publishMermaidSnapshot } = await import('../diagrams/mermaid-share.ts');
+      const snapshot = await prepareMermaidSnapshot(imported, preview);
+      const saveKey = crypto.randomUUID();
+      let diagram: DiagramInfo | undefined;
+      startImport = async () => {
+        diagram ??= await reserveDiagram(title, 'mermaid', options.project?.id, false, reservation);
+        const { id, epoch } = diagram;
+        await publishMermaidSnapshot(id, 0, epoch, title, saveKey, snapshot);
+        if (stillHere()) navigate(diagramHref(id));
+      };
+    } else {
+      const { drawioReview } = await import('../diagrams/formats/drawio-files.ts');
+      if (!stillHere()) return;
+      const review = drawioReview(preview, imported, signal);
+      const copyReservation = crypto.randomUUID();
+      startImport = async (convert) => {
+        const snapshot = review.snapshot();
+        const original = await reserveDiagram(title, 'drawio', options.project?.id, false, reservation);
+        // A retry after publication (e.g. when converting assets failed) must not append a duplicate revision.
+        if (!original.head) await snapshot(original);
+        if (!stillHere()) return;
+        if (convert) {
+          const copy = await reserveDiagram(title.slice(0, 196) + '（変換）', 'scene', options.project?.id, false, copyReservation);
+          if (!copy.head) await review.copyTo(copy);
+          if (stillHere()) navigate(diagramHref(copy.id) + '/edit');
+        } else navigate(diagramHref(original.id));
+        review.release();
       };
     }
-    const startImport = async (convert: boolean): Promise<void> => {
-      if (mermaid && mermaidSave) {
-        const { key, reserve, snapshot } = mermaidSave;
-        mermaidSave.diagram ??= await reserveDiagram(title, 'mermaid', options.project?.id, false, reserve);
-        const { id, epoch } = mermaidSave.diagram;
-        await mermaid.publishMermaidSnapshot(id, 0, epoch, title, key, snapshot);
-        if (stillHere()) navigate(diagramHref(id));
-        return;
-      }
-      let info = await reserveDiagram(title, scope, options.project?.id);
-      await publishDiagramRevision(
-        info.id,
-        imported.scene,
-        0,
-        info.epoch,
-        title,
-        crypto.randomUUID(),
-        [],
-        'import',
-        new Blob([imported.source], { type: 'application/xml' }),
-        imported.manifest
-      );
-      if (!stillHere()) return;
-      if (convert) {
-        info = await reserveDiagram(title + '（変換）', 'scene', options.project?.id);
-        const map = new Map<string, string>();
-        const assets = new Map<string, Blob>();
-        for (const asset of imported.assets) {
-          const file = new Blob([asset.bytes], { type: asset.mime });
-          const blob = await uploadDiagramBlob(info.id, 'asset', file);
-          map.set(asset.id, blob);
-          assets.set(blob, file);
-        }
-        await mountEditor(
-          remapImportedAssets(imported.scene, map),
-          {
-            diagram: info,
-            revision: null,
-            pages: [],
-            capabilities: {
-              can_edit: true,
-              can_manage: true,
-              can_comment: true,
-              can_read_source: true,
-            },
-          },
-          title,
-          assets
-        );
-      } else {
-        navigate(diagramHref(info.id));
-      }
-    };
-    for (const button of detail.querySelectorAll<HTMLButtonElement>('[data-keep], [data-convert]')) {
+    if (!stillHere()) return;
+    const actions = detail.querySelectorAll<HTMLButtonElement>('[data-keep], [data-convert]');
+    for (const button of actions) {
       button.disabled = false;
       button.onclick = () => {
-        for (const candidate of detail.querySelectorAll<HTMLButtonElement>('button')) candidate.disabled = true;
+        for (const candidate of actions) candidate.disabled = true;
         void startImport(button.hasAttribute('data-convert')).catch((e: unknown) => {
           notice.textContent = message(e);
-          for (const candidate of detail.querySelectorAll<HTMLButtonElement>('button')) candidate.disabled = false;
+          for (const candidate of actions) candidate.disabled = false;
         });
       };
     }
@@ -322,6 +293,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <h1>${esc(diagram.title)}</h1><p>${revision ? '版' + revision.rev + (revision.rev < diagram.head ? '・最新版あり' : '') : 'まだ保存されていません'}</p></div>
       <div class="diagrams-bar">
       ${capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${revision && revision.rev < diagram.head ? '最新版で編集' : '編集'}</a>` : ''}
+      ${detail.drawio_editor && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision && !diagram.archived_at ? `<a class="btn btn-primary" href="${esc(diagramsPath(diagram.id))}/drawio-editor" data-external-editor>${revision.rev < diagram.head ? '最新版を' : ''}draw.ioで編集（外部）</a>` : ''}
+      ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision?.rev === diagram.head && !params.has('rev') ? '<button class="btn" type="button" data-reupload>ファイルで新しい版を保存</button>' : ''}
       ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-git-file>Git用に取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
       ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
       ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
@@ -329,6 +302,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
       ${safePreview ? '<button type="button" class="btn" data-print>印刷・PDF</button>' : ''}
       </div></header>
+      <div data-drawio-files></div>
       <nav class="diagrams-pages" aria-label="図のページ">${detail.pages
         .map((item) => {
           const query = new URLSearchParams({ page: item.page_id });
@@ -359,7 +333,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div data-public-panel></div>
     </section>`;
     const previewImage = host.querySelector<HTMLImageElement>('.diagram-preview img');
-    if (previewImage && page && revision?.manifest_url && capabilities.can_edit && revision.rev === diagram.head) {
+    if (
+      diagram.format === 'scene' &&
+      previewImage &&
+      page &&
+      revision?.manifest_url &&
+      capabilities.can_edit &&
+      revision.rev === diagram.head
+    ) {
       const manifestUrl = revision.manifest_url;
       previewImage.title = '図形をクリックして編集画面でフォーカス';
       previewImage.onclick = (event) => {
@@ -498,6 +479,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           };
         }
       );
+    });
+    action('[data-reupload]', async () => {
+      const panel = host.querySelector<HTMLElement>('[data-drawio-files]')!;
+      if (panel.childElementCount) return;
+      const { replaceDrawio } = await import('../diagrams/formats/drawio-files.ts');
+      if (stillHere()) replaceDrawio(panel, detail, signal, () => navigate(href));
     });
     action('[data-download]', async () => {
       if (!revision) return;
