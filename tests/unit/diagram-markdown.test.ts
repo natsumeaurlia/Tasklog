@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { diagramRefs, parseDiagramLink, selectedMermaidSource } from '../../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink, selectedMermaidSource, selectedTopLevelMermaid } from '../../spec/diagrams/markdown.ts';
 
 const origin = 'https://tasklog.example';
 describe('diagram references', () => {
@@ -35,6 +35,14 @@ describe('selected Mermaid fence', () => {
   test('recognizes one complete top-level block and preserves source whitespace', () => {
     expect(selectedMermaidSource('```mermaid\nflowchart LR\n  a-->b \n```\n')).toBe('flowchart LR\n  a-->b \n');
     expect(selectedMermaidSource('~~~mermaid\r\nflowchart LR\r\n~~~~')).toBe('flowchart LR\r\n');
+  });
+  test('rejects a valid-looking selection inside a surrounding Markdown fence', () => {
+    const block = '```mermaid\nflowchart LR\n  a-->b\n```';
+    const prefix = '文書\n\n';
+    const valid = prefix + block + '\n\n後続';
+    const nested = prefix + '````md\n' + block + '\n````';
+    expect(selectedTopLevelMermaid(valid, prefix.length, prefix.length + block.length)).toBe('flowchart LR\n  a-->b\n');
+    expect(selectedTopLevelMermaid(nested, nested.indexOf(block), nested.indexOf(block) + block.length)).toBeUndefined();
   });
   test('rejects quoted, unfinished, empty, mixed or nested code examples', () => {
     for (const selection of [

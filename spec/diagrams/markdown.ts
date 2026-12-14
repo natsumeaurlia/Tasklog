@@ -50,6 +50,26 @@ export function selectedMermaidSource(selection: string): string | undefined {
   return source.trim() ? source : undefined;
 }
 
+/** Check the surrounding Markdown as well as the selection, so examples inside other fences stay examples. */
+export function selectedTopLevelMermaid(markdown: string, start: number, end: number): string | undefined {
+  if (start < 0 || end <= start || end > markdown.length) return;
+  const selected = markdown.slice(start, end);
+  const source = selectedMermaidSource(selected);
+  if (!source) return;
+  let offset = 0;
+  for (const token of marked.lexer(markdown)) {
+    const cursor = markdown.indexOf(token.raw, offset);
+    if (cursor < 0) return;
+    offset = cursor + token.raw.length;
+    if (cursor > start) return;
+    if (cursor !== start) continue;
+    if (token.type === 'code' && token.lang?.toLowerCase() === 'mermaid' && token.raw.trimEnd() === selected.trimEnd() && end <= offset) {
+      return source;
+    }
+    return;
+  }
+}
+
 export function diagramRefs(markdown: string, origin: string): DiagramReference[] {
   const refs: DiagramReference[] = [];
   function findInline(tokens: Token[], standalone: boolean): void {
