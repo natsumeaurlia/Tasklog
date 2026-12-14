@@ -97,10 +97,12 @@ async function issue(server, root) {
     await page.locator('.issue-detail-container .md-body').first().waitFor();
     await page.waitForLoadState('networkidle');
     const js = bundle(root, paths);
+    const stylesheets = [...new Set(paths)].filter((p) => /^\/assets\/[^/]+\.css$/.test(p)).sort();
+    const cssGzip6 = stylesheets.reduce((size, asset) => size + gzipSync(readFileSync(join(root, asset)), { level: 6 }).byteLength, 0);
     const diagramCalls = paths.filter((p) => /^\/api\/.*\bdiagrams\b/.test(p)).length;
     assert.deepEqual(js.diagramEntries, []);
     assert.equal(diagramCalls, 0);
-    return { ...js, diagramCalls };
+    return { ...js, stylesheets, cssGzip6, totalGzip6: js.gzip6 + cssGzip6, diagramCalls };
   });
 }
 
@@ -246,11 +248,17 @@ async function measure(server) {
   try {
     const before = await issue(control, baseline),
       after = await issue(server, current);
-    report.issue = { baseline: before, current: after, delta: after.gzip6 - before.gzip6 };
+    report.issue = {
+      baseline: before,
+      current: after,
+      delta: after.gzip6 - before.gzip6,
+      totalDelta: after.totalGzip6 - before.totalGzip6,
+    };
   } finally {
     await control.close();
   }
   console.log('No-diagram issue JS gzip delta', report.issue.delta);
+  console.log('No-diagram issue JS+CSS gzip delta', report.issue.totalDelta);
   save();
   report.blank = await blank(server);
   console.log('Blank', report.blank.extra.gzip6, report.blank.cold.p95, report.blank.warm.p95);
