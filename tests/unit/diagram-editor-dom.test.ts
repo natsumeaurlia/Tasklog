@@ -11,7 +11,13 @@ async function withDom(
   test: (
     window: JSDOM['window'],
     changes: Scene[],
-    editor: { getScene(): Scene; applyRemote(scene: Scene): void; getTarget(): AnchorTarget; focus(target: AnchorTarget): void }
+    editor: {
+      flush(): boolean;
+      getScene(): Scene;
+      applyRemote(scene: Scene): void;
+      getTarget(): AnchorTarget;
+      focus(target: AnchorTarget): void;
+    }
   ) => void,
   readOnly = false
 ) {
@@ -93,6 +99,59 @@ describe('diagram editor input', () => {
       assert.equal(undone.text, '申込');
       stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true }));
       assert.deepEqual(changes[2], changes[0]);
+    });
+  });
+
+  it('keeps the label through a trailing IME Enter after processing ordinary keys', async () => {
+    await withDom(({ document, CompositionEvent, KeyboardEvent, InputEvent }, changes) => {
+      const stage = document.querySelector('.tld-stage')!;
+      const enter = () => new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      stage.dispatchEvent(enter());
+      const input = document.querySelector('textarea')!;
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      const typing = new KeyboardEvent('keydown', { key: 'Process', code: 'KeyN', isComposing: true, bubbles: true });
+      Object.defineProperty(typing, 'keyCode', { value: 229 });
+      input.dispatchEvent(typing);
+      input.value = 'にほん';
+      input.dispatchEvent(new CompositionEvent('compositionend', { data: '日本', bubbles: true }));
+      input.dispatchEvent(enter());
+      assert.equal(document.activeElement, input);
+      assert.equal(changes.length, 0);
+      input.value = '日本';
+      input.dispatchEvent(new InputEvent('input', { data: '日本', bubbles: true }));
+      input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+      input.dispatchEvent(enter());
+      assert.equal(input.isConnected, false);
+      assert.equal(changes.length, 1);
+      const shape = changes[0].pages[0].elements[0];
+      assert.equal(shape.kind, 'rect');
+      assert.equal(shape.text, '日本');
+      for (const shiftKey of [false, true])
+        stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, shiftKey, bubbles: true }));
+      assert.equal(changes.length, 3);
+      assert.deepEqual(changes[2], changes[0]);
+    });
+  });
+
+  it('defers a manual snapshot while composing and commits the final label when ready', async () => {
+    await withDom(({ document, CompositionEvent, KeyboardEvent, InputEvent }, changes, editor) => {
+      const stage = document.querySelector('.tld-stage')!;
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const input = document.querySelector('textarea')!;
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.value = 'にほん';
+      assert.equal(editor.flush(), false);
+      assert.equal(document.activeElement, input);
+      assert.equal(changes.length, 0);
+      input.value = '日本';
+      input.dispatchEvent(new CompositionEvent('compositionend', { data: '日本', bubbles: true }));
+      input.dispatchEvent(new InputEvent('input', { data: '日本', bubbles: true }));
+      assert.equal(editor.flush(), true);
+      assert.equal(editor.flush(), true);
+      assert.equal(changes.length, 1);
+      const shape = changes[0].pages[0].elements[0];
+      assert.equal(shape.kind, 'rect');
+      assert.equal(shape.text, '日本');
     });
   });
 

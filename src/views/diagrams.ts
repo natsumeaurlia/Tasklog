@@ -579,6 +579,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       </header><p class="diagram-notice" role="status"></p><div class="diagram-stage" data-editor></div>
       </section>`;
     const input = host.querySelector<HTMLInputElement>('input[name="diagram-title"]')!;
+    let titleComposing = false;
+    let committedTitle = input.value;
     const msg = host.querySelector<HTMLElement>('.diagram-notice')!;
     const stage = host.querySelector<HTMLElement>('[data-editor]')!;
     const saveButton = host.querySelector<HTMLButtonElement>('[data-save]')!;
@@ -611,7 +613,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     async function ensureDiagram(): Promise<DiagramInfo> {
       if (info) return info;
       const priorKey = key;
-      creating ??= reserveDiagram(input.value.trim() || defaultTitle, 'scene', options.project?.id, false, createKey);
+      creating ??= reserveDiagram(committedTitle.trim() || defaultTitle, 'scene', options.project?.id, false, createKey);
       try {
         info = await creating;
         key = draftKey(userId, info.id);
@@ -634,7 +636,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (roomMode || locked) return;
       const snapshot = {
         scene: structuredClone(local),
-        title: input.value,
+        title: committedTitle,
         base,
         epoch: info?.epoch ?? 1,
         changed: Date.now(),
@@ -708,8 +710,16 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       );
     }
 
+    function prepareExplicitSnapshot(): boolean {
+      if (!titleComposing && editor.flush()) return true;
+      status('文字の変換を確定してから、もう一度操作してください。');
+      return false;
+    }
+
     function save(manual: boolean): Promise<void> {
-      editor.flush();
+      // A timed save persists the last committed snapshot without stealing focus
+      // or prematurely committing an inline label or IME composition.
+      if (manual && !prepareExplicitSnapshot()) return Promise.resolve();
       if (roomMode) {
         if (!room) return Promise.resolve();
         return room
@@ -725,7 +735,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (timer !== undefined) clearTimeout(timer);
       writing = (async () => {
         status('保存中…');
-        const title = input.value.trim() || defaultTitle;
+        const title = committedTitle.trim() || defaultTitle;
         const current = await ensureDiagram();
         pending ??= { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
         const snapshot = pending;
@@ -761,7 +771,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         pending = undefined;
         lastSaveTitle = snapshot.title;
         failed = 0;
-        dirty = snapshotContent !== JSON.stringify(local) || (input.value.trim() || defaultTitle) !== lastSaveTitle;
+        dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || defaultTitle) !== lastSaveTitle;
         if (dirty) await persist();
         else {
           await clientStore.catch(() => undefined);
@@ -794,27 +804,48 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       return writing;
     }
 
-    input.oninput = () => {
+    function commitTitleInput(): void {
+      if (titleComposing || input.value === committedTitle) return;
+      committedTitle = input.value;
       update(editor.getScene());
+    }
+    input.addEventListener(
+      'compositionstart',
+      () => {
+        titleComposing = true;
+      },
+      { signal }
+    );
+    input.addEventListener(
+      'compositionend',
+      () => {
+        titleComposing = false;
+        commitTitleInput();
+      },
+      { signal }
+    );
+    input.oninput = (event) => {
+      if (!event.isComposing) commitTitleInput();
     };
     saveButton.onclick = () => {
       void save(true);
     };
     host.querySelector<HTMLButtonElement>('[data-json]')!.onclick = () => {
-      editor.flush();
+      if (!prepareExplicitSnapshot()) return;
       download(
         rescued ?? new Blob([JSON.stringify(editor.getScene(), null, 2)], { type: 'application/json' }),
-        (input.value.trim() || defaultTitle) + '.json'
+        (committedTitle.trim() || defaultTitle) + '.json'
       );
     };
     host.querySelector<HTMLButtonElement>('[data-png]')!.onclick = () => {
+      if (!prepareExplicitSnapshot()) return;
       const target = editor.getTarget();
       const pageId = 'pageId' in target ? target.pageId : editor.getScene().pages[0]?.id;
       if (pageId)
         void editor
           .getPreview(pageId)
           .then(({ blob }) => {
-            if (stillHere()) download(blob, (input.value.trim() || defaultTitle) + '.png');
+            if (stillHere()) download(blob, (committedTitle.trim() || defaultTitle) + '.png');
           })
           .catch((e: unknown) => status(message(e)));
     };

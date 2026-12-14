@@ -53,7 +53,7 @@ export interface DiagramEditor {
   applyRemote(scene: Scene): void;
   setPresence(peers: Cursor[]): void;
   updatePresence(peer: { actor: number; pageId: string; point: Point; selectedIds: string[] }): void;
-  flush(): void;
+  flush(): boolean;
   dispose(): void;
 }
 
@@ -341,7 +341,9 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
   }
 
   function action(name: Parameters<PanelEvents['action']>[0]) {
-    if (inline && !inline.finish(true)) return;
+    if (name === 'png' || name === 'json') {
+      if (!flush()) return panel.notify('文字の変換を確定してから書き出してください。');
+    } else if (inline && !inline.finish(true)) return;
     const { index } = canvas;
     const { page } = index;
     const item = index.byId.get(selected[0]);
@@ -583,6 +585,10 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     remote.clear();
   }
 
+  function flush(): boolean {
+    return !panel.isComposing() && (inline?.finish(true) ?? true);
+  }
+
   fit();
   render();
   return {
@@ -593,9 +599,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       if (!page) return Promise.reject(new Error('ページが見つかりません。'));
       return canvas.getPreview(page);
     },
-    flush() {
-      inline?.finish(true);
-    },
+    flush,
     focus(anchor) {
       const pageId = anchor.kind === 'whole' ? scene.pages[0].id : anchor.pageId;
       const page = scene.pages.find((p) => p.id === pageId);

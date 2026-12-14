@@ -3,6 +3,7 @@ export interface ImeKeyboardEventLike {
   readonly isComposing?: boolean;
   readonly keyCode?: number;
   readonly key?: string;
+  readonly code?: string;
   readonly target?: EventTarget | null;
   readonly currentTarget?: EventTarget | null;
   preventDefault?: () => void;
@@ -114,7 +115,8 @@ export function attachImeGuard(el: EventTarget): () => void {
     const st = states.get(target);
 
     if (ke.isComposing || ke.keyCode === 229 || st?.composing) {
-      if (st && (ke.key === 'Enter' || ke.key === 'Process' || ke.keyCode === 229)) {
+      // Process/229 identifies any IME key, not necessarily the confirmation Enter.
+      if (st && (ke.key === 'Enter' || ke.code === 'Enter' || ke.code === 'NumpadEnter')) {
         st.sawComposingEnter = true;
       }
       if (!ke.isComposing && ke.keyCode === 229 && ke.key === 'Enter' && isFormInputTarget(ke.target)) {
