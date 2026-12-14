@@ -29,9 +29,8 @@ function requireAdminAndTarget(c: CloudContext): TargetGuard {
  */
 export const PATCH = defineHandler(async (c) => {
   const { request, env, url } = apiContext(c);
-  const guard = requireAdminAndTarget(c);
-  if (guard.denied) return guard.denied;
-  const { user, targetId } = guard;
+  const { denied, user, targetId } = requireAdminAndTarget(c);
+  if (denied) return denied;
   const body = await parseBody(request);
   let mail: ReturnType<typeof describeMailResult> | undefined;
   if (body.status === 'active') {
@@ -78,9 +77,8 @@ export const PATCH = defineHandler(async (c) => {
 
 export const DELETE = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
-  const guard = requireAdminAndTarget(c);
-  if (guard.denied) return guard.denied;
-  const { user, targetId } = guard;
+  const { denied, user, targetId } = requireAdminAndTarget(c);
+  if (denied) return denied;
   if (targetId === user.id) return error('自分自身は削除できません', 400);
   const target = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(targetId).first<Pick<UserRow, 'email'>>();
   if (!target) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
