@@ -366,7 +366,7 @@ describe('the issue detail view', () => {
       for (let attempt = 0; attempt < 200 && !check(); attempt++) await tick();
       assert.ok(check());
     };
-    const seedDraft = (content: string, ballHolderId: string, explicit: boolean) => {
+    const seedDraft = (content: string, ballHolderId: string, explicit?: boolean) => {
       memoryDrafts.drafts.set('issue-comment:TASK-1', {
         key: 'issue-comment:TASK-1',
         userId: 'anon',
@@ -376,7 +376,7 @@ describe('the issue detail view', () => {
           content,
           status_id: String(data.issue.status_id),
           ball_holder_id: ballHolderId,
-          ball_holder_explicit: explicit,
+          ...(explicit === undefined ? {} : { ball_holder_explicit: explicit }),
           resolution_id: '',
           milestone_id: '',
           due_date: '',
@@ -454,22 +454,14 @@ describe('the issue detail view', () => {
       assert.equal(bodies[2].ball_holder_id, null);
 
       // The server's holder moved to `other` after an untouched draft showing
-      // `holder` was saved. Picking `other` and changing back to the shown
-      // `holder` cancels the operation, so submitting still omits the holder
-      // and keeps `other` instead of reassigning the ball back.
+      // `holder` was saved. The restored form shows the current holder, and
+      // submitting omits it so `other` is kept.
       data.issue.ball_holder_id = other.id;
       data.issue.ball_holder_name = other.name;
       seedDraft('stale untouched draft', String(holder.id), false);
       await renderIssueDetail(main, 'TASK-1');
-      const staleBall = main.querySelector('select[name="ball_holder_id"]') as unknown as {
-        value: string;
-        dispatchEvent: (e: Event) => void;
-      };
-      assert.equal(staleBall.value, String(holder.id));
-      staleBall.value = String(other.id);
-      staleBall.dispatchEvent(new window.Event('change', { bubbles: true }));
-      staleBall.value = String(holder.id);
-      staleBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      const staleBall = main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string };
+      assert.equal(staleBall.value, String(other.id));
       main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
       await waitFor(() => bodies.length === 4 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
       await tick();
@@ -495,6 +487,18 @@ describe('the issue detail view', () => {
       await tick();
       assert.equal(bodies[4].content, 'stale explicit draft');
       assert.equal(bodies[4].ball_holder_id, holder.id);
+
+      // A draft saved before the explicit flag existed cannot tell a deliberate
+      // pick from a stale shown value, so it displays the current holder and
+      // omits it on submit: display and result agree.
+      seedDraft('legacy draft', String(holder.id));
+      await renderIssueDetail(main, 'TASK-1');
+      assert.equal((main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string }).value, String(other.id));
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 6 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      assert.equal(bodies[5].content, 'legacy draft');
+      assert.ok(!('ball_holder_id' in bodies[5]));
     } finally {
       state.projectMeta = null;
       memoryDrafts.restore();
@@ -561,11 +565,31 @@ describe('the issue detail view', () => {
       for (let attempt = 0; attempt < 200 && !check(); attempt++) await tick();
       assert.ok(check());
     };
+    const originalUser = state.user;
     try {
       const main = window.document.querySelector('main')!;
+      const ballSelect = () => main.querySelector('#form-ball-sel') as unknown as { value: string; dispatchEvent: (e: Event) => void };
+      const setBall = (value: string) => {
+        const ball = ballSelect();
+        ball.value = value;
+        ball.dispatchEvent(new window.Event('change', { bubbles: true }));
+      };
+      const submitForm = async (bodyCount: number) => {
+        main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+        await waitFor(() => bodies.length === bodyCount && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
+        await tick();
+      };
+      const seedFormDraft = (scope: string, draftData: Record<string, unknown>) => {
+        memoryDrafts.drafts.set(scope, {
+          key: scope,
+          userId: 'anon',
+          scope,
+          savedAt: Date.now(),
+          data: draftData,
+        });
+      };
       await renderIssueForm(main, data.issue.project_key, 'TASK-1');
-      const ball = main.querySelector('#form-ball-sel') as unknown as { value: string };
-      assert.equal(ball.value, String(holder.id));
+      assert.equal(ballSelect().value, String(holder.id));
 
       // Save without touching the holder: someone else took the ball meanwhile,
       // so the version check conflicts. Overwriting must not send the loaded
@@ -584,20 +608,14 @@ describe('the issue detail view', () => {
 
       // A deliberate change in the edit form is still sent.
       await renderIssueForm(main, data.issue.project_key, 'TASK-1');
-      (main.querySelector('#form-ball-sel') as unknown as { value: string }).value = String(other.id);
-      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
-      await waitFor(() => bodies.length === 3 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
-      await tick();
-      await tick();
+      setBall(String(other.id));
+      await submitForm(3);
       assert.equal(bodies[2].ball_holder_id, other.id);
 
       // Deliberately clearing it is still sent as null.
       await renderIssueForm(main, data.issue.project_key, 'TASK-1');
-      (main.querySelector('#form-ball-sel') as unknown as { value: string }).value = '';
-      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
-      await waitFor(() => bodies.length === 4 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
-      await tick();
-      await tick();
+      setBall('');
+      await submitForm(4);
       assert.equal(bodies[3].ball_holder_id, null);
 
       // Pressing "自分が持つ" while already holding the ball is an explicit
@@ -605,14 +623,66 @@ describe('the issue detail view', () => {
       // conflict overwrite would apply it instead of keeping the new holder.
       state.user = { id: holder.id };
       await renderIssueForm(main, data.issue.project_key, 'TASK-1');
-      assert.equal((main.querySelector('#form-ball-sel') as unknown as { value: string }).value, String(holder.id));
+      assert.equal(ballSelect().value, String(holder.id));
       (main.querySelector('#ball-me-btn') as unknown as { click: () => void }).click();
-      main.querySelector('#issue-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
-      await waitFor(() => bodies.length === 5 && !memoryDrafts.drafts.has('issue-edit:TASK-1'));
-      await tick();
-      await tick();
+      await submitForm(5);
       assert.equal(bodies[4].ball_holder_id, holder.id);
+
+      // A non-member space admin pressing "自分が持つ" gets their own option, so
+      // their id is selected and sent instead of clearing the holder.
+      state.user = { id: 999, name: '管理者' };
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      (main.querySelector('#ball-me-btn') as unknown as { click: () => void }).click();
+      assert.equal(ballSelect().value, '999');
+      await submitForm(6);
+      assert.equal(bodies[5].ball_holder_id, 999);
+
+      // A deliberate pick saved in an edit draft is restored and sent.
+      seedFormDraft('issue-edit:TASK-1', {
+        summary: 'draft summary',
+        ball_holder_id: String(other.id),
+        ball_holder_explicit: true,
+      });
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      assert.equal(ballSelect().value, String(other.id));
+      await submitForm(7);
+      assert.equal(bodies[6].ball_holder_id, other.id);
+
+      // A deliberate clear saved in an edit draft is restored and sent as null.
+      seedFormDraft('issue-edit:TASK-1', { summary: 'draft summary', ball_holder_id: '', ball_holder_explicit: true });
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      assert.equal(ballSelect().value, '');
+      await submitForm(8);
+      assert.equal(bodies[7].ball_holder_id, null);
+
+      // An untouched edit draft shows the latest holder and omits it on save.
+      seedFormDraft('issue-edit:TASK-1', {
+        summary: 'draft summary',
+        ball_holder_id: String(other.id),
+        ball_holder_explicit: false,
+      });
+      await renderIssueForm(main, data.issue.project_key, 'TASK-1');
+      assert.equal(ballSelect().value, String(holder.id));
+      await submitForm(9);
+      assert.ok(!('ball_holder_id' in bodies[8]));
+
+      // New-issue drafts restore a deliberate pick, and only that.
+      seedFormDraft(`issue-new:${data.issue.project_key}`, {
+        summary: 'new draft',
+        ball_holder_id: String(other.id),
+        ball_holder_explicit: true,
+      });
+      await renderIssueForm(main, data.issue.project_key, null);
+      assert.equal(ballSelect().value, String(other.id));
+      seedFormDraft(`issue-new:${data.issue.project_key}`, {
+        summary: 'new draft',
+        ball_holder_id: String(other.id),
+        ball_holder_explicit: false,
+      });
+      await renderIssueForm(main, data.issue.project_key, null);
+      assert.equal(ballSelect().value, '');
     } finally {
+      state.user = originalUser;
       state.projectMeta = null;
       memoryDrafts.restore();
       restoreGlobals();

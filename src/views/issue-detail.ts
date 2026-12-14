@@ -84,9 +84,7 @@ interface CommentDraftData {
   content: string;
   status_id: string;
   ball_holder_id: string;
-  // Whether ball_holder_id is a deliberate selection (not just the value shown when the
-  // form loaded). Kept apart from the displayed value so a restored draft still sends an
-  // explicit change -- including clearing it -- instead of looking untouched.
+  // Deliberate selection, as opposed to the value merely shown on load.
   ball_holder_explicit: boolean;
   resolution_id: string;
   milestone_id: string;
@@ -195,10 +193,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       const merged: CommentDraftData = {
         content: typeof savedCommentDraft.data.content === 'string' ? savedCommentDraft.data.content : commentBase.content,
         status_id: typeof savedCommentDraft.data.status_id === 'string' ? savedCommentDraft.data.status_id : commentBase.status_id,
+        // Without the flag (older drafts) the saved holder may be stale, so show the
+        // current holder instead of a value that would not be sent.
         ball_holder_id:
-          typeof savedCommentDraft.data.ball_holder_id === 'string' ? savedCommentDraft.data.ball_holder_id : commentBase.ball_holder_id,
-        // Drafts saved before this flag existed read as untouched: their displayed value
-        // cannot be told apart from a stale holder someone else has since replaced.
+          savedCommentDraft.data.ball_holder_explicit === true && typeof savedCommentDraft.data.ball_holder_id === 'string'
+            ? savedCommentDraft.data.ball_holder_id
+            : commentBase.ball_holder_id,
         ball_holder_explicit: savedCommentDraft.data.ball_holder_explicit === true,
         resolution_id:
           typeof savedCommentDraft.data.resolution_id === 'string' ? savedCommentDraft.data.resolution_id : commentBase.resolution_id,
@@ -755,15 +755,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     const cmTa = container.querySelector<HTMLTextAreaElement>('#comment-ta')!;
     const cmPrev = container.querySelector<HTMLElement>('#comment-preview');
     const cmStatusEl = container.querySelector<HTMLElement>('#cm-draft-status');
-    // The ball-holder value as first shown (including a restored draft), plus whether it
-    // was deliberately picked. Submitting an untouched value must not reassign the ball:
-    // someone else may have taken it since this screen loaded, and the server treats a
-    // sent id as an explicit reassignment. A restored draft's deliberate pick counts as
-    // explicit even though it is also the value first shown, so the flag travels with the
-    // draft (reloads that preserve drafts, e.g. the attribute display toggle, keep it).
+    // Sending an untouched holder would undo a handoff made since this screen loaded,
+    // so only a deliberate pick (here or restored from a draft) counts as explicit.
     const ballHolderSelect = cmForm.querySelector<HTMLSelectElement>('select[name="ball_holder_id"]');
     const initialBallHolderId = ballHolderSelect?.value ?? '';
     let ballHolderExplicit = commentInitial.ball_holder_explicit;
+    const isBallHolderExplicit = (value: string) => ballHolderExplicit || value !== initialBallHolderId;
     bindMarkdownToolbar(container.querySelector<HTMLElement>('#comment-md-editor')!, cmTa, cmPrev, 'cm', meta?.members || [], {
       projectKey: i.project_key,
       issueId: i.id,
@@ -790,11 +787,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         content: asText(raw.content),
         status_id: asText(raw.status_id),
         ball_holder_id: asText(raw.ball_holder_id),
-        // The same explicit flag the submit path uses: a pick that ends back at
-        // the value first shown is a cancelled operation, not a saved intent,
-        // while a restored deliberate pick stays explicit even when it matches
-        // the holder currently on the server.
-        ball_holder_explicit: ballHolderExplicit || asText(raw.ball_holder_id) !== initialBallHolderId,
+        ball_holder_explicit: isBallHolderExplicit(asText(raw.ball_holder_id)),
         resolution_id: asText(raw.resolution_id),
         milestone_id: asText(raw.milestone_id),
         due_date: asText(raw.due_date),
@@ -816,11 +809,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     cmForm.addEventListener('input', () => commentDraftSession?.schedule());
     cmForm.addEventListener('change', () => commentDraftSession?.schedule());
     ballHolderSelect?.addEventListener('change', () => {
-      // Changing back to the value first shown cancels the operation, unless
-      // that value was itself a deliberate pick restored from a draft. Compare
-      // against the first-shown value, not the server's current holder: a
-      // restored untouched draft can show a holder someone else has replaced,
-      // and returning to it must stay untouched so the latest holder is kept.
+      // Changing back to the first-shown value cancels the operation, unless that
+      // value was itself a deliberate pick restored from a draft.
       ballHolderExplicit = commentInitial.ball_holder_explicit || ballHolderSelect.value !== initialBallHolderId;
     });
     cmNotifyHost.addEventListener('click', () => commentDraftSession?.schedule());
@@ -1373,11 +1363,9 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       const payload: Record<string, unknown> = Object.fromEntries(new FormData(e.target as HTMLFormElement).entries());
       payload.assignee_ids = dockAssigneePicker.getSelected();
       payload.reviewer_ids = dockReviewerPicker.getSelected();
-      // Omit an untouched ball holder so a body-only comment keeps the latest holder
-      // (the server keeps the current holder when the field is absent). A deliberate
-      // pick -- in this session or restored from a draft -- is sent, including clearing
-      // it to null, even when it matches the value first shown.
-      if (!ballHolderExplicit && asText(payload.ball_holder_id) === initialBallHolderId) delete payload.ball_holder_id;
+      // Omit an untouched holder so the latest holder is kept; send a deliberate
+      // pick, including clearing it to null.
+      if (!isBallHolderExplicit(asText(payload.ball_holder_id))) delete payload.ball_holder_id;
       else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.notify_user_ids = [...cmNotifyIds];
       payload.is_internal = !isGuest && commentIsInternal;

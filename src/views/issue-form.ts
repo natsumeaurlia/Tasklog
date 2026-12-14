@@ -25,6 +25,7 @@ interface IssueFormDraft {
   assignee_ids?: number[];
   reviewer_ids?: number[];
   ball_holder_id?: string;
+  ball_holder_explicit?: boolean;
   category_ids?: number[];
   milestone_id?: string;
   start_date?: string;
@@ -85,6 +86,7 @@ function isIssueDraftDirty(current: Required<IssueFormDraft>, base: Required<Iss
     !sameNumberList(current.assignee_ids, base.assignee_ids) ||
     !sameNumberList(current.reviewer_ids, base.reviewer_ids) ||
     current.ball_holder_id !== base.ball_holder_id ||
+    current.ball_holder_explicit !== base.ball_holder_explicit ||
     current.category_ids.join(',') !== base.category_ids.join(',') ||
     current.milestone_id !== base.milestone_id ||
     current.start_date !== base.start_date ||
@@ -150,6 +152,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       assignee_ids: baseAssigneeIds,
       reviewer_ids: baseReviewerIds,
       ball_holder_id: existing?.ball_holder_id != null ? String(existing.ball_holder_id) : '',
+      ball_holder_explicit: false,
       category_ids: existing ? issueCategoryIds(existing) : [],
       milestone_id: existing?.milestone_id != null ? String(existing.milestone_id) : '',
       start_date: String(existing?.start_date || ''),
@@ -176,6 +179,13 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     const merged: Required<IssueFormDraft> = {
       ...baseValues,
       ...savedDraft.data,
+      // Only a deliberate pick is restored; an untouched (or older, flag-less) draft
+      // shows the latest holder instead of its possibly stale saved value.
+      ball_holder_id:
+        savedDraft.data.ball_holder_explicit === true && typeof savedDraft.data.ball_holder_id === 'string'
+          ? savedDraft.data.ball_holder_id
+          : baseValues.ball_holder_id,
+      ball_holder_explicit: savedDraft.data.ball_holder_explicit === true,
       assignee_ids: Array.isArray(savedDraft.data.assignee_ids) ? savedDraft.data.assignee_ids : baseValues.assignee_ids,
       reviewer_ids: Array.isArray(savedDraft.data.reviewer_ids) ? savedDraft.data.reviewer_ids : baseValues.reviewer_ids,
       category_ids: draftCategoryIds(savedDraft.data, baseValues.category_ids, validCatIds),
@@ -309,6 +319,17 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
 
   function draw() {
     draftSession?.dispose();
+    // The holder options also cover non-members: the current holder and a
+    // deliberate pick restored from a draft.
+    const ballOptions = [...(meta.members || [])];
+    for (const holderId of [existing?.ball_holder_id, initialValues.ball_holder_id]) {
+      if (holderId != null && holderId !== '' && !ballOptions.some((m: ApiData) => Number(m.id) === Number(holderId))) {
+        ballOptions.push({
+          id: holderId,
+          name: Number(holderId) === Number(existing?.ball_holder_id) ? existing.ball_holder_name || 'メンバー外' : 'メンバー外',
+        });
+      }
+    }
     const timesShown = Boolean(initialValues.start_time || initialValues.due_time);
     const currentStatusObj = meta.statuses.find((s: ApiData) => String(s.id) === String(initialValues.status_id)) || meta.statuses[0];
 
@@ -416,13 +437,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                   <div class="issue-meta-val">
                     <select class="form-control" name="ball_holder_id" id="form-ball-sel">
                       <option value="">未設定</option>
-                      ${optionsHtml(
-                        existing?.ball_holder_id != null &&
-                          !meta.members.some((m: ApiData) => Number(m.id) === Number(existing.ball_holder_id))
-                          ? [...meta.members, { id: existing.ball_holder_id, name: existing.ball_holder_name || 'メンバー外' }]
-                          : meta.members,
-                        existing?.ball_holder_id
-                      )}
+                      ${optionsHtml(ballOptions, initialValues.ball_holder_id)}
                     </select>
                     <button type="button" class="btn-pill" id="ball-me-btn" style="flex-shrink:0;">${ICONS.send} 自分が持つ</button>
                   </div>
@@ -533,6 +548,11 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     });
     bindNotifyChips(notifyHost, notifyUserIds);
 
+    // Sending an untouched holder would undo a handoff made since this form loaded,
+    // so only a deliberate pick (here or restored from a draft) counts as explicit.
+    let ballHolderExplicit = initialValues.ball_holder_explicit;
+    const isBallHolderExplicit = (value: string) => ballHolderExplicit || value !== initialValues.ball_holder_id;
+
     const readFormDraft = (): Required<IssueFormDraft> => {
       const raw: Record<string, unknown> = Object.fromEntries(new FormData(form).entries());
       const customFields = normalizeCustomFields(takeCustomFieldValues(raw));
@@ -546,6 +566,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         assignee_ids: [...selectedAssigneeIds],
         reviewer_ids: [...selectedReviewerIds],
         ball_holder_id: asText(raw.ball_holder_id),
+        ball_holder_explicit: isBallHolderExplicit(asText(raw.ball_holder_id)),
         category_ids: withPrimary(Number(raw.category_id) || 0),
         milestone_id: asText(raw.milestone_id),
         start_date: asText(raw.start_date),
@@ -638,15 +659,10 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       if (dot && opt?.dataset.color) dot.style.background = opt.dataset.color;
     };
 
-    // Whether the ball holder was deliberately operated in this session. The
-    // "自分が持つ" button can pick the same id the form loaded with; that is still
-    // an explicit take and must be sent (e.g. applied on a conflict overwrite),
-    // unlike an untouched select, which is omitted below.
-    let ballHolderExplicit = false;
     container.querySelector<HTMLSelectElement>('#form-ball-sel')?.addEventListener('change', (e) => {
-      // Changing back to the loaded holder cancels the operation; the
-      // "自分が持つ" button below sets the flag again for an explicit take.
-      ballHolderExplicit = (e.target as HTMLSelectElement).value !== baseValues.ball_holder_id;
+      // Changing back to the first-shown value cancels the operation, unless that
+      // value was itself a deliberate pick restored from a draft.
+      ballHolderExplicit = initialValues.ball_holder_explicit || (e.target as HTMLSelectElement).value !== initialValues.ball_holder_id;
     });
 
     // "私が担当" and "自分が持つ" quick buttons
@@ -662,6 +678,14 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
     container.querySelector<HTMLElement>('#ball-me-btn')!.onclick = () => {
       const sel = container.querySelector<HTMLSelectElement>('#form-ball-sel')!;
       if (state.user?.id) {
+        // A non-member (e.g. a space admin) has no option yet; add one so the
+        // selection, and the id sent on save, is really theirs.
+        if (![...sel.options].some((option) => option.value === String(state.user.id))) {
+          const option = container.ownerDocument.createElement('option');
+          option.value = String(state.user.id);
+          option.textContent = state.user.name || 'メンバー外';
+          sel.appendChild(option);
+        }
         sel.value = String(state.user.id);
         ballHolderExplicit = true;
         session.schedule();
@@ -870,12 +894,10 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       const payload: Record<string, unknown> = Object.fromEntries(fd.entries());
       payload.assignee_ids = assigneePicker.getSelected();
       payload.reviewer_ids = reviewerPicker.getSelected();
-      // Editing without touching the ball holder omits it (the server keeps the current
-      // holder when the field is absent), so overwriting after a conflict does not hand
-      // the ball back to whoever held it when this form loaded. A deliberate operation
-      // -- changing the select, clearing it to null, or pressing "自分が持つ" even when
-      // it picks the loaded value -- is sent.
-      if (existing && !ballHolderExplicit && asText(payload.ball_holder_id) === baseValues.ball_holder_id) delete payload.ball_holder_id;
+      // Omit an untouched holder on edit so the latest holder is kept (including on
+      // a conflict overwrite); send a deliberate pick, including clearing it to null
+      // or pressing "自分が持つ" for the value already shown.
+      if (existing && !isBallHolderExplicit(asText(payload.ball_holder_id))) delete payload.ball_holder_id;
       else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.category_ids = withPrimary(Number(payload.category_id) || 0);
       payload.notify_user_ids = [...notifyUserIds];
