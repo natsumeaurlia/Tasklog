@@ -31,10 +31,14 @@ export const PATCH = defineHandler(async (c) => {
   const { request, env, url } = apiContext(c);
   const { denied, user, targetId } = requireAdminAndTarget(c);
   if (denied) return denied;
+  const visible = await env.DB.prepare('SELECT id FROM users WHERE id = ? AND import_staging = 0').bind(targetId).first();
+  if (!visible) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
   const body = await parseBody(request);
   let mail: ReturnType<typeof describeMailResult> | undefined;
   if (body.status === 'active') {
-    const res = await env.DB.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ? AND status = 'pending'")
+    const res = await env.DB.prepare(
+      "UPDATE users SET status = 'active', updated_at = ? WHERE id = ? AND status = 'pending' AND import_staging = 0"
+    )
       .bind(nowSql(), targetId)
       .run();
     if (res.meta.changes) {
@@ -47,7 +51,9 @@ export const PATCH = defineHandler(async (c) => {
         .get()) ?? null)!;
       mail = describeMailResult(await sendSignupApprovedEmail(env, { origin: url.origin, user: approved }), approved.email);
     } else {
-      const resumed = await env.DB.prepare("UPDATE users SET status = 'active', updated_at = ? WHERE id = ? AND status = 'suspended'")
+      const resumed = await env.DB.prepare(
+        "UPDATE users SET status = 'active', updated_at = ? WHERE id = ? AND status = 'suspended' AND import_staging = 0"
+      )
         .bind(nowSql(), targetId)
         .run();
       if (resumed.meta.changes) {
@@ -56,22 +62,29 @@ export const PATCH = defineHandler(async (c) => {
     }
   }
   if (body.role && ['admin', 'member', 'guest'].includes(body.role)) {
-    await env.DB.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ?').bind(body.role, nowSql(), targetId).run();
-    if (body.role === 'guest') {
-      // A guest is at most a project member. Left stored, the administrator role would come back if the user is made a member again.
-      await env.DB.prepare("UPDATE project_members SET role = 'member' WHERE user_id = ? AND role = 'admin'").bind(targetId).run();
+    const roleRes = await env.DB.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ? AND import_staging = 0')
+      .bind(body.role, nowSql(), targetId)
+      .run();
+    if (roleRes.meta.changes) {
+      if (body.role === 'guest') {
+        // A guest is at most a project member. Left stored, the administrator role would come back if the user is made a member again.
+        await env.DB.prepare("UPDATE project_members SET role = 'member' WHERE user_id = ? AND role = 'admin'").bind(targetId).run();
+      }
+      await recordAuditLog(env.DB, {
+        user,
+        action: 'ユーザー権限を変更',
+        category: 'user',
+        target: `user#${targetId} -> ${body.role}`,
+        request,
+      });
     }
-    await recordAuditLog(env.DB, {
-      user,
-      action: 'ユーザー権限を変更',
-      category: 'user',
-      target: `user#${targetId} -> ${body.role}`,
-      request,
-    });
   }
-  const updated = await env.DB.prepare('SELECT id, user_id, email, name, role, avatar_color, created_at FROM users WHERE id = ?')
+  const updated = await env.DB.prepare(
+    'SELECT id, user_id, email, name, role, avatar_color, created_at FROM users WHERE id = ? AND import_staging = 0'
+  )
     .bind(targetId)
     .first<Pick<UserRow, 'id' | 'user_id' | 'email' | 'name' | 'role' | 'avatar_color' | 'created_at'>>();
+  if (!updated) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
   return json({ user: updated, mail });
 });
 
@@ -80,7 +93,9 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, user, targetId } = requireAdminAndTarget(c);
   if (denied) return denied;
   if (targetId === user.id) return error('自分自身は削除できません', 400);
-  const target = await env.DB.prepare('SELECT email FROM users WHERE id = ?').bind(targetId).first<Pick<UserRow, 'email'>>();
+  const target = await env.DB.prepare('SELECT email FROM users WHERE id = ? AND import_staging = 0')
+    .bind(targetId)
+    .first<Pick<UserRow, 'email'>>();
   if (!target) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
   await deleteUserRow(env.DB, targetId);
   await recordAuditLog(env.DB, { user, action: 'ユーザーを削除', category: 'user', target: target.email, request });

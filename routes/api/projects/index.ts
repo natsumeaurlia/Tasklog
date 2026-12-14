@@ -31,7 +31,7 @@ export const GET = defineHandler(async (c) => {
            LEFT JOIN statuses s ON s.id = i.status_id
            GROUP BY i.project_id
          ) ic ON ic.project_id = p.id
-         WHERE p.archived = 0
+         WHERE p.archived = 0 AND p.importing = 0
          ORDER BY pinned DESC, p.created_at ASC`
       : `SELECT p.*, pm.pinned, ${user.role === 'guest' ? "'member'" : 'pm.role'} as my_role,
                 COALESCE(ic.open_issues, 0) as open_issues,
@@ -47,7 +47,7 @@ export const GET = defineHandler(async (c) => {
            WHERE i.project_id IN (SELECT project_id FROM project_members WHERE user_id = ?)
            GROUP BY i.project_id
          ) ic ON ic.project_id = p.id
-         WHERE p.archived = 0
+         WHERE p.archived = 0 AND p.importing = 0
          ORDER BY pm.pinned DESC, p.created_at ASC`;
 
   const stmt = user.role === 'admin' ? env.DB.prepare(sql).bind(user.id) : env.DB.prepare(sql).bind(user.id, user.id);

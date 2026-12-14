@@ -9,7 +9,7 @@ import { categoryRemovalStatements } from './categories.ts';
 import { apiContext, apiNotFound, digitsParam, rawParam } from './context.ts';
 import { getProjectByKeyOrId } from './db.ts';
 import { error, isValidHexColor, json, nowSql, parseBody } from './http.ts';
-import { projectMembers } from './schema.ts';
+import { projectMembers, projects } from './schema.ts';
 import type { AuthUser, ProjectRow, RequestBody, UserRole } from './types.ts';
 
 /**
@@ -17,13 +17,16 @@ import type { AuthUser, ProjectRow, RequestBody, UserRole } from './types.ts';
  * everyone else holds the role of their `project_members` row, and null means no access.
  */
 export async function projectRole(db: D1Database, user: AuthUser, projectId: number): Promise<UserRole | null> {
+  const row = await db
+    .prepare(
+      'SELECT p.importing, pm.role FROM projects p LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ? WHERE p.id = ?'
+    )
+    .bind(user.id, projectId)
+    .first<{ importing: number; role: UserRole | null }>();
+  if (!row || row.importing) return null;
   if (user.link) return user.link.project_id === projectId ? 'guest' : null;
   if (user.role === 'admin') return 'admin';
-  const row = await db
-    .prepare('SELECT role FROM project_members WHERE project_id = ? AND user_id = ?')
-    .bind(projectId, user.id)
-    .first<{ role: UserRole }>();
-  if (!row) return null;
+  if (!row.role) return null;
   // A stored `admin` can outlive the user's demotion to guest, or arrive with an import.
   return user.role === 'guest' ? 'member' : row.role;
 }
@@ -91,11 +94,16 @@ export function visibleInternalWhere(user: AuthUser, projectCol: SQLWrapper, int
 }
 
 export function visibleProjectsWhere(user: AuthUser, column: SQLWrapper): SQL {
-  if (user.link) return eq(column, user.link.project_id);
-  if (user.role === 'admin') return sql`1 = 1`;
+  const visible = alias(projects, 'visible_project');
+  const published = qb.select({ id: visible.id }).from(visible).where(eq(visible.importing, 0));
+  if (user.link) return and(eq(column, user.link.project_id), inArray(column, published))!;
+  if (user.role === 'admin') return inArray(column, published);
   return inArray(
     column,
-    qb.select({ project_id: projectMembers.project_id }).from(projectMembers).where(eq(projectMembers.user_id, user.id))
+    qb
+      .select({ project_id: projectMembers.project_id })
+      .from(projectMembers)
+      .where(and(eq(projectMembers.user_id, user.id), inArray(projectMembers.project_id, published)))
   );
 }
 
@@ -118,8 +126,11 @@ export async function requireProject(c: CloudContext, notFoundCode?: string): Pr
 
   const projectKey = decodeURIComponent(rawParam(c, 'key'));
   const project = await getProjectByKeyOrId(env.DB, projectKey);
-  const role = project ? await projectRole(env.DB, user, project.id) : null;
-  if (!project || !role) return { denied: error('プロジェクトが見つかりません', 404, notFoundCode), user: null, project: null, role: null };
+  if (!project || project.importing) {
+    return { denied: error('プロジェクトが見つかりません', 404, notFoundCode), user: null, project: null, role: null };
+  }
+  const role = user.role === 'admin' ? 'admin' : await projectRole(env.DB, user, project.id);
+  if (!role) return { denied: error('プロジェクトが見つかりません', 404, notFoundCode), user: null, project: null, role: null };
   return { denied: null, user, project, role };
 }
 

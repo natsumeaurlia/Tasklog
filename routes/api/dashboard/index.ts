@@ -69,12 +69,12 @@ export const GET = defineHandler(async (c) => {
       ? `SELECT p.*, COALESCE(pm.pinned, 0) as pinned
            FROM projects p
            LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.archived = 0
+           WHERE p.archived = 0 AND p.importing = 0
            ORDER BY pinned DESC, p.created_at ASC`
       : `SELECT p.*, pm.pinned
            FROM projects p
            JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.archived = 0
+           WHERE p.archived = 0 AND p.importing = 0
            ORDER BY pm.pinned DESC, p.created_at ASC`
   ).bind(user.id);
 

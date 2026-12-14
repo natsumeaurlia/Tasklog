@@ -33,20 +33,26 @@ export interface ImportBundleResult {
   users: { linked: number; invited: number };
 }
 
-type UserBinding = { kind: 'existing'; id: number } | { kind: 'invited'; userId: string };
-
-interface PlannedUsers {
-  byRef: Map<string, UserBinding>;
-  byName: Map<string, UserBinding>;
-  explicitChoiceRefs: Set<string>;
-  autoEmailPairs: Map<number, string>;
-  existingAdminIds: Set<number>;
-  existingIds: Set<number>;
-  expectedAdminIds: Set<number>;
-  invitedCount: number;
-  inviteStmts: D1PreparedStatement[];
+interface BatchStatement {
+  stmt: D1PreparedStatement;
+  bytes: number;
+  returnsRows?: boolean;
 }
 
+export interface StagedImport extends ImportedProject {
+  fallbackIds: number[];
+  memberRows: unknown[][];
+}
+
+export interface UserLinks {
+  byRef: Map<string, number>;
+  explicitChoiceRefs: Set<string>;
+  existingAdminIds: Set<number>;
+  invitedIds: number[];
+  reservedStagedIds: number[];
+  guards: BatchStatement[];
+}
+const abortedMsg = 'インポート実行者またはリンクされたユーザーが取り込み中に削除または変更されたためインポートを中止しました';
 function sameBundlePerson(a: BundleUser, b: BundleUser): boolean {
   return a.name === b.name && a.email === b.email && a.role === b.role;
 }
@@ -63,20 +69,7 @@ function effectiveImportedRole(u: BundleUser, explicitLink: boolean): UserRole |
   return role;
 }
 
-const bindingKey = (b: UserBinding) => (b.kind === 'existing' ? `e:${b.id}` : `i:${b.userId}`);
-
-const userSqlExpr = (b: UserBinding): { sql: string; params: unknown[] } =>
-  b.kind === 'existing' ? { sql: '?', params: [b.id] } : { sql: '(SELECT id FROM users WHERE user_id = ?)', params: [b.userId] };
-
-const RETRYABLE_UNIQUE_RE = /UNIQUE constraint failed:\s*(?:projects\.project_key|users\.(?:email|user_id))/i;
-
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
-
-// The issues table is not STRICT, so SQLite stores non-numeric values as text.
-function importedHours(value: unknown): number | null {
-  if (typeof value === 'string') value = value.trim() ? Number(value) : null;
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
 
 const DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,9})?)?(?: ?([Zz]|[+-]\d{2}:?\d{2}))?)?$/;
 
@@ -186,17 +179,15 @@ function parseOverrideRefs(raw: unknown): Set<string> {
   return refs;
 }
 
-/** Resolves all bundle users and validates cross-project role consistency before any database write. */
-async function planBundleUsers(
+export async function linkBundleUsers(
   db: D1Database,
   importer: AuthUser,
-  users: BundleUser[],
-  choices: Record<string, unknown>,
   bundleGroups: BundleUser[][],
-  expectedChoices: Record<string, unknown>,
-  overrideRefs: ReadonlySet<string>,
-  lockedOverrideDecisions: ReadonlyMap<string, boolean>
-): Promise<{ planned: PlannedUsers; takenKeys: Set<string> }> {
+  choices: Record<string, unknown> = {},
+  expectedChoices: Record<string, unknown> = {},
+  overrideRefs: ReadonlySet<string> = new Set()
+): Promise<UserLinks> {
+  const users = bundleGroups.flat();
   // Normalize padded keys (preserving exact-key priority) in a Map so `__proto__` refs never touch prototype keys.
   const resolvedChoices = normalizeChoiceMap(choices);
   const resolvedExpectedChoices = normalizeChoiceMap(expectedChoices);
@@ -215,39 +206,51 @@ async function planBundleUsers(
     else if (u.email) lookupEmails.add(u.email);
   }
 
-  const preflightStmts: D1PreparedStatement[] = [
-    db
-      .prepare(
-        'SELECT id, LOWER(email) AS email, role FROM users WHERE id IN (SELECT value FROM json_each(?)) OR LOWER(email) IN (SELECT value FROM json_each(?))'
-      )
-      .bind(JSON.stringify([...choiceIds]), JSON.stringify([...lookupEmails])),
-    db.prepare('SELECT UPPER(project_key) AS k FROM projects'),
-  ];
-  if (importer.role === 'admin') {
-    preflightStmts.push(db.prepare('SELECT id, user_id, name FROM users'));
-  }
-  const preflightRes = await db.batch(preflightStmts);
-
   const existingById = new Set<number>();
   const existingByEmail = new Map<string, number>();
   const existingAdminIds = new Set<number>();
-  for (const r of preflightRes[0].results as { id: number; email: string; role: UserRole }[]) {
-    existingById.add(r.id);
-    existingByEmail.set(r.email, r.id);
-    if (r.role === 'admin') existingAdminIds.add(r.id);
-  }
-  const takenKeys = new Set<string>((preflightRes[1].results as { k: string }[]).map((r) => r.k));
-
   const existingUserIds = new Set<string>();
-  const nameEntries: { binding: UserBinding; name: string }[] = [];
-  if (importer.role === 'admin') {
-    for (const r of preflightRes[2].results as Pick<UserRow, 'id' | 'user_id' | 'name'>[]) {
-      existingUserIds.add(r.user_id);
-      nameEntries.push({ binding: { kind: 'existing', id: r.id }, name: r.name });
+  const stageFilter = importer.role === 'admin' ? '' : 'import_staging = 0 AND ';
+  const loadStmts: BatchStatement[] = [
+    ...chunkJsonArrays([...choiceIds]).map((idsJson) =>
+      bindSql(
+        db,
+        `SELECT id, LOWER(email) AS email, role, import_staging FROM users WHERE ${stageFilter}id IN (SELECT value FROM json_each(?))`,
+        [idsJson],
+        true
+      )
+    ),
+    ...chunkJsonArrays([...lookupEmails]).map((emailsJson) =>
+      bindSql(
+        db,
+        `SELECT id, LOWER(email) AS email, role, import_staging FROM users WHERE ${stageFilter}LOWER(email) IN (SELECT value FROM json_each(?))`,
+        [emailsJson],
+        true
+      )
+    ),
+  ];
+  const loadUserIds = importer.role === 'admin' && lookupEmails.size > 0;
+  if (loadUserIds) loadStmts.push(bindSql(db, 'SELECT user_id FROM users', [], true));
+  const stagedCandidates = new Set<number>();
+  if (loadStmts.length > 0) {
+    const res = await runBatched(db, loadStmts);
+    const lookupRes = loadUserIds ? res.slice(0, -1) : res;
+    for (const r of lookupRes) {
+      for (const row of r.results as { id: number; email: string; role: UserRole; import_staging: number }[]) {
+        const staged = row.import_staging > 0;
+        existingById.add(row.id);
+        if (row.role === 'admin') existingAdminIds.add(row.id);
+        existingByEmail.set(row.email, row.id);
+        if (staged) stagedCandidates.add(row.id);
+      }
+    }
+    if (loadUserIds) {
+      for (const r of res[res.length - 1].results as { user_id: string }[]) existingUserIds.add(r.user_id);
     }
   }
 
-  const byRef = new Map<string, UserBinding>();
+  const byRef = new Map<string, number>();
+  const pending = new Map<string, string>();
   const explicitChoiceRefs = new Set<string>();
   const autoEmailPairs = new Map<number, string>();
   const seenRefs = new Map<string, BundleUser>();
@@ -269,12 +272,8 @@ async function planBundleUsers(
     if (choice === null) continue;
     if (typeof choice === 'number') {
       if (existingById.has(choice)) {
-        byRef.set(u.ref, { kind: 'existing', id: choice });
-        // Selecting an account in the dialog or picking a different account server-side counts as an explicit role
-        // override, and attempt-0 override decisions stay locked across retries even if emails later change.
-        const locked = lockedOverrideDecisions.get(u.ref);
-        const isExplicit =
-          locked !== undefined ? locked : overrideRefs.has(u.ref) || !validEmail(u.email) || existingByEmail.get(u.email) !== choice;
+        byRef.set(u.ref, choice);
+        const isExplicit = overrideRefs.has(u.ref) || !validEmail(u.email) || existingByEmail.get(u.email) !== choice;
         if (isExplicit) explicitChoiceRefs.add(u.ref);
         existingIds.add(choice);
         targetByRef.set(u.ref, { key: `id:${choice}`, isAdmin: existingAdminIds.has(choice) });
@@ -290,7 +289,7 @@ async function planBundleUsers(
       throw new Error('表示されたメールアドレスの一致先が変更されたためインポートを中止しました');
     }
     if (existing !== undefined) {
-      byRef.set(u.ref, { kind: 'existing', id: existing });
+      byRef.set(u.ref, existing);
       autoEmailPairs.set(existing, u.email);
       existingIds.add(existing);
       targetByRef.set(u.ref, { key: `id:${existing}`, isAdmin: existingAdminIds.has(existing) });
@@ -310,11 +309,10 @@ async function planBundleUsers(
         invite = { userId, email: u.email, name: u.name, role: u.role, color };
         toInvite.push(invite);
         pendingByEmail.set(u.email, invite);
-        nameEntries.push({ binding: { kind: 'invited', userId }, name: u.name });
       } else if (invite.role !== u.role) {
         throw new Error(`users のメール ${u.email} に異なるロールが指定されています`);
       }
-      byRef.set(u.ref, { kind: 'invited', userId: invite.userId });
+      pending.set(u.ref, invite.userId);
     }
   }
 
@@ -335,7 +333,7 @@ async function planBundleUsers(
       }
       if (role === 'none' && u.space_admin && target.isAdmin) {
         const binding = byRef.get(u.ref);
-        if (binding?.kind === 'existing') expectedAdminIds.add(binding.id);
+        if (binding !== undefined) expectedAdminIds.add(binding);
       }
       const claim = role !== 'none' ? role : 'space_admin';
       if (claim === 'space_admin' && plainNoneTargets.has(target.key)) {
@@ -349,34 +347,171 @@ async function planBundleUsers(
     }
   }
 
-  const byName = new Map<string, UserBinding>();
-  const shared = new Set<string>();
-  for (const entry of nameEntries) {
-    if (byName.has(entry.name)) shared.add(entry.name);
-    byName.set(entry.name, entry.binding);
+  const reservedStagedIds: number[] = [];
+  const idByUserId = new Map<string, number>();
+  try {
+    if (stagedCandidates.size > 0) {
+      const candidateIds = [...stagedCandidates].filter((id) => existingIds.has(id));
+      const observed = new Map<number, number>();
+      for (const idsJson of chunkJsonArrays(candidateIds, 500_000)) {
+        const [, selRes] = await db.batch([
+          bindSql(
+            db,
+            "UPDATE users SET import_staging = import_staging + 1, updated_at = datetime('now') WHERE import_staging > 0 AND id IN (SELECT value FROM json_each(?))",
+            [idsJson]
+          ).stmt,
+          bindSql(db, 'SELECT id, import_staging FROM users WHERE id IN (SELECT value FROM json_each(?))', [idsJson], true).stmt,
+        ]);
+        for (const row of selRes.results as { id: number; import_staging: number }[]) {
+          observed.set(row.id, row.import_staging);
+          if (row.import_staging > 0) reservedStagedIds.push(row.id);
+        }
+      }
+
+      if (observed.size !== candidateIds.length) throw new Error(abortedMsg);
+    }
+    if (toInvite.length > 0) {
+      const inviteRows = toInvite.map((u) => [u.userId, u.email, u.name, '', u.role, 'invited', u.color, 1]);
+      const stmts = buildMultiInsert(
+        db,
+        'users',
+        ['user_id', 'email', 'name', 'password_hash', 'role', 'status', 'avatar_color', 'import_staging'],
+        inviteRows,
+        { returning: 'id, user_id' }
+      );
+      const inviteHeartbeat = createImportHeartbeat(
+        db,
+        () => [],
+        () => [...idByUserId.values(), ...reservedStagedIds]
+      );
+      await runBatched(db, stmts, async (res) => {
+        for (const r of res) {
+          for (const row of r.results as { id: number; user_id: string }[]) idByUserId.set(row.user_id, row.id);
+        }
+        await inviteHeartbeat();
+      });
+
+      for (const [ref, userId] of pending) {
+        const id = idByUserId.get(userId);
+        if (id === undefined) throw new Error(abortedMsg);
+        byRef.set(ref, id);
+      }
+    }
+    // Check the chosen IDs and automatic email links again in the transaction that publishes the projects.
+    const guards = [
+      bindSql(
+        db,
+        `INSERT INTO rate_limits (bucket_key, count, reset_at)
+      SELECT 'import-verify', 0, NULL WHERE NOT EXISTS (
+        SELECT 1 FROM users WHERE id = ? AND status = 'active'
+          AND (CASE WHEN ? = 'admin' THEN role = 'admin' ELSE role IN ('admin','member') END)
+      )`,
+        [importer.id, importer.role]
+      ),
+    ];
+    for (const invite of toInvite) {
+      const id = idByUserId.get(invite.userId);
+      if (id === undefined) throw new Error(abortedMsg);
+      existingIds.add(id);
+      autoEmailPairs.set(id, invite.email);
+    }
+    const targets = [...existingIds].map((id) => [id, autoEmailPairs.get(id) ?? null, expectedAdminIds.has(id) ? 1 : 0]);
+    for (const rows of chunkJsonArrays(targets)) {
+      guards.push(
+        bindSql(
+          db,
+          `INSERT INTO rate_limits (bucket_key, count, reset_at)
+        SELECT 'import-verify', 0, NULL WHERE EXISTS (
+          SELECT 1 FROM json_each(?) j LEFT JOIN users u ON u.id = j.value ->> 0
+          WHERE u.id IS NULL OR ((j.value ->> 1) IS NOT NULL AND LOWER(u.email) IS NOT (j.value ->> 1))
+            OR ((j.value ->> 2) = 1 AND u.role != 'admin')
+        )`,
+          [rows]
+        )
+      );
+    }
+    return { byRef, explicitChoiceRefs, existingAdminIds, invitedIds: [...idByUserId.values()], reservedStagedIds, guards };
+  } catch (err) {
+    const stagedIds = [...idByUserId.values(), ...reservedStagedIds];
+    try {
+      await cleanupInvitedUsers(db, stagedIds);
+    } catch (cleanupErr) {
+      console.error('Failed to roll back invited users:', stagedIds, cleanupErr);
+      throw new Error(`${(err as Error).message} (招待ユーザーの後始末に失敗: ${(cleanupErr as Error).message})`);
+    }
+    throw err;
   }
-  for (const name of shared) byName.delete(name);
+}
 
-  const inviteStmts = toInvite.map((u) =>
-    db
-      .prepare("INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES (?, ?, ?, '', ?, 'invited', ?)")
-      .bind(u.userId, u.email, u.name, u.role, u.color)
-  );
+const UNREFERENCED_INVITEE = `NOT EXISTS (SELECT 1 FROM project_members pm WHERE pm.user_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.created_by = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.created_by = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.updated_by = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issues i WHERE i.assignee_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issue_assignees a WHERE a.user_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issue_watchers w WHERE w.user_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issue_ball_holders b WHERE b.user_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issue_checklist_items ci WHERE ci.assignee_id = users.id)
+  AND NOT EXISTS (SELECT 1 FROM issue_comments cm WHERE cm.created_by = users.id)
+  AND NOT EXISTS (SELECT 1 FROM wikis w WHERE w.created_by = users.id)
+  AND NOT EXISTS (SELECT 1 FROM wikis w WHERE w.updated_by = users.id)`;
 
-  return {
-    planned: {
-      byRef,
-      byName,
-      explicitChoiceRefs,
-      autoEmailPairs,
-      existingAdminIds,
-      existingIds,
-      expectedAdminIds,
-      invitedCount: toInvite.length,
-      inviteStmts,
-    },
-    takenKeys,
-  };
+/** Deletes unreferenced invite-pending user rows created during a failed import, or releases shared reservations. */
+export async function cleanupInvitedUsers(db: D1Database, userIds: readonly number[]): Promise<void> {
+  if (userIds.length === 0) return;
+  const deleteSql = `DELETE FROM users
+     WHERE import_staging = 1
+       AND status = 'invited'
+       AND invite_token_hash IS NULL
+       AND id IN (SELECT value FROM json_each(?))
+       AND ${UNREFERENCED_INVITEE}`;
+  const releaseSql = `UPDATE users
+     SET import_staging = import_staging - 1
+     WHERE import_staging > 1
+       AND id IN (SELECT value FROM json_each(?))`;
+  for (const idsJson of chunkJsonArrays(userIds, 500_000)) {
+    await db.batch([bindSql(db, deleteSql, [idsJson]).stmt, bindSql(db, releaseSql, [idsJson]).stmt]);
+  }
+}
+
+const D1_MAX_PARAMS = 100;
+const MAX_INSERT_PAYLOAD_BYTES = 900_000;
+const MAX_BATCH_STATEMENTS = 250;
+const MAX_BATCH_PAYLOAD_BYTES = 1_500_000;
+const STMT_JSON_FRAMING = 21;
+const STALE_IMPORT_SECONDS = 300;
+const utf8 = new TextEncoder();
+
+const isRecord = (v: unknown): v is RequestBody => v !== null && typeof v === 'object' && !Array.isArray(v);
+const isScalar = (v: unknown) => v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+const hasName = (v: unknown): v is RequestBody => isRecord(v) && v.name !== undefined && v.name !== null && v.name !== '';
+
+function paramBytes(v: unknown): number {
+  if (v === null || v === undefined) return 4;
+  if (typeof v === 'boolean') return v ? 4 : 5;
+  if (typeof v === 'number') return String(v).length;
+  if (typeof v === 'string') return v.length === 0 ? 2 : utf8.encode(JSON.stringify(v)).byteLength;
+  return 16;
+}
+
+function chunkJsonArrays(values: readonly unknown[], maxBytes = MAX_INSERT_PAYLOAD_BYTES): string[] {
+  const chunks: string[] = [];
+  let parts: string[] = [];
+  let size = 2;
+  for (const value of values) {
+    const encoded = JSON.stringify(value);
+    const itemBytes = utf8.encode(encoded).byteLength;
+    const sep = parts.length > 0 ? 1 : 0;
+    if (parts.length > 0 && size + sep + itemBytes > maxBytes) {
+      chunks.push(`[${parts.join(',')}]`);
+      parts = [];
+      size = 2;
+    }
+    parts.push(encoded);
+    size += (parts.length > 1 ? 1 : 0) + itemBytes;
+  }
+  if (parts.length > 0) chunks.push(`[${parts.join(',')}]`);
+  return chunks;
 }
 
 /** Rejects malformed or unknown `category_refs` before creating users or projects during JSON import. */
@@ -399,584 +534,860 @@ export function validateBundleCategories(bundle: RequestBody): void {
   }
 }
 
-/** Appends all SQL statements needed to insert one project bundle atomically inside a single `db.batch`. */
-function queueProjectStatements(
-  db: D1Database,
-  importer: AuthUser,
-  bundle: RequestBody,
-  planned: PlannedUsers,
-  takenKeys: Set<string>,
-  stmts: D1PreparedStatement[]
-): { projectStmtIdx: number; result: Omit<ImportedProject, 'project'> & { project_key: string; name: string } } {
-  const userId = importer.id;
-  const bundleUsers = parseBundleUsers(bundle.users, bundle.authors, bundle.space_admins);
-  const projectRefSet = new Set(bundleUsers.map((u) => u.ref));
-  const refOf = (ref: unknown) => (typeof ref === 'string' || typeof ref === 'number' ? String(ref).trim() : null);
-  const linked = (ref: unknown): UserBinding | undefined => {
-    const key = refOf(ref);
-    return key !== null && projectRefSet.has(key) ? planned.byRef.get(key) : undefined;
-  };
-  const matchesUser = (b: UserBinding | undefined, targetId: number) => b?.kind === 'existing' && b.id === targetId;
-
-  // Decide each user's project membership before writing any rows so conflicting role links fail cleanly.
-  const membershipByUser = new Map<string, { binding: UserBinding; role: UserRole; fallbackForNonAdmin?: boolean }>();
-  const importerBinding: UserBinding = { kind: 'existing', id: userId };
-  const skipImporterMembership =
-    importer.role === 'admin' &&
-    bundleUsers.some((u) => matchesUser(linked(u.ref), userId) && effectiveProjectRole(u.project_role) === 'none' && u.space_admin) &&
-    !bundleUsers.some((u) => matchesUser(linked(u.ref), userId) && effectiveProjectRole(u.project_role) !== 'none');
-  if (!skipImporterMembership) {
-    membershipByUser.set(bindingKey(importerBinding), { binding: importerBinding, role: 'admin' });
+/** Validates bundle list shapes before creating a project or inviting users. */
+export function bundleListsError(bundle: unknown): string | null {
+  if (!isRecord(bundle)) return 'プロジェクトの内容がありません';
+  for (const key of [
+    'users',
+    'issueTypes',
+    'statuses',
+    'categories',
+    'milestones',
+    'customFields',
+    'issues',
+    'relations',
+    'wikis',
+  ] as const) {
+    const items = bundle[key];
+    if (items !== undefined && !Array.isArray(items)) return `${key} は配列で指定してください`;
   }
-
-  const participantRefs = new Set<string>();
-  const fallbackSpaceAdminKeys = new Set<string>();
-  const grantParticipantMembership = (b: UserBinding) => {
-    const key = bindingKey(b);
-    if (fallbackSpaceAdminKeys.has(key) && !membershipByUser.has(key)) {
-      membershipByUser.set(key, { binding: b, role: 'member', fallbackForNonAdmin: true });
+  for (const key of ['issueTypes', 'statuses'] as const) {
+    const items = bundle[key];
+    if (!Array.isArray(items)) continue;
+    if (items.some((it) => !isRecord(it) || it.name === undefined || it.name === null || !isScalar(it.name))) {
+      return `${key} の項目には name が必要です`;
     }
-  };
-  for (const u of bundleUsers) {
-    const role = effectiveImportedRole(u, planned.explicitChoiceRefs.has(u.ref));
-    const binding = linked(u.ref);
-    if (role !== 'none') {
-      participantRefs.add(u.ref);
-      if (binding) {
-        const key = bindingKey(binding);
-        if (!membershipByUser.has(key)) membershipByUser.set(key, { binding, role });
+  }
+  for (const key of ['categories', 'milestones'] as const) {
+    const items = bundle[key];
+    if (!Array.isArray(items)) continue;
+    const fields = key === 'milestones' ? ['name', 'description', 'start_date', 'release_due_date'] : ['name'];
+    for (const it of items) {
+      if (it === null || it === undefined) return `${key} に空の項目があります`;
+      if (!hasName(it)) continue;
+      if (fields.some((f) => it[f] !== undefined && !isScalar(it[f]))) return `${key} の項目に使えない値があります`;
+    }
+  }
+  validateBundleCategories(bundle);
+  if (Array.isArray(bundle.customFields)) {
+    for (const f of bundle.customFields) {
+      if (!isRecord(f) || f.options === undefined) continue;
+      if (!Array.isArray(f.options) || !f.options.every(isScalar)) return 'options は値の配列で指定してください';
+    }
+  }
+  if (Array.isArray(bundle.issues)) {
+    for (const it of bundle.issues) {
+      if (!isRecord(it)) return 'issues の項目にはオブジェクトが必要です';
+      parseImportedChecklists(it.checklists);
+      if (['summary', 'description', 'created_at'].some((key) => it[key] !== undefined && !isScalar(it[key])))
+        return 'issues の項目に使えない値があります';
+      if (Array.isArray(it.comments)) {
+        for (const cm of it.comments) {
+          if (!isRecord(cm)) continue;
+          if (['content', 'created_at'].some((key) => cm[key] !== undefined && !isScalar(cm[key])))
+            return 'comments の項目に使えない値があります';
+          if (cm.change_log !== undefined && !Array.isArray(cm.change_log)) return 'change_log は配列で指定してください';
+          if (
+            Array.isArray(cm.change_log) &&
+            cm.change_log.length &&
+            (!cm.change_log.some(isRecord) || cm.change_log.some((ch) => ch === null || Array.isArray(ch)))
+          ) {
+            return 'change_log の項目に使えない値があります';
+          }
+        }
       }
+    }
+  }
+  if (Array.isArray(bundle.wikis)) {
+    for (const w of bundle.wikis) {
+      if (isRecord(w) && w.tags !== undefined && !Array.isArray(w.tags)) return 'tags は配列で指定してください';
+      if (!hasName(w)) continue;
+      if ((w.created_at !== undefined && !isScalar(w.created_at)) || (w.updated_at !== undefined && !isScalar(w.updated_at))) {
+        return 'wikis の項目に使えない値があります';
+      }
+    }
+  }
+  return null;
+}
+
+function bindSql(db: D1Database, sql: string, params: readonly unknown[], returnsRows = false): BatchStatement {
+  let bytes = utf8.encode(JSON.stringify(sql)).byteLength + params.length + STMT_JSON_FRAMING;
+  for (const p of params) bytes += paramBytes(p);
+  return { stmt: db.prepare(sql).bind(...params), bytes, returnsRows };
+}
+
+/**
+ * Builds multi-row `INSERT` statements staying within D1's 100-parameter and payload limits,
+ * falling back to 1-row statements for oversized rows.
+ */
+function buildMultiInsert(
+  db: D1Database,
+  table: string,
+  columns: readonly string[],
+  rows: readonly unknown[][],
+  { ignore = false, returning = '', rowExpr = '', paramsPerRow = 0 } = {}
+): BatchStatement[] {
+  if (rows.length === 0) return [];
+  const rowParams = paramsPerRow || columns.length;
+  const maxRows = Math.max(1, Math.floor(D1_MAX_PARAMS / rowParams));
+  const rowPlaceholder = rowExpr || `(${Array(columns.length).fill('?').join(', ')})`;
+  const prefix = `${ignore ? 'INSERT OR IGNORE INTO' : 'INSERT INTO'} ${table} (${columns.join(', ')}) VALUES `;
+  const suffix = returning ? ` RETURNING ${returning}` : '';
+  const stmts: BatchStatement[] = [];
+  const prepCache = new Map<number, { prep: D1PreparedStatement; baseBytes: number }>();
+
+  let chunk: unknown[][] = [];
+  let chunkBytes = 0;
+  const flush = () => {
+    if (chunk.length === 0) return;
+    let cached = prepCache.get(chunk.length);
+    if (!cached) {
+      const sql = `${prefix}${Array(chunk.length).fill(rowPlaceholder).join(', ')}${suffix}`;
+      const paramCount = chunk.length * rowParams;
+      cached = {
+        prep: db.prepare(sql),
+        baseBytes: utf8.encode(JSON.stringify(sql)).byteLength + paramCount + STMT_JSON_FRAMING,
+      };
+      prepCache.set(chunk.length, cached);
+    }
+    stmts.push({
+      stmt: cached.prep.bind(...chunk.flat()),
+      bytes: cached.baseBytes + chunkBytes,
+      returnsRows: Boolean(returning),
+    });
+    chunk = [];
+    chunkBytes = 0;
+  };
+
+  for (const row of rows) {
+    let rowBytes = 0;
+    for (const v of row) rowBytes += paramBytes(v);
+    const nextCount = chunk.length + 1;
+    if (chunk.length > 0 && (nextCount > maxRows || chunkBytes + rowBytes > MAX_INSERT_PAYLOAD_BYTES)) {
+      flush();
+    }
+    chunk.push(row);
+    chunkBytes += rowBytes;
+  }
+  flush();
+  return stmts;
+}
+
+async function runBatched(
+  db: D1Database,
+  entries: readonly BatchStatement[],
+  onBatch?: (batchRes: D1Result[]) => void | Promise<void>
+): Promise<D1Result[]> {
+  if (entries.length === 0) return [];
+  const results: D1Result[] = [];
+  let batch: D1PreparedStatement[] = [];
+  let batchBytes = 2;
+  const flush = async () => {
+    if (batch.length === 0) return;
+    const res = await db.batch(batch);
+    await onBatch?.(res);
+    results.push(...res);
+    batch = [];
+    batchBytes = 2;
+  };
+  for (const { stmt, bytes, returnsRows } of entries) {
+    if (bytes + 2 > MAX_BATCH_PAYLOAD_BYTES) {
+      await flush();
+      const single = returnsRows ? await stmt.all() : await stmt.run();
+      await onBatch?.([single]);
+      results.push(single);
       continue;
     }
-    if (u.space_admin) {
-      participantRefs.add(u.ref);
-      if (binding && (binding.kind !== 'existing' || !planned.existingAdminIds.has(binding.id))) {
-        fallbackSpaceAdminKeys.add(bindingKey(binding));
-      }
+    if (batch.length > 0 && (batch.length >= MAX_BATCH_STATEMENTS || batchBytes + bytes > MAX_BATCH_PAYLOAD_BYTES)) {
+      await flush();
+    }
+    batch.push(stmt);
+    batchBytes += bytes;
+  }
+  await flush();
+  return results;
+}
+
+/** Display name to user id, for exports whose comments name their author but carry no ref. Shared names are left out. */
+async function usersByUniqueName(db: D1Database, allowedStagedIds: readonly number[] = []): Promise<Map<string, number>> {
+  const stmts: BatchStatement[] = [
+    bindSql(db, 'SELECT id, name FROM users WHERE import_staging = 0', [], true),
+    ...chunkJsonArrays(allowedStagedIds).map((idsJson) =>
+      bindSql(db, 'SELECT id, name FROM users WHERE import_staging > 0 AND id IN (SELECT value FROM json_each(?))', [idsJson], true)
+    ),
+  ];
+  const res = await runBatched(db, stmts);
+  const byName = new Map<string, number>();
+  const shared = new Set<string>();
+  const seenIds = new Set<number>();
+  for (const r of res) {
+    for (const row of r.results as Pick<UserRow, 'id' | 'name'>[]) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      if (byName.has(row.name)) shared.add(row.name);
+      byName.set(row.name, row.id);
     }
   }
+  for (const name of shared) byName.delete(name);
+  return byName;
+}
 
-  const participant = (ref: unknown): UserBinding | undefined => {
-    const key = refOf(ref);
-    return key !== null && participantRefs.has(key) ? planned.byRef.get(key) : undefined;
-  };
-  const uniqueParticipants = (refs: unknown[]): UserBinding[] => {
-    const seen = new Set<string>();
-    const out: UserBinding[] = [];
-    for (const ref of refs) {
-      const b = participant(ref);
-      if (!b) continue;
-      const key = bindingKey(b);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push(b);
-    }
-    return out;
-  };
-  // A record says who wrote it. Only a space administrator's import may say that of other people; in anyone else's,
-  // what the bundle gives to others is recorded as written by the importer. The author may be someone only another
-  // project of the bundle lists: writing a record takes no place in this project, and older bundles name them so.
-  const author = (ref: unknown): UserBinding | undefined => {
-    const key = refOf(ref);
-    const b = key === null ? undefined : planned.byRef.get(key);
-    return importer.role === 'admin' || matchesUser(b, userId) ? b : undefined;
-  };
+// The issues table is not STRICT, so SQLite stores non-numeric values as text.
+function importedHours(value: unknown): number | null {
+  if (typeof value === 'string') value = value.trim() ? Number(value) : null;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
 
-  let projectKey = sanitizeProjectKey(bundle.project?.project_key || 'IMPORT');
-  if (projectKey.length < 2) projectKey = 'IMPORT';
-  let candidateKey = projectKey;
-  for (let suffix = 2; takenKeys.has(candidateKey); suffix++) candidateKey = `${projectKey}_${suffix}`;
-  projectKey = candidateKey;
-  takenKeys.add(projectKey);
-
-  const issueItems: RequestBody[] = Array.isArray(bundle.issues) ? bundle.issues : [];
-  let maxKeyId = 0;
-  const issueKeys = issueItems.map((item) => {
-    const keyId = Number(item.key_id) || maxKeyId + 1;
-    if (keyId > maxKeyId) maxKeyId = keyId;
-    return { keyId, issueKey: `${projectKey}-${keyId}` };
-  });
-
-  const projName = String(bundle.project?.name || projectKey);
-  const p = bundle.project || {};
-  const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
-  const now = nowSql();
-  const projectIdSql = '(SELECT id FROM projects WHERE project_key = ?)';
-
-  const projectStmtIdx = stmts.length;
-  stmts.push(
+/** Deletes interrupted staged projects and their unreferenced staged users older than `maxAgeSeconds`. */
+export async function cleanupStaleImports(db: D1Database, maxAgeSeconds = STALE_IMPORT_SECONDS): Promise<void> {
+  const cutoff = `-${Math.max(0, Math.trunc(maxAgeSeconds))} seconds`;
+  await db.batch([
+    db.prepare("DELETE FROM projects WHERE importing = 1 AND updated_at <= datetime('now', ?)").bind(cutoff),
     db
       .prepare(
-        `INSERT INTO projects (
-           project_key, name, description, icon_color, theme, chart_enabled, subtasking_enabled,
-           wiki_enabled, files_enabled, git_enabled, issue_seq, archived, created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         RETURNING id`
+        `DELETE FROM users
+         WHERE import_staging >= 1
+           AND status = 'invited'
+           AND invite_token_hash IS NULL
+           AND updated_at <= datetime('now', ?)
+           AND ${UNREFERENCED_INVITEE}`
       )
-      .bind(
+      .bind(cutoff),
+  ]);
+}
+
+export const MAX_IMPORT_PROJECTS = 20_000;
+
+/** Refreshes staged import timestamps so active long imports are never reaped as stale. */
+export async function touchImportStaging(db: D1Database, projectIds: readonly number[], userIds: readonly number[]): Promise<void> {
+  const stmts: BatchStatement[] = [
+    ...chunkJsonArrays(projectIds).map((idsJson) =>
+      bindSql(db, "UPDATE projects SET updated_at = datetime('now') WHERE id IN (SELECT value FROM json_each(?)) AND importing = 1", [
+        idsJson,
+      ])
+    ),
+    ...chunkJsonArrays(userIds).map((idsJson) =>
+      bindSql(db, "UPDATE users SET updated_at = datetime('now') WHERE id IN (SELECT value FROM json_each(?)) AND import_staging >= 1", [
+        idsJson,
+      ])
+    ),
+  ];
+  if (stmts.length > 0) await runBatched(db, stmts);
+}
+
+export function createImportHeartbeat(
+  db: D1Database,
+  projectIds: () => readonly number[],
+  userIds: readonly number[] | (() => readonly number[])
+) {
+  let lastTouch = Date.now();
+  return async () => {
+    if (Date.now() - lastTouch >= 60_000) {
+      lastTouch = Date.now();
+      await touchImportStaging(db, projectIds(), typeof userIds === 'function' ? userIds() : userIds);
+    }
+  };
+}
+
+export async function deleteImportedProjects(db: D1Database, projectIds: readonly number[], cause: unknown): Promise<void> {
+  if (projectIds.length === 0) return;
+  try {
+    await runBatched(
+      db,
+      chunkJsonArrays(projectIds).map((idsJson) =>
+        bindSql(db, 'DELETE FROM projects WHERE importing = 1 AND id IN (SELECT value FROM json_each(?))', [idsJson])
+      )
+    );
+  } catch (cleanupErr) {
+    console.error('Failed to roll back imported projects:', projectIds, cleanupErr);
+    const causeMsg = cause instanceof Error ? cause.message : String(cause);
+    const cleanupMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
+    throw new Error(`${causeMsg} (プロジェクトの後始末に失敗: ${cleanupMsg})`);
+  }
+}
+
+export async function finalizeProjectImports(
+  db: D1Database,
+  staged: readonly StagedImport[],
+  invitedIds: readonly number[] = [],
+  onHeartbeat?: () => void | Promise<void>,
+  guards: readonly BatchStatement[] = []
+): Promise<number> {
+  if (staged.length === 0) return 0;
+  const memberStmts = buildMultiInsert(
+    db,
+    'project_members',
+    ['project_id', 'user_id', 'role', 'pinned'],
+    staged.flatMap((s) => s.memberRows),
+    {
+      rowExpr: "(?, ?, (SELECT CASE WHEN role = 'guest' AND ? = 'admin' THEN 'member' ELSE ? END FROM users WHERE id = ?), 0)",
+      paramsPerRow: 5,
+    }
+  );
+  const idsJson = JSON.stringify(staged.map((s) => s.project.id));
+  const pairsJson = JSON.stringify(staged.map((s) => [s.project.id, s.memberRows.length]));
+
+  const verifyMembers = bindSql(
+    db,
+    `INSERT INTO rate_limits (bucket_key, count, reset_at)
+    SELECT 'import-verify', 0, NULL WHERE EXISTS (
+      SELECT 1 FROM json_each(?) j LEFT JOIN projects p ON p.id = j.value ->> 0
+      WHERE p.importing IS NOT 1 OR (SELECT COUNT(*) FROM project_members pm WHERE pm.project_id = p.id) != j.value ->> 1
+    )`,
+    [pairsJson]
+  );
+  const fallback = staged.flatMap((s) => s.fallbackIds.map((id) => [s.project.id, id]));
+  const publishUsers = chunkJsonArrays(invitedIds).map((rows) =>
+    bindSql(db, 'UPDATE users SET import_staging = 0 WHERE import_staging > 0 AND id IN (SELECT value FROM json_each(?))', [rows])
+  );
+  const publish = [
+    ...guards,
+    verifyMembers,
+    ...chunkJsonArrays(fallback).map((rows) =>
+      bindSql(
+        db,
+        `DELETE FROM project_members
+      WHERE (project_id, user_id) IN (SELECT j.value ->> 0, u.id FROM json_each(?) j JOIN users u ON u.id = j.value ->> 1 WHERE u.role = 'admin')`,
+        [rows]
+      )
+    ),
+    bindSql(db, 'UPDATE projects SET importing = 0 WHERE id IN (SELECT value FROM json_each(?))', [idsJson]),
+    ...publishUsers,
+    bindSql(db, 'UPDATE space_settings SET import_epoch = import_epoch + 1 WHERE id = 1', []),
+  ];
+  const bytes = (items: BatchStatement[]) => 2 + items.reduce((sum, s) => sum + s.bytes, 0);
+  if (publish.length > MAX_BATCH_STATEMENTS || bytes(publish) > MAX_BATCH_PAYLOAD_BYTES) {
+    throw new Error('一度に公開できるプロジェクト数の上限を超えています');
+  }
+  const combined = [...memberStmts, ...publish];
+  const split = combined.length > MAX_BATCH_STATEMENTS || bytes(combined) > MAX_BATCH_PAYLOAD_BYTES;
+  if (split) await runBatched(db, memberStmts, onHeartbeat ?? createImportHeartbeat(db, () => staged.map((s) => s.project.id), invitedIds));
+  const batch = split ? publish : combined;
+  const results = await db.batch(batch.map((s) => s.stmt));
+  // Two imports can reserve the same invitation. Only the one that publishes it counts it.
+  return publishUsers.reduce((count, stmt) => count + results[batch.indexOf(stmt)].meta.changes, 0);
+}
+
+// Each project yields the statements for the next phase. Batch those statements across projects
+// so importing several small projects costs one round trip per phase, not per project.
+export async function stageProjectImports(
+  db: D1Database,
+  importer: AuthUser,
+  bundles: RequestBody[],
+  links: UserLinks,
+  activeIds: number[],
+  maybeTouch: () => Promise<void>
+): Promise<StagedImport[]> {
+  const takenKeys = async () => {
+    const keys = await db.prepare('SELECT UPPER(project_key) AS k FROM projects').all<{ k: string }>();
+    return new Set(keys.results.map((row) => row.k));
+  };
+  let taken = await takenKeys();
+  const nextSuffix = new Map<string, number>();
+  const plan = (bundle: RequestBody) => {
+    const p = isRecord(bundle.project) ? bundle.project : {};
+    const key = sanitizeProjectKey(p.project_key || 'IMPORT');
+    const base = key.length < 2 ? 'IMPORT' : key;
+    let projectKey = base;
+    let suffix = nextSuffix.get(base) ?? 2;
+    while (taken.has(projectKey)) projectKey = `${base}_${suffix++}`;
+    nextSuffix.set(base, suffix);
+    taken.add(projectKey);
+    const projName = String(p.name || projectKey);
+    const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
+    const insert = bindSql(
+      db,
+      `INSERT INTO projects (project_key, name, description, icon_color, theme, chart_enabled, subtasking_enabled, wiki_enabled, files_enabled, git_enabled, archived, importing, created_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      [
         projectKey,
         projName,
         String(p.description || ''),
-        /^#[0-9a-fA-F]{6}$/.test(String(p.icon_color)) ? p.icon_color : '#4655C4',
+        typeof p.icon_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.icon_color) ? p.icon_color : '#4655C4',
         isThemeId(p.theme) ? p.theme : DEFAULT_THEME,
         flag(p.chart_enabled),
         flag(p.subtasking_enabled),
         flag(p.wiki_enabled),
         flag(p.files_enabled),
         flag(p.git_enabled),
-        maxKeyId,
         parseBoolFlag(p.archived) ? 1 : 0,
-        userId,
-        now,
-        now
-      )
+        importer.id,
+      ]
+    );
+    return { bundle, projectKey, projName, insert };
+  };
+  const plans = bundles.map(plan);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await runBatched(
+        db,
+        plans.slice(activeIds.length).map((p) => p.insert),
+        async (rows) => {
+          for (const row of rows) activeIds.push(row.meta.last_row_id);
+          await maybeTouch();
+        }
+      );
+      break;
+    } catch (err) {
+      if (!(err instanceof Error) || !/UNIQUE constraint failed: projects\.project_key\b/i.test(err.message)) throw err;
+      if (attempt >= 2) throw new Error('競合が解消されなかったためインポートを中止しました');
+      // Each completed D1 batch has already recorded its ids. Replan only the unwritten suffix.
+      taken = await takenKeys();
+      nextSuffix.clear();
+      for (let i = activeIds.length; i < plans.length; i++) plans[i] = plan(bundles[i]);
+    }
+  }
+  const byName =
+    importer.role === 'admin' ? await usersByUniqueName(db, [...links.invitedIds, ...links.reservedStagedIds]) : new Map<string, number>();
+  const projects = plans.map(({ bundle, projectKey, projName }, i) =>
+    populateImportedProject(db, importer, bundle, links, activeIds[i], projectKey, projName, byName)
   );
+  let steps = projects.map((project) => project.next());
+  for (;;) {
+    if (steps.every((step) => step.done === true)) return steps.map((step) => step.value);
+    const rows = await runBatched(
+      db,
+      steps.flatMap((step) => (step.done ? [] : step.value)),
+      maybeTouch
+    );
+    let offset = 0;
+    steps = steps.map((step, i) => {
+      if (step.done) return step;
+      const start = offset;
+      offset += step.value.length;
+      return projects[i].next(rows.slice(start, offset));
+    });
+  }
+}
+
+function* populateImportedProject(
+  db: D1Database,
+  importer: AuthUser,
+  bundle: RequestBody,
+  links: UserLinks,
+  projectId: number,
+  projectKey: string,
+  projName: string,
+  byName: Map<string, number>
+): Generator<BatchStatement[], StagedImport, D1Result[]> {
+  const userId = importer.id;
+
+  const users = parseBundleUsers(bundle.users, bundle.authors, bundle.space_admins);
+  const resolve = (ref: unknown, allowed?: Set<string>) => {
+    if (typeof ref !== 'string' && typeof ref !== 'number') return;
+    const key = String(ref).trim();
+    if (!allowed || allowed.has(key)) return links.byRef.get(key);
+  };
+  const local = new Set(users.map((u) => u.ref));
+  const linked = (ref: unknown) => resolve(ref, local);
+  const author = (ref: unknown) => {
+    const id = resolve(ref);
+    return importer.role === 'admin' || id === userId ? id : undefined;
+  };
+  const members = new Map<number, UserRole>();
+  const participantRefs = new Set<string>();
+  const fallback = new Set<number>();
+  const fallbackIds = new Set<number>();
+  const skipImporter =
+    importer.role === 'admin' &&
+    users.some((u) => linked(u.ref) === userId && u.space_admin) &&
+    !users.some((u) => linked(u.ref) === userId && effectiveProjectRole(u.project_role) !== 'none');
+  if (!skipImporter) members.set(userId, 'admin');
+  for (const u of users) {
+    const id = linked(u.ref);
+    if (id === undefined) continue;
+    const role = effectiveImportedRole(u, links.explicitChoiceRefs.has(u.ref));
+    if (role !== 'none') {
+      participantRefs.add(u.ref);
+      if (!members.has(id)) members.set(id, role);
+    } else if (u.space_admin) {
+      participantRefs.add(u.ref);
+      if (!links.existingAdminIds.has(id)) fallback.add(id);
+    }
+  }
+  const participants = (refs: unknown[]) => {
+    const ids = new Set<number>();
+    for (const ref of refs) {
+      const id = resolve(ref, participantRefs);
+      if (id !== undefined) ids.add(id);
+    }
+    return [...ids];
+  };
+  const grant = (id: number) => {
+    if (fallback.has(id) && !members.has(id)) {
+      members.set(id, 'member');
+      fallbackIds.add(id);
+    }
+  };
+  const setupStmts: BatchStatement[] = [];
 
   const typesToCreate = Array.isArray(bundle.issueTypes) && bundle.issueTypes.length > 0 ? bundle.issueTypes : DEFAULT_ISSUE_TYPES;
   const statusesToCreate = Array.isArray(bundle.statuses) && bundle.statuses.length > 0 ? bundle.statuses : DEFAULT_STATUSES;
-  const categoriesToCreate: RequestBody[] = (bundle.categories || []).filter((c: RequestBody) => Boolean(c.name));
-  // Insert order identifies same-name categories before the batch has returned their new ids.
-  const categoryByRef = new Map<string, number>();
-  const categoryByName = new Map<string, number>();
-  categoriesToCreate.forEach((c, index) => {
-    categoryByName.set(c.name, index);
-    if (c.ref != null) categoryByRef.set(String(c.ref), index);
-  });
-  const milestonesToCreate = (bundle.milestones || []).filter((m: { name?: unknown }) => Boolean(m.name));
+  const categoriesToCreate = (Array.isArray(bundle.categories) ? bundle.categories : []).filter(hasName);
+  const milestonesToCreate = (Array.isArray(bundle.milestones) ? bundle.milestones : []).filter(hasName);
   const seenCfNames = new Set<string>();
   const customFieldsToCreate: RequestBody[] = (Array.isArray(bundle.customFields) ? bundle.customFields : []).filter(
-    (f: RequestBody | null) => {
-      if (!f?.name || seenCfNames.has(String(f.name))) return false;
+    (f: unknown): f is RequestBody => {
+      if (!hasName(f) || seenCfNames.has(String(f.name))) return false;
       seenCfNames.add(String(f.name));
       return true;
     }
   );
 
-  typesToCreate.forEach((t: { name: string; color?: string }, i: number) =>
-    stmts.push(
-      db
-        .prepare(`INSERT INTO issue_types (project_id, name, color, display_order) VALUES (${projectIdSql}, ?, ?, ?)`)
-        .bind(projectKey, String(t.name), isValidHexColor(t.color) ? t.color : '#1C7ED6', i + 1)
-    )
+  const stageGroup = <T>(items: T[], build: (item: T, i: number) => BatchStatement, keyOf: (item: T) => string) => {
+    const start = setupStmts.length;
+    items.forEach((item, i) => setupStmts.push(build(item, i)));
+    return () => new Map<string, number>(items.map((item, i) => [keyOf(item), setupRes[start + i].meta.last_row_id]));
+  };
+
+  const getTypeMap = stageGroup(
+    typesToCreate,
+    (t: { name: string; color?: string }, i) =>
+      bindSql(db, 'INSERT INTO issue_types (project_id, name, color, display_order) VALUES (?, ?, ?, ?)', [
+        projectId,
+        t.name,
+        isValidHexColor(t.color) ? t.color : '#1C7ED6',
+        i + 1,
+      ]),
+    (t) => String(t.name)
   );
-  // The new IDs are assigned inside the batch. Use the inserted order to resolve duplicate status names.
-  const statusOrder = new Map<string, number>();
-  statusesToCreate.forEach((s: RequestBody, i: number) => {
-    if (s.ref != null) statusOrder.set(String(s.ref), i + 1);
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO statuses (project_id, name, color, display_order, is_closed, hidden_on_board) VALUES (${projectIdSql}, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          projectKey,
-          String(s.name),
-          isValidHexColor(s.color) ? s.color : '#3E63DD',
-          i + 1,
-          s.is_closed ? 1 : 0,
-          parseBoolFlag(s.hidden_on_board) ? 1 : 0
-        )
-    );
-  });
-  categoriesToCreate.forEach((c) =>
-    stmts.push(
-      db
-        .prepare(`INSERT INTO categories (project_id, name, color, display_order) VALUES (${projectIdSql}, ?, ?, ?)`)
-        .bind(
-          projectKey,
-          String(c.name),
-          isValidHexColor(c.color) ? c.color : '',
-          Number.isSafeInteger(c.display_order) && c.display_order >= 0 ? c.display_order : 0
-        )
-    )
+  const statusStart = setupStmts.length;
+  const getStatusMap = stageGroup(
+    statusesToCreate,
+    (s: { name: string; color?: string; is_closed?: unknown; hidden_on_board?: unknown }, i) =>
+      bindSql(db, 'INSERT INTO statuses (project_id, name, color, display_order, is_closed, hidden_on_board) VALUES (?, ?, ?, ?, ?, ?)', [
+        projectId,
+        s.name,
+        isValidHexColor(s.color) ? s.color : '#3E63DD',
+        i + 1,
+        s.is_closed ? 1 : 0,
+        parseBoolFlag(s.hidden_on_board) ? 1 : 0,
+      ]),
+    (s) => String(s.name)
   );
-  milestonesToCreate.forEach((m: { name: string; description?: string; start_date?: string; release_due_date?: string }) =>
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO milestones (project_id, name, description, start_date, release_due_date) VALUES (${projectIdSql}, ?, ?, ?, ?)`
-        )
-        .bind(projectKey, String(m.name), m.description || '', m.start_date || '', m.release_due_date || '')
-    )
+  const catStart = setupStmts.length;
+  const getCategoryMap = stageGroup(
+    categoriesToCreate,
+    (c) =>
+      bindSql(db, 'INSERT INTO categories (project_id,name,color,display_order) VALUES (?,?,?,?)', [
+        projectId,
+        c.name,
+        isValidHexColor(c.color) ? c.color : '',
+        Number.isSafeInteger(c.display_order) && c.display_order >= 0 ? c.display_order : 0,
+      ]),
+    (c) => String(c.name)
   );
-  customFieldsToCreate.forEach((f, i) => {
-    const fieldType = ['text', 'textarea', 'number', 'date', 'select'].includes(f.field_type) ? f.field_type : 'text';
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO custom_fields (project_id, name, field_type, options_json, required, display_order) VALUES (${projectIdSql}, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          projectKey,
+  const getMilestoneMap = stageGroup(
+    milestonesToCreate,
+    (m) =>
+      bindSql(db, 'INSERT INTO milestones (project_id, name, description, start_date, release_due_date) VALUES (?, ?, ?, ?, ?)', [
+        projectId,
+        m.name,
+        m.description || '',
+        m.start_date || '',
+        m.release_due_date || '',
+      ]),
+    (m) => String(m.name)
+  );
+  const getCustomFieldMap = stageGroup(
+    customFieldsToCreate,
+    (f, i) => {
+      const fieldType = ['text', 'textarea', 'number', 'date', 'select'].includes(f.field_type) ? f.field_type : 'text';
+      return bindSql(
+        db,
+        'INSERT INTO custom_fields (project_id, name, field_type, options_json, required, display_order) VALUES (?, ?, ?, ?, ?, ?)',
+        [
+          projectId,
           String(f.name),
           fieldType,
           JSON.stringify(Array.isArray(f.options) ? f.options.map(String) : []),
           f.required ? 1 : 0,
-          i + 1
-        )
-    );
+          i + 1,
+        ]
+      );
+    },
+    (f) => String(f.name)
+  );
+
+  const setupRes = yield setupStmts;
+  const typeMap = getTypeMap();
+  const statusMap = getStatusMap();
+  const statusRefs = new Map<string, number>();
+  statusesToCreate.forEach((status: RequestBody, i: number) => {
+    if (status.ref != null) statusRefs.set(String(status.ref), setupRes[statusStart + i].meta.last_row_id);
+  });
+  const categoryMap = getCategoryMap();
+  const categoryByRef = new Map<string, number>();
+  categoriesToCreate.forEach((c, i) => {
+    if (c.ref !== undefined && c.ref !== null) categoryByRef.set(String(c.ref), setupRes[catStart + i].meta.last_row_id);
   });
 
-  const oldKeyToNewKey: Record<string, string> = {};
-  const parentLinks: { issueKey: string; parentKey: string }[] = [];
-  // Keep `assignee_ref` leading so older bundles without `assignee_refs` (or with an empty list) preserve primary assignee.
-  const issueAssignees = issueItems.map((item) => uniqueParticipants([item.assignee_ref, ...list(item.assignee_refs)]));
+  const milestoneMap = getMilestoneMap();
+  const customFieldIds = getCustomFieldMap();
 
-  const customFieldsSql =
-    customFieldsToCreate.length > 0
-      ? `COALESCE(NULLIF((
-           SELECT json_group_object(
-             CAST(cf.id AS TEXT),
-             CASE j.type
-               WHEN 'true' THEN json('true')
-               WHEN 'false' THEN json('false')
-               WHEN 'null' THEN json('null')
-               WHEN 'array' THEN json(j.value)
-               WHEN 'object' THEN json(j.value)
-               ELSE j.value
-             END
-           )
-           FROM custom_fields cf
-           JOIN json_each(?) j ON j.key = cf.name
-           WHERE cf.project_id = ${projectIdSql}
-         ), '{}'), '{}')`
-      : null;
+  const customFieldValues = (raw: unknown) =>
+    JSON.stringify(
+      Object.fromEntries(
+        Object.entries(isRecord(raw) ? raw : {})
+          .filter(([name]) => customFieldIds.has(name))
+          .map(([name, value]) => [String(customFieldIds.get(name)), value])
+      )
+    );
 
-  issueItems.forEach((item, i) => {
+  // Older bundles rely on JS property order, where integer names precede other names.
+  const defaultTypeId = Object.values(Object.fromEntries(typeMap)).at(0) ?? null;
+  const defaultStatusId = Object.values(Object.fromEntries(statusMap)).at(0) ?? null;
+
+  // Issues & comments
+  let maxKeyId = 0;
+  const oldKeyToNewId = new Map<string, number>();
+  const parentLinks: { issueId: number; parentKey: string }[] = [];
+  const now = nowSql();
+
+  const issueItems: RequestBody[] = bundle.issues ?? [];
+  const issueKeys = issueItems.map((item) => {
+    const keyId = Number(item.key_id) || maxKeyId + 1;
+    if (keyId > maxKeyId) maxKeyId = keyId;
+    return { keyId, issueKey: `${projectKey}-${keyId}` };
+  });
+  const lookupName = (map: Map<string, number>, name: unknown, fallback: number | null) =>
+    typeof name === 'string' || typeof name === 'number' ? (map.get(String(name)) ?? fallback) : fallback;
+  const importedTime = (date: unknown, time: unknown) => (isIssueDate(date) && isTimeOfDay(time) ? time : '');
+  const issueCategoryIds = issueItems.map((item) => {
+    const primary = item.category_ref != null ? categoryByRef.get(String(item.category_ref)) : undefined;
+    const ids = Array.isArray(item.category_refs)
+      ? item.category_refs.map((ref: unknown) => categoryByRef.get(String(ref)))
+      : primary !== undefined
+        ? [primary]
+        : [item.category_name, ...(Array.isArray(item.category_names) ? item.category_names : [])].map((name) =>
+            typeof name === 'string' || typeof name === 'number' ? categoryMap.get(String(name)) : undefined
+          );
+    return [...new Set<number>(ids.filter((id: number | undefined) => id !== undefined))];
+  });
+  const assignees = issueItems.map((item) => participants([item.assignee_ref, ...list(item.assignee_refs)]));
+  const issueRows = issueItems.map((item, i) => {
     const { keyId, issueKey } = issueKeys[i];
-    if (item.issue_key) oldKeyToNewKey[item.issue_key] = issueKey;
-    oldKeyToNewKey[issueKey] = issueKey;
-    if (item.parent_issue_key) parentLinks.push({ issueKey, parentKey: item.parent_issue_key });
-
-    const creatorExpr = userSqlExpr(author(item.created_by_ref) ?? importerBinding);
-    const primaryAssignee = issueAssignees[i].at(0);
-    const assigneeExpr = primaryAssignee ? userSqlExpr(primaryAssignee) : { sql: '?', params: [null] };
+    const creatorId = author(item.created_by_ref) ?? userId;
     const updatedAt = importedTimestamp(item.updated_at, now);
-    const createdAt = importedTimestamp(item.created_at, updatedAt);
-
-    const typeExpr = item.issue_type_name
-      ? {
-          sql: `COALESCE(
-            (SELECT id FROM issue_types WHERE project_id = ${projectIdSql} AND name = ? ORDER BY id DESC LIMIT 1),
-            (SELECT id FROM issue_types WHERE project_id = ${projectIdSql} ORDER BY id ASC LIMIT 1)
-          )`,
-          params: [projectKey, String(item.issue_type_name), projectKey],
-        }
-      : {
-          sql: `(SELECT id FROM issue_types WHERE project_id = ${projectIdSql} ORDER BY id ASC LIMIT 1)`,
-          params: [projectKey],
-        };
-    const order = item.status_ref != null ? statusOrder.get(String(item.status_ref)) : undefined;
-    const statusExpr =
-      order !== undefined
-        ? { sql: `(SELECT id FROM statuses WHERE project_id = ${projectIdSql} AND display_order = ?)`, params: [projectKey, order] }
-        : item.status_name
-          ? {
-              sql: `COALESCE(
-            (SELECT id FROM statuses WHERE project_id = ${projectIdSql} AND name = ? ORDER BY id DESC LIMIT 1),
-            (SELECT id FROM statuses WHERE project_id = ${projectIdSql} ORDER BY id ASC LIMIT 1)
-          )`,
-              params: [projectKey, String(item.status_name), projectKey],
-            }
-          : {
-              sql: `(SELECT id FROM statuses WHERE project_id = ${projectIdSql} ORDER BY id ASC LIMIT 1)`,
-              params: [projectKey],
-            };
-    const category = item.category_ref != null ? categoryByRef.get(String(item.category_ref)) : undefined;
-    const indices = Array.isArray(item.category_refs)
-      ? item.category_refs.map((r: unknown) => categoryByRef.get(String(r)))
-      : category !== undefined
-        ? [category]
-        : [item.category_name, ...list(item.category_names)].map((name) => categoryByName.get(name));
-    const others = [...new Set<number>(indices.filter((n: number | undefined) => n !== undefined))];
-    const primary = others.shift();
-    const categoryExpr =
-      primary === undefined
-        ? { sql: '?', params: [null] }
-        : {
-            sql: `(SELECT id FROM categories WHERE project_id = ${projectIdSql} ORDER BY id LIMIT 1 OFFSET ?)`,
-            params: [projectKey, primary],
-          };
-    const milestoneExpr = item.milestone_name
-      ? {
-          sql: `(SELECT id FROM milestones WHERE project_id = ${projectIdSql} AND name = ? ORDER BY id DESC LIMIT 1)`,
-          params: [projectKey, String(item.milestone_name)],
-        }
-      : { sql: '?', params: [null] };
-    const cfRaw =
-      item.custom_fields && typeof item.custom_fields === 'object' && !Array.isArray(item.custom_fields) ? item.custom_fields : null;
-    const cfExpr =
-      customFieldsSql && cfRaw ? { sql: customFieldsSql, params: [JSON.stringify(cfRaw), projectKey] } : { sql: '?', params: ['{}'] };
-
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO issues (
-             project_id, key_id, issue_key, issue_type_id, summary, description,
-             status_id, priority_id, category_id, milestone_id, assignee_id, start_date, due_date, start_time, due_time,
-             estimated_hours, actual_hours, resolution_id, custom_fields_json, created_by, updated_by, created_at, updated_at
-           ) VALUES (
-             ${projectIdSql}, ?, ?, ${typeExpr.sql}, ?, ?,
-             ${statusExpr.sql}, ?, ${categoryExpr.sql}, ${milestoneExpr.sql}, ${assigneeExpr.sql}, ?, ?, ?, ?,
-             ?, ?, ?, ${cfExpr.sql}, ${creatorExpr.sql}, ${creatorExpr.sql}, ?, ?
-           )`
-        )
-        .bind(
-          projectKey,
-          keyId,
-          issueKey,
-          ...typeExpr.params,
-          String(item.summary || '(件名なし)'),
-          String(item.description || ''),
-          ...statusExpr.params,
-          Number(item.priority_id) || 3,
-          ...categoryExpr.params,
-          ...milestoneExpr.params,
-          ...assigneeExpr.params,
-          String(item.start_date || ''),
-          String(item.due_date || ''),
-          isIssueDate(item.start_date) && isTimeOfDay(item.start_time) ? item.start_time : '',
-          isIssueDate(item.due_date) && isTimeOfDay(item.due_time) ? item.due_time : '',
-          importedHours(item.estimated_hours),
-          importedHours(item.actual_hours),
-          [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
-          ...cfExpr.params,
-          ...creatorExpr.params,
-          ...creatorExpr.params,
-          createdAt,
-          updatedAt
-        )
-    );
-    if (others.length) {
-      stmts.push(
-        db
-          .prepare(
-            `INSERT INTO issue_categories (issue_id, category_id)
-         SELECT (SELECT id FROM issues WHERE issue_key = ?), id
-         FROM (SELECT id, row_number() OVER (ORDER BY id) - 1 AS idx FROM categories WHERE project_id = ${projectIdSql})
-         WHERE idx IN (SELECT value FROM json_each(?))`
-          )
-          .bind(issueKey, projectKey, JSON.stringify(others))
-      );
-    }
+    return [
+      projectId,
+      keyId,
+      issueKey,
+      lookupName(typeMap, item.issue_type_name, defaultTypeId),
+      String(item.summary || '(件名なし)'),
+      String(item.description || ''),
+      (item.status_ref != null && statusRefs.get(String(item.status_ref))) || lookupName(statusMap, item.status_name, defaultStatusId),
+      Number(item.priority_id) || 3,
+      issueCategoryIds[i].at(0) ?? null,
+      lookupName(milestoneMap, item.milestone_name, null),
+      assignees[i][0] ?? null,
+      String(item.start_date || ''),
+      String(item.due_date || ''),
+      importedTime(item.start_date, item.start_time),
+      importedTime(item.due_date, item.due_time),
+      importedHours(item.estimated_hours),
+      importedHours(item.actual_hours),
+      [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
+      customFieldValues(item.custom_fields),
+      creatorId,
+      creatorId,
+      importedTimestamp(item.created_at, updatedAt),
+      updatedAt,
+    ];
   });
+  const issueCols = [
+    'project_id',
+    'key_id',
+    'issue_key',
+    'issue_type_id',
+    'summary',
+    'description',
+    'status_id',
+    'priority_id',
+    'category_id',
+    'milestone_id',
+    'assignee_id',
+    'start_date',
+    'due_date',
+    'start_time',
+    'due_time',
+    'estimated_hours',
+    'actual_hours',
+    'resolution_id',
+    'custom_fields_json',
+    'created_by',
+    'updated_by',
+    'created_at',
+    'updated_at',
+  ] as const;
+  const issueRes = yield buildMultiInsert(db, 'issues', issueCols, issueRows, { returning: 'id, issue_key' });
+  const idByIssueKey = new Map<string, number>();
+  for (const r of issueRes) {
+    for (const row of r.results as { id: number; issue_key: string }[]) idByIssueKey.set(row.issue_key, row.id);
+  }
 
-  const issueIdSql = '(SELECT id FROM issues WHERE issue_key = ?)';
-  let importedComments = 0;
-  const pushRoleRows = (issueKey: string, bindings: UserBinding[], role: 'assignee' | 'reviewer') => {
-    for (const b of bindings) {
-      grantParticipantMembership(b);
-      const expr = userSqlExpr(b);
-      stmts.push(
-        db
-          .prepare(`INSERT INTO issue_assignees (issue_id, user_id, role, created_at) VALUES (${issueIdSql}, ${expr.sql}, ?, ?)`)
-          .bind(issueKey, ...expr.params, role, now)
-      );
-    }
-  };
-
+  const categoryRows: number[][] = [];
+  const roleRows: unknown[][] = [];
+  const ballRows: unknown[][] = [];
+  const watcherRows: unknown[][] = [];
+  const checklistStmts: BatchStatement[] = [];
+  const commentRows: unknown[][] = [];
   issueItems.forEach((item, idx) => {
-    const issueKey = issueKeys[idx].issueKey;
+    const newIssueId = idByIssueKey.get(issueKeys[idx].issueKey);
+    if (newIssueId === undefined) throw new Error('課題の作成結果を取得できませんでした');
+    for (const id of issueCategoryIds[idx].slice(1)) categoryRows.push([newIssueId, id]);
+    if (item.issue_key) oldKeyToNewId.set(String(item.issue_key), newIssueId);
+    oldKeyToNewId.set(issueKeys[idx].issueKey, newIssueId);
+    if (item.parent_issue_key) parentLinks.push({ issueId: newIssueId, parentKey: String(item.parent_issue_key) });
+
+    for (const [role, ids] of [
+      ['assignee', assignees[idx]],
+      ['reviewer', participants(list(item.reviewer_refs))],
+    ] as const) {
+      for (const id of ids) {
+        grant(id);
+        roleRows.push([newIssueId, id, role, now]);
+      }
+    }
+    for (const id of participants([item.ball_ref])) {
+      grant(id);
+      ballRows.push([newIssueId, id, now]);
+    }
+    for (const id of participants(list(item.watcher_refs))) {
+      if (importer.role !== 'admin' && id !== userId) continue;
+      grant(id);
+      watcherRows.push([newIssueId, id, now]);
+    }
     for (const cl of parseImportedChecklists(item.checklists)) {
-      stmts.push(
-        db
-          .prepare(`INSERT INTO issue_checklists (issue_id, title, position) VALUES (${issueIdSql}, ?, ?)`)
-          .bind(issueKey, cl.title, cl.position)
+      checklistStmts.push(
+        bindSql(db, 'INSERT INTO issue_checklists (issue_id, title, position) VALUES (?, ?, ?)', [newIssueId, cl.title, cl.position])
       );
-      // Statements run in order. The newest list belongs to this newly inserted issue even when positions repeat.
       for (const ci of cl.items) {
-        const assignee = linked(ci.assignee_ref);
-        const expr = assignee ? userSqlExpr(assignee) : { sql: '?', params: [null] };
-        stmts.push(
-          db
-            .prepare(
-              `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
-             VALUES ((SELECT MAX(id) FROM issue_checklists WHERE issue_id = ${issueIdSql}), ?, ?, ${expr.sql}, ?, ?, ?, ?, ?)`
-            )
-            .bind(issueKey, ci.content, ci.checked, ...expr.params, ci.start_date, ci.due_date, ci.start_time, ci.due_time, ci.position)
+        checklistStmts.push(
+          bindSql(
+            db,
+            `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
+               VALUES ((SELECT MAX(id) FROM issue_checklists WHERE issue_id = ?), ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [
+              newIssueId,
+              ci.content,
+              ci.checked,
+              linked(ci.assignee_ref) ?? null,
+              ci.start_date,
+              ci.due_date,
+              ci.start_time,
+              ci.due_time,
+              ci.position,
+            ]
+          )
         );
       }
     }
-    pushRoleRows(issueKey, issueAssignees[idx], 'assignee');
-    pushRoleRows(issueKey, uniqueParticipants(list(item.reviewer_refs)), 'reviewer');
-
-    const ballHolder = participant(item.ball_ref);
-    if (ballHolder) {
-      grantParticipantMembership(ballHolder);
-      const expr = userSqlExpr(ballHolder);
-      stmts.push(
-        db
-          .prepare(`INSERT INTO issue_ball_holders (issue_id, user_id, updated_at) VALUES (${issueIdSql}, ${expr.sql}, ?)`)
-          .bind(issueKey, ...expr.params, now)
-      );
-    }
-    for (const b of uniqueParticipants(list(item.watcher_refs))) {
-      // Only a space admin may subscribe other users to issues; a member restores only their own watches.
-      if (importer.role !== 'admin' && !matchesUser(b, userId)) continue;
-      grantParticipantMembership(b);
-      const expr = userSqlExpr(b);
-      stmts.push(
-        db
-          .prepare(`INSERT INTO issue_watchers (issue_id, user_id, created_at) VALUES (${issueIdSql}, ${expr.sql}, ?)`)
-          .bind(issueKey, ...expr.params, now)
-      );
-    }
-
-    for (const cm of item.comments || []) {
-      if (!cm || typeof cm !== 'object') continue;
+    for (const cm of Array.isArray(item.comments) ? item.comments : []) {
+      if (!isRecord(cm)) continue;
       const changeLog = Array.isArray(cm.change_log) ? cm.change_log : [];
       if (!cm.content && changeLog.length === 0) continue;
-      // Resolve only status changes. Keep missing and explicit null IDs distinct.
-      let remap = false;
-      const mappedLog = [...changeLog];
-      for (const [i, value] of changeLog.entries()) {
-        if (value?.field !== 'status_id') continue;
+      const mappedLog = changeLog.map((value: unknown) => {
+        if (!isRecord(value) || value.field !== 'status_id') return value;
         const entry = { ...value };
         for (const key of ['old_id', 'new_id']) {
           const ref = entry[key];
           if (ref == null) continue;
-          const order = typeof ref === 'number' || typeof ref === 'string' ? statusOrder.get(String(ref)) : undefined;
-          if (order === undefined) delete entry[key];
-          else {
-            entry[key] = order;
-            remap = true;
-          }
+          const id = typeof ref === 'string' || typeof ref === 'number' ? statusRefs.get(String(ref)) : undefined;
+          if (id === undefined) delete entry[key];
+          else entry[key] = id;
         }
-        mappedLog[i] = entry;
-      }
-      const logJson = JSON.stringify(mappedLog);
-      const logExpr = remap
-        ? {
-            sql: `(WITH log(data) AS (VALUES (?)), ids AS (SELECT id, display_order FROM statuses WHERE project_id = ${projectIdSql})
-          SELECT json_group_array(json(CASE WHEN data -> j.key ->> 'field' = 'status_id' THEN
-            json_replace(j.value,
-              '$.old_id', (SELECT id FROM ids WHERE display_order = j.value ->> 'old_id'),
-              '$.new_id', (SELECT id FROM ids WHERE display_order = j.value ->> 'new_id'))
-            ELSE data -> j.key END))
-          FROM log, json_each(data) j)`,
-            params: [logJson, projectKey],
-          }
-        : { sql: '?', params: [logJson] };
+        return entry;
+      });
       const hasAuthorRef = Object.hasOwn(cm, 'author_ref');
-      const authorBinding = hasAuthorRef ? author(cm.author_ref) : cm.author ? planned.byName.get(String(cm.author)) : undefined;
-      const creatorExpr =
-        !hasAuthorRef && authorBinding?.kind === 'existing'
-          ? { sql: 'COALESCE((SELECT id FROM users WHERE id = ?), ?)', params: [authorBinding.id, userId] }
-          : userSqlExpr(authorBinding ?? importerBinding);
-      const commentTime = importedTimestamp(cm.created_at, now);
-      stmts.push(
-        db
-          .prepare(
-            `INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, created_by, created_at, updated_at) VALUES (${issueIdSql}, ?, ${logExpr.sql}, ?, ${creatorExpr.sql}, ?, ?)`
-          )
-          .bind(
-            issueKey,
-            String(cm.content || ''),
-            ...logExpr.params,
-            parseBoolFlag(cm.is_internal) ? 1 : 0,
-            ...creatorExpr.params,
-            commentTime,
-            commentTime
-          )
-      );
-      importedComments++;
+      const authorId = (hasAuthorRef ? author(cm.author_ref) : cm.author ? byName.get(String(cm.author)) : undefined) ?? userId;
+      const createdAt = importedTimestamp(cm.created_at, now);
+      commentRows.push([
+        newIssueId,
+        String(cm.content || ''),
+        JSON.stringify(mappedLog),
+        parseBoolFlag(cm.is_internal) ? 1 : 0,
+        authorId,
+        createdAt,
+        createdAt,
+      ]);
     }
   });
 
-  for (const link of parentLinks) {
-    const parentKey = oldKeyToNewKey[link.parentKey];
-    if (parentKey) {
-      stmts.push(db.prepare(`UPDATE issues SET parent_issue_id = ${issueIdSql} WHERE issue_key = ?`).bind(parentKey, link.issueKey));
-    }
-  }
-  const seenRelations = new Set<string>();
+  const relationRows: unknown[][] = [];
   for (const rel of Array.isArray(bundle.relations) ? bundle.relations : []) {
-    const aKey = oldKeyToNewKey[String(rel?.issue_key)];
-    const bKey = oldKeyToNewKey[String(rel?.related_issue_key)];
-    const pair = `${aKey}:${bKey}`;
-    if (aKey && bKey && aKey !== bKey && !seenRelations.has(pair)) {
-      seenRelations.add(pair);
-      stmts.push(
-        db
-          .prepare(`INSERT OR IGNORE INTO issue_relations (issue_id, related_issue_id) VALUES (${issueIdSql}, ${issueIdSql})`)
-          .bind(aKey, bKey)
-      );
-    }
+    if (!isRecord(rel)) continue;
+    const a = oldKeyToNewId.get(String(rel.issue_key));
+    const b = oldKeyToNewId.get(String(rel.related_issue_key));
+    if (a && b && a !== b) relationRows.push([a, b]);
   }
 
-  const seenWikiNames = new Set<string>();
-  const wikiItems: RequestBody[] = [];
-  for (const w of Array.isArray(bundle.wikis) ? bundle.wikis : []) {
-    if (!w || typeof w !== 'object' || !w.name) continue;
-    const name = String(w.name);
-    if (seenWikiNames.has(name)) continue;
-    seenWikiNames.add(name);
-    wikiItems.push(w);
-  }
-  for (const w of wikiItems) {
-    const name = String(w.name);
-    const content = String(w.content || '');
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO wikis (project_id, name, content, tags_json, version, is_internal, created_by, updated_by, created_at, updated_at) VALUES (${projectIdSql}, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
-        )
-        .bind(
-          projectKey,
-          name,
-          content,
-          JSON.stringify(Array.isArray(w.tags) ? w.tags : []),
-          parseBoolFlag(w.is_internal) ? 1 : 0,
-          userId,
-          userId,
-          w.created_at || now,
-          w.updated_at || now
-        ),
-      db
-        .prepare(
-          `INSERT INTO wiki_revisions (wiki_id, version, name, content, updated_by, created_at)
-           VALUES ((SELECT id FROM wikis WHERE project_id = ${projectIdSql} AND name = ?), 1, ?, ?, ?, ?)`
-        )
-        .bind(projectKey, name, name, content, userId, now)
-    );
-  }
-  if (!seenWikiNames.has('Home')) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (${projectIdSql}, 'Home', ?, '[]', 1, ?, ?)`
-        )
-        .bind(projectKey, `# ${projName}\n\nインポートされたプロジェクトです。`, userId, userId)
-    );
-  }
+  const followUpStmts: BatchStatement[] = [
+    ...checklistStmts,
+    ...buildMultiInsert(db, 'issue_assignees', ['issue_id', 'user_id', 'role', 'created_at'], roleRows),
+    ...buildMultiInsert(db, 'issue_ball_holders', ['issue_id', 'user_id', 'updated_at'], ballRows),
+    ...buildMultiInsert(db, 'issue_watchers', ['issue_id', 'user_id', 'created_at'], watcherRows),
+    ...buildMultiInsert(db, 'issue_categories', ['issue_id', 'category_id'], categoryRows),
+    ...buildMultiInsert(
+      db,
+      'issue_comments',
+      ['issue_id', 'content', 'change_log_json', 'is_internal', 'created_by', 'created_at', 'updated_at'],
+      commentRows
+    ),
+    ...parentLinks.flatMap(({ issueId, parentKey }) => {
+      const parentId = oldKeyToNewId.get(parentKey);
+      return parentId && parentId !== issueId
+        ? [bindSql(db, 'UPDATE issues SET parent_issue_id = ? WHERE id = ?', [parentId, issueId])]
+        : [];
+    }),
+    ...buildMultiInsert(db, 'issue_relations', ['issue_id', 'related_issue_id'], relationRows, { ignore: true }),
+    bindSql(db, 'UPDATE projects SET issue_seq = ? WHERE id = ?', [maxKeyId, projectId]),
+  ];
 
-  for (const { binding, role, fallbackForNonAdmin } of membershipByUser.values()) {
-    const userExpr = userSqlExpr(binding);
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned)
-           SELECT ${projectIdSql}, id, CASE WHEN role = 'guest' AND ? = 'admin' THEN 'member' ELSE ? END, 0
-           FROM users WHERE id = ${userExpr.sql}${fallbackForNonAdmin ? " AND role != 'admin'" : ''}`
-        )
-        .bind(projectKey, role, role, ...userExpr.params)
+  const wikiItems = (Array.isArray(bundle.wikis) ? bundle.wikis : []).filter(hasName);
+  const wikiRows = wikiItems.map((w) => [
+    projectId,
+    String(w.name),
+    String(w.content || ''),
+    JSON.stringify(Array.isArray(w.tags) ? w.tags : []),
+    1,
+    parseBoolFlag(w.is_internal) ? 1 : 0,
+    userId,
+    userId,
+    w.created_at || now,
+    w.updated_at || now,
+  ]);
+  const wikiRes = yield buildMultiInsert(
+    db,
+    'wikis',
+    ['project_id', 'name', 'content', 'tags_json', 'version', 'is_internal', 'created_by', 'updated_by', 'created_at', 'updated_at'],
+    wikiRows,
+    { ignore: true, returning: 'id, name, content' }
+  );
+  const insertedWikis = wikiRes.flatMap((r) => r.results as { id: number; name: string; content: string }[]);
+  const revisionRows = insertedWikis.map((w) => [w.id, 1, w.name, w.content, userId, now]);
+  followUpStmts.push(
+    ...buildMultiInsert(db, 'wiki_revisions', ['wiki_id', 'version', 'name', 'content', 'updated_by', 'created_at'], revisionRows)
+  );
+  if (!wikiItems.some((w) => String(w.name) === 'Home')) {
+    followUpStmts.push(
+      bindSql(
+        db,
+        "INSERT OR IGNORE INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, 'Home', ?, '[]', 1, ?, ?)",
+        [projectId, `# ${projName}\n\nインポートされたプロジェクトです。`, userId, userId]
+      )
     );
   }
+  yield followUpStmts;
 
   return {
-    projectStmtIdx,
-    result: {
-      project_key: projectKey,
-      name: projName,
-      counts: { issues: issueItems.length, comments: importedComments, wikis: wikiItems.length },
-    },
+    project: { id: projectId, project_key: projectKey, name: projName },
+    counts: { issues: issueItems.length, comments: commentRows.length, wikis: insertedWikis.length },
+    memberRows: [...members].map(([id, role]) => [projectId, id, role, role, id]),
+    fallbackIds: [...fallbackIds],
   };
 }
 
-/**
- * Imports one or more project bundles atomically inside a single `db.batch` transaction.
- * Retries automatically if a concurrent request claims the same project key, user ID, or email before commit.
- */
 export async function importTasklogBundles(
   db: D1Database,
   importer: AuthUser,
@@ -989,107 +1400,36 @@ export async function importTasklogBundles(
     throw new Error('expected_user_links の指定が不正です');
   }
   const expectedChoicesRecord = expectedChoices as Record<string, unknown>;
-  for (const bundle of bundles) validateBundleCategories(bundle);
-  const overrideRefs = parseOverrideRefs(overrideChoices);
-  const parsedBundles = bundles.map((b) => parseBundleUsers(b.users, b.authors, b.space_admins));
-  const flatUsers = parsedBundles.flat();
 
-  const requiredExistingIds = new Set<number>();
-  const requiredAdminIds = new Set<number>();
-  const requiredRefTargets = new Map<string, number>();
-  const requiredAutoEmailPairs = new Map<number, string>();
-  const lockedOverrideDecisions = new Map<string, boolean>();
-  const abortedMsg = 'インポート実行者またはリンクされたユーザーが取り込み中に削除または変更されたためインポートを中止しました';
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const { planned, takenKeys } = await planBundleUsers(
-      db,
-      importer,
-      flatUsers,
-      choices,
-      parsedBundles,
-      expectedChoicesRecord,
-      overrideRefs,
-      lockedOverrideDecisions
-    );
-    for (const id of requiredExistingIds) {
-      if (!planned.existingIds.has(id)) throw new Error(abortedMsg);
-    }
-    for (const id of requiredAdminIds) {
-      if (!planned.expectedAdminIds.has(id)) throw new Error(abortedMsg);
-    }
-    for (const [ref, expectedId] of requiredRefTargets) {
-      const current = planned.byRef.get(ref);
-      if (current?.kind !== 'existing' || current.id !== expectedId) throw new Error(abortedMsg);
-    }
-    for (const [id, email] of requiredAutoEmailPairs) {
-      if (planned.autoEmailPairs.get(id) !== email) throw new Error(abortedMsg);
-    }
-    for (const id of planned.existingIds) requiredExistingIds.add(id);
-    for (const id of planned.expectedAdminIds) requiredAdminIds.add(id);
-    for (const [ref, binding] of planned.byRef) {
-      if (binding.kind === 'existing') {
-        requiredRefTargets.set(ref, binding.id);
-        if (!lockedOverrideDecisions.has(ref)) {
-          lockedOverrideDecisions.set(ref, planned.explicitChoiceRefs.has(ref));
-        }
-      }
-    }
-    for (const [id, email] of planned.autoEmailPairs) requiredAutoEmailPairs.set(id, email);
-
-    const existingList = [...requiredExistingIds];
-    const adminList = [...requiredAdminIds];
-    const autoEmailList = [...requiredAutoEmailPairs].map(([id, email]) => ({ id, email }));
-    const stmts: D1PreparedStatement[] = [
-      db
-        .prepare(
-          `INSERT INTO rate_limits (bucket_key, count, reset_at)
-           SELECT 'import-verify', 0, NULL
-           WHERE NOT EXISTS (
-               SELECT 1 FROM users
-               WHERE id = ? AND status = 'active'
-                 AND (CASE WHEN ? = 'admin' THEN role = 'admin' ELSE role IN ('admin', 'member') END)
-             )
-             OR (SELECT COUNT(*) FROM users WHERE id IN (SELECT value FROM json_each(?))) != ?
-             OR (? > 0 AND (SELECT COUNT(*) FROM users WHERE role = 'admin' AND id IN (SELECT value FROM json_each(?))) != ?)
-             OR (? > 0 AND (
-               SELECT COUNT(*) FROM users u
-               JOIN json_each(?) j ON u.id = json_extract(j.value, '$.id') AND LOWER(u.email) = json_extract(j.value, '$.email')
-             ) != ?)`
-        )
-        .bind(
-          importer.id,
-          importer.role,
-          JSON.stringify(existingList),
-          existingList.length,
-          adminList.length,
-          JSON.stringify(adminList),
-          adminList.length,
-          autoEmailList.length,
-          JSON.stringify(autoEmailList),
-          autoEmailList.length
-        ),
-      ...planned.inviteStmts,
-    ];
-    const queued = bundles.map((bundle) => queueProjectStatements(db, importer, bundle, planned, takenKeys, stmts));
-
-    try {
-      const res = await db.batch(stmts);
-      const projects: ImportedProject[] = queued.map(({ projectStmtIdx, result }) => {
-        const row = res[projectStmtIdx].results[0] as { id: number };
-        return {
-          project: { id: row.id, project_key: result.project_key, name: result.name },
-          counts: result.counts,
-        };
-      });
-      return { projects, users: { linked: planned.byRef.size, invited: planned.invitedCount } };
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('rate_limits.reset_at')) throw new Error(abortedMsg);
-      if (RETRYABLE_UNIQUE_RE.test(msg)) continue;
-      throw err;
-    }
+  if (bundles.length > MAX_IMPORT_PROJECTS) throw new Error('一度にインポートできるプロジェクト数の上限を超えています');
+  for (const bundle of bundles) {
+    const problem = bundleListsError(bundle);
+    if (problem) throw new Error(problem);
   }
-
-  throw new Error('競合が解消されなかったためインポートを中止しました');
+  const overrideRefs = parseOverrideRefs(overrideChoices);
+  const groups = bundles.map((b) => parseBundleUsers(b.users, b.authors, b.space_admins));
+  if (importer.role === 'admin') await cleanupStaleImports(db);
+  const links = await linkBundleUsers(db, importer, groups, choices, expectedChoicesRecord, overrideRefs);
+  const activeIds: number[] = [];
+  const stagedIds = [...links.invitedIds, ...links.reservedStagedIds];
+  const heartbeat = createImportHeartbeat(db, () => activeIds, stagedIds);
+  try {
+    const staged = await stageProjectImports(db, importer, bundles, links, activeIds, heartbeat);
+    const invited = await finalizeProjectImports(db, staged, stagedIds, heartbeat, links.guards);
+    return {
+      projects: staged.map(({ project, counts }) => ({ project, counts })),
+      users: { linked: links.byRef.size, invited },
+    };
+  } catch (cause) {
+    let err = cause;
+    try {
+      await deleteImportedProjects(db, activeIds, cause);
+    } catch (cleanupError) {
+      err = cleanupError;
+    }
+    await cleanupInvitedUsers(db, stagedIds);
+    if (err instanceof Error && /rate_limits.reset_at|project_members.role|FOREIGN KEY constraint failed/.test(err.message))
+      throw new Error(abortedMsg);
+    throw err;
+  }
 }

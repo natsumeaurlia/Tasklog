@@ -19,6 +19,8 @@ export interface ApiOptions {
 }
 
 export interface AppState {
+  serverBuild: typeof import('../spec/build.ts').BUILD | null;
+  canUpdate: boolean;
   space: ApiData | null;
   user: ApiData | null;
   needsSetup: boolean;
@@ -38,6 +40,8 @@ export interface AppState {
 }
 
 export const state: AppState = {
+  serverBuild: null,
+  canUpdate: false,
   space: null,
   user: null,
   needsSetup: false,

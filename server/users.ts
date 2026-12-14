@@ -1,3 +1,5 @@
+import { BUILD } from '../spec/build.ts';
+import { updateOperator } from './updates.ts';
 import { count, eq, sql } from 'drizzle-orm';
 import { aiAvailable } from './ai.ts';
 import { accountPolicyFromOrg } from './auth.ts';
@@ -31,10 +33,11 @@ export async function deleteUserRow(db: D1Database, userId: number): Promise<voi
 }
 
 export async function bootstrapResponse({
+  request,
   env,
   user,
   mfaSetupRequired,
-}: Pick<ApiContext, 'env' | 'user' | 'mfaSetupRequired'>): Promise<Response> {
+}: Pick<ApiContext, 'request' | 'env' | 'user' | 'mfaSetupRequired'>): Promise<Response> {
   const db = orm(env.DB);
   const { id, space_name, theme, allow_signup } = spaceSettings;
   const spaceItem = rawBatchItem(env.DB, db.select({ id, space_name, theme, allow_signup }).from(spaceSettings).where(eq(id, 1)));
@@ -82,6 +85,8 @@ export async function bootstrapResponse({
   return json({
     space: space || { space_name: 'Tasklog Space', theme: DEFAULT_THEME, allow_signup: 1 },
     user: fullUser,
+    build: BUILD,
+    canUpdate: !!(await updateOperator({ request, user, env, mfaSetupRequired })),
     needsSetup: !hasUser,
     setupTokenRequired: !hasUser && !!env.SETUP_TOKEN,
     ssoEnabled: !!sso,

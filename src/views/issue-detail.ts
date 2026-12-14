@@ -635,6 +635,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 <div style="flex:1;">
                   <label class="form-label" style="margin-bottom:2px;">状態</label>
                   <select class="form-control" name="status_id" style="height:30px;font-size:12px;">
+                    <option value="">未設定</option>
                     ${optionsHtml(meta?.statuses || [], commentInitial.status_id)}
                   </select>
                 </div>

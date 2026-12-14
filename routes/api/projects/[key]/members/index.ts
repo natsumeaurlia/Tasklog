@@ -49,13 +49,13 @@ export const POST = defineHandler(async (c) =>
     // One statement checks the guest rule and writes, so a user who is made a guest at the same moment is never stored as an administrator.
     const res = await env.DB.prepare(
       `INSERT INTO project_members (project_id, user_id, role)
-         SELECT ?, id, ? FROM users WHERE id = ? AND (role != 'guest' OR ? = 'member') ${activeOnly}
+         SELECT ?, id, ? FROM users WHERE id = ? AND import_staging = 0 AND (role != 'guest' OR ? = 'member') ${activeOnly}
          ON CONFLICT(project_id, user_id) DO UPDATE SET role = excluded.role`
     )
       .bind(project.id, role, targetUserId, role)
       .run();
     if (!res.meta.changes) {
-      const target = await env.DB.prepare(`SELECT id FROM users WHERE id = ? ${activeOnly}`)
+      const target = await env.DB.prepare(`SELECT id FROM users WHERE id = ? AND import_staging = 0 ${activeOnly}`)
         .bind(targetUserId)
         .first<Pick<UserRow, 'id'>>();
       return target ? error('ゲストはプロジェクト管理者にできません', 400) : error('ユーザーが見つかりません', 404, 'NOT_FOUND');

@@ -4,6 +4,7 @@ import type { issues } from './schema.ts';
 declare global {
   interface VoidGeneratedEnvBindings {
     WORKERS_AI_MODEL?: string;
+    TASKLOG_VERSION_METADATA?: WorkerVersionMetadata;
     AI_SEARCH?: AiSearchBinding;
     /** The Cloudflare Email binding `void deploy` adds once `email.from` is set. Read only to name the transport. */
     SEND_EMAIL?: SendEmail;
@@ -43,6 +44,7 @@ export interface SpaceSettingsRow {
   theme: string;
   allow_signup: number;
   github_default_token: string | null;
+  import_epoch: number;
   updated_at: string;
 }
 
@@ -54,6 +56,7 @@ export interface UserRow {
   password_hash: string;
   role: UserRole;
   status: UserStatus;
+  import_staging: number;
   invite_token_hash: string | null;
   invite_expires_at: string | null;
   avatar_color: string;
@@ -126,6 +129,7 @@ export interface ProjectRow {
   git_enabled: number;
   issue_seq: number;
   archived: number;
+  importing: number;
   theme: string;
   created_by: number | null;
   created_at: string;

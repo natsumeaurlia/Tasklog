@@ -40,7 +40,7 @@ export const GET = defineHandler(async (c) => {
 
   const startIndex = positiveInt(url.searchParams.get('startIndex'), 1);
   const count = Math.min(positiveInt(url.searchParams.get('count'), 100), MAX_PAGE);
-  const where = userName === null ? '' : 'WHERE LOWER(email) = ?';
+  const where = userName === null ? 'WHERE import_staging = 0' : 'WHERE import_staging = 0 AND LOWER(email) = ?';
   const params = userName === null ? [] : [userName.toLowerCase()];
   const [totalRes, usersRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) AS c FROM users ${where}`).bind(...params),

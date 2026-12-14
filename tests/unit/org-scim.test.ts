@@ -104,6 +104,21 @@ describe('SCIM 2.0 provisioning', () => {
     assert.equal((await scim(`/${created.data.id}`)).data.userName, 'kato@tasklog.example');
     assert.equal((await scim('/99999')).status, 404);
 
+    const stagedId = Number(
+      sqlite
+        .prepare(
+          "INSERT INTO users (user_id, email, name, password_hash, role, status, import_staging) VALUES ('scimstaged', 'scim-staged@tasklog.example', 'SCIM Staged', '', 'member', 'invited', 1)"
+        )
+        .run().lastInsertRowid
+    );
+    assert.equal((await scim(`?filter=${encodeURIComponent('userName eq "scim-staged@tasklog.example"')}`)).data.totalResults, 0);
+    assert.equal((await scim('')).data.totalResults, 5);
+    assert.equal((await scim(`/${stagedId}`)).status, 404);
+    assert.equal((await scim(`/${stagedId}`, 'PATCH', { active: true })).status, 404);
+
+    const busy = await scim('', 'POST', { userName: 'scim-staged@tasklog.example' });
+    assert.equal(busy.status, 503);
+    assert.equal((await scim(`/${created.data.id}`, 'PUT', { userName: 'scim-staged@tasklog.example' })).status, 503);
     const duplicate = await scim('', 'POST', NEW_USER);
     assert.equal(duplicate.status, 409);
     assert.equal(duplicate.data.scimType, 'uniqueness');

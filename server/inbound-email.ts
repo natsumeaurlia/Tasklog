@@ -142,7 +142,7 @@ export async function handleInboundEmail(
     senderQuery.statement,
   ]);
   const project = projRes.results[0] as ProjectRow | undefined;
-  if (!project) return { refused: 'unknown_project' };
+  if (!project || project.importing) return { refused: 'unknown_project' };
 
   const sender = senderQuery.rows(senderRes).at(0);
   if (!sender) return { refused: 'unknown_sender' };
