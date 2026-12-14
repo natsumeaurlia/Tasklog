@@ -153,7 +153,13 @@ describe('the issue detail view', () => {
     Object.assign(globalThis, { window, document: window.document });
     Object.defineProperty(DOMPurify, 'sanitize', Object.getOwnPropertyDescriptor(DOMPurify(window), 'sanitize')!);
     // The ball holder is not a project member, so meta.members does not contain them.
-    state.projectMeta = { project: {}, statuses: [{ id: data.issue.status_id, name: '未対応' }], members: [], milestones: [], customFields: [] };
+    state.projectMeta = {
+      project: {},
+      statuses: [{ id: data.issue.status_id, name: '未対応' }],
+      members: [],
+      milestones: [],
+      customFields: [],
+    };
     globalThis.fetch = (async (url: string) => Response.json(url === '/api/issues/TASK-1' ? data : { share: null })) as typeof fetch;
     try {
       const main = window.document.querySelector('main')!;
@@ -263,10 +269,7 @@ describe('the issue detail view', () => {
       (main.querySelector('#toggle-meta-btn') as unknown as { click: () => void }).click();
       await tick();
       await tick();
-      assert.equal(
-        (main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string }).value,
-        String(holder.id)
-      );
+      assert.equal((main.querySelector('select[name="ball_holder_id"]') as unknown as { value: string }).value, String(holder.id));
       const cancelled = memoryDrafts.drafts.get('issue-comment:TASK-1')?.data as Record<string, unknown> | undefined;
       assert.notEqual(cancelled?.ball_holder_explicit, true);
 

@@ -62,9 +62,7 @@ describe('optimistic locking on issues', () => {
     // Someone else holds the ball now; it lives in issue_ball_holders, so the
     // conflict snapshot has to fetch it explicitly.
     const satoUser = sqlite.prepare("SELECT id FROM users WHERE user_id = 'sato'").get() as { id: number };
-    sqlite
-      .prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)')
-      .run(created.data.issue.id, satoUser.id);
+    sqlite.prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)').run(created.data.issue.id, satoUser.id);
 
     // Stale expected_updated_at is rejected with 409 CONFLICT and the latest issue payload.
     const staleUpdate = await app.request(`/api/issues/${issueKey}`, {

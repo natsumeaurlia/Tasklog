@@ -245,8 +245,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       },
       {
         label: 'ボール持ち',
-        localValue:
-          'ball_holder_id' in payload ? findName(meta.members, payload.ball_holder_id) : '変更なし（現在の保持者を維持）',
+        localValue: 'ball_holder_id' in payload ? findName(meta.members, payload.ball_holder_id) : '変更なし（現在の保持者を維持）',
         serverValue: current.ball_holder_name || findName(meta.members, current.ball_holder_id),
       },
       { label: '開始日', localValue: String(payload.start_date || ''), serverValue: String(current.start_date || '') },
@@ -416,7 +415,8 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
                     <select class="form-control" name="ball_holder_id" id="form-ball-sel">
                       <option value="">未設定</option>
                       ${optionsHtml(
-                        existing?.ball_holder_id != null && !meta.members.some((m: ApiData) => Number(m.id) === Number(existing.ball_holder_id))
+                        existing?.ball_holder_id != null &&
+                          !meta.members.some((m: ApiData) => Number(m.id) === Number(existing.ball_holder_id))
                           ? [...meta.members, { id: existing.ball_holder_id, name: existing.ball_holder_name || 'メンバー外' }]
                           : meta.members,
                         existing?.ball_holder_id
