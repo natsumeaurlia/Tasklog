@@ -21,16 +21,39 @@ CLI は本体のビルド ID、稼働中の版、D1・R2、管理者を照合し
 
 ### 無効にする
 
-対象 D1 で次の文を実行します。更新申請や手動配備と重ならない場合だけ、登録を解除して新しい申請を止めます。
+対象 D1 で次の順に実行します。作業ごとに `uuidgen` などで UUID を作り、以下の `<UUID>` をすべて同じ値に置き換えてください。ロック取得後に中断した場合は、記録した UUID で **手順 2** から再開します。
+
+**1. 更新申請、手動配備、再設定を止めます。** 後処理が終わるまでロックを保持します。
+
+```sql
+INSERT OR IGNORE INTO update_maintenance (id, owner)
+SELECT 1, 'disable:<UUID>'
+WHERE NOT EXISTS (SELECT 1 FROM update_jobs WHERE status IN ('queued','checking','switching','verifying','unknown'))
+RETURNING owner;
+```
+
+0 行なら Cron を止めず、進行中の処理が終わるまで待ちます。「確認中」は下記の復旧手順で解消してください。
+
+**2. 登録を解除し、後処理に進めることを確認します。**
 
 ```sql
 DELETE FROM update_install WHERE id = 1
-  AND NOT EXISTS (SELECT 1 FROM update_maintenance)
-  AND NOT EXISTS (SELECT 1 FROM update_jobs WHERE status IN ('queued','checking','switching','verifying','unknown'))
+  AND EXISTS (SELECT 1 FROM update_maintenance WHERE owner = 'disable:<UUID>')
 RETURNING id;
+
+SELECT owner, EXISTS (SELECT 1 FROM update_install) AS installed,
+       EXISTS (SELECT 1 FROM update_jobs WHERE status IN ('queued','checking','switching','verifying','unknown')) AS busy
+FROM update_maintenance WHERE id = 1;
 ```
 
-`1` が返ったら、更新専用 Worker の Cron を停止し、専用トークンを失効させ、`update_operators` の登録を解除します。履歴は `update_jobs` に残ります。登録があるのに 0 行なら Cron は止めず、実行中の処理が終わるのを待ちます。「確認中」は下記の復旧手順で解消してから再実行してください。
+`DELETE` が 0 行でも、`SELECT` で自分の `disable:<UUID>` が返り、`installed` と `busy` がともに 0 なら解除済みです。この条件を満たす場合だけ手順 3 に進みます。ロックが消えていたり、別の所有者に変わっていたりしたら、再登録された可能性があるため作業を止めてください。
+
+**3. 更新専用 Worker の Cron を停止し、専用トークンを失効させます。** 両方の完了を確認してから、担当者を解除し、最後にロックを解放します。履歴は `update_jobs` に残ります。
+
+```sql
+DELETE FROM update_operators WHERE EXISTS (SELECT 1 FROM update_maintenance WHERE owner = 'disable:<UUID>');
+DELETE FROM update_maintenance WHERE id = 1 AND owner = 'disable:<UUID>';
+```
 
 ## 更新する
 
@@ -46,7 +69,7 @@ RETURNING id;
 
 本体のビルド ID が変わります。署名付き公式版を手動配備したら、同じ版の `npx tasklog-cli@<版> update --name <本体のWorker名>` を実行して配備先とビルド ID を再登録してください。ソースビルドや署名情報のない版では再設定できません。
 
-`tasklog deploy` と `tasklog update` は更新申請と同時には実行できません。CLI が強制終了した場合は、D1 の `update_maintenance` の開始時刻、配備履歴、実行中の CLI とジョブがないことを確認し、該当する `owner` の行だけを削除して再開してください。ダッシュボードや `bun run deploy` から直接配備するときは、先に更新申請を止めて処理の終了を確認してください。
+`tasklog deploy` と `tasklog update` は更新申請と同時には実行できません。CLI が強制終了した場合は、D1 の `update_maintenance` の開始時刻、配備履歴、実行中の CLI とジョブがないことを確認し、該当する CLI の `owner` の行だけを削除して再開してください。`disable:` で始まる行は削除せず、上の無効化手順を再開してください。ダッシュボードや `bun run deploy` から直接配備するときは、先に更新申請を止めて処理の終了を確認してください。
 
 旧版の CLI は、本体の `TASKLOG_VERSION_METADATA` を認識できず、ワンクリック更新が無効でも配備を中止することがあります。旧版へ戻すときは、先に上の手順で更新を無効にし、D1 のバックアップと旧版のスキーマ互換性を確認してください。対象タグの作業コピーで `void.config.ts` に現在の Worker 名、D1 の ID、R2 のバケット、ルート、`workers_dev`、`preview_urls` とその他のバインディングを引き継ぎます。`bun run deploy:dry-run` で確認してから `bun run deploy` します。コードを戻してもデータは元に戻りません。
 

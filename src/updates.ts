@@ -63,6 +63,8 @@ export function bindVersionMenu(menu: HTMLElement) {
     .then(({ build }) => {
       if (!build) return;
       state.serverBuild = build;
+      const version = document.querySelector('#sidebar-version > :is(a, span):first-child');
+      if (version) version.textContent = 'v' + build.version;
       if (build.buildId !== BUILD.buildId && menu.isConnected) {
         const hint = document.createElement('div');
         hint.className = 'version-hint';

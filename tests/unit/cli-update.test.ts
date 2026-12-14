@@ -69,6 +69,9 @@ const answer = (result: unknown) => Response.json({ success: true, result });
 const noop = async () => {};
 type Failure =
   | 'patches'
+  | 'unsigned'
+  | 'withdrawn'
+  | 'outage'
   | 'single'
   | 'lateLogout'
   | 'lateChange'
@@ -186,7 +189,11 @@ async function fixture(failure?: Failure) {
       });
       return Response.json({ payload: next, signature: sign(null, Buffer.from(next), privateKey).toString('base64') });
     }
-    if (url.endsWith('/v3.1.10/update.json')) return Response.json({ payload: failure === 'proof' ? payload + ' ' : payload, signature });
+    if (url.endsWith('/v3.1.10/update.json')) {
+      if (failure === 'unsigned' || (approved && failure === 'withdrawn')) return new Response(null, { status: 404 });
+      if (failure === 'outage') return new Response(null, { status: 503 });
+      return Response.json({ payload: failure === 'proof' ? payload + ' ' : payload, signature });
+    }
     if (url.endsWith('/v3.1.10/tasklog-worker.json')) return new Response(failure === 'download' ? 'bad' : archive);
     assert.ok(url.startsWith(origin + '/'));
     const build = current === 'uploaded' ? after : before;
@@ -256,25 +263,27 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.job().status, 'done');
   });
   it('rejects a bad signature, changed content, incompatible resources, split traffic or migrations', async () => {
-    for (const failure of ['proof', 'download', 'db', 'drift', 'split', 'manual'] as const) {
+    for (const failure of ['proof', 'download', 'db', 'drift', 'split', 'outage', 'manual', 'unsigned'] as const) {
       const f = await fixture(failure);
-      if (failure === 'manual') await f.run();
+      const manual = failure === 'manual' || failure === 'unsigned';
+      if (manual) await f.run();
       else await assert.rejects(f.run());
       assert.equal(f.installed().candidate_id, null);
-      assert.equal(f.installed().reason, failure === 'manual' ? 'manual' : 'check');
+      assert.equal(f.installed().reason, manual ? 'manual' : 'check');
       assert.equal(f.uploads(), 0);
     }
   });
   it('rechecks approvals and current Worker before taking traffic', async () => {
-    for (const failure of ['revoked', 'cutover', 'changed', 'missingAssets', 'lateLogout', 'lateChange'] as const) {
+    for (const failure of ['revoked', 'withdrawn', 'cutover', 'changed', 'missingAssets', 'lateLogout', 'lateChange'] as const) {
       const f = await fixture(failure);
       await f.run();
       await f.approve();
       if (failure === 'revoked') await f.run();
+      else if (failure === 'withdrawn') await assert.rejects(f.run(), /Release unavailable/);
       else await assert.rejects(f.run());
       assert.equal(f.job().status, 'failed');
       assert.deepEqual(f.switches, []);
-      assert.equal(f.uploads(), failure === 'revoked' || failure === 'missingAssets' ? 0 : 1);
+      assert.equal(f.uploads(), ['revoked', 'withdrawn', 'missingAssets'].includes(failure) ? 0 : 1);
     }
   });
   it('only restores after confirmed failure and holds on timeout or failed recovery', async () => {
@@ -455,6 +464,7 @@ describe('updater installation', () => {
               config = parsed.vars.TARGET;
               assert.equal(command[command.indexOf('--secrets-file') + 1], '/dev/stdin');
               assert.deepEqual(JSON.parse(input!), { UPDATE_TOKEN: 'worker-only' });
+              if (failAt === 'demote') sqlite.exec("UPDATE users SET role='member' WHERE user_id='admin'");
               if (failAt === 'cron') return { status: 1, stdout: '', stderr: 'Cron failed' };
             } else {
               assert.equal(exists, false);
@@ -464,10 +474,16 @@ describe('updater installation', () => {
           }
           if (command[0] === 'deployments') {
             if (isUpdater && failAt === 'preflight') return { status: 1, stdout: '', stderr: 'status failed' };
-            if (isUpdater || !exists) return { status: 1, stdout: '', stderr: '[code: 10007]' };
+            if ((isUpdater && !config) || !exists) return { status: 1, stdout: '', stderr: '[code: 10007]' };
             return answerJson({ versions: [{ version_id: 'original', percentage: 100 }] });
           }
-          if (command[0] === 'versions' && command[1] === 'view') return answerJson({ resources: { bindings } });
+          if (command[0] === 'versions' && command[1] === 'view') {
+            if (!isUpdater) return answerJson({ resources: { bindings } });
+            return answerJson({
+              annotations: { 'workers/tag': failAt === 'tag' ? 'other' : 'tasklog-updater' },
+              resources: { bindings: [{ name: 'DB', type: 'd1', database_id: failAt === 'db' ? 'other' : 'database' }] },
+            });
+          }
           if (command[0] === 'd1' && command[1] === 'migrations' && !setupOnly) return answerJson({});
           if (command[0] === 'd1' && command[1] === 'execute') {
             const sql = command.at(-1)!;
@@ -511,7 +527,20 @@ describe('updater installation', () => {
         assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
         assert.equal(sqlite.prepare('SELECT runner_id FROM update_install').get()?.runner_id, config.runnerId);
         assert.equal(sqlite.prepare('SELECT user_id FROM update_operators').get()?.user_id, userIdOf(sqlite, 'admin'));
-        if (!setupOnly) {
+        if (setupOnly) {
+          const original = config;
+          for (failAt of ['tag', 'db']) {
+            assert.equal(await main(['update', '--yes'], io), 1);
+            assert.match(outputs.at(-1)!, /同名の別の Worker/);
+            assert.equal(config, original, 'must not deploy over an unrelated Worker');
+          }
+          failAt = '';
+          assert.equal(await main(['update', '--yes'], io), 0, outputs.join());
+          failAt = 'demote';
+          assert.equal(await main(['update', '--yes'], io), 2);
+          assert.match(outputs.at(-1)!, /更新担当者の登録/);
+          assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
+        } else {
           for (failAt of ['preflight', 'cron']) {
             assert.equal(await main(['update', '--yes'], io), 1);
             assert.equal(revoked, 1);

@@ -8,7 +8,7 @@ const { bindVersionMenu, showUpdates, versionMenu } = await import(viewPath);
 const { state } = await import(apiPath);
 
 it('only claims an expanded operator notice, dismisses it and applies once from settings', async () => {
-  const { window } = new JSDOM('<aside class="collapsed"><footer></footer></aside><main></main>');
+  const { window } = new JSDOM('<aside class="collapsed"><footer id="sidebar-version"></footer></aside><main></main>');
   const { document } = window;
   const root = document.querySelector('footer')!;
   const settings = document.querySelector('main')!;
@@ -19,6 +19,7 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
   Object.defineProperty(document, 'hidden', { value: false });
   Object.assign(root, { getClientRects: () => [{}], getBoundingClientRect: () => ({ top: 100, bottom: 120 }) });
   const calls: string[] = [];
+  let offline = true;
   let seen = false;
   let applied = false;
   let releaseNotice!: () => void;
@@ -27,7 +28,10 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
   });
   globalThis.fetch = (async (url: string) => {
     calls.push(url);
-    if (url === '/api/health') throw new Error('offline');
+    if (url === '/api/health') {
+      if (offline) throw new Error('offline');
+      return Response.json({ build: { ...build, version: '3.1.1' } });
+    }
     if (url.endsWith('/notice')) {
       seen = true;
       await pending;
@@ -54,6 +58,10 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
     bindVersionMenu(settings);
     await tick();
     assert.equal(state.serverBuild, build);
+    offline = false;
+    bindVersionMenu(settings);
+    await tick();
+    assert.equal(root.textContent, 'v3.1.1');
     state.canUpdate = true;
     showUpdates(root);
     await tick();
@@ -76,6 +84,11 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
     await tick();
     assert.equal(root.querySelector('.update-patch')?.getAttribute('aria-label'), 'Tasklog 全体を v3.1.1 に更新');
     assert.ok(root.querySelector('.update-expand'));
+    const notice = root.querySelector('.update-patch');
+    bindVersionMenu(settings);
+    await tick();
+    assert.equal(root.querySelector('a')?.textContent, 'v3.1.1');
+    assert.equal(root.querySelector('.update-patch'), notice);
     root.querySelector('.update-dismiss')!.click();
     showUpdates(root);
     await tick();

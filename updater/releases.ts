@@ -4,11 +4,13 @@ import { MAX_RELEASE_BYTES, type Bundle, type Installer, type Release } from './
 
 const releases = 'https://github.com/natsumeaurlia/Tasklog/releases/download/';
 const binary = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+class MissingManifest extends Error {}
 async function download(version: string, file: string) {
   if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Expected a stable version');
   const response = await fetch(releases + 'v' + version + '/' + file, { redirect: 'follow', signal: AbortSignal.timeout(45000) });
   if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > MAX_RELEASE_BYTES) {
     await response.body?.cancel();
+    if (file === 'update.json' && response.status === 404) throw new MissingManifest('Release unavailable');
     throw new Error('Release unavailable');
   }
   const reader = response.body.getReader();
@@ -49,6 +51,7 @@ export async function findPatch(installer: Installer, current: string, approved?
       const release = await manifest(installer, version);
       if (release.from === current && release.migrations === installer.migrations && release.model === installer.model) return release;
     } catch (err) {
+      if (approved === undefined && err instanceof MissingManifest) continue;
       unavailable ??= err;
     }
   }

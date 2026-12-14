@@ -40,7 +40,7 @@ export function withMaintenance<T>(sql: Installation['sql'], work: () => T): T {
   const owner = crypto.randomUUID();
   const lock = sql(`INSERT OR IGNORE INTO update_maintenance (id,owner)
     SELECT 1,'${owner}' WHERE NOT EXISTS (SELECT 1 FROM update_jobs WHERE ${RUNNING_SQL}) RETURNING id`);
-  if (!lock.length) throw new UsageError('更新または手動配備が進行中です。update_jobs と update_maintenance を確認してください');
+  if (!lock.length) throw new UsageError('更新、無効化または手動配備が進行中です。update_jobs と update_maintenance を確認してください');
   try {
     return work();
   } finally {
@@ -129,7 +129,10 @@ export async function setupUpdates(install: Installation) {
       candidate_id=NULL,target_version=NULL,target_build=NULL,integrity=NULL,checked_at=NULL,reason=NULL,last_seen=NULL RETURNING id`);
       if (enrolled.length !== 1) throw new UsageError('実行中の更新を確認してください');
       sql(`INSERT OR IGNORE INTO update_operators(user_id) SELECT id FROM users WHERE id=${actor} AND role='admin' AND status='active'`);
-      if (!sql(`SELECT user_id FROM update_operators WHERE user_id=${actor}`).length)
+      if (
+        !sql(`SELECT o.user_id FROM update_operators o JOIN users u ON u.id=o.user_id
+        WHERE u.id=${actor} AND u.role='admin' AND u.status='active'`).length
+      )
         throw new UsageError('更新担当者の登録を確認できませんでした');
       io.out(`更新専用 Worker「${updater}」を設定しました。次の定期実行で更新を確認します。`);
     });
