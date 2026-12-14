@@ -51,7 +51,10 @@ const mf = new Miniflare(
 );
 
 const cookies = [];
-const count = 20;
+const latency = process.argv.includes('--latency');
+const countArgument = process.argv.find((argument) => argument.startsWith('--clients='));
+const count = Number(countArgument?.split('=')[1] ?? 20);
+assert.ok([2, 5, 20].includes(count) && (latency || count === 20), 'Use --latency with --clients=2, --clients=5 or --clients=20');
 const origin = 'https://tasklog.local';
 const endpoint = origin + '/api/diagrams/d_local/room';
 async function seed(db) {
@@ -113,6 +116,7 @@ async function open(index, epoch = 1) {
     const type = message.type ?? message.kind;
     if (type === 'members') return;
     if (type === SYNC || type === UPDATE) Y.applyUpdate(doc, message.bytes);
+    if (latency && type === UPDATE) message.appliedAt = performance.now();
     const callback = listeners.get(type);
     if (callback) {
       listeners.delete(type);
@@ -149,14 +153,61 @@ function addNote(client, number) {
   writeRoomScene(client.doc, scene);
   const opId = crypto.randomUUID();
   const data = packFrame(UPDATE, { epoch: client.epoch, seq: client.seq, opId }, Y.encodeStateAsUpdate(client.doc, before));
+  const sentAt = performance.now();
   client.socket.send(data);
-  return { opId, data };
+  return { opId, data, sentAt };
 }
 
-try {
-  const db = await mf.getD1Database('DB', 'tasklog');
-  await seed(db);
-  assert.equal((await mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket' } })).status, 401);
+const percentile95 = (samples) => [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1];
+
+async function measureRoomTransport() {
+  const clients = await Promise.all(Array.from({ length: count }, (_, index) => open(index)));
+  const senderAck = [];
+  const peerApplied = [];
+  const slowestPeer = [];
+  const warmup = 10;
+  const sampleCount = 60;
+  try {
+    for (let step = 0; step < warmup + sampleCount; step++) {
+      // Rotate the sender. Match both the sender's committed ACK and every peer's
+      // applied update to this sequence; do not measure from an already drained queue.
+      const sender = clients[step % count];
+      const peers = clients.filter((client) => client !== sender);
+      sender.seq = step;
+      const ack = sender.wait('ack');
+      const received = Promise.all(peers.map((peer) => peer.wait(UPDATE)));
+      const { sentAt } = addNote(sender, step + 1);
+      const [accepted, applied] = await Promise.all([ack.then((event) => ({ event, elapsed: performance.now() - sentAt })), received]);
+      assert.equal(accepted.event.seq, step + 1);
+      assert.ok(applied.every((event) => event.header.seq === accepted.event.seq));
+      if (step < warmup) continue;
+      const peerTimes = applied.map((event) => event.appliedAt - sentAt);
+      assert.ok(peerTimes.every((duration) => Number.isFinite(duration) && duration >= 0));
+      senderAck.push(accepted.elapsed);
+      peerApplied.push(...peerTimes);
+      slowestPeer.push(Math.max(...peerTimes));
+    }
+    assert.ok(clients.every((client) => readRoomScene(client.doc).pages[0].elements.length === warmup + sampleCount));
+    const round = (number) => Number(number.toFixed(2));
+    console.log(
+      JSON.stringify({
+        environment: 'local-miniflare',
+        clients: count,
+        warmup_operations: warmup,
+        measured_operations: sampleCount,
+        peer_samples: peerApplied.length,
+        sender_ack_p95_ms: round(percentile95(senderAck)),
+        peer_model_applied_p95_ms: round(percentile95(peerApplied)),
+        slowest_peer_per_op_p95_ms: round(percentile95(slowestPeer)),
+        browser_paint_and_remote_rtt_measured: false,
+      })
+    );
+  } finally {
+    for (const { socket } of clients) if (socket.readyState === 1) socket.close();
+  }
+}
+
+async function checkRoomCorrectness(db) {
   const clients = [];
   for (let i = 0; i < count; i++) clients.push(await open(i));
   const first = clients[0];
@@ -250,6 +301,14 @@ try {
       count +
       ' editors, SQLite ACK, live-socket hibernation, D1/R2 checkpoint, reconnect and dedup, ACL loss, invalid message, revision restore, single/room handoff, 100-op and last-departure checkpoint'
   );
+}
+
+try {
+  const db = await mf.getD1Database('DB', 'tasklog');
+  await seed(db);
+  assert.equal((await mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket' } })).status, 401);
+  if (latency) await measureRoomTransport();
+  else await checkRoomCorrectness(db);
 } finally {
   await mf.dispose();
 }
