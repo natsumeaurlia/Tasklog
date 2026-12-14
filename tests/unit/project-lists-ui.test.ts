@@ -321,21 +321,41 @@ describe('settings list interactions', () => {
     });
   });
 
-  it('keeps keyboard focus on the moved item, switching arrows at the end of the list', async () => {
-    await withLists([row(1, 'A'), row(2, 'B')], async ({ render, host, win }) => {
-      await render();
-      const down = host.querySelector('[data-row="status:1"] [data-move="1"]');
-      down.focus();
-      down.click();
+  const moveByKey = ({ host, win }: Pick<Lists, 'host' | 'win'>, row: string, key: 'ArrowUp' | 'ArrowDown') =>
+    host
+      .querySelector(`[data-row="${row}"] [data-grip]`)
+      .dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+
+  it('keeps focus on the grip across keyboard moves and skips moves beyond the ends', async () => {
+    await withLists([row(1, 'A'), row(2, 'B')], async (lists) => {
+      const { host, win, calls } = lists;
+      await lists.render();
+      const grip = () => host.querySelector('[data-row="status:1"] [data-grip]');
+      assert.equal(host.querySelectorAll('thead th').length, 4);
+      grip().focus();
+      moveByKey(lists, 'status:1', 'ArrowUp');
+      moveByKey(lists, 'status:1', 'ArrowDown');
       await settle();
-      assert.equal(win.document.activeElement, host.querySelector('[data-row="status:1"] [data-move="-1"]'));
+      assert.deepEqual(names(host), ['B', 'A']);
+      assert.equal(win.document.activeElement, grip());
+      moveByKey(lists, 'status:1', 'ArrowDown');
+      moveByKey(lists, 'status:1', 'ArrowUp');
+      await settle();
+      assert.equal(win.document.activeElement, grip());
+      assert.deepEqual(
+        calls.slice(1).map((c) => c.body?.ids),
+        [
+          [2, 1],
+          [1, 2],
+        ]
+      );
     });
   });
 
   it('reads another project while a save of this one is on its way, and carries out the moves that waited behind it', async () => {
     await withLists([row(1, 'A'), row(2, 'B'), row(3, 'C')], async (lists) => {
       await lists.render();
-      const press = () => lists.host.querySelector('[data-row="status:1"] [data-move="1"]').click();
+      const press = () => moveByKey(lists, 'status:1', 'ArrowDown');
       const answer = lists.hold();
       press();
       press();
@@ -385,7 +405,7 @@ describe('settings list interactions', () => {
   // Every failure found in these lists was a save on its way meeting something else. Each pair is checked for the same
   // three things: the page and the server hold what the save leaves, no row is left locked, and the next move starts
   // from that order.
-  const up = (lists: Lists, id: number) => lists.host.querySelector(`[data-row="status:${id}"] [data-move="-1"]`).click();
+  const up = (lists: Lists, id: number) => moveByKey(lists, `status:${id}`, 'ArrowUp');
   // A row as its name, marked when it is hidden on the board: on the page, and on the server.
   const shown = (host: Page['body']) =>
     [...host.querySelectorAll('[data-list="status"] [data-row]')].map(
@@ -396,7 +416,7 @@ describe('settings list interactions', () => {
   const SAVES: Record<string, { press: (lists: Lists) => void; leaves: (rows: string[]) => string[] }> = {
     'change of a row': { press: (lists) => void toggle(lists, 1), leaves: ([a, ...rest]) => [`${a} hidden`, ...rest] },
     move: {
-      press: (lists) => lists.host.querySelector('[data-row="status:1"] [data-move="1"]').click(),
+      press: (lists) => moveByKey(lists, 'status:1', 'ArrowDown'),
       leaves: ([a, b, ...rest]) => [b, a, ...rest],
     },
     'new row': {
@@ -522,7 +542,8 @@ describe('settings list interactions', () => {
       await new Promise((r) => setTimeout(r, 0));
       assert.deepEqual(shown(), ['B', 'C', 'D']);
 
-      host.querySelector('[data-row="cat:3"] [data-move="-1"]').click();
+      assert.equal(host.querySelectorAll('thead th').length, 3);
+      moveByKey({ host, win }, 'cat:3', 'ArrowUp');
       await new Promise((r) => setTimeout(r, 0));
       assert.deepEqual(
         calls.map((c) => [c.method, c.body]),
@@ -538,10 +559,9 @@ describe('settings list interactions', () => {
   it('starts each move from the order the server last answered, and adds and deletes without reading the project again', async () => {
     await withLists([row(1, 'A'), row(2, 'B'), row(3, 'C')], async (lists) => {
       await lists.render();
-      const press = (id: number, sel: string) => lists.host.querySelector(`[data-row="status:${id}"] ${sel}`).click();
       const answer = lists.hold();
-      press(1, '[data-move="1"]');
-      press(3, '[data-move="-1"]');
+      moveByKey(lists, 'status:1', 'ArrowDown');
+      up(lists, 3);
       answer();
       await settle();
       assert.deepEqual(
@@ -553,7 +573,7 @@ describe('settings list interactions', () => {
       );
       assert.deepEqual(names(lists.host), ['B', 'C', 'A']);
 
-      press(3, '[data-del]');
+      lists.host.querySelector('[data-row="status:3"] [data-del]').click();
       const add = lists.host.querySelector('#add-status-form')!;
       add.querySelector('input[name="name"]')!.value = 'D';
       fire(lists.win, add, 'submit');
@@ -585,7 +605,7 @@ describe('settings list interactions', () => {
       const typed = lists.host.querySelector('[data-row="status:2"] input[name="name"]')!;
       typed.value = '下書き';
       toggle(lists, 1);
-      lists.host.querySelector('[data-row="status:3"] [data-move="-1"]').click();
+      up(lists, 3);
       await settle();
       lists.host.querySelector('[data-row="status:1"] [data-del]').click();
       await settle();
@@ -610,7 +630,7 @@ describe('settings list interactions', () => {
     await withLists([row(1, 'A'), row(2, 'B'), row(3, 'C')], async (lists) => {
       await lists.render('1');
       const answer = lists.hold();
-      lists.host.querySelector('[data-row="status:1"] [data-move="1"]').click();
+      moveByKey(lists, 'status:1', 'ArrowDown');
       const page = lists.render('task');
       await settle();
       assert.deepEqual(

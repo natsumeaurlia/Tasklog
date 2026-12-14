@@ -1,7 +1,7 @@
 import { api, esc, ICONS, safeColor, toast, type ApiData, type ApiError } from '../api.ts';
 
 const COLOR_STYLE = 'width:46px;height:34px;border:1px solid #ccc;border-radius:4px;';
-const NO_CATEGORIES = '<tr><td colspan="4" class="text-muted">未登録</td></tr>';
+const NO_CATEGORIES = '<tr><td colspan="3" class="text-muted">未登録</td></tr>';
 type ListKind = 'status' | 'cat';
 const LISTS = {
   status: { key: 'statuses', addForm: '#add-status-form' },
@@ -33,8 +33,11 @@ function uncheckNoColorOnPick(form: HTMLFormElement) {
   if (picker && noColor) picker.oninput = () => (noColor.checked = false);
 }
 
-function rowHtml(kind: ListKind, item: ApiData, i: number, n: number): string {
-  const grip = n > 1 ? `<span data-grip aria-hidden="true" title="ドラッグして並べ替え">${ICONS.menu}</span>` : '';
+function rowHtml(kind: ListKind, item: ApiData, n: number): string {
+  const grip =
+    n > 1
+      ? `<button type="button" class="icon-btn" data-grip title="ドラッグまたは上下キーで並べ替え" aria-label="${esc(item.name)}を上下キーで移動" aria-keyshortcuts="ArrowUp ArrowDown">${ICONS.menu}</button>`
+      : '';
   const cells =
     kind === 'status'
       ? `<td>${grip}<span class="pill pill-status" style="--pill:${safeColor(item.color, '#3E63DD')}">${esc(item.name)}</span></td>
@@ -44,20 +47,16 @@ function rowHtml(kind: ListKind, item: ApiData, i: number, n: number): string {
         <td class="text-xs text-muted">${item.color ? `<code>${esc(item.color)}</code>` : '-'}</td>`;
   return `<tr data-row="${kind}:${item.id}">
         ${cells}
-        <td style="white-space:nowrap;">
-          <button type="button" class="icon-btn" data-move="-1" title="上へ" aria-label="${esc(item.name)}を上へ移動" ${i === 0 ? 'disabled' : ''}>${ICONS.arrowUp}</button>
-          <button type="button" class="icon-btn" data-move="1" title="下へ" aria-label="${esc(item.name)}を下へ移動" ${i === n - 1 ? 'disabled' : ''}>${ICONS.arrowDown}</button>
-        </td>
         <td><button type="button" class="btn btn-xs" data-edit>編集</button> <button type="button" class="btn btn-xs" data-del>削除</button></td>
       </tr>`;
 }
 
 const rowsHtml = (kind: ListKind, list: ApiData[]) =>
-  list.map((item, i) => rowHtml(kind, item, i, list.length)).join('') || (kind === 'cat' ? NO_CATEGORIES : '');
+  list.map((item) => rowHtml(kind, item, list.length)).join('') || (kind === 'cat' ? NO_CATEGORIES : '');
 
 export function statusTableHtml(statuses: ApiData[]): string {
   return `<table class="data-table" style="max-width:820px;border:1px solid #e5e5e5;">
-      <thead><tr><th>状態</th><th>完了扱い</th><th>ボードに表示しない</th><th style="width:88px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
+      <thead><tr><th>状態</th><th>完了扱い</th><th>ボードに表示しない</th><th style="width:130px;">操作</th></tr></thead>
       <tbody data-list="status">${rowsHtml('status', statuses)}</tbody>
     </table>`;
 }
@@ -69,7 +68,7 @@ export function categorySettingsHtml(categories: ApiData[]): string {
       <button type="submit" class="btn btn-primary">追加</button>
     </form>
     <table class="data-table" style="max-width:720px;border:1px solid #e5e5e5;">
-      <thead><tr><th>カテゴリー名</th><th>カラー</th><th style="width:88px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
+      <thead><tr><th>カテゴリー名</th><th>カラー</th><th style="width:130px;">操作</th></tr></thead>
       <tbody data-list="cat">${rowsHtml('cat', categories)}</tbody>
     </table>`;
 }
@@ -122,8 +121,7 @@ function draw(list: List) {
   const shown = document.querySelectorAll<HTMLElement>(`[data-list="${list.kind}"]`);
   const body = [...shown].find((el) => el.dataset.project === String(list.projectId));
   if (!body) return;
-  const arrow = body.querySelector<HTMLButtonElement>('[data-move]:focus');
-  const arrowRow = arrow?.closest<HTMLElement>('[data-row]')?.dataset.row;
+  const gripRow = body.querySelector('[data-grip]:focus')?.closest<HTMLElement>('[data-row]')?.dataset.row;
   const kept = new Map<string | undefined, HTMLElement>();
   for (const row of [...body.children] as HTMLElement[]) {
     const held = waiting.has(`${list.projectId}:${row.dataset.row}`);
@@ -147,13 +145,7 @@ function draw(list: List) {
   }
   for (const gone of kept.values()) gone.remove();
   focused?.focus();
-  if (arrow && arrowRow) {
-    const row = body.querySelector(`[data-row="${arrowRow}"]`);
-    const next =
-      row?.querySelector<HTMLButtonElement>(`[data-move="${arrow.dataset.move}"]:enabled`) ??
-      row?.querySelector<HTMLButtonElement>('[data-move]:enabled');
-    next?.focus();
-  }
+  if (gripRow) body.querySelector<HTMLButtonElement>(`[data-row="${gripRow}"] [data-grip]`)?.focus();
 }
 
 /**
@@ -219,7 +211,6 @@ function move(list: List, id: number, destination: { step: number } | { target: 
 function startDrag(list: List, body: HTMLElement, e: PointerEvent) {
   const source = (e.target as Element).closest('[data-grip]')?.closest<HTMLTableRowElement>('[data-row]');
   if (!source || !e.isPrimary || e.button !== 0 || waiting.has(`${list.projectId}:${source.dataset.row}`)) return;
-  e.preventDefault();
   body.setPointerCapture(e.pointerId);
   source.classList.add('list-dragging');
   const drag = new window.AbortController();
@@ -285,7 +276,7 @@ function edit(list: List, row: HTMLElement, item: ApiData) {
     ? `<input type="color" name="color" value="${esc(origColor)}" style="${COLOR_STYLE}" aria-label="カラー" />
        <label class="text-xs flex items-center gap-1" style="cursor:pointer;"><input type="checkbox" name="is_closed" ${item.is_closed ? 'checked' : ''} /> 完了扱い</label>`
     : colorPicker(item.color || '');
-  row.innerHTML = `<td colspan="${isStatus ? 5 : 4}"><form class="flex gap-2 items-center" style="flex-wrap:wrap;" data-edit-form>
+  row.innerHTML = `<td colspan="${row.children.length}"><form class="flex gap-2 items-center" style="flex-wrap:wrap;" data-edit-form>
       <input class="form-control" name="name" value="${esc(item.name)}" required style="flex:1;min-width:180px;" aria-label="${isStatus ? '状態名' : 'カテゴリー名'}" />
       ${fields}<button type="submit" class="btn btn-primary btn-xs">保存</button><button type="button" class="btn btn-xs" data-edit-cancel>キャンセル</button>
     </form></td>`;
@@ -327,6 +318,13 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, pr
     body.dataset.project = String(projectId);
     // Rows are made again after every save, so the list listens for them.
     body.onpointerdown = (e) => startDrag(list, body, e);
+    body.onkeydown = (e) => {
+      if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+      const grip = e.target as HTMLElement;
+      if (!grip.matches('[data-grip]:enabled') || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      e.preventDefault();
+      move(list, idOf(grip.closest('[data-row]')!), { step: e.key === 'ArrowUp' ? -1 : 1 });
+    };
     body.onchange = (e) => {
       const box = e.target as HTMLInputElement;
       const row = box.closest<HTMLElement>('[data-row]');
@@ -337,8 +335,7 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, pr
       const row = btn?.closest<HTMLElement>('[data-row]');
       const item = row && itemsOf(list).find((entry) => entry.id === idOf(row));
       if (!btn || !row || !item) return;
-      if (btn.dataset.move) move(list, item.id, { step: Number(btn.dataset.move) });
-      else if ('edit' in btn.dataset) edit(list, row, item);
+      if ('edit' in btn.dataset) edit(list, row, item);
       else if ('del' in btn.dataset && confirm('削除しますか？')) remove(list, row);
     };
     uncheckNoColorOnPick(addForm);
