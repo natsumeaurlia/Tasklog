@@ -1,5 +1,5 @@
 import { getIssueByKeyOrId, visibleCommentsSql } from '../issues.ts';
-import { isGuestRole, projectRole, visibleProjects } from '../projects.ts';
+import { isGuestRole, projectRole, visibleInternalSql, visibleProjects } from '../projects.ts';
 import type { AuthUser, UserRole } from '../types.ts';
 import { diagramAccess } from './access.ts';
 
@@ -21,9 +21,10 @@ export async function diagramLinks(
       `SELECT l.id,l.anchor_id,l.role, i.id AS issue_id,i.issue_key,i.summary,i.status_id,i.due_date,
        s.name AS status_name,s.is_closed, i.assignee_id,u.name AS assignee_name
      FROM diagram_issue_links l JOIN issues i ON l.issue_id=i.id
+       JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
        LEFT JOIN users u ON u.id=i.assignee_id
-     WHERE l.diagram_id=? AND i.project_id=? AND i.archived=0 AND l.id>?
+     WHERE l.diagram_id=? AND i.project_id=? AND l.id>?
        AND (? IS NULL OR l.anchor_id=?) AND (? IS NULL OR i.status_id=?) AND (? IS NULL OR i.assignee_id=?)
      ORDER BY l.id LIMIT 101`
     )
@@ -36,8 +37,9 @@ export async function diagramLinks(
       COUNT(DISTINCT CASE WHEN s.is_closed=0 THEN i.id END) AS open,
       COUNT(DISTINCT CASE WHEN s.is_closed IS NULL THEN i.id END) AS unknown
      FROM diagram_issue_links l JOIN issues i ON l.issue_id=i.id
+       JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
-     WHERE l.diagram_id=? AND i.project_id=? AND i.archived=0
+     WHERE l.diagram_id=? AND i.project_id=?
        AND (? IS NULL OR l.anchor_id=?) AND (? IS NULL OR i.status_id=?) AND (? IS NULL OR i.assignee_id=?)`
     )
     .bind(diagramId, projectId, anchor, anchor, status, status, assignee, assignee)
@@ -100,24 +102,26 @@ export async function readIssueDiagrams(db: D1Database, issueId: number, actor: 
 
 export async function readDiagramBacklinks(db: D1Database, id: string, actor: AuthUser, anchor: string | null, after: number) {
   const visibility = visibleProjects(actor, 'a.project_id');
+  const internal = visibleInternalSql(actor, 'a.project_id', 'a.internal');
   const rs = await db
     .prepare(
       `
     WITH a AS (
-      SELECT 'issue' AS type,id,project_id,issue_key AS label,0 AS internal FROM issues WHERE archived=0
-      UNION ALL SELECT 'comment',cm.id,i.project_id,i.issue_key,cm.is_internal FROM issue_comments cm JOIN issues i ON i.id=cm.issue_id WHERE i.archived=0
+      SELECT 'issue' AS type,id,project_id,issue_key AS label,0 AS internal FROM issues
+      UNION ALL SELECT 'comment',cm.id,i.project_id,i.issue_key,cm.is_internal FROM issue_comments cm JOIN issues i ON i.id=cm.issue_id
       UNION ALL SELECT 'wiki',id,project_id,name,is_internal FROM wikis
       UNION ALL SELECT 'document',id,project_id,title,0 FROM documents
     )
     SELECT m.rowid AS cursor,m.source_type,m.source_id,m.occurrence,m.body_hash,m.pinned_rev,m.embedded,m.anchor_id,a.label,a.project_id
     FROM diagram_mentions m JOIN a ON a.type=m.source_type AND a.id=m.source_id
+      JOIN projects p ON p.id=a.project_id AND p.archived=0
     WHERE m.diagram_id=? AND (? IS NULL OR m.anchor_id=?) AND m.rowid>?
       AND ${visibility.sql}
-      AND (a.internal=0 OR (? != 'guest' AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id=a.project_id AND pm.user_id=? AND pm.role IN ('admin','member'))) OR ?='admin')
+      AND ${internal.sql}
     ORDER BY m.rowid LIMIT 101
   `
     )
-    .bind(id, anchor, anchor, after, ...visibility.params, actor.role, actor.id, actor.role)
+    .bind(id, anchor, anchor, after, ...visibility.params, ...internal.params)
     .all<{ cursor: number }>();
   return { items: rs.results.slice(0, 100), next_cursor: rs.results.length > 100 ? rs.results[99].cursor : null };
 }
