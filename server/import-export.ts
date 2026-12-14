@@ -1,4 +1,6 @@
 import { insertCategoriesByIssueKeyStatement } from './categories.ts';
+import { parseImportedChecklists } from './checklists.ts';
+import type { NormalizedImportChecklist } from './checklists.ts';
 import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
 import { insertEach } from './orm.ts';
@@ -19,22 +21,25 @@ export interface BundleUser {
   name: string;
   email: string;
   role: Exclude<UserRole, 'admin'>;
-  /** Their role in the exported project; the import gives them the same role in the new one. */
-  project_role?: UserRole;
+  /** Their role in the exported project, null when not a member (kept only as a reference), or undefined in older bundles. */
+  project_role?: UserRole | null;
 }
 
-/** The Tasklog user each bundle user stands for, and how many accounts the import added. */
+/** The Tasklog user each bundle's user refs stand for, and how many accounts the import added. */
 export interface UserLinks {
-  byRef: Map<string, number>;
+  byBundle: Map<string, number>[];
+  linkedCount: number;
   invited: number;
 }
 
-/** Reads the `users` of one project bundle. Entries without a ref are dropped. */
+/** Reads the `users` of one project bundle. Entries without a ref are dropped; of entries sharing a ref the first stands. */
 export function parseBundleUsers(raw: unknown): BundleUser[] {
   if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
   return raw.flatMap((u: RequestBody | null) => {
     const ref = String(u?.ref ?? '').trim();
-    if (!u || !ref) return [];
+    if (!u || !ref || seen.has(ref)) return [];
+    seen.add(ref);
     return [
       {
         ref,
@@ -43,33 +48,39 @@ export function parseBundleUsers(raw: unknown): BundleUser[] {
           .trim()
           .toLowerCase(),
         role: u.role === 'guest' ? 'guest' : 'member',
-        project_role: ['admin', 'member', 'guest'].includes(u.project_role) ? u.project_role : undefined,
+        project_role: u.project_role === null ? null : ['admin', 'member', 'guest'].includes(u.project_role) ? u.project_role : undefined,
       },
     ];
   });
 }
 
+export function validateBundleChecklists(bundle: RequestBody): NormalizedImportChecklist[][] {
+  const issueItems: RequestBody[] = Array.isArray(bundle.issues) ? bundle.issues : [];
+  return issueItems.map((item) => parseImportedChecklists(item.checklists));
+}
+
 /**
- * Decides the Tasklog user behind each bundle user. `choices` holds what the importer picked for a ref:
- * a user id, or null for no link. A ref without a choice links to the user with the same email address,
- * and gets an invite-pending account when there is none, but only a space admin's import adds accounts.
+ * Decides the Tasklog user behind each bundle user, keeping ref scopes per bundle while sharing email-based
+ * deduplication and account creation across bundles.
  */
 export async function linkBundleUsers(
   db: D1Database,
   importer: AuthUser,
-  users: BundleUser[],
+  userGroups: BundleUser[][],
   choices: Record<string, unknown> = {}
 ): Promise<UserLinks> {
-  const byRef = new Map<string, number>();
+  const byBundle = userGroups.map(() => new Map<string, number>());
   let invited = 0;
 
   const choiceIds = new Set<number>();
   const lookupEmails = new Set<string>();
-  for (const u of users) {
-    const choice = choices[u.ref];
-    if (choice === null) continue;
-    if (typeof choice === 'number') choiceIds.add(choice);
-    else if (u.email) lookupEmails.add(u.email);
+  for (const users of userGroups) {
+    for (const u of users) {
+      const choice = choices[u.ref];
+      if (choice === null) continue;
+      if (typeof choice === 'number') choiceIds.add(choice);
+      else if (u.email) lookupEmails.add(u.email);
+    }
   }
 
   const existingById = new Set<number>();
@@ -99,42 +110,39 @@ export async function linkBundleUsers(
     }
   }
 
-  const seenRefs = new Set<string>();
   const toInvite: { userId: string; email: string; name: string; role: Exclude<UserRole, 'admin'>; color: string }[] = [];
   const pendingByEmail = new Map<string, number>();
-  const pendingRefLinks: [string, number][] = [];
-  for (const u of users) {
-    if (seenRefs.has(u.ref)) continue;
-    seenRefs.add(u.ref);
-    const choice = choices[u.ref];
-    if (choice === null) continue;
-    if (typeof choice === 'number') {
-      if (existingById.has(choice)) byRef.set(u.ref, choice);
-      continue;
-    }
-    // An existing account links whatever its address. An invite needs a valid one: sign-in reads one field as an
-    // email address or a user ID, so an address with no `@` could shadow a user ID.
-    const existing = existingByEmail.get(u.email);
-    if (existing !== undefined) {
-      byRef.set(u.ref, existing);
-    } else if (importer.role === 'admin' && validEmail(u.email)) {
-      let inviteIdx = pendingByEmail.get(u.email);
-      if (inviteIdx === undefined) {
-        const base =
-          (u.email.split('@')[0] || '')
-            .toLowerCase()
-            .replace(/[^a-z0-9_.-]/g, '')
-            .slice(0, 28) || 'user';
-        let userId = base;
-        for (let n = 2; existingUserIds.has(userId); n++) userId = `${base}${n}`;
-        existingUserIds.add(userId);
-        const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
-        inviteIdx = toInvite.push({ userId, email: u.email, name: u.name, role: u.role, color }) - 1;
-        pendingByEmail.set(u.email, inviteIdx);
+  const pendingRefLinks: [number, string, number][] = [];
+  userGroups.forEach((users, groupIdx) => {
+    for (const u of users) {
+      const choice = choices[u.ref];
+      if (choice === null) continue;
+      if (typeof choice === 'number') {
+        if (existingById.has(choice)) byBundle[groupIdx].set(u.ref, choice);
+        continue;
       }
-      pendingRefLinks.push([u.ref, inviteIdx]);
+      const existing = existingByEmail.get(u.email);
+      if (existing !== undefined) {
+        byBundle[groupIdx].set(u.ref, existing);
+      } else if (importer.role === 'admin' && validEmail(u.email)) {
+        let inviteIdx = pendingByEmail.get(u.email);
+        if (inviteIdx === undefined) {
+          const base =
+            (u.email.split('@')[0] || '')
+              .toLowerCase()
+              .replace(/[^a-z0-9_.-]/g, '')
+              .slice(0, 28) || 'user';
+          let userId = base;
+          for (let n = 2; existingUserIds.has(userId); n++) userId = `${base}${n}`;
+          existingUserIds.add(userId);
+          const color = AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)];
+          inviteIdx = toInvite.push({ userId, email: u.email, name: u.name, role: u.role, color }) - 1;
+          pendingByEmail.set(u.email, inviteIdx);
+        }
+        pendingRefLinks.push([groupIdx, u.ref, inviteIdx]);
+      }
     }
-  }
+  });
 
   if (toInvite.length > 0) {
     const insRes = await db.batch(
@@ -147,9 +155,10 @@ export async function linkBundleUsers(
       )
     );
     invited = toInvite.length;
-    for (const [ref, idx] of pendingRefLinks) byRef.set(ref, insRes[idx].meta.last_row_id);
+    for (const [groupIdx, ref, idx] of pendingRefLinks) byBundle[groupIdx].set(ref, insRes[idx].meta.last_row_id);
   }
-  return { byRef, invited };
+  const linkedCount = new Set(byBundle.flatMap((m) => [...m.values()])).size;
+  return { byBundle, linkedCount, invited };
 }
 
 /** Display name to user id, for exports whose comments name their author but carry no ref. Shared names are left out. */
@@ -195,17 +204,11 @@ export async function importTasklogBundle(
   db: D1Database,
   importer: AuthUser,
   bundle: RequestBody,
-  links: UserLinks
+  byRef: Map<string, number>,
+  parsedChecklists: NormalizedImportChecklist[][] = validateBundleChecklists(bundle)
 ): Promise<ImportedProject> {
   validateBundleCategories(bundle);
   const userId = importer.id;
-  const linked = (ref: unknown) => (ref === null || ref === undefined ? undefined : links.byRef.get(String(ref)));
-  // A record says who wrote it. Only a space administrator's import may say that of other people; in anyone else's,
-  // what the bundle gives to others is recorded as written by the importer.
-  const author = (ref: unknown) => {
-    const id = linked(ref);
-    return importer.role === 'admin' || id === userId ? id : undefined;
-  };
   let projectKey = sanitizeProjectKey(bundle.project?.project_key || 'IMPORT');
   if (projectKey.length < 2) projectKey = 'IMPORT';
 
@@ -245,13 +248,40 @@ export async function importTasklogBundle(
     .run();
   const projectId = res.meta.last_row_id;
 
+  try {
+    return await populateImportedProject(db, importer, bundle, byRef, parsedChecklists, projectId, projectKey, projName);
+  } catch (err) {
+    await db.prepare('DELETE FROM projects WHERE id = ?').bind(projectId).run();
+    throw err;
+  }
+}
+
+async function populateImportedProject(
+  db: D1Database,
+  importer: AuthUser,
+  bundle: RequestBody,
+  byRef: Map<string, number>,
+  parsedChecklists: NormalizedImportChecklist[][],
+  projectId: number,
+  projectKey: string,
+  projName: string
+): Promise<ImportedProject> {
+  const userId = importer.id;
+  const linked = (ref: unknown) => (typeof ref === 'string' || typeof ref === 'number' ? byRef.get(String(ref)) : undefined);
+  // A record says who wrote it. Only a space administrator's import may say that of other people; in anyone else's,
+  // what the bundle gives to others is recorded as written by the importer.
+  const author = (ref: unknown) => {
+    const id = linked(ref);
+    return importer.role === 'admin' || id === userId ? id : undefined;
+  };
+
   const setupStmts: D1PreparedStatement[] = [
     db
       .prepare('INSERT OR IGNORE INTO project_members (project_id, user_id, role, pinned) VALUES (?, ?, ?, 0)')
       .bind(projectId, userId, 'admin'),
     ...parseBundleUsers(bundle.users).flatMap((u) => {
       const memberId = linked(u.ref);
-      if (memberId === undefined || memberId === userId) return [];
+      if (memberId === undefined || memberId === userId || u.project_role === null) return [];
       const projRole = u.project_role === 'admin' || u.project_role === 'guest' ? u.project_role : 'member';
       return [
         db
@@ -457,6 +487,33 @@ export async function importTasklogBundle(
     oldKeyToNewId[issueKeys[idx].issueKey] = newIssueId;
     if (item.parent_issue_key) parentLinks.push({ issueId: newIssueId, parentKey: item.parent_issue_key });
 
+    for (const cl of parsedChecklists[idx]) {
+      followUpStmts.push(
+        db.prepare('INSERT INTO issue_checklists (issue_id, title, position) VALUES (?, ?, ?)').bind(newIssueId, cl.title, cl.position)
+      );
+      // The batch runs in order and the issue is new, so the newest checklist of the issue is the one just added.
+      for (const ci of cl.items) {
+        followUpStmts.push(
+          db
+            .prepare(
+              `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
+               VALUES ((SELECT MAX(id) FROM issue_checklists WHERE issue_id = ?), ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(
+              newIssueId,
+              ci.content,
+              ci.checked,
+              linked(ci.assignee_ref) ?? null,
+              ci.start_date,
+              ci.due_date,
+              ci.start_time,
+              ci.due_time,
+              ci.position
+            )
+        );
+      }
+    }
+
     for (const cm of item.comments || []) {
       const rawLog = Array.isArray(cm.change_log) ? cm.change_log : [];
       if (!cm.content && rawLog.length === 0) continue;
@@ -544,10 +601,8 @@ export async function importTasklogBundle(
   }
   await db.batch(followUpStmts);
 
-  const importedIssues = issueItems.length;
-
   return {
     project: { id: projectId, project_key: projectKey, name: projName },
-    counts: { issues: importedIssues, comments: importedComments, wikis: importedWikis },
+    counts: { issues: issueItems.length, comments: importedComments, wikis: importedWikis },
   };
 }
