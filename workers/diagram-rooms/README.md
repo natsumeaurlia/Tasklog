@@ -35,6 +35,17 @@ p95 を JSON で出力します。1 プロセス内の Miniflare 計測であり
 通信、ブラウザーの描画、実環境の RTT は含みません。正式な共同編集の性能判定は、
 ステージングで別ブラウザー間の描画反映までを測って行います。
 
+既存の Playwright と Chromium が利用できる環境では、2 ブラウザーで共同編集を開く
+追加のローカルスモークも実行できます。保存した版の PNG を1クライアントだけが作り、
+別のクライアントが同じ版の JSON と PNG を取得できることを確認します。
+ブラウザー検査もサーバーはローカル Miniflare だけです。
+
+```sh
+TASKLOG_PLAYWRIGHT_MODULE=/path/to/playwright-core \
+TASKLOG_BROWSER_BIN=/path/to/chromium \
+node scripts/check-diagram-rooms.mjs --browser
+```
+
 ## 任意の導入手順
 
 1. アプリの図用 D1 マイグレーションを適用します。

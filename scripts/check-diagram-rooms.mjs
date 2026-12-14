@@ -4,11 +4,13 @@ import crypto from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { parse as parseConfig } from 'jsonc-parser';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import * as Y from 'yjs';
 import { SYNC, UPDATE, newRoomDocument, packFrame, unpackFrame, readRoomScene, writeRoomScene } from '../spec/diagrams/collaboration.ts';
 
+const browserMode = process.argv.includes('--browser');
 const app = JSON.parse(readFileSync('dist/ssr/wrangler.json', 'utf8'));
 const room = parseConfig(readFileSync('workers/diagram-rooms/wrangler.jsonc', 'utf8'));
 assert.deepEqual(app.durable_objects?.bindings, [{ name: 'DIAGRAM_ROOMS', class_name: 'DiagramRoom', script_name: room.name }]);
@@ -35,6 +37,17 @@ const mf = new Miniflare(
       {
         ...common,
         name: 'tasklog',
+        ...(browserMode
+          ? {
+              assets: {
+                directory: 'dist/client',
+                binding: 'ASSETS',
+                run_worker_first: true,
+                routerConfig: { has_user_worker: true },
+                assetConfig: { not_found_handling: 'single-page-application' },
+              },
+            }
+          : {}),
         modulesRoot: 'dist/ssr',
         modules: [
           'index.js',
@@ -207,6 +220,56 @@ async function measureRoomTransport() {
   }
 }
 
+async function checkRoomBrowser() {
+  // No browser runtime is installed by this test. The caller selects an existing isolated test browser.
+  const module = process.env.TASKLOG_PLAYWRIGHT_MODULE;
+  const executablePath = process.env.TASKLOG_BROWSER_BIN;
+  assert.ok(module && executablePath, 'Pass TASKLOG_PLAYWRIGHT_MODULE and TASKLOG_BROWSER_BIN to run the local browser smoke');
+  const { chromium } = createRequire(import.meta.url)(module);
+  const base = new URL(await mf.ready).origin;
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--disable-background-networking', '--disable-sync'] });
+  try {
+    const writes = [];
+    const pages = [];
+    for (let i = 0; i < 2; i++) {
+      const context = await browser.newContext();
+      await context.route('**/*', (route) => (new URL(route.request().url()).origin === base ? route.continue() : route.abort()));
+      await context.addCookies([{ name: 'tasklog_session', value: cookies[i].slice('tasklog_session='.length), url: base }]);
+      const page = await context.newPage();
+      page.on('request', (request) => {
+        if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/diagrams/d_local/preview') writes.push(i);
+      });
+      pages.push(page);
+      await page.goto(base + '/diagrams/d_local/edit');
+      await page.getByText('同期済み', { exact: true }).waitFor();
+    }
+    const [editor, peer] = pages;
+    const stage = editor.locator('.tld-stage');
+    await stage.focus();
+    await stage.press('n');
+    await stage.press('Enter');
+    const label = editor.getByRole('textbox', { name: '図形の文字を編集' });
+    await label.fill('確定した版');
+    await label.press('Enter');
+    await peer.getByText('確定した版', { exact: true }).first().waitFor();
+    const response = editor.waitForResponse((item) => new URL(item.url()).pathname === '/api/diagrams/d_local/preview' && item.ok());
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await response;
+    const detail = await (await peer.request.get(base + '/api/diagrams/d_local')).json();
+    assert.equal(detail.revision.rev, 1);
+    assert.equal(detail.revision.preview_pending, false);
+    assert.ok(detail.revision.room_seq >= 1);
+    const png = await peer.request.get(base + detail.pages[0].preview_url);
+    assert.equal(png.headers()['content-type'], 'image/png');
+    const source = await (await peer.request.get(base + detail.revision.source_url)).json();
+    assert.equal(source.pages[0].elements[0].text, '確定した版');
+    assert.deepEqual(writes, [0]);
+    console.log('PASS: two local browsers edited a room, one editor rendered the committed snapshot, and the peer read fixed JSON and PNG');
+  } finally {
+    await browser.close();
+  }
+}
+
 async function checkRoomCorrectness(db) {
   const clients = [];
   for (let i = 0; i < count; i++) clients.push(await open(i));
@@ -308,6 +371,7 @@ try {
   await seed(db);
   assert.equal((await mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket' } })).status, 401);
   if (latency) await measureRoomTransport();
+  else if (browserMode) await checkRoomBrowser();
   else await checkRoomCorrectness(db);
 } finally {
   await mf.dispose();
