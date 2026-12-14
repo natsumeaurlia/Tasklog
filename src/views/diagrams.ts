@@ -307,7 +307,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <h1>${esc(diagram.title)}</h1><p>${revision ? '版' + revision.rev + (revision.rev < diagram.head ? '・最新版あり' : '') : 'まだ保存されていません'}</p></div>
       <div class="diagrams-bar">
       ${capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${revision && revision.rev < diagram.head ? '最新版で編集' : '編集'}</a>` : ''}
-      ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
+      ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-git-file>Git用に取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
       ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
       ${capabilities.can_manage ? `<button type="button" class="btn" data-archive>${diagram.archived_at ? 'アーカイブ解除' : 'アーカイブ'}</button>` : ''}
       ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
@@ -420,6 +420,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const response = await loadOriginal(diagram.id, revision, signal);
       const blob = await response.blob();
       if (stillHere()) download(blob, diagram.title + (diagram.format === 'scene' ? '.json' : '.' + diagram.format));
+    });
+    action('[data-git-file]', async () => {
+      if (!revision || !capabilities.can_read_source) return;
+      const { diagramGitFile } = await import('../diagrams/git-export.ts');
+      if (!stillHere()) return;
+      const response = await loadOriginal(diagram.id, revision, signal);
+      const { filename, file } = await diagramGitFile(diagram.id, diagram.format, await response.blob());
+      if (stillHere()) download(file, filename);
     });
     action('[data-copy]', async () => {
       const res = await cloneDiagram(diagram.id, diagram.title.slice(0, 194) + '（複製）', revision?.rev);
