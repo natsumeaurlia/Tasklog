@@ -10,7 +10,8 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import * as Y from 'yjs';
 import { SYNC, UPDATE, newRoomDocument, packFrame, unpackFrame, readRoomScene, writeRoomScene } from '../spec/diagrams/collaboration.ts';
 
-const browserMode = process.argv.includes('--browser');
+const browserLatency = process.argv.includes('--browser-latency');
+const browserMode = process.argv.includes('--browser') || browserLatency;
 const app = JSON.parse(readFileSync('dist/ssr/wrangler.json', 'utf8'));
 const room = parseConfig(readFileSync('workers/diagram-rooms/wrangler.jsonc', 'utf8'));
 assert.deepEqual(app.durable_objects?.bindings, [{ name: 'DIAGRAM_ROOMS', class_name: 'DiagramRoom', script_name: room.name }]);
@@ -67,7 +68,10 @@ const cookies = [];
 const latency = process.argv.includes('--latency');
 const countArgument = process.argv.find((argument) => argument.startsWith('--clients='));
 const count = Number(countArgument?.split('=')[1] ?? 20);
-assert.ok([2, 5, 20].includes(count) && (latency || count === 20), 'Use --latency with --clients=2, --clients=5 or --clients=20');
+assert.ok(
+  [2, 5, 20].includes(count) && (latency || browserLatency || count === 20),
+  'Use --latency or --browser-latency with --clients=2, --clients=5 or --clients=20'
+);
 const origin = 'https://tasklog.local';
 const endpoint = origin + '/api/diagrams/d_local/room';
 async function seed(db) {
@@ -217,6 +221,138 @@ async function measureRoomTransport() {
     );
   } finally {
     for (const { socket } of clients) if (socket.readyState === 1) socket.close();
+  }
+}
+
+async function measureRoomBrowser() {
+  const module = process.env.TASKLOG_PLAYWRIGHT_MODULE;
+  const executablePath = process.env.TASKLOG_BROWSER_BIN;
+  assert.ok(module && executablePath, 'Pass TASKLOG_PLAYWRIGHT_MODULE and TASKLOG_BROWSER_BIN to run the browser benchmark');
+  const { chromium } = createRequire(import.meta.url)(module);
+  const base = new URL(await mf.ready).origin;
+  const browser = await chromium.launch({ executablePath, headless: true, args: ['--disable-background-networking', '--disable-sync'] });
+  const labelName = '図形の文字を編集';
+  const warmup = 10;
+  const sampleCount = 60;
+  let seed;
+  try {
+    seed = await open(0);
+    // Seed one accepted note before measuring revisions of that note. Creating
+    // and focusing a new shape is intentionally outside the timed operation.
+    const model = readRoomScene(seed.doc);
+    const before = Y.encodeStateVector(seed.doc);
+    model.pages[0].elements.push({ kind: 'note', id: 'e_browser_seed', box: [120, 100, 180, 80], text: 'SYNC00' });
+    writeRoomScene(seed.doc, model);
+    const firstAck = seed.wait('ack');
+    seed.socket.send(
+      packFrame(UPDATE, { epoch: seed.epoch, seq: seed.seq, opId: crypto.randomUUID() }, Y.encodeStateAsUpdate(seed.doc, before))
+    );
+    assert.equal((await firstAck).type, 'ack');
+    const pages = [];
+    const observed = [];
+    for (let i = 0; i < count; i++) {
+      const context = await browser.newContext({ viewport: { width: 960, height: 640 }, serviceWorkers: 'block' });
+      await context.route('**/*', (route) => (new URL(route.request().url()).origin === base ? route.continue() : route.abort()));
+      await context.addCookies([{ name: 'tasklog_session', value: cookies[i].slice('tasklog_session='.length), url: base }]);
+      const page = await context.newPage();
+      page.setDefaultTimeout(15_000);
+      const log = new Map();
+      observed.push(log);
+      await page.exposeFunction('roomBenchReport', (kind, label, time) => {
+        const list = log.get(label) ?? {};
+        list[kind] ??= time;
+        log.set(label, list);
+      });
+      await page.addInitScript((targetLabel) => {
+        const now = () => performance.timeOrigin + performance.now();
+        const report = (kind, label) => {
+          if (/^SYNC[0-9]{2}$/.test(label)) void window.roomBenchReport(kind, label, now());
+        };
+        addEventListener(
+          'keydown',
+          (event) => {
+            if (event.key === 'Enter' && event.target?.getAttribute('aria-label') === targetLabel) report('committed', event.target.value);
+          },
+          true
+        );
+        const paint = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'fillText').value;
+        const seen = new Set();
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+          const result = paint.call(this, text, ...args);
+          if (this.canvas.classList.contains('tld-still') && /^SYNC[0-9]{2}$/.test(text) && !seen.has(text)) {
+            seen.add(text);
+            report('canvas', text);
+          }
+          return result;
+        };
+      }, labelName);
+      pages.push(page);
+    }
+    for (let index = 0; index < pages.length; index += 5)
+      await Promise.all(
+        pages.slice(index, index + 5).map(async (page) => {
+          await page.goto(base + '/diagrams/d_local/edit');
+          await page.getByText('同期済み', { exact: true }).waitFor();
+        })
+      );
+    async function awaitPaint(value, index) {
+      const start = performance.now();
+      while (!observed[index].get(value)?.canvas) {
+        if (performance.now() - start >= 12_000) throw new Error('Canvas update did not arrive in client ' + (index + 1));
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      return observed[index].get(value).canvas;
+    }
+    await Promise.all(pages.map((_, i) => awaitPaint('SYNC00', i)));
+    seed.socket.close();
+    const peerCanvas = [];
+    const slowest = [];
+    for (let step = 1; step <= warmup + sampleCount; step++) {
+      const id = step % count;
+      const author = pages[id];
+      await author.bringToFront();
+      const stage = author.locator('.tld-stage');
+      await stage.focus();
+      await stage.press('ControlOrMeta+a');
+      await stage.press('Enter');
+      const value = 'SYNC' + String(step).padStart(2, '0');
+      const field = author.getByRole('textbox', { name: labelName });
+      await field.fill(value);
+      await field.press('Enter');
+      const samples = await Promise.all(pages.map((_, index) => awaitPaint(value, index)));
+      const start = observed[id].get(value)?.committed;
+      assert.equal(typeof start, 'number');
+      if (step <= warmup) continue;
+      const times = samples.flatMap((time, index) => (index === id ? [] : [time - start]));
+      assert.ok(times.every((time) => Number.isFinite(time) && time >= 0));
+      peerCanvas.push(...times);
+      slowest.push(Math.max(...times));
+    }
+    const editor = pages[0];
+    const response = editor.waitForResponse((item) => new URL(item.url()).pathname === '/api/diagrams/d_local/preview' && item.ok());
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await response;
+    const detail = await (await pages.at(-1).request.get(base + '/api/diagrams/d_local')).json();
+    const source = await (await pages.at(-1).request.get(base + detail.revision.source_url)).json();
+    assert.equal(source.pages[0].elements.length, 1);
+    assert.equal(source.pages[0].elements[0].text, 'SYNC' + (warmup + sampleCount));
+    console.log(
+      JSON.stringify({
+        environment: 'loopback Chrome and Miniflare',
+        chromium: browser.version(),
+        clients: count,
+        warmup_operations: warmup,
+        measured_operations: sampleCount,
+        peer_samples: peerCanvas.length,
+        peer_canvas_draw_call_p95_ms: +percentile95(peerCanvas).toFixed(2),
+        slowest_peer_draw_call_per_op_p95_ms: +percentile95(slowest).toFixed(2),
+        final_d1_r2_readback: true,
+        compositor_presentation_and_remote_rtt_measured: false,
+      })
+    );
+  } finally {
+    if (seed?.socket.readyState === 1) seed.socket.close();
+    await browser.close();
   }
 }
 
@@ -410,6 +546,7 @@ try {
   await seed(db);
   assert.equal((await mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket' } })).status, 401);
   if (latency) await measureRoomTransport();
+  else if (browserLatency) await measureRoomBrowser();
   else if (browserMode) await checkRoomBrowser();
   else await checkRoomCorrectness(db);
 } finally {
