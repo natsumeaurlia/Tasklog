@@ -25,7 +25,7 @@ import {
   type ApiData,
   type ApiError,
 } from './api.ts';
-import { commandShortcutLabel, openCommandPalette } from './command-palette.ts';
+import { closeCommandPalette, commandShortcutLabel, issueSearchHref, openCommandPalette } from './command-palette.ts';
 import { attachImeGuard, isImeComposing } from './ime.ts';
 
 const appEl = document.getElementById('app')!;
@@ -537,6 +537,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
       ]
     : [];
 
+  const searchLabel = state.user?.link ? '課題を検索' : '全体からキーワード検索';
   const members = projectMeta?.members || [];
   const memberAvatarsHtml =
     activeSidebar === 'home' && proj
@@ -571,16 +572,16 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         </div>
 
         <div class="topbar-right">
-          ${state.user?.link ? '<button type="button" class="btn btn-sm" id="link-exit-btn">共有を終了</button>' : ''}
           <button type="button" class="cmd-palette-trigger" id="nav-cmd-palette-btn" title="クイック検索 (${esc(commandShortcutLabel())})" aria-label="クイック検索">
             ${ICONS.search}
             <kbd class="cmd-palette-kbd">${esc(commandShortcutLabel())}</kbd>
           </button>
           <form class="global-search" id="global-search-form">
             <span class="search-icon">${ICONS.search}</span>
-            <input id="global-search-input" placeholder="全体からキーワード検索" aria-label="全体からキーワード検索" />
+            <input id="global-search-input" placeholder="${searchLabel}" aria-label="${state.user?.link ? 'このプロジェクトの課題を検索' : searchLabel}" />
             <button type="button" class="global-search-ai-btn" id="nav-ai-btn" title="AIアシスタントを開く" aria-label="AIアシスタント">${ICONS.sparkle}</button>
           </form>
+          ${state.user?.link ? '<button type="button" class="btn btn-sm" id="link-exit-btn">共有を終了</button>' : ''}
           <div style="position:relative;">
             <button type="button" class="icon-btn" id="nav-more-btn" title="スペースメニュー" aria-label="スペースメニュー">${ICONS.dots}</button>
           </div>
@@ -712,7 +713,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     qForm.onsubmit = (e: SubmitEvent) => {
       e.preventDefault();
       const kw = qInput!.value.trim();
-      navigate(`/projects/${proj.project_key}/issues${kw ? `?keyword=${encodeURIComponent(kw)}` : ''}`);
+      if (state.user?.link && kw) navigate(issueSearchHref(kw));
+      else navigate(`/projects/${proj.project_key}/issues${kw ? `?keyword=${encodeURIComponent(kw)}` : ''}`);
     };
   }
 
@@ -731,7 +733,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   appEl.querySelector<HTMLFormElement>('#global-search-form')!.onsubmit = (e: SubmitEvent) => {
     e.preventDefault();
     const q = appEl.querySelector<HTMLInputElement>('#global-search-input')!.value.trim();
-    if (q) navigate(`/search?${new URLSearchParams({ keyword: q, sort: 'updated', order: 'desc', offset: '0' })}`);
+    if (q) navigate(issueSearchHref(q));
   };
 
   // Dropdown: プロジェクト: search, six projects a page, each with its quick links and settings gear
@@ -1464,6 +1466,7 @@ function takeReturnTo(): string | null {
 async function route() {
   const seq = ++navSeq;
   closeDropdowns();
+  closeCommandPalette();
   if (mfaSetupRequired) {
     // Navigating while enrolment is on screen must not start it over with a new secret.
     if (!appEl.querySelector('#forced-mfa-enrolment')) await renderForcedMfaSetup();
@@ -1735,7 +1738,7 @@ attachImeGuard(document);
 
 // Keyboard Shortcuts (Cmd/Ctrl+K, /, p, c, ?)
 document.addEventListener('keydown', (e: KeyboardEvent) => {
-  if (!state.user || state.user.link || parsePublicShareToken() || isImeComposing(e)) return;
+  if (!state.user || parsePublicShareToken() || isImeComposing(e)) return;
   if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     openCommandPalette();
@@ -1748,6 +1751,8 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.key === '/') {
     e.preventDefault();
     document.getElementById('global-search-input')?.focus();
+  } else if (state.user.link) {
+    return;
   } else if (e.key === 'p') {
     e.preventDefault();
     document.getElementById('nav-projects-btn')?.click();

@@ -193,6 +193,46 @@ describe('project share links', () => {
     assert.deepEqual(await ganttKeys('TASK,WEB'), ['TASK']);
   });
 
+  it('offers only the people shown in the shared project for each search filter', async () => {
+    const w = await setup();
+    const admin = userIdOf(w.sqlite, 'admin');
+    const sato = userIdOf(w.sqlite, 'sato');
+    const suzuki = userIdOf(w.sqlite, 'suzuki');
+    const tanaka = userIdOf(w.sqlite, 'tanaka');
+    const { id } = w.one<{ id: number }>("SELECT id FROM issues WHERE issue_key = 'TASK-1'");
+    w.sqlite.prepare("UPDATE issues SET assignee_id = ?, created_by = ? WHERE issue_key LIKE 'TASK-%'").run(sato, admin);
+    w.sqlite
+      .prepare("INSERT INTO issue_assignees (issue_id, user_id, role) VALUES (?, ?, 'assignee'), (?, ?, 'reviewer')")
+      .run(id, suzuki, id, sato);
+    w.sqlite.prepare('INSERT INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)').run(id, admin);
+    const file = { filename: 'notes.txt', content_base64: 'eA==' };
+    await w.adminCall('POST', '/api/projects/TASK/files/upload', file);
+    const attached = await w.app.request('/api/projects/TASK/files/upload', {
+      method: 'POST',
+      headers: w.as('tanaka'),
+      body: { ...file, issue_id: id },
+    });
+    assert.equal(attached.status, 201);
+    const view = await w.link();
+    const project = async () => (await view.call('GET', '/api/projects/TASK')).data;
+    const meta = await project();
+    assert.deepEqual(meta.members, []);
+    const people = meta.filterPeople;
+    const ids = (rows: { id: number }[]) => rows.map((p) => p.id);
+    assert.deepEqual(ids(people.assignee), [sato, suzuki]);
+    assert.deepEqual(ids(people.creator), [admin]);
+    assert.deepEqual(ids(people.reviewer), [sato]);
+    assert.deepEqual(ids(people.ballHolder), [admin]);
+    assert.deepEqual(ids(people.uploader), [admin]);
+    assert.deepEqual(Object.keys(people.assignee[0]).sort(), ['avatar_color', 'id', 'name']);
+    assert.equal((await view.call('GET', `/api/projects/TASK/issues?assigneeId=${suzuki}`)).data.total, 1);
+    w.sqlite.exec("UPDATE projects SET files_enabled = 0 WHERE project_key = 'TASK'");
+    assert.deepEqual((await project()).filterPeople.uploader, []);
+    const signedIn = (await w.adminCall('GET', '/api/projects/TASK')).data;
+    assert.equal(signedIn.filterPeople, undefined);
+    assert.ok(ids(signedIn.members).includes(tanaka));
+  });
+
   it('shows no member address, repository, other project or internal note on the view routes', async () => {
     const w = await setup();
     const ids = await w.content();

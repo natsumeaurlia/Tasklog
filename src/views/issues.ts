@@ -56,6 +56,7 @@ interface IssueFilter {
 
 export async function renderIssuesList(container: HTMLElement, projectKey: string) {
   const meta = state.projectMeta;
+  const assignees = meta.filterPeople?.assignee ?? meta.members;
   const sp = new URLSearchParams(location.search);
 
   const filter: IssueFilter = {
@@ -598,7 +599,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                 <select class="form-control" id="f-assignee">
                   <option value=""></option>
                   <option value="unassigned" ${filter.assigneeId === 'unassigned' ? 'selected' : ''}>未設定</option>
-                  ${optionsHtml(meta.members, filter.assigneeId)}
+                  ${optionsHtml(assignees, filter.assigneeId)}
                 </select>
                 <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="f-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
               </div>
@@ -618,18 +619,18 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                   </div>
                   <div class="filter-field">
                     <label for="f-creator">登録者</label>
-                    <select class="form-control" id="f-creator"><option value=""></option>${optionsHtml(meta.members, filter.creatorId)}</select>
+                    <select class="form-control" id="f-creator"><option value=""></option>${optionsHtml(meta.filterPeople?.creator ?? meta.members, filter.creatorId)}</select>
                   </div>
                   <div class="filter-field">
                     <label for="f-reviewer">確認者</label>
-                    <select class="form-control" id="f-reviewer"><option value=""></option>${optionsHtml(meta.members, filter.reviewerId)}</select>
+                    <select class="form-control" id="f-reviewer"><option value=""></option>${optionsHtml(meta.filterPeople?.reviewer ?? meta.members, filter.reviewerId)}</select>
                   </div>
                   <div class="filter-field">
                     <label for="f-ball">ボール持ち</label>
                     <select class="form-control" id="f-ball">
                       <option value=""></option>
                       <option value="unassigned" ${filter.ballHolderId === 'unassigned' ? 'selected' : ''}>未設定</option>
-                      ${optionsHtml(meta.members, filter.ballHolderId)}
+                      ${optionsHtml(meta.filterPeople?.ballHolder ?? meta.members, filter.ballHolderId)}
                     </select>
                   </div>
                   <div class="filter-field">
@@ -723,7 +724,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       if (el) makeSearchable(el, avatarColors);
     };
     searchable('#f-ms');
-    searchable('#f-assignee', new Map(meta.members.map((m: ApiData) => [String(m.id), m.avatar_color])));
+    searchable('#f-assignee', new Map(assignees.map((m: ApiData) => [String(m.id), m.avatar_color])));
 
     bindSel('#f-type', 'issueTypeId');
     bindSel('#f-cat', 'categoryId');

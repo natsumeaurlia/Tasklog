@@ -238,6 +238,80 @@ describe('the project share entry', () => {
     }
   });
 
+  it('searches from the shared project header and palette with the same read-only scope as the issue list', async () => {
+    const { env, sqlite } = await seededEnv({ APP_URL: ORIGIN });
+    const app = createRouteApp(env, await loadApiRoutes());
+    const made = await app.request('/api/projects/TASK/shares', {
+      method: 'POST',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') },
+      body: {},
+    });
+    const opened = await app.request('/api/auth/share-link', {
+      method: 'POST',
+      headers: { Origin: ORIGIN },
+      body: { token: made.data.token },
+    });
+    const headers = { Cookie: String(opened.headers.get('Set-Cookie')).split(';')[0], Origin: ORIGIN };
+    const { window } = new JSDOM('<div id="app"></div><div id="toast-root"></div>', { url: ORIGIN + '/projects/TASK/issues' });
+    const { document, history, location, HTMLDialogElement, CustomEvent, CSS } = window;
+    const globals = { window, document, history, location, HTMLDialogElement, CustomEvent, CSS, fetch: globalThis.fetch };
+    const saved = Object.keys(globals).map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)] as const);
+    Object.assign(globalThis, globals);
+    HTMLDialogElement.prototype.showModal = function () {
+      this.open = true;
+    };
+    HTMLDialogElement.prototype.close = function () {
+      this.open = false;
+      this.dispatchEvent(new window.Event('close'));
+    };
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(url);
+      const res = await app.request(url, { method: 'GET', headers });
+      return Response.json(res.data, { status: res.status });
+    }) as typeof fetch;
+    const { state } = await import(apiModulePath);
+    const savedState = { ...state };
+    const waitFor = async (selector: string) => {
+      for (let i = 0; i < 200 && !document.querySelector(selector); i++) await Bun.sleep(5);
+      const el = document.querySelector(selector);
+      assert.ok(el, selector);
+      return el;
+    };
+    const key = (key: string, ctrlKey = false) =>
+      document.activeElement!.dispatchEvent(new window.KeyboardEvent('keydown', { key, ctrlKey, bubbles: true }));
+    try {
+      await import(`${appModulePath}?shared-search`);
+      await waitFor('#f-assignee + .ss');
+      assert.deepEqual(state.projectMeta.members, []);
+      assert.ok(document.querySelector(`#f-assignee option[value="${userIdOf(sqlite, 'sato')}"]`));
+      key('/');
+      assert.equal(document.activeElement!.id, 'global-search-input');
+      key('k', true);
+      const input = await waitFor('#cmd-palette-input');
+      assert.doesNotMatch(document.querySelector('dialog')!.textContent, /課題を追加|プロジェクト横断/);
+      input.value = 'TASK-1';
+      input.dispatchEvent(new window.Event('input'));
+      assert.equal((await waitFor('.cmd-palette-key')).textContent, 'TASK-1');
+      input.value = '検索 & +';
+      input.dispatchEvent(new window.Event('input'));
+      key('Enter');
+      assert.equal(location.pathname, '/projects/TASK/issues');
+      assert.equal(new URLSearchParams(location.search).get('keyword'), '検索 & +');
+      assert.equal(new URLSearchParams(location.search).get('statusId'), '');
+      await waitFor('.data-table .empty-state');
+      assert.ok(!calls.some((path) => path.startsWith('/api/search')));
+    } finally {
+      Object.assign(state, savedState);
+      for (const [key, descriptor] of saved) {
+        if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+        else Reflect.deleteProperty(globalThis, key);
+      }
+      window.close();
+    }
+  });
+
   it('marks the page for a link reader only, each time the app starts', async () => {
     const { window } = new JSDOM('<div id="app"></div>', { url: ORIGIN });
     const globals = { window, document: window.document, location: window.location, history: window.history, fetch: globalThis.fetch };
