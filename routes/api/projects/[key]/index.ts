@@ -26,6 +26,33 @@ type GithubRepoItem = Pick<
   'id' | 'project_id' | 'owner' | 'repo' | 'display_name' | 'default_branch' | 'auto_close_issues' | 'created_at'
 > & { has_token: number };
 
+// A link can filter on people already named on issues and shared files, without reading the member directory.
+// Keep the options independent of the current page, search term and other filters.
+const LINK_FILTER_PEOPLE = `
+  WITH project_issues AS (
+    SELECT id, assignee_id, created_by FROM issues WHERE project_id = ?
+  ), people(field, person_id) AS (
+    SELECT 'assignee', assignee_id FROM project_issues
+    UNION SELECT a.role, a.user_id FROM project_issues i JOIN issue_assignees a ON a.issue_id = i.id
+    UNION SELECT 'creator', created_by FROM project_issues
+    UNION SELECT 'ballHolder', b.user_id FROM project_issues i JOIN issue_ball_holders b ON b.issue_id = i.id
+    UNION SELECT 'uploader', uploaded_by FROM attachments WHERE project_id = ? AND is_shared_file = 1 AND ? = 1
+  )
+  SELECT p.field, u.id, u.name, CASE WHEN p.field = 'assignee' THEN u.avatar_color END AS avatar_color
+    FROM people p JOIN users u ON u.id = p.person_id ORDER BY u.name, u.id`;
+
+type FilterField = 'assignee' | 'creator' | 'reviewer' | 'ballHolder' | 'uploader';
+type FilterPerson = Pick<UserRow, 'id' | 'name'> & { avatar_color?: string };
+type FilterPersonRow = Pick<UserRow, 'id' | 'name'> & { field: FilterField; avatar_color: string | null };
+
+function groupFilterPeople(rows: FilterPersonRow[]) {
+  const people: Record<FilterField, FilterPerson[]> = { assignee: [], creator: [], reviewer: [], ballHolder: [], uploader: [] };
+  for (const { field, id, name, avatar_color } of rows) {
+    people[field].push(avatar_color ? { id, name, avatar_color } : { id, name });
+  }
+  return people;
+}
+
 export const GET = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, user, project, role } = await requireProject(c, 'NOT_FOUND');
@@ -43,15 +70,17 @@ export const GET = defineHandler(async (c) => {
   const [typeRes, statuses, categories, milestones, members, fieldRes, githubRepos, templates] = await env.DB.batch([
     typeQuery.statement,
     env.DB.prepare('SELECT * FROM statuses WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
-    env.DB.prepare('SELECT * FROM categories WHERE project_id = ? ORDER BY name ASC').bind(project.id),
+    env.DB.prepare('SELECT * FROM categories WHERE project_id = ? ORDER BY display_order ASC, name ASC, id ASC').bind(project.id),
     env.DB.prepare('SELECT * FROM milestones WHERE project_id = ? ORDER BY display_order ASC, release_due_date ASC, id ASC').bind(
       project.id
     ),
-    env.DB.prepare(
-      `SELECT u.id, u.user_id, u.name, u.email, u.avatar_color, u.avatar_url, CASE WHEN u.role = 'guest' THEN 'member' ELSE pm.role END AS role, pm.pinned
+    user.link
+      ? env.DB.prepare(LINK_FILTER_PEOPLE).bind(project.id, project.id, project.files_enabled)
+      : env.DB.prepare(
+          `SELECT u.id, u.user_id, u.name, u.email, u.avatar_color, u.avatar_url, CASE WHEN u.role = 'guest' THEN 'member' ELSE pm.role END AS role, pm.pinned
          FROM project_members pm JOIN users u ON u.id = pm.user_id
          WHERE pm.project_id = ? ORDER BY u.name ASC`
-    ).bind(project.id),
+        ).bind(project.id),
     fieldQuery.statement,
     env.DB.prepare(
       "SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues, CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token, created_at FROM github_repos WHERE project_id = ? ORDER BY id ASC"
@@ -59,7 +88,7 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare('SELECT * FROM issue_templates WHERE project_id = ? ORDER BY id DESC').bind(project.id),
   ]);
 
-  const memberList = members.results as ProjectMemberItem[];
+  const memberList = user.link ? [] : (members.results as ProjectMemberItem[]);
   const myPinned = memberList.find((m) => m.id === user.id)?.pinned || 0;
 
   return json({
@@ -69,12 +98,13 @@ export const GET = defineHandler(async (c) => {
     categories: categories.results as CategoryRow[],
     milestones: milestones.results as MilestoneRow[],
     members: memberList,
+    filterPeople: user.link ? groupFilterPeople(members.results as FilterPersonRow[]) : undefined,
     customFields: fieldQuery.rows(fieldRes).map((cf) => ({
       ...cf,
       options: safeJsonParse(cf.options_json, []),
     })),
-    githubRepos: githubRepos.results as GithubRepoItem[],
-    templates: templates.results as IssueTemplateRow[],
+    githubRepos: user.link ? [] : (githubRepos.results as GithubRepoItem[]),
+    templates: user.link ? [] : (templates.results as IssueTemplateRow[]),
   });
 });
 

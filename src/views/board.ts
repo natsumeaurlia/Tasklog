@@ -4,18 +4,21 @@ import {
   esc,
   safeColor,
   toast,
+  refreshView,
   navigate,
   ICONS,
   formatDateWithTime,
   isOverdue,
   flameIconHtml,
   optionsHtml,
+  isShareLink,
   categoryNamesHtml,
   type ApiData,
   type ApiError,
 } from '../api.ts';
 import { attachImeGuard, isImeComposing } from '../ime.ts';
 import { renderAvatarStackHtml, renderBallMiniHtml, renderReviewerMiniHtml } from './assignee-ui.ts';
+import { checklistBadgeHtml, hasChecklistItems } from './checklist-rows.ts';
 
 const PAGE_SIZE = 500;
 
@@ -39,10 +42,15 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
       total = page.issues.length === 0 ? data.issues.length : page.total;
     }
 
+    const columns: ApiData[] = meta.statuses.filter((s: ApiData) => !s.hidden_on_board);
+    const hiddenStatusIds = new Set(meta.statuses.filter((s: ApiData) => s.hidden_on_board).map((s: ApiData) => String(s.id)));
     const byStatus: Partial<Record<string, ApiData[]>> = {};
-    for (const s of meta.statuses) byStatus[s.id] = [];
+    for (const s of columns) byStatus[s.id] = [];
     // An issue whose status has no column goes to the first one.
-    for (const i of data.issues) (byStatus[i.status_id] || byStatus[meta.statuses[0]?.id])?.push(i);
+    for (const i of data.issues) {
+      if (hiddenStatusIds.has(String(i.status_id))) continue;
+      (byStatus[i.status_id] || byStatus[columns[0]?.id])?.push(i);
+    }
 
     container.innerHTML = `
       <div class="bl-section-head">
@@ -68,17 +76,19 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
         <div class="filter-field">
           <label for="b-assignee">担当者</label>
           <div class="assignee-filter-wrap">
-            <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.members, filter.assigneeId)}</select>
-            <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" title="自分が担当">${ICONS.me}</button>
+            <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.filterPeople?.assignee ?? meta.members, filter.assigneeId)}</select>
+            <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
           </div>
         </div>
       </div>
 
       <div class="board-columns">
-        ${meta.statuses
-          .map((s: ApiData) => {
-            const cards = byStatus[s.id] || [];
-            return `
+        ${
+          columns.length
+            ? columns
+                .map((s: ApiData) => {
+                  const cards = byStatus[s.id] || [];
+                  return `
               <div class="board-col" data-status-id="${s.id}">
                 <div class="board-col-header">
                   <div class="flex items-center gap-2">
@@ -87,7 +97,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                     <span class="board-count-pill">${cards.length}</span>
                   </div>
                   <div class="flex items-center gap-1">
-                    <button type="button" class="icon-btn" style="width:26px;height:26px;" data-quick-add-st="${s.id}" title="この列に課題をクイック追加">${ICONS.plus}</button>
+                    <button type="button" class="icon-btn" style="width:26px;height:26px;" data-needs="member" data-quick-add-st="${s.id}" title="この列に課題をクイック追加">${ICONS.plus}</button>
                   </div>
                 </div>
                 <div class="board-col-body" data-drop-status="${s.id}">
@@ -99,8 +109,14 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             const overdue = isOverdue(i.due_date, s.is_closed);
                             const hasChildren = Number(i.child_count || 0) > 0;
                             const doneCh = Number(i.child_closed_count || 0);
+                            const childBadge = hasChildren
+                              ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>`
+                              : '';
+                            const badges = hasChecklistItems(i)
+                              ? `<div class="flex items-center gap-1">${childBadge}${checklistBadgeHtml(i, 'margin:0;')}</div>`
+                              : childBadge;
                             return `
-                        <div class="board-card" draggable="true" data-issue-key="${esc(i.issue_key)}">
+                        <div class="board-card" draggable="${!isShareLink()}" data-issue-key="${esc(i.issue_key)}">
                           <div class="flex justify-between items-center" style="margin-bottom:6px;">
                             <div class="flex items-center gap-2">
                               <span class="pill pill-type-board" style="--pill:${safeColor(i.issue_type_color, '#1C7ED6')}">${esc(i.issue_type_name || 'タスク')}</span>
@@ -108,13 +124,13 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             </div>
                           </div>
                           <div style="font-size:13px;color:#222;margin-bottom:8px;line-height:1.45;">${esc(i.summary)}</div>
-                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : ''}
+                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : i.category_name ? `<div style="margin-bottom:6px;"><span class="pill pill-cat-board" style="--pill:${safeColor(i.category_color, '#687076')}">${esc(i.category_name)}</span></div>` : ''}
                           <div class="flex justify-between items-center">
                             <div class="flex items-center gap-2">
                               ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}
                               ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
                             </div>
-                            ${hasChildren ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>` : ''}
+                            ${badges}
                           </div>
                           ${
                             i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
@@ -130,35 +146,37 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                 </div>
               </div>
             `;
-          })
-          .join('')}
+                })
+                .join('')
+            : '<div class="card" style="width:100%;"><div class="empty-state">ボードに表示する状態がありません（プロジェクト設定 → 状態から変更できます）</div></div>'
+        }
       </div>
     `;
 
     container.querySelector<HTMLElement>('#board-toggle-filter')!.onclick = () => {
       filterVisible = !filterVisible;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#b-type')!.onchange = (e: Event) => {
       filter.issueTypeId = (e.target as HTMLSelectElement).value;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#b-cat')!.onchange = (e: Event) => {
       filter.categoryId = (e.target as HTMLSelectElement).value;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#b-ms')!.onchange = (e: Event) => {
       filter.milestoneId = (e.target as HTMLSelectElement).value;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#b-assignee')!.onchange = (e: Event) => {
       filter.assigneeId = (e.target as HTMLSelectElement).value;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#b-assignee-me')!.onclick = () => {
       const myId = String(state.user?.id || '');
       filter.assigneeId = String(filter.assigneeId) === myId ? '' : myId;
-      load();
+      void load();
     };
 
     // Quick inline add card inside status column
@@ -196,14 +214,15 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
             method: 'POST',
             body: { summary, status_id: stId },
           });
+          qaForm.remove();
           toast('課題を追加しました');
-          load();
+          await refreshView(load);
         };
       };
     });
 
     // Drag & drop
-    container.querySelectorAll<HTMLElement>('.board-card[draggable="true"]').forEach((card) => {
+    container.querySelectorAll<HTMLElement>('.board-card[data-issue-key]').forEach((card) => {
       card.onclick = () => navigate(`/view/${card.dataset.issueKey}`);
       card.ondragstart = (e: DragEvent) => {
         draggedIssueKey = card.dataset.issueKey!;
@@ -234,11 +253,12 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
             method: 'PATCH',
             body: { status_id: nextStatusId },
           });
-          toast(`${key} の状態を更新しました`);
-          load();
         } catch (err) {
           toast((err as ApiError).message, 'error');
+          return;
         }
+        toast(`${key} の状態を更新しました`);
+        await refreshView(load);
       };
     });
   }

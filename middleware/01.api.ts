@@ -3,6 +3,7 @@ import { captureAuditBody, recordApiAudit } from '#server/audit-registry.ts';
 import { resolveRequestGate } from '#server/auth.ts';
 import { apiNotFound } from '#server/context.ts';
 import { error } from '#server/http.ts';
+import { linkAnswer, linkGuest } from '#server/project-share.ts';
 import { applyEdgeSecurity } from '#server/security.ts';
 
 /** Over https every cookie the API sets is Secure, so a browser never sends a session or sign-in state over plain http. */
@@ -42,7 +43,9 @@ export default defineMiddleware(async (c, next) => {
         if (!gate.ipCheck.allowed) {
           return error(`接続元IPアドレス (${gate.ipCheck.clientIp}) は組織のアクセス制限により許可されていません`, 403, 'IP_NOT_ALLOWED');
         }
-        c.set('currentUser', gate.user);
+        const user = gate.user ?? (await linkGuest(c));
+        if (user instanceof Response) return user;
+        c.set('currentUser', user);
         c.set('mfaSetupRequired', gate.mfaSetupRequired);
         // A password session without the two-step verification the organization requires reaches only sign-in and enrolment.
         if (gate.user && !MFA_SETUP_ALLOWED.test(path) && gate.mfaSetupRequired) {
@@ -66,6 +69,6 @@ export default defineMiddleware(async (c, next) => {
     // A handler that throws surfaces here as `c.error` with a plain-text 500 already in `c.res`.
     const response = c.error ? internalError(c.error) : c.res;
     c.res = undefined;
-    c.res = withSecureCookies(url, response);
+    c.res = withSecureCookies(url, await linkAnswer(c, response));
   });
 });

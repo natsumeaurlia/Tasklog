@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import DOMPurify from 'dompurify';
+import { requestUrl } from '../helpers/fetch.ts';
 
 // Computed paths keep the root type check out of client modules, which have their own tsconfig with DOM types.
 const apiModulePath = '../../src/api.ts';
@@ -212,7 +213,7 @@ describe('Issues view split-sidepanel-host and row click exclusion', () => {
 
     const fetchedIssues: string[] = [];
     const fakeFetch = async (input: RequestInfo | URL): Promise<Response> => {
-      const url = String(input);
+      const url = requestUrl(input);
       if (url.startsWith('/api/projects/DEMO/issues?')) {
         return jsonResponse(issuesPayload);
       }
@@ -350,7 +351,7 @@ describe('Readonly copyable inputs select all text on click via JS listeners', (
       // 1) Git webhook tab readonly input.
       await withBrowserEnv(
         async (input) => {
-          const url = String(input);
+          const url = requestUrl(input);
           if (url === '/api/projects/DEMO/git/repos') {
             return jsonResponse({ repos: [{ id: 1, owner: 'demo', repo: 'app', default_branch: 'main' }] });
           }
@@ -408,7 +409,7 @@ describe('Readonly copyable inputs select all text on click via JS listeners', (
       state.space = { space_name: 'Demo', theme: 'indigo' };
       await withBrowserEnv(
         async (input) => {
-          const url = String(input);
+          const url = requestUrl(input);
           if (url === '/api/org') {
             return jsonResponse({ org: { scim_enabled: 1, has_scim_token: 0 } });
           }
@@ -451,7 +452,7 @@ describe('Readonly copyable inputs select all text on click via JS listeners', (
       // 3) Space/personal API settings MCP command readonly input.
       await withBrowserEnv(
         async (input) => {
-          const url = String(input);
+          const url = requestUrl(input);
           if (url === '/api/bootstrap') {
             return jsonResponse({
               space: { space_name: 'Demo', theme: 'indigo' },

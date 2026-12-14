@@ -2,8 +2,7 @@ import { defineHandler } from 'void';
 import { requireNonGuest } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
-import { importTasklogBundle, linkBundleUsers, parseBundleUsers, validateBundleCategories } from '#server/import-export.ts';
-import type { ImportedProject } from '#server/import-export.ts';
+import { importTasklogBundles } from '#server/import-export.ts';
 import type { RequestBody } from '#server/types.ts';
 
 // Import portable JSON bundle (single project or multi-project space bundle).
@@ -18,18 +17,16 @@ export const POST = defineHandler(async (c) => {
   if (bundles.length === 0) return error('有効なTasklogエクスポートJSONを指定してください', 400);
   const choices = body.user_links && typeof body.user_links === 'object' ? body.user_links : {};
   try {
-    for (const bundle of bundles) validateBundleCategories(bundle);
-    const links = await linkBundleUsers(
+    const { projects, users } = await importTasklogBundles(
       env.DB,
       user,
-      bundles.flatMap((b) => parseBundleUsers(b.users)),
-      choices
+      bundles,
+      choices,
+      body.expected_user_links,
+      body.override_user_links
     );
-    const results: ImportedProject[] = [];
-    for (const bundle of bundles) results.push(await importTasklogBundle(env.DB, user, bundle, links));
-    const users = { linked: links.byRef.size, invited: links.invited };
-    if (multiProject) return json({ ok: true, multiProject: true, projects: results, users }, 201);
-    return json({ ok: true, ...results[0], users }, 201);
+    if (multiProject) return json({ ok: true, multiProject: true, projects, users }, 201);
+    return json({ ok: true, ...projects[0], users }, 201);
   } catch (e) {
     return error((e as Error).message, 400, 'IMPORT_FAILED');
   }

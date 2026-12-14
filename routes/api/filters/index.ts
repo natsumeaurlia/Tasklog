@@ -29,14 +29,6 @@ export const POST = defineHandler(async (c) => {
   const body = await parseBody(request);
   if (!body.name) return error('フィルタ名を入力してください', 400);
   const projectId = body.project_id ? Number(body.project_id) : null;
-  // projectRole gives an admin a role in any project id, existing or not.
-  if (
-    projectId !== null &&
-    user.role === 'admin' &&
-    !(await env.DB.prepare('SELECT 1 FROM projects WHERE id = ?').bind(projectId).first())
-  ) {
-    return error('プロジェクトが見つかりません', 404, 'NOT_FOUND');
-  }
   if (projectId !== null && !(await projectRole(env.DB, user, projectId))) return error('プロジェクトが見つかりません', 404, 'NOT_FOUND');
   const [{ id }] = await orm(env.DB)
     .insert(savedFilters)

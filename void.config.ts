@@ -13,6 +13,8 @@ export default defineConfig({
         'Referrer-Policy: strict-origin-when-cross-origin',
         'Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()',
       ],
+      '/': ['Cache-Control: no-cache'],
+      '/index.html': ['Cache-Control: no-cache'],
       // The CLI sign-in page carries the one-time code in its URL: keep the path/query out of Referer headers, caches and search indexes without tainting same-origin POST Origin.
       '/cli-auth': ['Referrer-Policy: strict-origin', 'Cache-Control: no-store', 'X-Robots-Tag: noindex'],
       // Header rules overwrite the worker's answer, and a later rule wins over `/*`. A file share token must not leave in a Referer.

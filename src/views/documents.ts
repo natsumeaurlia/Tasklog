@@ -1,5 +1,5 @@
 import '../css/drafts-conflict.css';
-import { api, esc, toast, formatDateTime, ICONS, icon, state } from '../api.ts';
+import { api, asText, esc, toast, formatDateTime, ICONS, icon, state } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
@@ -238,7 +238,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             <div>
               <div class="doc-tree-item${activeClass}" style="--doc-depth:${depth}" data-doc-id="${d.id}">
                 <span class="doc-tree-label">${docIconHtml(d.icon, 14)} ${esc(d.title)}</span>
-                <button type="button" class="icon-btn doc-tree-add-btn" data-add-child="${d.id}" title="子ドキュメントを追加">+</button>
+                <button type="button" class="icon-btn doc-tree-add-btn" data-needs="member" data-add-child="${d.id}" title="子ドキュメントを追加">+</button>
               </div>
               ${childrenHtml}
             </div>
@@ -299,9 +299,9 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
               <span class="doc-view-title">${esc(current.title)}</span>
             </div>
             <div class="flex gap-2">
-              <button type="button" class="btn-pill" id="doc-edit-btn">${ICONS.edit} 編集</button>
-              <button type="button" class="btn-pill" id="doc-add-sub-btn">+ 子ページ</button>
-              <button type="button" class="btn-pill doc-del-btn" id="doc-del-btn">削除</button>
+              <button type="button" class="btn-pill" id="doc-edit-btn" data-needs="member">${ICONS.edit} 編集</button>
+              <button type="button" class="btn-pill" id="doc-add-sub-btn" data-needs="member">+ 子ページ</button>
+              <button type="button" class="btn-pill doc-del-btn" id="doc-del-btn" data-needs="member">削除</button>
             </div>
           </div>
           <div class="card-body doc-view-body">
@@ -319,7 +319,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             <div class="doc-empty-icon">${icon('docs', 30)}</div>
             <p class="doc-empty-title">ドキュメントがまだありません</p>
             <p class="text-sm text-muted doc-empty-desc">階層構造で仕様書・議事録・設計ドキュメントを整理できます。</p>
-            <button type="button" class="btn btn-primary" id="doc-empty-create">+ 最初のドキュメントを作成</button>
+            <button type="button" class="btn btn-primary" id="doc-empty-create" data-needs="member">+ 最初のドキュメントを作成</button>
           </div>
         </div>
       `;
@@ -328,7 +328,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
     container.innerHTML = `
       <div class="bl-section-head">
         <span class="doc-section-title">ドキュメント</span>
-        <button type="button" class="btn-pill" id="doc-new-root">+ ドキュメントを追加</button>
+        <button type="button" class="btn-pill" id="doc-new-root" data-needs="member">+ ドキュメントを追加</button>
       </div>
       <div class="docs-layout">
         <div class="card doc-tree-card">
@@ -348,7 +348,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       });
       activeId = res.document.id;
       editMode = true;
-      load();
+      await load();
     };
 
     container.querySelector<HTMLElement>('#doc-new-root')!.onclick = () => createDoc(null);
@@ -359,13 +359,13 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       el.onclick = () => {
         activeId = Number(el.dataset.docId);
         editMode = false;
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-add-child]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        createDoc(Number(btn.dataset.addChild));
+        void createDoc(Number(btn.dataset.addChild));
       };
     });
 
@@ -373,7 +373,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
     if (editBtn)
       editBtn.onclick = () => {
         editMode = true;
-        load();
+        void load();
       };
     const subBtn = container.querySelector<HTMLElement>('#doc-add-sub-btn');
     if (subBtn && current) subBtn.onclick = () => createDoc(current.id);
@@ -393,7 +393,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
         toast('ドキュメントを削除しました');
         activeId = null;
         editMode = false;
-        load();
+        await load();
       };
     }
 
@@ -436,9 +436,9 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       const readDocDraft = (): DocDraftData => {
         const raw = Object.fromEntries(new FormData(form).entries());
         return {
-          icon: String(raw.icon || 'file'),
-          title: String(raw.title || ''),
-          content: String(raw.content || ''),
+          icon: asText(raw.icon) || 'file',
+          title: asText(raw.title),
+          content: asText(raw.content),
         };
       };
 
@@ -484,12 +484,12 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             openConflictModal({
               entityLabel: `ドキュメント「${current.title}」`,
               titleLabel: 'タイトル',
-              localTitle: String(body.title || ''),
+              localTitle: asText(body.title),
               serverTitle: String(err.current.title || ''),
               bodyLabel: '本文',
-              localBody: String(body.content || ''),
+              localBody: asText(body.content),
               serverBody: String(err.current.content || ''),
-              extraFields: [{ label: 'アイコン', localValue: String(body.icon || ''), serverValue: String(err.current.icon || '') }],
+              extraFields: [{ label: 'アイコン', localValue: asText(body.icon), serverValue: String(err.current.icon || '') }],
               serverUpdatedAt: err.current.updated_at,
               serverUpdatedBy: err.current.updated_by_name,
               onReloadLatest: async () => {

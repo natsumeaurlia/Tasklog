@@ -2,6 +2,7 @@ import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
+import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN } from '#server/checklists.ts';
 import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
 import { PRIORITY_MAP, RESOLUTION_MAP } from '#server/issues.ts';
@@ -55,6 +56,8 @@ type SearchHit = Pick<
   child_count: number;
   child_closed_count: number;
   attachment_count: number;
+  checklist_total?: number;
+  checklist_done?: number;
 };
 
 interface CommentLine {
@@ -531,7 +534,8 @@ export const GET = defineHandler(async (c) => {
        SELECT ${HIT_BASE_COLUMNS},
               COALESCE(chc.child_count, 0) AS child_count,
               COALESCE(chc.child_closed_count, 0) AS child_closed_count,
-              COALESCE(att.attachment_count, 0) AS attachment_count
+              COALESCE(att.attachment_count, 0) AS attachment_count,
+              ${CHECKLIST_COUNT_COLUMNS}
          FROM page
          JOIN issues i ON i.id = page.id
          JOIN projects p ON p.id = i.project_id
@@ -539,6 +543,7 @@ export const GET = defineHandler(async (c) => {
          ${DETAIL_JOINS}
          ${CHILD_COUNTS_JOIN}
          ${ATTACHMENT_COUNTS_JOIN}
+         ${CHECKLIST_COUNTS_JOIN}
          ORDER BY ${order.value.orderBy}`
     ).bind(...params, order.value.count, order.value.offset),
   ]);

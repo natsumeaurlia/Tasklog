@@ -186,6 +186,11 @@ describe('OpenID Connect sign-in', () => {
     const { app, sqlite, configure } = await ssoApp();
     await configure(IDP_SETTINGS());
     sqlite.prepare("UPDATE users SET status = 'pending' WHERE user_id = 'tanaka'").run();
+    sqlite
+      .prepare(
+        "INSERT INTO users (user_id, email, name, password_hash, role, status, import_staging) VALUES ('staged', 'staged@tasklog.example', 'Staged', '', 'member', 'invited', 1)"
+      )
+      .run();
 
     const cases: [string, SignInOptions][] = [
       ['state', { state: 'f'.repeat(32) }],
@@ -200,6 +205,7 @@ describe('OpenID Connect sign-in', () => {
       ['email', { claims: { email_verified: false } }],
       ['account', { claims: { email: 'nobody@tasklog.example' } }],
       ['account', { claims: { email: 'tanaka@tasklog.example' } }],
+      ['account', { claims: { email: 'staged@tasklog.example' } }],
     ];
     for (const [code, options] of cases) {
       const res = await signIn(app, options);
@@ -207,6 +213,11 @@ describe('OpenID Connect sign-in', () => {
       assert.equal(res.headers.get('Location'), `/?sso_error=${code}`, JSON.stringify(options));
       assert.equal(sessionOf(res), undefined);
     }
+    const stagedUser = sqlite.prepare("SELECT status, import_staging FROM users WHERE user_id = 'staged'").get() as {
+      status: string;
+      import_staging: number;
+    };
+    assert.deepEqual({ ...stagedUser }, { status: 'invited', import_staging: 1 });
     const sessions = sqlite.prepare('SELECT COUNT(*) AS c FROM sessions').get() as { c: number };
     assert.equal(sessions.c, 1);
   });

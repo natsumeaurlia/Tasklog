@@ -1,4 +1,5 @@
 import './css/notifications.css';
+import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
   state,
@@ -24,7 +25,7 @@ import {
   type ApiData,
   type ApiError,
 } from './api.ts';
-import { commandShortcutLabel, openCommandPalette } from './command-palette.ts';
+import { closeCommandPalette, commandShortcutLabel, issueSearchHref, openCommandPalette } from './command-palette.ts';
 import { attachImeGuard, isImeComposing } from './ime.ts';
 
 const appEl = document.getElementById('app')!;
@@ -103,8 +104,8 @@ async function renderAuthScreen(initialNotice = '') {
             ${
               mode === 'register' && setupTokenRequired
                 ? `<div class="form-group">
-                    <label class="form-label">セットアップトークン *</label>
-                    <input class="form-control" name="setup_token" type="password" required autocomplete="off" />
+                    <label class="form-label" for="setup-token">セットアップトークン *</label>
+                    <input class="form-control" id="setup-token" name="setup_token" type="password" required autocomplete="off" />
                   </div>`
                 : ''
             }
@@ -125,7 +126,7 @@ async function renderAuthScreen(initialNotice = '') {
           ${
             state.needsSetup
               ? `<div class="auth-hint">
-                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。${setupTokenRequired ? 'デプロイ時に設定した SETUP_TOKEN を入力してください。' : ''}
+                  初回セットアップ: 最初に作成されたアカウントに管理者権限が付与されます。${setupTokenRequired ? 'デプロイ時に発行または指定した SETUP_TOKEN を入力してください。' : ''}
                 </div>`
               : ''
           }
@@ -216,7 +217,7 @@ function renderMfaChallengeScreen(mfaToken: string) {
       } catch (err) {
         const { code, message } = err as ApiError;
         if (code === 'MFA_CHALLENGE_INVALID') {
-          renderAuthScreen(message);
+          await renderAuthScreen(message);
           return;
         }
         toast(message, 'error');
@@ -286,8 +287,9 @@ function renderResetPasswordScreen() {
   `;
   const leave = (notice = '') => {
     history.replaceState({}, '', '/');
+    state.canUpdate = false;
     state.user = null;
-    renderAuthScreen(notice);
+    void renderAuthScreen(notice);
   };
   appEl.querySelector<HTMLElement>('#reset-back')!.onclick = () => leave();
   const form = appEl.querySelector<HTMLFormElement>('#reset-form')!;
@@ -308,6 +310,7 @@ function renderResetPasswordScreen() {
 
 async function signOut() {
   await api('/api/auth/logout', { method: 'POST' });
+  state.canUpdate = false;
   state.user = null;
   state.projects = [];
   state.projectMeta = null;
@@ -516,7 +519,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   const sidebarItems = proj
     ? [
         { id: 'home', label: 'ホーム', icon: ICONS.home, href: `/projects/${proj.project_key}` },
-        { id: 'add', label: '課題の追加', icon: ICONS.plus, href: `/projects/${proj.project_key}/add` },
+        { id: 'add', label: '課題の追加', icon: ICONS.plus, href: `/projects/${proj.project_key}/add`, needs: 'member' },
         { id: 'issues', label: '課題', icon: ICONS.issues, href: `/projects/${proj.project_key}/issues` },
         { id: 'board', label: 'ボード', icon: ICONS.board, href: `/projects/${proj.project_key}/board` },
         ...(proj.chart_enabled !== 0
@@ -534,6 +537,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
       ]
     : [];
 
+  const searchLabel = state.user?.link ? '課題を検索' : '全体からキーワード検索';
   const members = projectMeta?.members || [];
   const memberAvatarsHtml =
     activeSidebar === 'home' && proj
@@ -547,7 +551,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         </div>
         ${
           canManageProject(proj)
-            ? `<a href="/projects/${esc(proj.project_key)}/settings?tab=members" data-nav="/projects/${esc(proj.project_key)}/settings?tab=members" class="btn btn-dark btn-sm">ユーザーを招待する</a>`
+            ? `<a href="/projects/${esc(proj.project_key)}/settings?tab=members" data-nav="/projects/${esc(proj.project_key)}/settings?tab=members" class="btn btn-dark btn-sm" data-needs="member">ユーザーを招待する</a>`
             : ''
         }
       `
@@ -574,9 +578,10 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           </button>
           <form class="global-search" id="global-search-form">
             <span class="search-icon">${ICONS.search}</span>
-            <input id="global-search-input" placeholder="全体からキーワード検索" aria-label="全体からキーワード検索" />
+            <input id="global-search-input" placeholder="${searchLabel}" aria-label="${state.user?.link ? 'このプロジェクトの課題を検索' : searchLabel}" />
             <button type="button" class="global-search-ai-btn" id="nav-ai-btn" title="AIアシスタントを開く" aria-label="AIアシスタント">${ICONS.sparkle}</button>
           </form>
+          ${state.user?.link ? '<button type="button" class="btn btn-sm" id="link-exit-btn">共有を終了</button>' : ''}
           <div style="position:relative;">
             <button type="button" class="icon-btn" id="nav-more-btn" title="スペースメニュー" aria-label="スペースメニュー">${ICONS.dots}</button>
           </div>
@@ -618,7 +623,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
               ${sidebarItems
                 .map(
                   (it) => `
-                <a href="${esc(it.href)}" data-nav="${esc(it.href)}" class="sidebar-item ${activeSidebar === it.id ? 'active' : ''}" title="${esc(it.label)}">
+                <a href="${esc(it.href)}" data-nav="${esc(it.href)}" class="sidebar-item ${activeSidebar === it.id ? 'active' : ''}" ${'needs' in it ? `data-needs="${it.needs}"` : ''} title="${esc(it.label)}">
                   ${it.icon}
                   <span class="sidebar-label">${esc(it.label)}</span>
                 </a>
@@ -631,6 +636,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 ${ICONS.sparkle}
                 <span>AIで作業を効率化</span>
               </button>
+              <div id="sidebar-version" class="sidebar-version" aria-live="polite"></div>
             </div>
           </aside>
         `
@@ -680,12 +686,17 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     </div>
   `;
 
+  const versionRow = appEl.querySelector<HTMLElement>('#sidebar-version');
+  if (versionRow) showUpdates(versionRow);
+
   // Sidebar collapse
   const collapseBtn = appEl.querySelector<HTMLElement>('#sidebar-collapse-btn');
   if (collapseBtn) {
     collapseBtn.onclick = () => {
       state.sidebarCollapsed = !state.sidebarCollapsed;
       appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed', state.sidebarCollapsed);
+      if (!state.sidebarCollapsed && versionRow?.querySelector('.update-expand') && !versionRow.querySelector('.update-patch'))
+        showUpdates(versionRow);
     };
   }
 
@@ -702,7 +713,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     qForm.onsubmit = (e: SubmitEvent) => {
       e.preventDefault();
       const kw = qInput!.value.trim();
-      navigate(`/projects/${proj.project_key}/issues${kw ? `?keyword=${encodeURIComponent(kw)}` : ''}`);
+      if (state.user?.link && kw) navigate(issueSearchHref(kw));
+      else navigate(`/projects/${proj.project_key}/issues${kw ? `?keyword=${encodeURIComponent(kw)}` : ''}`);
     };
   }
 
@@ -721,7 +733,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   appEl.querySelector<HTMLFormElement>('#global-search-form')!.onsubmit = (e: SubmitEvent) => {
     e.preventDefault();
     const q = appEl.querySelector<HTMLInputElement>('#global-search-input')!.value.trim();
-    if (q) navigate(`/search?${new URLSearchParams({ keyword: q, sort: 'updated', order: 'desc', offset: '0' })}`);
+    if (q) navigate(issueSearchHref(q));
   };
 
   // Dropdown: プロジェクト: search, six projects a page, each with its quick links and settings gear
@@ -1311,6 +1323,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     await fetchTab('active');
   };
 
+  appEl.querySelector<HTMLElement>('#link-exit-btn')?.addEventListener('click', () => signOut());
+
   // Dropdown: User Menu
   appEl.querySelector<HTMLElement>('#nav-user-btn')!.onclick = (e: MouseEvent) => {
     e.stopPropagation();
@@ -1331,11 +1345,12 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         <a href="/org" data-nav="/org" class="dropdown-item"><span class="dd-icon">${ICONS.building}</span>組織設定・セキュリティ</a>`
             : ''
         }
-        <div class="dropdown-divider"></div>
+        ${versionMenu()}
         <div class="dropdown-item" id="logout-btn" style="color:#d9383a;"><span class="dd-icon">${ICONS.logout}</span>ログアウト</div>
       `,
       true
     );
+    bindVersionMenu(menu);
     menu.querySelector<HTMLElement>('#logout-btn')!.onclick = signOut;
   };
 
@@ -1383,13 +1398,13 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
 
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
 
-function parsePublicShareToken(): { token: string; files: boolean } | null {
+function parsePublicShareToken(): { token: string; kind: 'issue' | 'project' | 'files' } | null {
   const hash = location.hash || '';
-  const match = hash.match(/^#\/share\/(files\/)?([^/?#]+)/);
+  const match = hash.match(/^#\/share\/(?:(project|files)\/)?([^/?#]+)/);
   if (!match) return null;
   try {
     const token = decodeURIComponent(match[2]).trim();
-    return SHARE_TOKEN_RE.test(token) ? { token, files: match[1] === 'files/' } : null;
+    return SHARE_TOKEN_RE.test(token) ? { token, kind: (match[1] as 'project' | 'files' | undefined) ?? 'issue' } : null;
   } catch {
     return null;
   }
@@ -1405,10 +1420,24 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
     return true;
   }
   const share = parsePublicShareToken();
-  if (share?.files) {
+  if (share?.kind === 'files') {
     const { renderPublicFileShare } = await import('./views/public-file-share.ts');
     if (seq !== navSeq) return true;
     await renderPublicFileShare(appEl, share.token, () => seq !== navSeq);
+    return true;
+  }
+  if (share?.kind === 'project') {
+    const { renderProjectShareEntry } = await import('./views/public-project-share.ts');
+    if (seq !== navSeq) return true;
+    // Each visit draws into its own element, so a late answer for an earlier link lands outside the page.
+    const page = document.createElement('div');
+    appEl.replaceChildren(page);
+    await renderProjectShareEntry(page, share.token, async (projectKey) => {
+      if (seq !== navSeq) return;
+      // The session now lives in a cookie, so the token leaves the address bar and the history.
+      history.replaceState(null, '', `/projects/${encodeURIComponent(projectKey)}`);
+      await bootstrap();
+    });
     return true;
   }
   if (share) {
@@ -1437,6 +1466,7 @@ function takeReturnTo(): string | null {
 async function route() {
   const seq = ++navSeq;
   closeDropdowns();
+  closeCommandPalette();
   if (mfaSetupRequired) {
     // Navigating while enrolment is on screen must not start it over with a new secret.
     if (!appEl.querySelector('#forced-mfa-enrolment')) await renderForcedMfaSetup();
@@ -1473,6 +1503,11 @@ async function route() {
     return;
   }
 
+  const linkKey = state.user.link?.project_key;
+  const linkSections = 'home|issues|board|gantt|docs|wiki|files';
+  if (linkKey && !new RegExp(`^(/projects/${linkKey}(/(${linkSections})(/|$)|/?$)|/view/${linkKey}-\\d+$)`).test(location.pathname)) {
+    history.replaceState(null, '', `/projects/${linkKey}`);
+  }
   const path = location.pathname;
   const sp = new URLSearchParams(location.search);
 
@@ -1601,6 +1636,7 @@ async function route() {
         await renderProjectSettings(
           content,
           projKey,
+          meta.project.id,
           async () => {
             const refreshed = await api(`/api/projects/${encodeURIComponent(projKey)}`);
             state.projectMeta = refreshed;
@@ -1637,18 +1673,21 @@ async function bootstrap() {
     const me = await api('/api/bootstrap');
     state.space = me.space;
     state.user = me.user;
+    state.serverBuild = me.build ?? null;
+    state.canUpdate = !!me.canUpdate;
     state.needsSetup = me.needsSetup;
     state.ssoEnabled = !!me.ssoEnabled;
     state.ssoProviderName = me.ssoProviderName || 'SSO';
     state.unreadNotifications = me.unreadNotifications || 0;
     state.pendingUsers = me.pendingUsers || 0;
-    document.body.dataset.ai = me.aiAvailable ? 'on' : 'off';
+    document.body.dataset.ai = me.aiAvailable && !me.user?.link ? 'on' : 'off';
     passwordMinLength = me.passwordMinLength || 8;
     mfaSetupRequired = !!me.mfaSetupRequired;
     ssoEnforced = !!me.ssoEnforced;
     passwordResetByMail = !!me.passwordResetByMail;
     setupTokenRequired = !!me.setupTokenRequired;
-    if (state.user && !mfaSetupRequired) {
+    document.body.toggleAttribute('data-share-link', !!state.user?.link);
+    if (state.user && !state.user.link && !mfaSetupRequired) {
       const projRes = await api('/api/projects');
       state.projects = projRes.projects || [];
     }
@@ -1665,7 +1704,7 @@ window.addEventListener('unhandledrejection', (e: PromiseRejectionEvent) => {
   if (typeof err?.status !== 'number') return;
   e.preventDefault();
   if (err.code === 'MFA_SETUP_REQUIRED') {
-    bootstrap();
+    void bootstrap();
     return;
   }
   toast(err.message || '処理に失敗しました。もう一度お試しください。', 'error');
@@ -1713,6 +1752,8 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
   if (e.key === '/') {
     e.preventDefault();
     document.getElementById('global-search-input')?.focus();
+  } else if (state.user.link) {
+    return;
   } else if (e.key === 'p') {
     e.preventDefault();
     document.getElementById('nav-projects-btn')?.click();
@@ -1729,4 +1770,4 @@ window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
 window.addEventListener('tasklog:navigate', route);
 
-bootstrap();
+void bootstrap();

@@ -1,4 +1,4 @@
-import { api, esc, formatDateTime, toast } from '../api.ts';
+import { api, asText, esc, formatDateTime, toast } from '../api.ts';
 import type { ApiData } from '../api.ts';
 import '../css/audit.css';
 
@@ -186,9 +186,9 @@ export async function renderAuditLog(root: HTMLElement): Promise<void> {
     const form = root.querySelector<HTMLFormElement>('#audit-filter-form')!;
     const apply = () => {
       const values = new FormData(form);
-      for (const key of FILTER_KEYS) filter[key] = String(values.get(key) ?? '').trim();
+      for (const key of FILTER_KEYS) filter[key] = asText(values.get(key)).trim();
       offset = 0;
-      load();
+      void load();
     };
     form.onsubmit = (e: SubmitEvent) => {
       e.preventDefault();
@@ -202,13 +202,13 @@ export async function renderAuditLog(root: HTMLElement): Promise<void> {
       reset.onclick = () => {
         for (const key of FILTER_KEYS) filter[key] = '';
         offset = 0;
-        load();
+        void load();
       };
     }
     root.querySelectorAll<HTMLElement>('[data-audit-page]').forEach((btn) => {
       btn.onclick = () => {
         offset = (Number(btn.dataset.auditPage) - 1) * PAGE_SIZE;
-        load();
+        void load();
       };
     });
   }

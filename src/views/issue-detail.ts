@@ -2,11 +2,14 @@ import '../css/share.css';
 import '../css/drafts-conflict.css';
 import {
   api,
+  asText,
   state,
+  isShareLink,
   esc,
   safeColor,
   safeHttpUrl,
   toast,
+  refreshView,
   openModal,
   navigate,
   copyText,
@@ -46,6 +49,7 @@ import {
   resolveIssueReviewers,
 } from './assignee-ui.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
+import { mountIssueChecklists } from './issue-checklists.ts';
 
 function shareApprovalBadgeHtml(share: ApiData | null): string {
   if (!share) return '';
@@ -131,6 +135,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   let lastIssuedSharePath: string | null = null;
   let commentDraftSession: DraftSession | null = null;
   let descDraftSession: DraftSession | null = null;
+  let checklistSection: ReturnType<typeof mountIssueChecklists> | undefined;
+  let loadSeq = 0;
 
   function cleanupScroll() {
     if (scrollHandler) {
@@ -155,15 +161,15 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   }
 
   async function load() {
-    cleanupScroll();
-    disposeDrafts();
+    const seq = ++loadSeq;
+    const clVersion = checklistSection?.version ?? 0;
     const isGuest = state.user?.role === 'guest' || state.projectMeta?.project?.my_role === 'guest';
     if (isGuest) commentIsInternal = false;
     const [data, shareRes] = await Promise.all([
       api(`/api/issues/${encodeURIComponent(issueKey)}`),
       isGuest ? Promise.resolve(null) : api(`/api/issues/${encodeURIComponent(issueKey)}/share`),
     ]);
-    shareInfo = shareRes?.share ?? null;
+    if (seq !== loadSeq) return;
     const i = data.issue;
     const meta = state.projectMeta;
     const overdue = isOverdue(i.due_date, i.is_closed);
@@ -224,6 +230,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     let existingIssueEditPayload: InlineIssueDraftData = {};
 
     const savedIssueEditDraft = await draftStore.load<InlineIssueDraftData>(userId, issueEditScope);
+    // A later load can finish reading its drafts first, and has then drawn already.
+    if (seq !== loadSeq) return;
+    // The page on screen keeps saving its drafts until this answer replaces it: one that failed or was overtaken draws nothing.
+    cleanupScroll();
+    disposeDrafts();
+    shareInfo = shareRes?.share ?? null;
     if (savedIssueEditDraft && typeof savedIssueEditDraft.data.description === 'string') {
       existingIssueEditPayload = savedIssueEditDraft.data;
       if (savedIssueEditDraft.data.description !== descBase) {
@@ -275,7 +287,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                   <img src="/api/attachments/${a.id}/download" alt="${esc(a.filename)}" data-lightbox-src="/api/attachments/${a.id}/download" data-lightbox-title="${esc(a.filename)}" loading="lazy" />
                   <div class="attachment-thumb-meta">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(a.filename)}">${esc(a.filename)}</span>
-                    <button type="button" class="icon-btn" style="width:20px;height:20px;" data-del-att="${a.id}" title="削除">${ICONS.close}</button>
+                    <button type="button" class="icon-btn" style="width:20px;height:20px;" data-needs="member" data-del-att="${a.id}" title="削除">${ICONS.close}</button>
                   </div>
                 </div>
               `
@@ -293,7 +305,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     <a href="/api/attachments/${a.id}/download" target="_blank" rel="noopener" style="font-weight:600;">${esc(a.filename)}</a>
                     <span class="text-xs text-muted">(${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB)</span>
                   </div>
-                  <button type="button" class="btn btn-xs" data-del-att="${a.id}">削除</button>
+                  <button type="button" class="btn btn-xs" data-needs="member" data-del-att="${a.id}">削除</button>
                 </div>
               `
                 )
@@ -317,7 +329,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 </div>
                 <div class="flex items-center gap-2">
                   <span class="pill pill-status" style="min-width:74px;--pill:${safeColor(r.status_color, '#E5484D')}">${esc(r.status_name || '')}</span>
-                  <button type="button" class="btn btn-xs" data-del-rel="${r.relation_id}">解除</button>
+                  <button type="button" class="btn btn-xs" data-needs="member" data-del-rel="${r.relation_id}">解除</button>
                 </div>
               </div>
             `
@@ -375,13 +387,13 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 </div>
               </div>
               <div class="flex items-center gap-1" style="position:relative;">
-                <button type="button" class="star-btn ${c.star_count > 0 ? 'starred' : ''}" data-star-type="comment" data-star-id="${c.id}">
+                <button type="button" class="star-btn ${c.star_count > 0 ? 'starred' : ''}" data-star-type="comment" data-needs="member" data-star-id="${c.id}">
                   ${c.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${c.star_count || 0}</span>
                 </button>
-                <button type="button" class="btn-circle" style="width:26px;height:26px;" data-cm-quote="${esc(c.content || '')}" title="このコメントを引用">${ICONS.quote}</button>
+                <button type="button" class="btn-circle" style="width:26px;height:26px;" data-needs="member" data-cm-quote="${esc(c.content || '')}" title="このコメントを引用">${ICONS.quote}</button>
                 ${
                   c.created_by === state.user?.id || canManageProject(state.projectMeta?.project)
-                    ? `<button type="button" class="btn-circle" style="width:26px;height:26px;color:#888;" data-cm-del="${c.id}" title="コメントを削除">${ICONS.close}</button>`
+                    ? `<button type="button" class="btn-circle" style="width:26px;height:26px;color:#888;" data-needs="member" data-cm-del="${c.id}" title="コメントを削除">${ICONS.close}</button>`
                     : ''
                 }
               </div>
@@ -433,7 +445,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           <div class="flex items-center gap-3" style="position:relative;">
             <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateWithTime(i.start_date, i.start_time) || '-')}</strong></span>
             <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
-            <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:pointer;--pill:${safeColor(i.status_color, '#E5484D')}" title="クリックして状態を変更">
+            <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:${isShareLink() ? 'default' : 'pointer'};--pill:${safeColor(i.status_color, '#E5484D')}" ${isShareLink() ? 'disabled' : 'title="クリックして状態を変更"'}>
               ${esc(i.status_name || '未対応')}
             </button>
           </div>
@@ -446,22 +458,22 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             <span>${esc(i.summary)}</span>
           </h1>
           <div class="flex items-center gap-2" style="position:relative;">
-            <button type="button" class="btn-pill ai-pill" id="ai-summarize-issue-btn">${ICONS.sparkle} AI要約</button>
+            <button type="button" class="btn-pill ai-pill" id="ai-summarize-issue-btn" data-needs="member">${ICONS.sparkle} AI要約</button>
             ${
               !isGuest
-                ? `<button type="button" class="btn-pill share-trigger-btn ${shareInfo?.active ? 'active' : ''}" id="share-issue-btn">
+                ? `<button type="button" class="btn-pill share-trigger-btn ${shareInfo?.active ? 'active' : ''}" id="share-issue-btn" data-needs="member">
                     ${ICONS.link} 外部共有${shareApprovalBadgeHtml(shareInfo)}
                   </button>`
                 : ''
             }
-            <button type="button" class="btn-pill ${i.is_watching ? 'active' : ''}" id="watch-issue-btn">
+            <button type="button" class="btn-pill ${i.is_watching ? 'active' : ''}" id="watch-issue-btn" data-needs="member">
               ${ICONS.eye} ${i.is_watching ? 'ウォッチ中' : 'ウォッチ'}
             </button>
-            <button type="button" class="btn-pill ${i.is_muted ? 'notif-muted-pill' : ''}" id="mute-issue-btn" title="通常の更新通知を停止します（@メンションのみ届きます）">
+            <button type="button" class="btn-pill ${i.is_muted ? 'notif-muted-pill' : ''}" id="mute-issue-btn" data-needs="member" title="通常の更新通知を停止します（@メンションのみ届きます）">
               ${i.is_muted ? ICONS.bellOff : ICONS.bell} ${i.is_muted ? 'ミュート解除' : '通知ミュート'}
             </button>
-            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-pill">${ICONS.edit} 編集</a>
-            <button type="button" class="btn-circle" id="issue-more-btn" title="その他の操作">${ICONS.dots}</button>
+            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-pill" data-needs="member">${ICONS.edit} 編集</a>
+            <button type="button" class="btn-circle" id="issue-more-btn" data-needs="member" title="その他の操作">${ICONS.dots}</button>
           </div>
         </div>
 
@@ -474,7 +486,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             ${renderBallPillHtml(i)}
           </div>
           <div class="ball-pass-wrap">
-            <button type="button" class="ball-pass-btn" id="pass-ball-btn">${ICONS.arrowRight} ボールを渡す</button>
+            <button type="button" class="ball-pass-btn" id="pass-ball-btn" data-needs="member">${ICONS.arrowRight} ボールを渡す</button>
           </div>
         </div>
 
@@ -489,11 +501,11 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               </div>
             </div>
             <div class="flex items-center gap-2">
-              <button type="button" class="btn-pill" id="inline-edit-desc-btn" style="height:28px;">
+              <button type="button" class="btn-pill" id="inline-edit-desc-btn" data-needs="member" style="height:28px;">
                 ${ICONS.edit} ${descEditMode ? '編集中' : '詳細を編集'}${!descEditMode && restoredDescDraft ? ' (下書きあり)' : ''}
               </button>
-              <button type="button" class="btn-pill" id="quote-desc-btn" style="height:28px;">${ICONS.quote} 引用</button>
-              <button type="button" class="star-btn ${i.star_count > 0 ? 'starred' : ''}" data-star-type="issue" data-star-id="${i.id}" style="height:28px;">
+              <button type="button" class="btn-pill" id="quote-desc-btn" data-needs="member" style="height:28px;">${ICONS.quote} 引用</button>
+              <button type="button" class="star-btn ${i.star_count > 0 ? 'starred' : ''}" data-star-type="issue" data-needs="member" data-star-id="${i.id}" style="height:28px;">
                 ${i.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${i.star_count || 0}</span>
               </button>
             </div>
@@ -546,7 +558,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span class="issue-meta-label">添付ファイル (${data.attachments.length})</span>
               <div class="issue-meta-val" style="flex-direction:column;align-items:stretch;">
                 <div style="display:flex;flex-direction:column;gap:5px;">${attachRows}</div>
-                <label style="margin-top:6px;color:var(--link);font-size:12px;font-weight:600;cursor:pointer;display:inline-block;">
+                <label data-needs="member" style="margin-top:6px;color:var(--link);font-size:12px;font-weight:600;cursor:pointer;display:inline-block;">
                   + ファイルを添付
                   <input type="file" id="detail-upload-input" style="display:none;" />
                 </label>
@@ -562,6 +574,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         </div>
 
         <!-- Parent/Child Subtasks Pill & Expandable Panel -->
+        <div id="issue-checklists-host"></div>
+
         <div class="mb-3">
           <div class="flex items-center gap-2 mb-2">
             <button type="button" class="issue-subtasks-toggle" id="toggle-subtasks-btn">
@@ -569,7 +583,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span>親子課題</span>
               <span class="board-count-pill">${doneChildren}/${data.children.length}</span>
             </button>
-            ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" style="height:30px;">+ 子課題を追加</a>` : ''}
+            ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" data-needs="member" style="height:30px;">+ 子課題を追加</a>` : ''}
+            <span id="issue-checklist-add-host" data-needs="member"></span>
           </div>
           ${subtasksOpen ? `<div class="card">${childRows}</div>` : ''}
         </div>
@@ -592,7 +607,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       </div>
 
       <!-- Sticky Bottom Comment Dock -->
-      <div class="sticky-comment-dock" id="sticky-comment-dock">
+      <div class="sticky-comment-dock" id="sticky-comment-dock" data-needs="member">
         <div class="comment-dock-collapsed" id="dock-collapsed" style="${dockExpanded ? 'display:none;' : ''}">
           <label class="btn-circle" title="ファイルを添付" style="cursor:pointer;">
             ${ICONS.paperclip}
@@ -643,6 +658,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 <div style="flex:1;">
                   <label class="form-label" style="margin-bottom:2px;">状態</label>
                   <select class="form-control" name="status_id" style="height:30px;font-size:12px;">
+                    <option value="">未設定</option>
                     ${optionsHtml(meta?.statuses || [], commentInitial.status_id)}
                   </select>
                 </div>
@@ -720,7 +736,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           subRight.innerHTML = `
             ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
-            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" title="編集">${ICONS.edit}</a>
+            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" data-needs="member" title="編集">${ICONS.edit}</a>
           `;
         } else {
           subLeft.innerHTML = origLeftHtml;
@@ -771,18 +787,18 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     const readCommentDraft = (): CommentDraftData => {
       const raw = Object.fromEntries(new FormData(cmForm).entries());
       return {
-        content: String(raw.content || ''),
-        status_id: String(raw.status_id || ''),
-        ball_holder_id: String(raw.ball_holder_id || ''),
+        content: asText(raw.content),
+        status_id: asText(raw.status_id),
+        ball_holder_id: asText(raw.ball_holder_id),
         // The same explicit flag the submit path uses: a pick that ends back at
         // the value first shown is a cancelled operation, not a saved intent,
         // while a restored deliberate pick stays explicit even when it matches
         // the holder currently on the server.
-        ball_holder_explicit: ballHolderExplicit || String(raw.ball_holder_id || '') !== initialBallHolderId,
-        resolution_id: String(raw.resolution_id || ''),
-        milestone_id: String(raw.milestone_id || ''),
-        due_date: String(raw.due_date || ''),
-        actual_hours: String(raw.actual_hours || ''),
+        ball_holder_explicit: ballHolderExplicit || asText(raw.ball_holder_id) !== initialBallHolderId,
+        resolution_id: asText(raw.resolution_id),
+        milestone_id: asText(raw.milestone_id),
+        due_date: asText(raw.due_date),
+        actual_hours: asText(raw.actual_hours),
         notify_user_ids: [...cmNotifyIds],
       };
     };
@@ -1042,11 +1058,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             method: 'POST',
             body: { related_issue_key: key.trim() },
           });
-          toast('関連課題を追加しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('関連課題を追加しました');
+        await refreshView(load);
       };
       menu.querySelector<HTMLElement>('#im-print')!.onclick = () => {
         menu.remove();
@@ -1090,16 +1107,25 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (!confirm('このコメントを削除しますか？')) return;
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/comments/${b.dataset.cmDel}`, { method: 'DELETE' });
         toast('コメントを削除しました');
-        load();
+        await load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-del-rel]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/relations/${b.dataset.delRel}`, { method: 'DELETE' });
         toast('関連付けを解除しました');
-        load();
+        await load();
       };
     });
+    checklistSection = mountIssueChecklists(
+      container.querySelector<HTMLElement>('#issue-checklists-host')!,
+      container.querySelector<HTMLElement>('#issue-checklist-add-host')!,
+      i.issue_key,
+      data.checklists || [],
+      meta?.members || [],
+      checklistSection,
+      clVersion
+    );
 
     container.querySelector<HTMLElement>('#ai-summarize-issue-btn')!.onclick = async () => {
       const host = container.querySelector<HTMLElement>('#ai-summary-host')!;
@@ -1301,17 +1327,18 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
 
     container.querySelector<HTMLElement>('#watch-issue-btn')!.onclick = async () => {
       await api(`/api/issues/${encodeURIComponent(i.issue_key)}/watch`, { method: 'POST' });
-      load();
+      await load();
     };
 
     container.querySelector<HTMLElement>('#mute-issue-btn')!.onclick = async () => {
       try {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/mute`, { method: i.is_muted ? 'DELETE' : 'POST' });
-        toast(i.is_muted ? 'この課題の通知ミュートを解除しました' : 'この課題の通知をミュートしました（@メンションのみ届きます）');
-        load();
       } catch (err) {
         toast((err as Error).message, 'error');
+        return;
       }
+      toast(i.is_muted ? 'この課題の通知ミュートを解除しました' : 'この課題の通知をミュートしました（@メンションのみ届きます）');
+      await refreshView(load);
     };
 
     const handleUpload = async (e: Event) => {
@@ -1322,11 +1349,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       fd.append('issue_id', String(i.id));
       try {
         await api(`/api/projects/${encodeURIComponent(i.project_key)}/files/upload`, { method: 'POST', body: fd });
-        toast('ファイルを添付しました');
-        load();
       } catch (err) {
         toast((err as Error).message, 'error');
+        return;
       }
+      toast('ファイルを添付しました');
+      await refreshView(load);
     };
     container.querySelector<HTMLElement>('#detail-upload-input')!.onchange = handleUpload;
     container.querySelector<HTMLElement>('#dock-upload-input')!.onchange = handleUpload;
@@ -1336,7 +1364,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (!confirm('添付ファイルを削除しますか？')) return;
         await api(`/api/attachments/${btn.dataset.delAtt}`, { method: 'DELETE' });
         toast('添付ファイルを削除しました');
-        load();
+        await load();
       };
     });
 
@@ -1349,7 +1377,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       // (the server keeps the current holder when the field is absent). A deliberate
       // pick -- in this session or restored from a draft -- is sent, including clearing
       // it to null, even when it matches the value first shown.
-      if (!ballHolderExplicit && String(payload.ball_holder_id || '') === initialBallHolderId) delete payload.ball_holder_id;
+      if (!ballHolderExplicit && asText(payload.ball_holder_id) === initialBallHolderId) delete payload.ball_holder_id;
       else payload.ball_holder_id = payload.ball_holder_id ? Number(payload.ball_holder_id) : null;
       payload.notify_user_ids = [...cmNotifyIds];
       payload.is_internal = !isGuest && commentIsInternal;

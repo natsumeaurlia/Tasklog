@@ -125,6 +125,14 @@ describe('API catalogue', () => {
     }
   });
 
+  it('takes a whole list to reorder, past the limit on other lists', async () => {
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1);
+    for (const id of ['categories.reorder', 'statuses.reorder']) {
+      const reorder = OPERATIONS.find((op) => op.id === id)!;
+      assert.deepEqual((await buildRequest(reorder, { project: 'TASK', ids: ids.join(',') }, unused)).body, { ids });
+    }
+  });
+
   it('reports the version of the package', () => {
     const versionOf = (file: string) => (JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8')) as { version: string }).version;
     assert.equal(VERSION, versionOf('package.json'));

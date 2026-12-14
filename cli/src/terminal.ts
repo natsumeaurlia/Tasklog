@@ -79,12 +79,22 @@ export function printable(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/[^\P{Cc}\t\n]/gu, '\ufffd');
 }
 
-function run(program: string, args: readonly string[], capture: boolean, env?: Readonly<Record<string, string>>): Ran {
+function run(program: string, args: readonly string[], capture: boolean, env?: Readonly<Record<string, string>>, input?: string): Ran {
   // Windows starts npx through a shell, which would split an argument at its spaces.
   if (process.platform === 'win32')
     throw new UsageError('このコマンドは macOS と Linux で使えます（Windows では WSL から実行してください）');
   const output = capture ? 'pipe' : 'inherit';
-  const ran = spawnSync(program, args, { stdio: ['ignore', output, output], encoding: 'utf8', env: { ...process.env, ...env } });
+  const options = { encoding: 'utf8' as const, env: { ...process.env, ...env } };
+  // Node's stdio pipe can be a socket on Linux. Wrangler reopens /dev/stdin by path, so give it a POSIX pipe.
+  // The program and every argument are positional parameters, never shell source.
+  const ran =
+    input === undefined
+      ? spawnSync(program, args, { ...options, stdio: ['ignore', output, output] })
+      : spawnSync('/bin/sh', ['-c', '/bin/cat | "$@"', 'tasklog', program, ...args], {
+          ...options,
+          input,
+          stdio: ['pipe', output, output],
+        });
   if (ran.error) throw new UsageError(`${program} を実行できません: ${ran.error.message}`);
   return { status: ran.status ?? 1, stdout: ran.stdout, stderr: ran.stderr };
 }

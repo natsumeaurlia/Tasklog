@@ -46,8 +46,8 @@ export async function deleteStorageKeys(env: Pick<Env, 'STORAGE'>, keys: string[
   for (let i = 0; i < keys.length; i += 1000) await env.STORAGE.delete(keys.slice(i, i + 1000));
 }
 
-export function normalizeFolder(p: unknown): string {
-  let s = String(p || '/').trim();
+export function normalizeFolder(p: string | null | undefined): string {
+  let s = (p || '/').trim();
   if (!s.startsWith('/')) s = '/' + s;
   if (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
   return s.replace(/\/+/g, '/');

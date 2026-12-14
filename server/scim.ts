@@ -150,12 +150,28 @@ function changedName(changes: UserChanges): string | undefined {
 }
 
 export async function findUser(db: D1Database, id: string): Promise<ScimUser | null> {
-  return /^\d+$/.test(id) ? db.prepare(`SELECT ${SCIM_USER_COLUMNS} FROM users WHERE id = ?`).bind(Number(id)).first<ScimUser>() : null;
+  return /^\d+$/.test(id)
+    ? db.prepare(`SELECT ${SCIM_USER_COLUMNS} FROM users WHERE id = ? AND import_staging = 0`).bind(Number(id)).first<ScimUser>()
+    : null;
 }
 
-async function emailTaken(db: D1Database, email: string, exceptId = 0): Promise<boolean> {
+async function emailConflict(db: D1Database, email: string, exceptId = 0): Promise<Response | null> {
   const where = and(eq(sql`LOWER(${users.email})`, email.toLowerCase()), ne(users.id, exceptId));
-  return !!(await orm(db).select({ id: users.id }).from(users).where(where).get());
+  const row = await orm(db).select({ staged: users.import_staging }).from(users).where(where).get();
+  if (!row) return null;
+  if (!row.staged) return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  const retry = scimError(503, 'An import has reserved this userName. Search again before retrying.');
+  retry.headers.set('Retry-After', '60');
+  return retry;
+}
+
+// Another request can reserve the same address (and login ID) after the initial check.
+async function recheckEmailConflict(error: unknown, db: D1Database, email: string, exceptId = 0): Promise<Response> {
+  if (error instanceof Error && /UNIQUE constraint failed: users\.(email|user_id)\b/i.test(error.message)) {
+    const conflict = await emailConflict(db, email, exceptId);
+    if (conflict) return conflict;
+  }
+  throw error;
 }
 
 /** A free login ID from the email's local part, made unique with a suffix when it is taken. */
@@ -185,7 +201,8 @@ async function lastActiveAdmin(db: D1Database, user: ScimUser): Promise<boolean>
 export async function createUser(db: D1Database, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
   const email = changes.email?.toLowerCase();
   if (!validEmail(email)) return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
-  if (await emailTaken(db, email)) return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  const conflict = await emailConflict(db, email);
+  if (conflict) return conflict;
   const status: UserStatus = changes.active === false ? 'suspended' : 'active';
   const name = changedName(changes) || email.split('@')[0];
   const res = await orm(db)
@@ -199,7 +216,9 @@ export async function createUser(db: D1Database, changes: UserChanges, request: 
       status,
       avatar_color: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
     })
-    .run();
+    .run()
+    .catch((err: unknown) => recheckEmailConflict(err, db, email));
+  if (res instanceof Response) return res;
   await recordAuditLog(db, { action: 'SCIMでユーザーを作成', category: 'user', target: email, request });
   return (await findUser(db, String(res.meta.last_row_id)))!;
 }
@@ -213,8 +232,9 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
   const email = changes.email?.toLowerCase();
   if (email !== undefined && email !== user.email && !validEmail(email))
     return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
-  if (email && email !== user.email && (await emailTaken(db, email, user.id))) {
-    return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  if (email && email !== user.email) {
+    const conflict = await emailConflict(db, email, user.id);
+    if (conflict) return conflict;
   }
   const deactivate = changes.active === false && user.status === 'active';
   if (deactivate && (await lastActiveAdmin(db, user))) {
@@ -222,7 +242,7 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
   }
   const status: UserStatus = changes.active === undefined ? user.status : changes.active ? 'active' : 'suspended';
   const name = changedName(changes) || user.name;
-  await orm(db)
+  const res = await orm(db)
     .update(users)
     .set({
       email: email || user.email,
@@ -231,7 +251,10 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
       updated_at: nowSql(),
       ...(status === 'active' && { invite_token_hash: null, invite_expires_at: null }),
     })
-    .where(eq(users.id, user.id));
+    .where(eq(users.id, user.id))
+    .run()
+    .catch((err: unknown) => recheckEmailConflict(err, db, email || user.email, user.id));
+  if (res instanceof Response) return res;
   if (deactivate) await orm(db).delete(sessions).where(eq(sessions.user_id, user.id));
   if (status !== user.status) {
     const action = status === 'active' ? 'SCIMでユーザーを有効化' : 'SCIMでユーザーを無効化';

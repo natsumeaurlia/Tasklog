@@ -14,13 +14,19 @@ import type { OrgSettingsRow } from '#server/types.ts';
 type Parsed = { value: string | number } | { keep: true } | { error: string };
 type Parser = (value: unknown, key: string) => Parsed;
 
+const stringOrNull = (v: unknown): string | null => (v === null ? '' : typeof v === 'string' ? v.trim() : null);
+
 const flag: Parser = (v, key) =>
   typeof v === 'boolean' || v === 0 || v === 1 ? { value: v ? 1 : 0 } : { error: `${key} は true か false で指定してください` };
 
-const text: Parser = (v) => ({ value: String(v ?? '').trim() });
+const text: Parser = (v, key) => {
+  const s = stringOrNull(v);
+  return s === null ? { error: `${key} は文字列で指定してください` } : { value: s };
+};
 
 const httpUrl: Parser = (v, key) => {
-  const s = String(v ?? '').trim();
+  const s = stringOrNull(v);
+  if (s === null) return { error: `${key} は http(s) の URL で指定してください` };
   if (!s) return { value: '' };
   return URL.canParse(s) && /^https?:$/.test(new URL(s).protocol) ? { value: s } : { error: `${key} は http(s) の URL で指定してください` };
 };
@@ -30,7 +36,8 @@ const httpUrl: Parser = (v, key) => {
  * because it arrives over TLS from the token endpoint (OpenID Connect Core 3.1.3.7), and a local test IdP has no TLS.
  */
 const tlsUrl: Parser = (v, key) => {
-  const s = String(v ?? '').trim();
+  const s = stringOrNull(v);
+  if (s === null) return { error: `${key} は https の URL で指定してください` };
   if (!s) return { value: '' };
   const url = URL.canParse(s) ? new URL(s) : null;
   const loopback = url?.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
@@ -54,25 +61,34 @@ const oneOf =
       : { error: `${key} は ${allowed.join(' / ')} のいずれかで指定してください` };
 
 /** A stored credential: an empty value keeps the one already saved, since the API never sends it back. */
-const secret: Parser = (v) => {
-  const s = String(v ?? '').trim();
+const secret: Parser = (v, key) => {
+  const s = stringOrNull(v);
+  if (s === null) return { error: `${key} は文字列で指定してください` };
   return s ? { value: s } : { keep: true };
 };
 
-function listOf(v: unknown): string[] {
-  const items = Array.isArray(v) ? v.map(String) : String(v ?? '').split(/[\n,]/);
-  return [...new Set(items.map((s) => s.trim()).filter(Boolean))];
+function listOf(v: unknown, key: string): { items: string[] } | { error: string } {
+  if (v === null) return { items: [] };
+  let raw: string[];
+  if (typeof v === 'string') raw = v.split(/[\n,]/);
+  else if (Array.isArray(v) && v.every((item): item is string => typeof item === 'string')) raw = v;
+  else return { error: `${key} は文字列または文字列の配列で指定してください` };
+  return { items: [...new Set(raw.map((s) => s.trim()).filter(Boolean))] };
 }
 
-const ipList: Parser = (v) => {
-  const rules = listOf(v);
-  const invalid = invalidIpRules(rules);
+const ipList: Parser = (v, key) => {
+  const parsed = listOf(v, key);
+  if ('error' in parsed) return parsed;
+  const invalid = invalidIpRules(parsed.items);
   return invalid.length
     ? { error: `IPアドレスまたはCIDRとして読めない行があります: ${invalid.join(', ')}` }
-    : { value: JSON.stringify(rules) };
+    : { value: JSON.stringify(parsed.items) };
 };
 
-const domainList: Parser = (v) => ({ value: JSON.stringify(listOf(v)) });
+const domainList: Parser = (v, key) => {
+  const parsed = listOf(v, key);
+  return 'error' in parsed ? parsed : { value: JSON.stringify(parsed.items) };
+};
 
 /** Every field PATCH accepts, keyed by its request name, with the column it is stored in when that differs. */
 const FIELDS: Record<string, { parse: Parser; column?: keyof OrgSettingsRow }> = {

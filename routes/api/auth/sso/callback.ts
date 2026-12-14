@@ -82,7 +82,7 @@ export const GET = defineHandler(async (c) => {
   const verified = await verifiedEmail(sso, code, flow, `${url.origin}/api/auth/sso/callback`);
   if (typeof verified === 'string') return failure(verified);
   const dbUser = await env.DB.prepare(
-    "SELECT id, name, email, status FROM users WHERE LOWER(email) = ? AND status IN ('active', 'invited')"
+    "SELECT id, name, email, status FROM users WHERE LOWER(email) = ? AND status IN ('active', 'invited') AND import_staging = 0"
   )
     .bind(verified.email)
     .first<Pick<UserRow, 'id' | 'name' | 'email' | 'status'>>();
@@ -90,7 +90,7 @@ export const GET = defineHandler(async (c) => {
   if (dbUser.status === 'invited') {
     // An admin invited this address and the identity provider has verified it, so the first sign-in accepts the invite.
     await env.DB.prepare(
-      "UPDATE users SET status = 'active', invite_token_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'invited'"
+      "UPDATE users SET status = 'active', invite_token_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'invited' AND import_staging = 0"
     )
       .bind(nowSql(), dbUser.id)
       .run();

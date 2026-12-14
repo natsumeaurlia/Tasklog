@@ -1,5 +1,6 @@
 import {
   api,
+  asText,
   state,
   esc,
   safeColor,
@@ -22,6 +23,8 @@ import {
 } from '../api.ts';
 import '../css/search.css';
 import { isImeComposing } from '../ime.ts';
+import { checklistBadgeHtml, checklistItemRowsHtml, expandSubjectLabel, hasChecklistItems, withListedItems } from './checklist-rows.ts';
+import type { ChecklistColKind } from './checklist-rows.ts';
 
 /**
  * 課題の検索 (プロジェクト横断): the cross-project issue search. The conditions live in the query string,
@@ -177,7 +180,7 @@ const COLUMNS: Record<ColumnKey, Column> = {
         Number(i.child_count) > 0
           ? ` <span class="subtask-badge" title="完了した子課題 / 子課題">${ICONS.subtask} ${Number(i.child_closed_count)}/${Number(i.child_count)}</span>`
           : ''
-      }`,
+      }${hasChecklistItems(i) ? ` ${checklistBadgeHtml(i)}` : ''}`,
   },
   assignee: {
     label: '担当者',
@@ -543,7 +546,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
   function setList(key: ListKey, values: string[]) {
     form.lists[key] = [...new Set(values)];
     refreshBox(key);
-    if (key === 'projectId') refreshProjectChoices();
+    if (key === 'projectId') void refreshProjectChoices();
   }
 
   function showTab(tab: 'basic' | 'date') {
@@ -664,7 +667,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
     root.querySelectorAll<HTMLInputElement>('[data-keyword]').forEach((input) => {
       input.value = '';
     });
-    refreshProjectChoices();
+    void refreshProjectChoices();
   }
 
   await Promise.all([
@@ -722,7 +725,13 @@ async function renderResults(
   const from = total === 0 ? 0 : applied.offset + 1;
   const to = Math.min(total, applied.offset + data.issues.length);
   const visible = columns.filter((c) => c.visible).map((c) => c.key);
-  const expanded = new Map<number, ApiData[]>();
+  const expanded = new Map<number, { children: ApiData[]; checklists: ApiData[] }>();
+  const SEARCH_ITEM_KIND: Partial<Record<ColumnKey, ChecklistColKind>> = {
+    summary: 'summary',
+    assignee: 'assignee',
+    startDate: 'start',
+    dueDate: 'due',
+  };
   /** まとめて操作: whether rows show checkboxes, and the issues picked so far. */
   let bulk = false;
   const picked = new Map<number, ApiData>();
@@ -765,9 +774,11 @@ async function renderResults(
 
   const rowHtml = (issue: ApiData, child: boolean) => {
     const open = expanded.has(issue.id);
+    const hasChildren = Number(issue.child_count) > 0;
+    const hasItems = hasChecklistItems(issue);
     const expander =
-      !child && Number(issue.child_count) > 0
-        ? `<button type="button" class="issue-search-expand ${open ? 'open' : ''}" data-expand="${issue.id}" aria-expanded="${open}" aria-label="子課題を${open ? '閉じる' : '表示'}">${ICONS.chevronRight}</button>`
+      !child && (hasChildren || hasItems)
+        ? `<button type="button" class="issue-search-expand ${open ? 'open' : ''}" data-expand="${issue.id}" aria-expanded="${open}" aria-label="${expandSubjectLabel(hasChildren, hasItems)}を${open ? '閉じる' : '表示'}">${ICONS.chevronRight}</button>`
         : '';
     const pick = bulk
       ? `<td class="issue-search-pick"><input type="checkbox" data-pick="${issue.id}" aria-label="${esc(issue.issue_key)} を選択" ${picked.has(issue.id) ? 'checked' : ''} /></td>`
@@ -778,12 +789,25 @@ async function renderResults(
     </tr>`;
   };
 
-  const shown = () => data.issues.flatMap((issue: ApiData) => [issue, ...(expanded.get(issue.id) || [])]) as ApiData[];
+  const shown = () => data.issues.flatMap((issue: ApiData) => [issue, ...(expanded.get(issue.id)?.children || [])]) as ApiData[];
 
   const drawTable = () => {
     const rows = data.issues.length
       ? data.issues
-          .map((issue: ApiData) => rowHtml(issue, false) + (expanded.get(issue.id) || []).map((c) => rowHtml(c, true)).join(''))
+          .map((issue: ApiData) => {
+            const open = expanded.get(issue.id);
+            return (
+              rowHtml(withListedItems(issue, open?.checklists), false) +
+              (open?.children || []).map((c) => rowHtml(c, true)).join('') +
+              (open
+                ? checklistItemRowsHtml(open.checklists, issue.is_closed, {
+                    trAttrs: `class="issue-search-child" data-row="${esc(issue.issue_key)}"`,
+                    leadHtml: `${bulk ? '<td class="issue-search-pick"></td>' : ''}<td class="issue-search-expander"></td>`,
+                    cols: visible.map((key) => ({ kind: SEARCH_ITEM_KIND[key], attrs: `class="${COLUMNS[key].className || ''}"` })),
+                  })
+                : '')
+            );
+          })
           .join('')
       : `<tr><td colspan="${visible.length + 2}"><div class="empty-state">条件に一致する課題はありません</div></td></tr>`;
     table.innerHTML = `${headHtml()}<tbody>${rows}</tbody>`;
@@ -810,7 +834,14 @@ async function renderResults(
     if (expand) {
       const id = Number(expand.dataset.expand);
       if (expanded.has(id)) expanded.delete(id);
-      else expanded.set(id, (await api(`/api/search/issues?parentIssueId=${id}&sort=key&order=asc&count=100`)).issues);
+      else {
+        const issue = data.issues.find((i: ApiData) => i.id === id);
+        const [childrenRes, detailRes] = await Promise.all([
+          Number(issue?.child_count) > 0 ? api(`/api/search/issues?parentIssueId=${id}&sort=key&order=asc&count=100`) : null,
+          issue && hasChecklistItems(issue) ? api(`/api/issues/${encodeURIComponent(issue.issue_key)}`) : null,
+        ]);
+        expanded.set(id, { children: childrenRes?.issues ?? [], checklists: detailRes?.checklists ?? [] });
+      }
       drawTable();
       return;
     }
@@ -1011,7 +1042,7 @@ function openSaveDialog(applied: Applied): void {
       form.querySelector<HTMLInputElement>('input')!.focus();
       form.onsubmit = async (e) => {
         e.preventDefault();
-        const name = String(new FormData(form).get('name') || '').trim();
+        const name = asText(new FormData(form).get('name')).trim();
         if (!name) return;
         const query = conditionParams(applied);
         query.set('sort', applied.sort);
@@ -1087,7 +1118,7 @@ function openDisplayDialog(count: number, columns: ColumnSetting[], applied: App
           visible: li.querySelector<HTMLInputElement>('[data-visible]')!.checked,
         }));
         localStorage.setItem(COLUMNS_STORAGE, JSON.stringify(settings));
-        localStorage.setItem(COUNT_STORAGE, String(new FormData(form).get('count') || COUNT_CHOICES[0]));
+        localStorage.setItem(COUNT_STORAGE, asText(new FormData(form).get('count')) || String(COUNT_CHOICES[0]));
         close();
         navigate(searchHref(applied, applied.sort, applied.order, 0));
       };

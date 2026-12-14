@@ -5,7 +5,7 @@ import * as registerRoute from '../../routes/api/auth/register.ts';
 import * as bootstrapRoute from '../../routes/api/bootstrap.ts';
 import * as scimTokenRoute from '../../routes/api/org/scim-token.ts';
 import * as scimUserRoute from '../../routes/api/scim/v2/Users/[id].ts';
-import { linkBundleUsers } from '../../server/import-export.ts';
+import { importTasklogBundles } from '../../server/import-export.ts';
 import type { AuthUser, Env } from '../../server/types.ts';
 import { validEmail } from '../../server/users.ts';
 import { createMemoryDb } from '../helpers/memory-db.ts';
@@ -96,7 +96,9 @@ describe('an account registered before addresses were checked this strictly', ()
   it('still links to the same person in an imported project', async () => {
     const { env, sqlite, sato, admin } = await legacyHarness();
     const importer = sqlite.prepare('SELECT * FROM users WHERE id = ?').get(admin) as unknown as AuthUser;
-    const links = await linkBundleUsers(env.DB, importer, [{ ref: 'u1', name: '佐藤', email: LEGACY, role: 'member' }]);
-    assert.equal(links.byRef.get('u1'), sato);
+    const { projects } = await importTasklogBundles(env.DB, importer, [
+      { project: { project_key: 'LEGACY', name: 'Legacy' }, users: [{ ref: 'u1', name: '佐藤', email: LEGACY, role: 'member' }] },
+    ]);
+    assert.ok(sqlite.prepare('SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?').get(projects[0].project.id, sato));
   });
 });

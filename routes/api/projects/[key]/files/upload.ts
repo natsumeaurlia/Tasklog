@@ -41,7 +41,11 @@ export const POST = defineHandler(async (c) => {
     filename = file.name || 'upload.bin';
     contentType = file.type || 'application/octet-stream';
     dataBuffer = await file.arrayBuffer();
-    folder = normalizeFolder(fd.get('folder') || '/');
+    const rawFolder = fd.get('folder');
+    if (rawFolder !== null && typeof rawFolder !== 'string') {
+      return error('フォルダパスは文字列で指定してください', 400);
+    }
+    folder = normalizeFolder(rawFolder);
     issueId = fd.get('issue_id') ? Number(fd.get('issue_id')) : null;
     wikiId = fd.get('wiki_id') ? Number(fd.get('wiki_id')) : null;
     inline = fd.get('inline') === '1';
@@ -63,7 +67,10 @@ export const POST = defineHandler(async (c) => {
     const arr = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
     dataBuffer = arr.buffer;
-    folder = normalizeFolder(body.folder || '/');
+    if (body.folder !== undefined && body.folder !== null && typeof body.folder !== 'string') {
+      return error('フォルダパスは文字列で指定してください', 400);
+    }
+    folder = normalizeFolder(body.folder);
     issueId = body.issue_id ? Number(body.issue_id) : null;
     wikiId = body.wiki_id ? Number(body.wiki_id) : null;
     inline = body.inline === true || body.inline === '1';

@@ -184,9 +184,12 @@ describe('tasklog CLI: command line', () => {
     assert.ok(command.out.includes('API: POST /api/projects/{project}/issues'));
     assert.ok((await run(['project', 'edit', '--help'])).out.includes('--[no-]archived'));
 
+    const group = [await run(['issue', 'checklist']), await run(['issue', 'checklist', '--help'])];
+    for (const help of group) assert.ok(/^ {2}add-item\s+チェックリストに項目を追加する$/m.test(help.out), help.err);
+
     assert.equal((await run(['--version'])).out, VERSION);
     assert.deepEqual(
-      [overview, noun, command].flatMap((result) => result.requests),
+      [overview, noun, command, ...group].flatMap((result) => result.requests),
       []
     );
   });
@@ -204,6 +207,10 @@ describe('tasklog CLI: command line', () => {
     const cases: [string[], RegExp][] = [
       [['nonsense'], /不明なコマンドです: nonsense/],
       [['issue', 'frobnicate'], /不明なサブコマンドです: issue frobnicate。課題のサブコマンド: .*list/],
+      [
+        ['issue', 'checklist', 'frobnicate'],
+        /不明なサブコマンドです: issue checklist frobnicate。issue checklistのサブコマンド: add \/ edit/,
+      ],
       [['issue', 'list', '--colour', 'red'], /不明なオプションです: --colour/],
       [['issue', 'list'], /プロジェクトを -p で指定してください/],
       [['issue', 'view'], /必須の引数がありません: issue/],
@@ -913,6 +920,11 @@ describe('tasklog CLI: output', () => {
     assert.equal(lines[0], `KEY     TITLE${' '.repeat(57)}TAGS  NESTED.N`);
     assert.equal(lines[1], `TASK-1  複数行の 件名${' '.repeat(49)}a, b  1`);
     assert.equal(lines[2], `P-2     ${'x'.repeat(57)}...`);
+    // A column may name an inherited function: it has no text, where an object is written as JSON.
+    assert.equal(
+      renderTable([{ key: 'A', nested: { n: 1 } }], ['key', 'toString', 'nested']),
+      `KEY  TOSTRING  NESTED\nA${' '.repeat(14)}{"n":1}`
+    );
   });
 
   it('describes an answer as indented text and leaves empty values out', () => {

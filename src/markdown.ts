@@ -1,6 +1,6 @@
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { api, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
+import { api, asText, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
 import { isImeComposing } from './ime.ts';
 import { isSameOriginPath, isVideoFilename, videoEmbedExtension } from './video-embed.ts';
 
@@ -48,7 +48,7 @@ if (typeof document !== 'undefined') {
   new MutationObserver(() => {
     for (const code of document.querySelectorAll('code.language-mermaid')) {
       code.classList.remove('language-mermaid');
-      drawDiagram(code);
+      void drawDiagram(code);
     }
   }).observe(document.documentElement, { childList: true, subtree: true });
 }
@@ -139,7 +139,7 @@ export function renderMarkdown(
   { allowExternalImages = true, dom = pageDom() }: { allowExternalImages?: boolean; dom?: MarkdownDom | null } = {}
 ): string {
   if (!raw) return '<p class="text-muted">（記述なし）</p>';
-  const normalized = String(raw).replace(/\r\n/g, '\n');
+  const normalized = asText(raw).replace(/\r\n/g, '\n');
   // Unguessable, as text can spell a placeholder through entities or markup that sanitizing removes.
   const placeholder = `TASKLOGDETAIL${crypto.getRandomValues(new Uint32Array(2)).join('X')}X`;
 
@@ -442,7 +442,7 @@ export function bindMarkdownToolbar(
       .filter((file): file is File => file !== null && isEmbeddedFile(file));
     if (mediaFiles.length > 0 && projectKey) {
       e.preventDefault();
-      handleFilesInsert(mediaFiles);
+      void handleFilesInsert(mediaFiles);
     }
   });
 
@@ -458,7 +458,7 @@ export function bindMarkdownToolbar(
     const files = [...(e.dataTransfer?.files || [])];
     if (files.length > 0 && projectKey) {
       e.preventDefault();
-      handleFilesInsert(files);
+      void handleFilesInsert(files);
     }
   });
 

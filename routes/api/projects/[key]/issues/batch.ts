@@ -14,7 +14,9 @@ export const POST = defineHandler(async (c) => {
   const body = await parseBody(request);
   const rows: Record<string, unknown>[] = (Array.isArray(body.issues) ? body.issues : [])
     .slice(0, 100)
-    .filter((item: Record<string, unknown>) => String(item.summary || '').trim());
+    .filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item))
+    .map((item) => ({ ...item, summary: typeof item.summary === 'string' ? item.summary.trim() : '' }))
+    .filter((item) => item.summary !== '');
   if (rows.length === 0) return error('登録する課題を入力してください', 400);
   // Required custom fields cannot be filled in from the batch form, so the batch is refused before anything is added.
   const customFields = await mergeCustomFields(env.DB, project.id, {}, {});

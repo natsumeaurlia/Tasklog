@@ -23,6 +23,8 @@ export interface Field {
   lookup?: Lookup;
   /** With `lookup`: values that are sent as they are, such as `not_closed`. */
   keep?: readonly string[];
+  /** With `lookup`: the API takes all of a project's list at once, so the limit on list items does not apply. */
+  whole?: boolean;
   /** One-letter CLI alias. */
   short?: string;
   /** The CLI takes this argument by position, after the path parameters. */

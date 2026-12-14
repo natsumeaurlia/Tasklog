@@ -1,7 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { sendEmail } from 'void/email';
 import type { SendEmailError, SendEmailErrorCode, SendEmailResult } from 'void/email';
-import { safeJsonParse } from './http.ts';
+import { asText, safeJsonParse } from './http.ts';
 import { orm } from './orm.ts';
 import { orgSettings } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
@@ -293,7 +293,7 @@ export function buildNotificationEmail(
     const changeLines = changes.map((c) =>
       c.field && (TEXT_FIELDS.has(c.field) || (hideIssue && c.field === 'custom_fields_json'))
         ? `${c.label}: 変更されました`
-        : `${c.label}: ${String(c.old ?? '')} → ${String(c.new ?? '')}`
+        : `${c.label}: ${asText(c.old)} → ${asText(c.new)}`
     );
     if (changeLines.length > 0) sections.push(`変更内容:\n${changeLines.join('\n')}`);
     if (description && !hideIssue) sections.push(`詳細:\n${absoluteLinks(description.slice(0, 2000), origin)}`);

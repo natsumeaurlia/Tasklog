@@ -11,8 +11,6 @@
   },
   "rules": {
     "no-useless-catch": "error",
-    "typescript/no-base-to-string": "off",
-    "typescript/no-floating-promises": "off",
     "typescript/no-redundant-type-constituents": "off",
     "typescript/no-unnecessary-condition": "error",
     "typescript/no-unnecessary-type-assertion": "error",
@@ -54,6 +52,7 @@
               "routes/api/auth/password-reset/confirm.ts",
               "routes/api/auth/password-reset/index.ts",
               "routes/api/auth/register.ts",
+              "routes/api/auth/share-link.ts",
               "routes/api/auth/sso/callback.ts",
               "routes/api/auth/sso/login.ts",
               "routes/api/bootstrap.ts",
@@ -79,6 +78,12 @@
       "rules": {
         "tasklog/no-feature-flag-env": "error",
         "tasklog/no-unused-env": ["error", { "sources": ["{routes,server,middleware,email,crons}/**/*.ts"] }]
+      }
+    },
+    {
+      "files": ["routes/**", "middleware/**", "email/**", "crons/**", "cli/**", "spec/**", "db/**", "scripts/**", "lint/**"],
+      "rules": {
+        "typescript/no-explicit-any": "error"
       }
     }
   ]

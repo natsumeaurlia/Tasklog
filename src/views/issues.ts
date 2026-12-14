@@ -1,6 +1,8 @@
 import {
   api,
+  asText,
   state,
+  isShareLink,
   esc,
   safeColor,
   toast,
@@ -17,7 +19,7 @@ import {
   toggleAnchoredMenu,
   categoryNamesHtml,
 } from '../api.ts';
-import type { ApiData } from '../api.ts';
+import type { ApiData, ApiError } from '../api.ts';
 import { makeSearchable } from '../searchable-select.ts';
 import { isImeComposing } from '../ime.ts';
 import {
@@ -30,6 +32,8 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
+import { checklistBadgeHtml, checklistItemRowsHtml, expandSubjectLabel, hasChecklistItems, withListedItems } from './checklist-rows.ts';
+import type { ChecklistRowCol } from './checklist-rows.ts';
 
 interface IssueFilter {
   statusId: string;
@@ -52,6 +56,7 @@ interface IssueFilter {
 
 export async function renderIssuesList(container: HTMLElement, projectKey: string) {
   const meta = state.projectMeta;
+  const assignees = meta.filterPeople?.assignee ?? meta.members;
   const sp = new URLSearchParams(location.search);
 
   const filter: IssueFilter = {
@@ -78,8 +83,9 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
   let searchMode: string = 'simple';
   let bulkMode = false;
   let selectedIds = new Set<number>();
-  let expandedParents = new Map<number, ApiData[]>(); // parentId -> children[]
+  let expandedParents = new Map<number, { children: ApiData[]; checklists: ApiData[] }>();
   let activeIssueKey: string | null = null;
+  let loadSeq = 0;
   const visibleCols: Record<string, boolean> = {
     category: true,
     priority: true,
@@ -130,7 +136,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           </div>
           <h3 style="margin:6px 0 10px;font-size:15px;line-height:1.4;">${esc(i.summary)}</h3>
           <div class="flex items-center gap-2 mb-2" style="flex-wrap:wrap;">
-            <select class="form-control" id="slide-status-sel" style="width:auto;height:28px;padding:2px 28px 2px 8px;font-size:12px;">
+            <select class="form-control" id="slide-status-sel" ${isShareLink() ? 'disabled' : ''} style="width:auto;height:28px;padding:2px 28px 2px 8px;font-size:12px;">
               ${optionsHtml(meta.statuses, i.status_id)}
             </select>
             ${i.due_date ? `<span class="text-xs ${isOverdue(i.due_date, i.is_closed) ? 'due-overdue' : 'text-muted'}">期限: ${esc(formatDateWithTime(i.due_date, i.due_time))}${isOverdue(i.due_date, i.is_closed) ? flameIconHtml() : ''}</span>` : ''}
@@ -154,7 +160,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                 ${renderBallPillHtml(i)}
               </div>
               <div class="ball-pass-wrap">
-                <button type="button" class="ball-pass-btn" id="slide-pass-ball-btn" style="height:24px;font-size:11px;">${ICONS.arrowRight} ボールを渡す</button>
+                <button type="button" class="ball-pass-btn" id="slide-pass-ball-btn" data-needs="member" style="height:24px;font-size:11px;">${ICONS.arrowRight} ボールを渡す</button>
               </div>
             </div>
           </div>
@@ -187,7 +193,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                 : '<div class="text-xs text-muted">コメントはまだありません</div>'
             }
           </div>
-          <form id="slide-comment-form">
+          <form id="slide-comment-form" data-needs="member">
             <textarea class="form-control" name="content" style="min-height:64px;" placeholder="コメントを入力..."></textarea>
             <div class="flex justify-between items-center mt-2">
               <span class="text-xs text-muted">Markdown対応</span>
@@ -198,7 +204,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       `;
       panel.querySelector<HTMLElement>('#close-slideover')!.onclick = () => loadSlideover(null);
       bindBallPassButton(panel.querySelector<HTMLElement>('#slide-pass-ball-btn')!, i, meta.members || [], () => {
-        load();
+        void load();
       });
       panel.querySelector<HTMLSelectElement>('#slide-status-sel')!.onchange = async (e: Event) => {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}`, {
@@ -206,7 +212,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           body: { status_id: Number((e.target as HTMLSelectElement).value) },
         });
         toast('状態を更新しました');
-        load();
+        await load();
       };
       panel.querySelector<HTMLFormElement>('#slide-comment-form')!.onsubmit = async (e: SubmitEvent) => {
         e.preventDefault();
@@ -217,7 +223,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           body: { content },
         });
         toast('コメントを登録しました');
-        loadSlideover(i.issue_key);
+        await loadSlideover(i.issue_key);
       };
     } catch (err) {
       panel.innerHTML = `<div class="issue-slideover"><div class="empty-state">${esc((err as Error).message)}</div></div>`;
@@ -279,7 +285,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           toast(`${res.deleted}件の課題を削除しました`);
           selectedIds.clear();
           close();
-          load();
+          await load();
         };
         box.querySelector<HTMLFormElement>('#bulk-form')!.onsubmit = async (e: SubmitEvent) => {
           e.preventDefault();
@@ -295,7 +301,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           toast(res.updated > 0 ? `${res.updated}件の課題を一括更新しました` : '変更された課題はありません');
           selectedIds.clear();
           close();
-          load();
+          await load();
         };
       }
     );
@@ -332,7 +338,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         box.querySelector<HTMLFormElement>('#batch-create-form')!.onsubmit = async (e: SubmitEvent) => {
           e.preventDefault();
           const fd = new FormData(e.target as HTMLFormElement);
-          const lines = String(fd.get('lines') || '')
+          const lines = asText(fd.get('lines'))
             .split('\n')
             .map((s: string) => s.trim())
             .filter(Boolean);
@@ -348,7 +354,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           });
           toast(`${res.created}件の課題を一括登録しました`);
           close();
-          load();
+          await load();
         };
       }
     );
@@ -359,10 +365,34 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     return `aria-sort="${filter.order === 'asc' ? 'ascending' : 'descending'}"`;
   }
 
-  async function load() {
+  async function load(refreshExpanded = true) {
+    const seq = ++loadSeq;
     const qs = buildQuery(true);
     const qsAll = buildQuery(false);
     const data = await api(`/api/projects/${encodeURIComponent(projectKey)}/issues?${qs}`);
+    if (seq !== loadSeq) return;
+    const visibleById = new Map<number, ApiData>(data.issues.map((i: ApiData) => [i.id, i]));
+    for (const id of expandedParents.keys()) {
+      const item = visibleById.get(id);
+      if (!item || (Number(item.child_count || 0) === 0 && !hasChecklistItems(item))) expandedParents.delete(id);
+    }
+    if (refreshExpanded && expandedParents.size > 0) {
+      await Promise.all(
+        [...expandedParents.keys()].map(async (id) => {
+          const item = visibleById.get(id)!;
+          try {
+            const detail = await api(`/api/issues/${encodeURIComponent(item.issue_key)}`);
+            if (seq === loadSeq && expandedParents.has(id)) {
+              expandedParents.set(id, { children: detail.children || [], checklists: detail.checklists || [] });
+            }
+          } catch (err) {
+            if (seq === loadSeq) expandedParents.delete(id);
+            if ((err as ApiError).status !== 404) toast((err as Error).message, 'error');
+          }
+        })
+      );
+      if (seq !== loadSeq) return;
+    }
     const total = Number(data.total || 0);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const startNum = total === 0 ? 0 : (filter.page - 1) * pageSize + 1;
@@ -392,15 +422,15 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           <div class="pagination-bar">${pageButtons.join('')}</div>
           ${
             bulkMode && selectedIds.size > 0
-              ? `<button type="button" class="btn btn-primary btn-xs" data-issues-action="bulk-edit">${ICONS.edit} 選択中 (${selectedIds.size}件) を編集</button>`
+              ? `<button type="button" class="btn btn-primary btn-xs" data-issues-action="bulk-edit" data-needs="member">${ICONS.edit} 選択中 (${selectedIds.size}件) を編集</button>`
               : ''
           }
         </div>
         <div class="flex items-center gap-2" style="position:relative;">
-          <button type="button" class="btn-pill ${bulkMode ? 'active' : ''}" data-issues-action="toggle-bulk">${ICONS.bulk} まとめて操作</button>
-          <button type="button" class="btn-pill" data-issues-action="batch-create">${ICONS.upload} 一括登録</button>
+          <button type="button" class="btn-pill ${bulkMode ? 'active' : ''}" data-issues-action="toggle-bulk" data-needs="member">${ICONS.bulk} まとめて操作</button>
+          <button type="button" class="btn-pill" data-issues-action="batch-create" data-needs="member">${ICONS.upload} 一括登録</button>
           <button type="button" class="btn-pill" data-issues-action="columns">${ICONS.sliders} 表示設定</button>
-          <button type="button" class="btn-circle" data-issues-action="more" title="エクスポート・その他">${ICONS.dots}</button>
+          <button type="button" class="btn-circle" data-issues-action="more" data-needs="member" title="エクスポート・その他">${ICONS.dots}</button>
         </div>
       </div>
     `;
@@ -409,6 +439,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       const overdue = isOverdue(i.due_date, i.is_closed);
       const isExpanded = expandedParents.has(i.id);
       const hasChildren = Number(i.child_count || 0) > 0;
+      const hasItems = hasChecklistItems(i);
       const doneChildren = Number(i.child_closed_count || 0);
       return `
         <tr class="${selectedIds.has(i.id) ? 'row-selected' : ''} ${isChildRow ? 'child-expanded-row' : ''}" data-row-key="${esc(i.issue_key)}">
@@ -421,8 +452,8 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           }
           <td style="width:24px;padding-right:0;text-align:center;" data-stop-row-click>
             ${
-              hasChildren && !isChildRow
-                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="子課題を展開">${isExpanded ? '⌄' : '›'}</button>`
+              (hasChildren || hasItems) && !isChildRow
+                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="${expandSubjectLabel(hasChildren, hasItems)}を展開">${isExpanded ? '⌄' : '›'}</button>`
                 : isChildRow
                   ? '<span class="text-muted">↳</span>'
                   : ''
@@ -437,9 +468,10 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
               <a href="/view/${esc(i.issue_key)}" data-nav="/view/${esc(i.issue_key)}" style="color:#222;">${esc(i.summary)}</a>
             </div>
             ${
-              hasChildren || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
+              hasChildren || hasItems || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
                 ? `<div class="issue-people-meta-inline">
                     ${hasChildren ? `<span class="subtask-badge" style="margin:0;" title="子課題">${ICONS.subtask} ${doneChildren}/${i.child_count}</span>` : ''}
+                    ${hasItems ? checklistBadgeHtml(i, 'margin:0;') : ''}
                     ${renderBallMiniHtml(i)}
                     ${renderReviewerMiniHtml(i)}
                   </div>`
@@ -469,13 +501,42 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       `;
     };
 
+    const itemCols: ChecklistRowCol[] = [
+      { attrs: 'style="width:88px;"' },
+      { attrs: 'style="width:128px;"' },
+      { kind: 'summary', attrs: 'style="min-width:240px;"' },
+      { kind: 'assignee', attrs: 'style="width:150px;white-space:nowrap;"' },
+      { attrs: 'style="width:104px;"' },
+      ...(visibleCols.category ? [{}] : []),
+      ...(visibleCols.priority ? [{}] : []),
+      ...(visibleCols.milestone ? [{}] : []),
+      ...(visibleCols.created ? [{}] : []),
+      ...(visibleCols.start_date ? [{ kind: 'start' as const, attrs: 'class="text-xs text-muted" style="white-space:nowrap;"' }] : []),
+      ...(visibleCols.due_date
+        ? [
+            {
+              kind: 'due' as const,
+              attrs: 'class="text-xs text-muted" style="white-space:nowrap;"',
+              overdueAttrs: 'class="text-xs due-overdue" style="white-space:nowrap;"',
+            },
+          ]
+        : []),
+      ...(visibleCols.updated ? [{}] : []),
+    ];
+
     const tableRowsHtml = data.issues.length
       ? data.issues
           .map((i: ApiData) => {
-            const parentHtml = renderIssueRow(i, false);
-            const children = expandedParents.get(i.id);
-            const childHtml = children ? children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
-            return parentHtml + childHtml;
+            const opened = expandedParents.get(i.id);
+            const childrenHtml = opened ? opened.children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
+            const itemsHtml = opened
+              ? checklistItemRowsHtml(opened.checklists, i.is_closed, {
+                  trAttrs: `class="child-expanded-row checklist-item-row" data-row-key="${esc(i.issue_key)}"`,
+                  leadHtml: `${bulkMode ? '<td style="width:30px;" data-stop-row-click></td>' : ''}<td style="width:24px;padding-right:0;text-align:center;"><span class="text-muted">↳</span></td>`,
+                  cols: itemCols,
+                })
+              : '';
+            return renderIssueRow(withListedItems(i, opened?.checklists), false) + childrenHtml + itemsHtml;
           })
           .join('')
       : `<tr><td colspan="14"><div class="empty-state">条件に一致する課題はありません</div></td></tr>`;
@@ -495,7 +556,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           </div>
           <div class="flex gap-2">
             <button type="button" class="btn-pill" id="copy-short-url">${ICONS.link} URLをコピー</button>
-            <button type="button" class="btn-pill" id="save-filter-btn">${ICONS.filterPlus} 検索条件を保存</button>
+            <button type="button" class="btn-pill" id="save-filter-btn" data-needs="member">${ICONS.filterPlus} 検索条件を保存</button>
           </div>
         </div>
 
@@ -538,9 +599,9 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                 <select class="form-control" id="f-assignee">
                   <option value=""></option>
                   <option value="unassigned" ${filter.assigneeId === 'unassigned' ? 'selected' : ''}>未設定</option>
-                  ${optionsHtml(meta.members, filter.assigneeId)}
+                  ${optionsHtml(assignees, filter.assigneeId)}
                 </select>
-                <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="f-assignee-me" title="自分が担当">${ICONS.me}</button>
+                <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="f-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
               </div>
             </div>
             <div class="filter-field">
@@ -558,18 +619,18 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                   </div>
                   <div class="filter-field">
                     <label for="f-creator">登録者</label>
-                    <select class="form-control" id="f-creator"><option value=""></option>${optionsHtml(meta.members, filter.creatorId)}</select>
+                    <select class="form-control" id="f-creator"><option value=""></option>${optionsHtml(meta.filterPeople?.creator ?? meta.members, filter.creatorId)}</select>
                   </div>
                   <div class="filter-field">
                     <label for="f-reviewer">確認者</label>
-                    <select class="form-control" id="f-reviewer"><option value=""></option>${optionsHtml(meta.members, filter.reviewerId)}</select>
+                    <select class="form-control" id="f-reviewer"><option value=""></option>${optionsHtml(meta.filterPeople?.reviewer ?? meta.members, filter.reviewerId)}</select>
                   </div>
                   <div class="filter-field">
                     <label for="f-ball">ボール持ち</label>
                     <select class="form-control" id="f-ball">
                       <option value=""></option>
                       <option value="unassigned" ${filter.ballHolderId === 'unassigned' ? 'selected' : ''}>未設定</option>
-                      ${optionsHtml(meta.members, filter.ballHolderId)}
+                      ${optionsHtml(meta.filterPeople?.ballHolder ?? meta.members, filter.ballHolderId)}
                     </select>
                   </div>
                   <div class="filter-field">
@@ -626,26 +687,26 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     // Bind filter controls
     container.querySelector<HTMLElement>('#toggle-search-panel')!.onclick = () => {
       searchOpen = !searchOpen;
-      load();
+      void load(false);
     };
     container.querySelectorAll<HTMLElement>('[data-smode]').forEach((b) => {
       b.onclick = () => {
         searchMode = b.dataset.smode!;
-        load();
+        void load(false);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-f-status]').forEach((b) => {
       b.onclick = () => {
         filter.statusId = b.dataset.fStatus!;
         filter.page = 1;
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-f-pc]').forEach((b) => {
       b.onclick = () => {
         filter.parentChild = b.dataset.fPc!;
         filter.page = 1;
-        load();
+        void load();
       };
     });
 
@@ -655,7 +716,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         el.onchange = (e: Event) => {
           filter[key] = (e.target as HTMLInputElement).value;
           filter.page = 1;
-          load();
+          void load();
         };
     };
     const searchable = (sel: string, avatarColors?: Map<string, string>) => {
@@ -663,7 +724,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       if (el) makeSearchable(el, avatarColors);
     };
     searchable('#f-ms');
-    searchable('#f-assignee', new Map(meta.members.map((m: ApiData) => [String(m.id), m.avatar_color])));
+    searchable('#f-assignee', new Map(assignees.map((m: ApiData) => [String(m.id), m.avatar_color])));
 
     bindSel('#f-type', 'issueTypeId');
     bindSel('#f-cat', 'categoryId');
@@ -680,7 +741,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       const myId = String(state.user?.id || '');
       filter.assigneeId = String(filter.assigneeId) === myId ? '' : myId;
       filter.page = 1;
-      load();
+      void load();
     };
 
     const kwInput = container.querySelector<HTMLInputElement>('#f-keyword')!;
@@ -689,7 +750,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       if (e.key === 'Enter') {
         filter.keyword = kwInput.value.trim();
         filter.page = 1;
-        load();
+        void load();
       }
     };
     const resetBtn = container.querySelector<HTMLElement>('#f-reset-btn');
@@ -711,7 +772,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           keyword: '',
           page: 1,
         });
-        load();
+        void load();
       };
     }
 
@@ -743,7 +804,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     onAction('toggle-bulk', () => {
       bulkMode = !bulkMode;
       if (!bulkMode) selectedIds.clear();
-      load();
+      void load(false);
     });
     onAction('bulk-edit', openBulkModal);
     onAction('batch-create', openBatchCreateModal);
@@ -779,7 +840,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         cb.onchange = () => {
           visibleCols[cb.dataset.colToggle!] = cb.checked;
           menu.remove();
-          load();
+          void load(false);
         };
       });
     });
@@ -804,7 +865,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           filter.sort = col;
           filter.order = 'asc';
         }
-        load();
+        void load();
       };
     });
 
@@ -814,12 +875,11 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         const pid = Number(btn.dataset.expandParent);
         if (expandedParents.has(pid)) {
           expandedParents.delete(pid);
-          load();
         } else {
           const detail = await api(`/api/issues/${encodeURIComponent(btn.dataset.parentKey!)}`);
-          expandedParents.set(pid, detail.children || []);
-          load();
+          expandedParents.set(pid, { children: detail.children || [], checklists: detail.checklists || [] });
         }
+        await load(false);
       };
     });
 
@@ -829,7 +889,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       chkAll.onchange = () => {
         if (chkAll.checked) data.issues.forEach((i: ApiData) => selectedIds.add(i.id));
         else selectedIds.clear();
-        load();
+        void load(false);
       };
     }
     container.querySelectorAll<HTMLInputElement>('.issue-chk').forEach((cb) => {
@@ -837,7 +897,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         const id = Number(cb.dataset.chkId);
         if (cb.checked) selectedIds.add(id);
         else selectedIds.delete(id);
-        load();
+        void load(false);
       };
     });
 
@@ -846,11 +906,11 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       tr.style.cursor = 'pointer';
       tr.onclick = (e: MouseEvent) => {
         if ((e.target as Element | null)?.closest('a, input, button, label, [data-stop-row-click]')) return;
-        loadSlideover(tr.dataset.rowKey!);
+        void loadSlideover(tr.dataset.rowKey!);
       };
     });
 
-    if (activeIssueKey) loadSlideover(activeIssueKey);
+    if (activeIssueKey) void loadSlideover(activeIssueKey);
   }
 
   await load();

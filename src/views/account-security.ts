@@ -144,7 +144,7 @@ export async function renderMfaTab(pane: HTMLElement): Promise<void> {
     `;
     pane.querySelector<HTMLElement>('#mfa-start')!.onclick = () => {
       pane.querySelector<HTMLElement>('.mfa-status-card')!.hidden = true;
-      renderMfaEnrolment(pane.querySelector<HTMLElement>('#mfa-enrolment')!, reload, reload);
+      void renderMfaEnrolment(pane.querySelector<HTMLElement>('#mfa-enrolment')!, reload, reload);
     };
     return;
   }

@@ -84,6 +84,16 @@ const P_DOC: Fields = { project, document: id('ドキュメント') };
 const AT: Fields = { attachment: id('ファイル') };
 const FSHARE_TOKEN: Fields = { token: reqStr('ファイルの共有リンクのトークン') };
 const P_COMMENT: Fields = { issue, comment: id('コメント') };
+const P_CHECKLIST: Fields = { issue, checklist: id('チェックリスト（課題詳細の checklists[].id）') };
+const P_CHECKLIST_ITEM: Fields = { issue, item: id('チェックリストの項目（課題詳細の checklists[].items[].id）') };
+const checklistItemFields: Fields = {
+  checked: bool('完了にする'),
+  assignee_id: lk('integer', '担当者（null で未設定。CLI では 0）', 'user', 'assignee'),
+  start_date: str('開始日（YYYY-MM-DD。空文字で未設定）'),
+  due_date: str('期限日（YYYY-MM-DD。空文字で未設定）'),
+  start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
+};
 const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
 const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
 const CLI_AUTH_CODE: Fields = { code: reqStr('確認コード（例: WDJB-MJHT）') };
@@ -177,6 +187,12 @@ const SECTIONS = [
     get('auth.bootstrap', '/api/bootstrap', '画面の初期表示に使う情報を取得する', {
       description: 'GET /api/auth/me と同じ内容を返す。',
       access: 'public',
+    }),
+    post('auth.shareLink', `${AUTH}/share-link`, 'プロジェクトの共有リンクを開く', {
+      description:
+        'そのリンクのプロジェクトだけを開ける HttpOnly Cookie（12時間）を返す。パスワード付きのリンクでパスワードを省くと 401 PASSWORD_REQUIRED、誤りが続くと 429 になる。ログイン中なら Cookie は返さず、そのプロジェクトに参加していれば project_key だけを返し、参加していなければ 409 SIGNED_IN になる。',
+      access: 'token',
+      body: { token: reqStr('プロジェクトの共有リンクのトークン'), password: str('共有リンクのパスワード') },
     }),
     patch('auth.updateMe', ME, '自分のプロフィールを更新する、または API キーを再発行する', {
       body: {
@@ -381,6 +397,10 @@ const SECTIONS = [
         milestoneId: int('マイルストーンID', { arg: 'milestone_id' }),
         statusIds: str('状態IDをカンマ区切りで指定', { arg: 'status_ids' }),
         includeClosed: str('false を指定すると完了した課題を除く', { arg: 'include_closed', enum: ['true', 'false'] }),
+        checklistItems: str(
+          'true を指定すると、日付のあるチェックリストの項目も checklistItems に返す（1,000 件まで）。日付の無い課題でも、日付のある項目を持つものは issues に入る。CLI の表に出るのは課題だけで、項目は --json で出る',
+          { arg: 'checklist_items', enum: ['true', 'false'] }
+        ),
       },
       cli: 'gantt',
       tool: 'get_gantt',
@@ -469,6 +489,22 @@ const SECTIONS = [
       tool: 'get_project_home',
     }),
     pj('POST', 'projects.pin', '/pin', 'プロジェクトのピン留めを切り替える'),
+    pj('GET', 'projects.shares.list', '/shares', 'プロジェクトの共有リンクの一覧を取得する', {
+      description: 'プロジェクト管理者が利用できる。URL はハッシュしか保存しないため返さない。',
+      cli: 'project shares',
+      list: ls('links', 'id', 'has_password', 'created_by_name', 'created_at'),
+    }),
+    pj('POST', 'projects.shares.create', '/shares', 'プロジェクトの共有リンクを発行する', {
+      description:
+        'ログインせずにプロジェクトを閲覧できる URL を発行する。URL（token、share_path、share_url）は発行時にだけ返す。プロジェクト管理者が利用できる。',
+      body: { password: str('開くためのパスワード（8〜128文字）。省略時はリンクを知っている全員が開ける') },
+      cli: 'project share',
+    }),
+    pj('DELETE', 'projects.shares.delete', '/shares/{share}', 'プロジェクトの共有リンクを削除する', {
+      description: 'そのリンクで開いている人は、次の操作から開けなくなる。',
+      params: { project, share: id('プロジェクトの共有リンク') },
+      cli: 'project unshare',
+    }),
     pj('POST', 'members.add', '/members', 'プロジェクトにメンバーを追加する、または権限を変更する', {
       body: { user_id: reqInt('ユーザー', { arg: 'user', lookup: 'user' }), role: str('権限。省略時は member', { enum: ROLES }) },
       cli: 'member add',
@@ -479,9 +515,21 @@ const SECTIONS = [
       cli: 'member remove',
     }),
     pj('POST', 'categories.create', '/categories', 'カテゴリーを追加する', {
-      body: { name: reqStr('カテゴリー名') },
+      body: { name: reqStr('カテゴリー名'), color: str('色（#RRGGBB）。省略時は色なし') },
       cli: 'category add',
       tool: 'add_category',
+    }),
+    pj('PATCH', 'categories.update', '/categories/{category}', 'カテゴリーを編集する', {
+      description: '送った項目だけを変える。',
+      params: { project, category: id('カテゴリー', 'category') },
+      body: { name: str('カテゴリー名'), color: str('色（#RRGGBB）。空文字で色なし') },
+      cli: 'category edit',
+    }),
+    pj('PUT', 'categories.reorder', '/categories/order', 'カテゴリーを並べ替える', {
+      description:
+        'プロジェクトの全部のカテゴリーを、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。そのときの一覧は current に入る。ids が空、または同じ ID を 2 度含むときは 400。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部のカテゴリー', 'category', 'ids', { required: true, whole: true }) },
+      cli: 'category reorder',
     }),
     pj('DELETE', 'categories.delete', '/categories/{category}', 'カテゴリーを削除する', {
       params: { project, category: id('カテゴリー', 'category') },
@@ -502,8 +550,30 @@ const SECTIONS = [
       cli: 'milestone remove',
     }),
     pj('POST', 'statuses.create', '/statuses', '状態を追加する', {
-      body: { name: reqStr('状態名'), color: str('色（#RRGGBB）'), is_closed: bool('完了として扱う') },
+      body: {
+        name: reqStr('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+      },
       cli: 'status add',
+    }),
+    pj('PATCH', 'statuses.update', '/statuses/{status}', '状態を編集する', {
+      description: '送った項目だけを変える。完了扱いを変えると、期限切れの表示と未完了の件数が変わる。',
+      params: { project, status: id('状態', 'status') },
+      body: {
+        name: str('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+      },
+      cli: 'status edit',
+    }),
+    pj('PUT', 'statuses.reorder', '/statuses/order', '状態を並べ替える', {
+      description:
+        'プロジェクトの全部の状態を、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。そのときの一覧は current に入る。ids が空、または同じ ID を 2 度含むときは 400。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部の状態', 'status', 'ids', { required: true, whole: true }) },
+      cli: 'status reorder',
     }),
     pj('DELETE', 'statuses.delete', '/statuses/{status}', '状態を削除する', {
       params: { project, status: id('状態', 'status') },
@@ -735,6 +805,37 @@ const SECTIONS = [
     }),
     del('relations.delete', `${ISS}/relations/{relation}`, '関連課題を外す', {
       params: { issue, relation: id('関連（課題詳細の relations[].relation_id）') },
+    }),
+    post('issues.checklists.create', `${ISS}/checklists`, 'チェックリストを追加する', {
+      description: '課題の最後にチェックリストを追加する。返り値の checklists は課題のチェックリスト全体。',
+      params: IS,
+      body: { title: reqStr('チェックリスト名', { arg: 'title' }) },
+      cli: 'issue checklist add',
+    }),
+    patch('issues.checklists.update', `${ISS}/checklists/{checklist}`, 'チェックリストを編集する', {
+      params: P_CHECKLIST,
+      body: { title: str('チェックリスト名'), position: int('並び順（0 から）') },
+      cli: 'issue checklist edit',
+    }),
+    del('issues.checklists.delete', `${ISS}/checklists/{checklist}`, 'チェックリストを項目ごと削除する', {
+      params: P_CHECKLIST,
+      cli: 'issue checklist delete',
+    }),
+    post('issues.checklists.items.create', `${ISS}/checklists/{checklist}/items`, 'チェックリストに項目を追加する', {
+      description: 'チェックリストの最後に項目を追加する。課題の更新日時・変更履歴・通知は変わらない。',
+      params: P_CHECKLIST,
+      body: { content: reqStr('項目の内容', { arg: 'content' }), ...checklistItemFields },
+      cli: 'issue checklist add-item',
+    }),
+    patch('issues.checklists.items.update', `${ISS}/checklist-items/{item}`, 'チェックリストの項目を編集する', {
+      description: '送った項目だけを変える。完了の切り替えでは課題の更新日時・変更履歴・通知は変わらない。',
+      params: P_CHECKLIST_ITEM,
+      body: { content: str('項目の内容'), ...checklistItemFields, position: int('並び順（0 から）') },
+      cli: 'issue checklist edit-item',
+    }),
+    del('issues.checklists.items.delete', `${ISS}/checklist-items/{item}`, 'チェックリストの項目を削除する', {
+      params: P_CHECKLIST_ITEM,
+      cli: 'issue checklist delete-item',
     }),
     post('issues.watch', `${ISS}/watch`, '課題のウォッチを切り替える', {
       params: IS,
@@ -1047,6 +1148,15 @@ const SECTIONS = [
         ai_enabled: bool('AI アシスタントを有効にする'),
       },
     }),
+    get('org.updates', '/api/org/updates', '更新候補と実行履歴を確認する（更新を許可された管理者のブラウザーのみ）', { access: 'session' }),
+    post('org.updateNotice', '/api/org/updates/notice', '更新候補の初回案内を取得する（更新を許可された管理者のブラウザーのみ）', {
+      access: 'session',
+      body: { candidateId: reqStr('更新候補の ID') },
+    }),
+    post('org.applyUpdate', '/api/org/updates/apply', '登録済みの環境を更新する（更新を許可された管理者のブラウザーのみ）', {
+      access: 'session',
+      body: { candidateId: reqStr('更新候補の ID') },
+    }),
     get('org.auditLogs', '/api/org/audit-logs', '監査ログ（最新200件）を取得する', {
       access: 'admin',
       query: {
@@ -1094,7 +1204,16 @@ const SECTIONS = [
         project: obj('単体インポート時のプロジェクト定義'),
         projects: f('object[]', '複数プロジェクト一括インポート時のバンドル配列'),
         users: f('object[]', 'エクスポート元ユーザーの一覧'),
+        space_admins: f('object[]', 'プロジェクトメンバー外のスペース管理者の一覧（一括インポートでは projects の各要素に置く）'),
+        authors: f('object[]', 'メンバー外の課題作成者・コメント投稿者の一覧（一括インポートでは projects の各要素に置く）'),
         user_links: obj('エクスポート元ユーザー ref から Tasklog ユーザー ID（または null）への対応表'),
+        expected_user_links: obj(
+          'user_links に指定のない ref がメールで自動一致するはずの Tasklog ユーザー ID（一致先が変わっていれば取り込みを中止する。user_links に数値か null のある ref には使わない）'
+        ),
+        override_user_links: f(
+          'string[]',
+          '数値の user_links[ref] があるときだけ効き、エクスポート元がゲストでも project_role どおりに取り込む ref の一覧'
+        ),
         issueTypes: f('object[]', '種別の一覧'),
         statuses: f('object[]', '状態の一覧'),
         categories: f('object[]', 'カテゴリーの一覧'),

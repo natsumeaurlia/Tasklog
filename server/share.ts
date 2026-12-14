@@ -1,5 +1,5 @@
 import { eq } from 'drizzle-orm';
-import { randomHex, sha256Hex } from './auth.ts';
+import { randomHex, sha256Hex, verifyPassword } from './auth.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { sanitizeDisplayName } from './email.ts';
@@ -8,9 +8,12 @@ import { PRIORITY_MAP } from './issues.ts';
 import { reindexIssue } from './jp-search.ts';
 import { orm } from './orm.ts';
 import { parseBoolFlag } from './projects.ts';
+import { clientRateKey, consumeRateLimit, rateLimitError, refundRateLimits } from './rate-limit.ts';
+import { constantTimeEqual } from './totp.ts';
 import { issueComments, issues } from './schema.ts';
 import type { Env, IssueShareLinkRow, IssueWatcherRow, RequestBody, ShareApprovalStatus } from './types.ts';
 
+export const SHARE_COOKIE_MAX_AGE_SEC = 12 * 60 * 60;
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
 const AUTHOR_NAME_MAX = 80;
 const COMMENT_CONTENT_MAX = 10000;
@@ -231,9 +234,7 @@ function shareNotFound(): Response {
 }
 
 function validateAuthorName(raw: unknown): { value: string; problem: null } | { value: null; problem: Response } {
-  const authorName = String(raw || '')
-    .replace(/\p{Cc}+/gu, ' ')
-    .trim();
+  const authorName = (typeof raw === 'string' ? raw : '').replace(/\p{Cc}+/gu, ' ').trim();
   if (!authorName) return { value: null, problem: error('お名前を入力してください', 400, 'INVALID_INPUT') };
   if (authorName.length > AUTHOR_NAME_MAX) {
     return { value: null, problem: error(`お名前は${AUTHOR_NAME_MAX}文字以内で入力してください`, 400, 'INVALID_INPUT') };
@@ -490,4 +491,47 @@ export async function handlePublicShareApprove(
       updated_at: now,
     },
   });
+}
+
+// Only the server knows the salted password hash, so no one else can compute the proof for a password link.
+// The issue time is included so a copied cookie stops working when the browser would have dropped it.
+const shareProof = (token: string, passwordHash: string | null, issuedSec: string) => sha256Hex(`${token}:${passwordHash}:${issuedSec}`);
+
+export async function issueShareProof(token: string, passwordHash: string | null): Promise<string> {
+  const issuedSec = String(Math.floor(Date.now() / 1000));
+  return `${issuedSec}.${await shareProof(token, passwordHash, issuedSec)}`;
+}
+
+export async function verifyShareProof(token: string, passwordHash: string | null, issuedSec: string, hash: string): Promise<boolean> {
+  const age = Date.now() / 1000 - Number(issuedSec);
+  // The next request may reach a Worker whose clock runs a little behind the one that issued the cookie.
+  return age > -60 && age < SHARE_COOKIE_MAX_AGE_SEC && constantTimeEqual(hash, await shareProof(token, passwordHash, issuedSec));
+}
+
+export async function sharePasswordRefusal(
+  db: D1Database,
+  request: Request,
+  bucket: string,
+  passwordHash: string,
+  password: unknown
+): Promise<Response | null> {
+  // Counted before checking the password to block parallel bursts, and refunded on match; IP first so one address cannot drain the link budget.
+  const rules = [
+    { key: `${bucket}:${clientRateKey(request)}`, limit: 10, windowSec: 900 },
+    { key: bucket, limit: 100, windowSec: 900 },
+  ];
+  const taken = [];
+  for (const rule of rules) {
+    const used = await consumeRateLimit(db, rule);
+    taken.push({ key: rule.key, resetAt: used.resetAt });
+    if (!used.allowed) {
+      await refundRateLimits(db, taken);
+      return rateLimitError(used.retryAfterSec, 'パスワードの試行が多すぎます。しばらく待ってから再試行してください。');
+    }
+  }
+  if (typeof password !== 'string' || !password || password.length > 128 || !(await verifyPassword(password, passwordHash))) {
+    return error('パスワードが正しくありません', 401, 'INVALID_PASSWORD');
+  }
+  await refundRateLimits(db, taken);
+  return null;
 }

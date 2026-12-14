@@ -14,6 +14,7 @@ import * as teamMemberRoute from '../../routes/api/teams/[id]/members/[userId].t
 import * as teamMembersRoute from '../../routes/api/teams/[id]/members/index.ts';
 import * as teamsRoute from '../../routes/api/teams/index.ts';
 import { ipAllowed } from '../../server/ip-guard.ts';
+import { requestHeaders, requestUrl } from '../helpers/fetch.ts';
 import { sessionCookieFor, seededEnv, startLocalServer, userIdOf } from '../helpers/org.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -82,6 +83,38 @@ describe('organization settings API', () => {
       audit.map((a) => a.target),
       ['session_timeout_days, password_min_length', 'password_min_length']
     );
+  });
+
+  it('rejects non-string objects for URL and list settings instead of clearing stored values', async () => {
+    const { app, asAdmin, patchOrg } = await orgApp();
+    const initial = await patchOrg({
+      ai_api_url: 'https://llm.internal.example/v1/chat/completions',
+      sso_userinfo_url: 'https://idp.example/userinfo',
+      email_allowed_domains: ['example.com'],
+      allowed_ips: ['127.0.0.1/32'],
+    });
+    assert.equal(initial.status, 200);
+
+    const invalidPayloads: Record<string, unknown>[] = [
+      { ai_api_url: { bad: 1 } },
+      { sso_userinfo_url: { bad: 1 } },
+      { email_allowed_domains: { bad: 1 } },
+      { email_allowed_domains: [{ bad: 1 }] },
+      { allowed_ips: { bad: 1 } },
+      { ai_model: { bad: 1 } },
+      { ai_api_key: { bad: 1 } },
+    ];
+    for (const body of invalidPayloads) {
+      const res = await patchOrg(body);
+      assert.equal(res.status, 400, JSON.stringify(body));
+      assert.equal(res.data.error.code, 'INVALID_SETTING');
+    }
+
+    const after = await app.request('/api/org', { headers: asAdmin });
+    assert.equal(after.data.org.ai_api_url, 'https://llm.internal.example/v1/chat/completions');
+    assert.equal(after.data.org.sso_userinfo_url, 'https://idp.example/userinfo');
+    assert.deepEqual(after.data.org.email_allowed_domains, ['example.com']);
+    assert.deepEqual(after.data.org.allowed_ips, ['127.0.0.1/32']);
   });
 });
 
@@ -250,8 +283,8 @@ describe('space settings', () => {
     const sentTokens: (string | null)[] = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (!String(input).startsWith('https://api.github.com/')) return realFetch(input, init);
-      sentTokens.push(new Headers(init?.headers).get('Authorization'));
+      if (!requestUrl(input).startsWith('https://api.github.com/')) return realFetch(input, init);
+      sentTokens.push(requestHeaders(input, init).get('Authorization'));
       return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
     }) as typeof fetch;
     try {

@@ -19,6 +19,7 @@ import type { Connection, Io } from '../../cli/src/io.ts';
 import { main } from '../../cli/src/main.ts';
 import { ApiError, UsageError } from '../../spec/client.ts';
 import type { ApiRequest, Transport } from '../../spec/client.ts';
+import { requestUrl } from '../helpers/fetch.ts';
 import { createMemoryDb, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 import type { RouteApp } from '../helpers/route-app.ts';
@@ -415,7 +416,7 @@ describe('tasklog import backlog CLI', () => {
     try {
       let nextResponse = refusedSameOrigin;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-        seenCalls.push({ url: String(input), redirect: init?.redirect });
+        seenCalls.push({ url: requestUrl(input), redirect: init?.redirect });
         return nextResponse;
       }) as typeof fetch;
       await assert.rejects(

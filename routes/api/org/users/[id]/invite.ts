@@ -24,7 +24,7 @@ export const POST = defineHandler(async (c) => {
   const token = randomHex(32);
   const expires = sqlTime(Date.now() + INVITE_TTL_MS);
   const res = await env.DB.prepare(
-    "UPDATE users SET invite_token_hash = ?, invite_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'invited'"
+    "UPDATE users SET invite_token_hash = ?, invite_expires_at = ?, updated_at = ? WHERE id = ? AND status = 'invited' AND import_staging = 0"
   )
     .bind(await sha256Hex(token), expires, nowSql(), Number(id))
     .run();

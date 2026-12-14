@@ -25,7 +25,7 @@ export const GET = defineHandler(async (c) => {
   if (denied) return denied;
   const { results } = await env.DB.prepare(
     `SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at, mfa_enabled_at IS NOT NULL AS two_step
-       FROM users WHERE status = ? ORDER BY id ASC`
+       FROM users WHERE status = ? AND import_staging = 0 ORDER BY id ASC`
   )
     .bind(status)
     .all<UserListItem & { two_step: number }>();

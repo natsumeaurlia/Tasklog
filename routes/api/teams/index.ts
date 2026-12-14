@@ -1,22 +1,25 @@
+import { asc, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAdmin, requireAuth } from '#server/auth.ts';
 import { json, error, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { teamMembers, teams, users } from '#server/schema.ts';
 import { activeUserIds } from '#server/teams.ts';
-import type { TeamMemberRow, TeamRow, UserRow } from '#server/types.ts';
-
-type TeamMemberItem = Pick<TeamMemberRow, 'team_id'> & Pick<UserRow, 'id' | 'name' | 'email' | 'avatar_color'>;
 
 export const GET = defineHandler(async (c) => {
   const { denied } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  const { results: teams } = await c.env.DB.prepare('SELECT * FROM teams ORDER BY name ASC').all<TeamRow>();
-  const { results: members } = await c.env.DB.prepare(
-    `SELECT tm.team_id, u.id, u.name, u.email, u.avatar_color
-       FROM team_members tm JOIN users u ON u.id = tm.user_id ORDER BY u.name ASC`
-  ).all<TeamMemberItem>();
-  const byTeam: Partial<Record<number, TeamMemberItem[]>> = {};
+  const db = orm(c.env.DB);
+  const list = await db.select().from(teams).orderBy(asc(teams.name));
+  const { id, name, email, avatar_color } = users;
+  const members = await db
+    .select({ team_id: teamMembers.team_id, id, name, email, avatar_color })
+    .from(teamMembers)
+    .innerJoin(users, eq(id, teamMembers.user_id))
+    .orderBy(asc(name));
+  const byTeam: Partial<Record<number, typeof members>> = {};
   for (const m of members) (byTeam[m.team_id] ??= []).push(m);
-  return json({ teams: teams.map((t) => ({ ...t, members: byTeam[t.id] || [] })) });
+  return json({ teams: list.map((t) => ({ ...t, members: byTeam[t.id] || [] })) });
 });
 
 export const POST = defineHandler(async (c) => {
@@ -25,16 +28,15 @@ export const POST = defineHandler(async (c) => {
   const body = await parseBody(c.req.raw);
   const name = String(body.name || '').trim();
   if (!name) return error('チーム名を入力してください', 400);
-  if (await c.env.DB.prepare('SELECT id FROM teams WHERE name = ?').bind(name).first()) {
+  const db = orm(c.env.DB);
+  if (await db.select({ id: teams.id }).from(teams).where(eq(teams.name, name)).get()) {
     return error(`チーム「${name}」は既にあります`, 409, 'TEAM_EXISTS');
   }
   const memberIds = await activeUserIds(c.env.DB, Array.isArray(body.member_ids) ? body.member_ids : []);
-  const res = await c.env.DB.prepare('INSERT INTO teams (name, description) VALUES (?, ?)')
-    .bind(name, String(body.description || ''))
-    .run();
+  const res = await db.insert(teams).values({ name, description: String(body.description || '') });
   const teamId = res.meta.last_row_id;
   for (const uid of memberIds) {
-    await c.env.DB.prepare('INSERT OR IGNORE INTO team_members (team_id, user_id) VALUES (?, ?)').bind(teamId, uid).run();
+    await db.insert(teamMembers).values({ team_id: teamId, user_id: uid }).onConflictDoNothing();
   }
   return json({ team: { id: teamId, name, description: String(body.description || '') } }, 201);
 });

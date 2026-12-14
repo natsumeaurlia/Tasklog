@@ -64,6 +64,10 @@ function settingAdded(action: string, label: string, field: string): AuditEntry 
   return { category: 'project', action, target: (s) => inProject(s, named(label, s.result?.[field]?.name, s.result?.[field]?.id)) };
 }
 
+function settingUpdated(action: string, label: string, field: string): AuditEntry {
+  return { category: 'project', action, target: (s) => inProject(s, named(label, s.result?.[field]?.name, s.params.id)) };
+}
+
 function settingRemoved(action: string, label: string): AuditEntry {
   return { category: 'project', action, target: (s) => inProject(s, numbered(label, s.params.id)) };
 }
@@ -116,6 +120,13 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
     ])
   ),
 
+  'PATCH /api/projects/:key/statuses/:id': settingUpdated('状態を更新', '状態', 'status'),
+  'PATCH /api/projects/:key/categories/:id': settingUpdated('カテゴリーを更新', 'カテゴリー', 'category'),
+  'PUT /api/projects/:key/statuses/order': proj('状態を並べ替え'),
+  'PUT /api/projects/:key/categories/order': proj('カテゴリーを並べ替え'),
+  'POST /api/projects/:key/shares': proj('プロジェクト共有リンクを作成', (s) => inProject(s, numbered('共有リンク', s.result?.link?.id))),
+  'DELETE /api/projects/:key/shares/:id': proj('プロジェクト共有リンクを削除', (s) => inProject(s, numbered('共有リンク', s.params.id))),
+
   'POST /api/projects/:key/issues': issueEntry('課題を追加'),
   'PATCH /api/issues/:key': issueEntry('課題を更新'),
   'PATCH /api/issues/:key/ball': issueEntry('ボール持ちを変更'),
@@ -125,6 +136,30 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'DELETE /api/issues/:key/comments/:id': issueEntry('コメントを削除', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
   'POST /api/issues/:key/relations': issueEntry('関連課題を追加', (s) => `${issueOf(s)} / 関連 ${text(s.result?.related?.issue_key)}`),
   'DELETE /api/issues/:key/relations/:id': issueEntry('関連課題を削除', (s) => `${issueOf(s)} / ${numbered('関連', s.params.id)}`),
+  'POST /api/issues/:key/checklists': issueEntry(
+    'チェックリストを追加',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.result?.checklist?.id)}`
+  ),
+  'PATCH /api/issues/:key/checklists/:id': issueEntry(
+    'チェックリストを編集',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.params.id)}`
+  ),
+  'DELETE /api/issues/:key/checklists/:id': issueEntry(
+    'チェックリストを削除',
+    (s) => `${issueOf(s)} / ${numbered('チェックリスト', s.params.id)}`
+  ),
+  'POST /api/issues/:key/checklists/:id/items': issueEntry(
+    'チェックリストの項目を追加',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.result?.item?.id)}`
+  ),
+  'PATCH /api/issues/:key/checklist-items/:id': issueEntry(
+    'チェックリストの項目を更新',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.params.id)}`
+  ),
+  'DELETE /api/issues/:key/checklist-items/:id': issueEntry(
+    'チェックリストの項目を削除',
+    (s) => `${issueOf(s)} / ${numbered('項目', s.params.id)}`
+  ),
   'POST /api/issues/:key/share': issueEntry('外部共有リンクを設定'),
   'DELETE /api/issues/:key/share': issueEntry('外部共有リンクを削除'),
   'POST /api/projects/:key/issues/batch': issueEntry('課題を一括登録', (s) => inProject(s, `${text(s.result?.created)}件`)),
@@ -277,6 +312,8 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'PATCH /api/org': RECORDS_ITS_OWN,
   'PATCH /api/space': RECORDS_ITS_OWN,
   'POST /api/org/scim-token': RECORDS_ITS_OWN,
+  'POST /api/org/updates/apply': RECORDS_ITS_OWN,
+  'POST /api/org/updates/notice': 'personal bookkeeping: claims a release notice once',
   'POST /api/ai/chat': RECORDS_ITS_OWN,
   'POST /api/ai/summarize-issue': RECORDS_ITS_OWN,
   'POST /api/stars': 'personal bookkeeping: starring',

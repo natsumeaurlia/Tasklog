@@ -1,4 +1,4 @@
-import { api, bindSelectOnClick, esc, safeHttpUrl, toast, openModal, formatDateTime, ICONS } from '../api.ts';
+import { api, bindSelectOnClick, esc, refreshView, safeHttpUrl, toast, openModal, formatDateTime, ICONS } from '../api.ts';
 import type { ApiData } from '../api.ts';
 
 export async function renderGit(container: HTMLElement, projectKey: string) {
@@ -48,15 +48,17 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
           const fd = new FormData(e.target as HTMLFormElement);
           const body: Record<string, unknown> = Object.fromEntries(fd.entries());
           body.auto_close_issues = !!(e.target as HTMLFormElement).auto_close_issues.checked;
+          let res: ApiData;
           try {
-            const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/git/repos`, { method: 'POST', body });
-            toast(`GitHubリポジトリ ${res.repo.owner}/${res.repo.repo} を連携しました`);
-            selectedRepoId = res.repo.id;
-            close();
-            load();
+            res = await api(`/api/projects/${encodeURIComponent(projectKey)}/git/repos`, { method: 'POST', body });
           } catch (err) {
             toast((err as Error).message, 'error');
+            return;
           }
+          toast(`GitHubリポジトリ ${res.repo.owner}/${res.repo.repo} を連携しました`);
+          selectedRepoId = res.repo.id;
+          close();
+          await refreshView(load);
         };
       }
     );
@@ -115,12 +117,13 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
           }
           try {
             await api(`/api/projects/${encodeURIComponent(projectKey)}/git/repos/${repo.id}`, { method: 'PATCH', body });
-            toast('連携設定を保存しました');
-            close();
-            load();
           } catch (err) {
             toast((err as Error).message, 'error');
+            return;
           }
+          toast('連携設定を保存しました');
+          close();
+          await refreshView(load);
         };
       }
     );
@@ -237,7 +240,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
         bodyEl.querySelectorAll<HTMLElement>('[data-pr-state]').forEach((b) => {
           b.onclick = () => {
             prState = b.dataset.prState!;
-            renderTabBody(repo);
+            void renderTabBody(repo);
           };
         });
       } else if (activeTab === 'commits') {
@@ -319,7 +322,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
           bodyEl.querySelector<HTMLElement>('#gh-back-dir')!.onclick = (e: MouseEvent) => {
             e.preventDefault();
             currentPath = currentPath.split('/').slice(0, -1).join('/');
-            renderTabBody(repo);
+            void renderTabBody(repo);
           };
         } else {
           const list = Array.isArray(items) ? items : [];
@@ -355,14 +358,14 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
           if (upBtn) {
             upBtn.onclick = () => {
               currentPath = currentPath.split('/').slice(0, -1).join('/');
-              renderTabBody(repo);
+              void renderTabBody(repo);
             };
           }
           bodyEl.querySelectorAll<HTMLElement>('[data-gh-path]').forEach((a) => {
             a.onclick = (e: MouseEvent) => {
               e.preventDefault();
               currentPath = a.dataset.ghPath!;
-              renderTabBody(repo);
+              void renderTabBody(repo);
             };
           });
         }
@@ -431,7 +434,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
       sel.onchange = (e: Event) => {
         selectedRepoId = Number((e.target as HTMLSelectElement).value);
         currentPath = '';
-        load();
+        void load();
       };
     }
     const editBtn = container.querySelector<HTMLElement>('#gh-edit-repo');
@@ -443,7 +446,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
         await api(`/api/projects/${encodeURIComponent(projectKey)}/git/repos/${activeRepo.id}`, { method: 'DELETE' });
         toast('連携を解除しました');
         selectedRepoId = null;
-        load();
+        await load();
       };
     }
 
@@ -453,11 +456,11 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
         currentPath = '';
         container.querySelectorAll<HTMLElement>('[data-git-tab]').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        renderTabBody(activeRepo);
+        void renderTabBody(activeRepo);
       };
     });
 
-    if (activeRepo) renderTabBody(activeRepo);
+    if (activeRepo) void renderTabBody(activeRepo);
   }
 
   await load();

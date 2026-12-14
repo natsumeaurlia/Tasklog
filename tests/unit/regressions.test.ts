@@ -26,6 +26,7 @@ import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as githubHookRoute from '../../routes/api/webhooks/github.ts';
 import { handleInboundEmail } from '../../server/inbound-email.ts';
 import type { Env } from '../../server/types.ts';
+import { requestUrl } from '../helpers/fetch.ts';
 import { createMemoryDb, issueApiKey, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -37,8 +38,8 @@ afterEach(() => {
 function stubFetch(answer: (url: string, init?: RequestInit) => Response) {
   const calls: { url: string; init?: RequestInit; body: string }[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    calls.push({ url, init, body: String(init?.body ?? '') });
+    const url = requestUrl(input);
+    calls.push({ url, init, body: typeof init?.body === 'string' ? init.body : '' });
     return answer(url, init);
   }) as typeof fetch;
   return calls;
@@ -107,6 +108,7 @@ describe('server and client regressions', () => {
           queries.push(messages[0].content);
           return {
             chunks: [
+              null,
               { filename: 'WEB/secret.pdf', text: 'CONFIDENTIAL_WEB_SECRET' },
               { filename: 'TASK/spec.md', text: 'ALLOWED_TASK_DOC' },
             ],

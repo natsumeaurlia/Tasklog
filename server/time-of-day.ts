@@ -1,4 +1,5 @@
 import * as v from 'valibot';
+import { asText } from './http.ts';
 
 export type TimeField = 'start_time' | 'due_time';
 type Resolved =
@@ -34,7 +35,7 @@ export function resolveTimes(
     if (asked !== undefined && asked !== '' && !isTimeOfDay(asked)) {
       return { error: { code: 'INVALID_TIME', message: '時刻は HH:MM の形式で入力してください（例: 09:30）' } };
     }
-    const nextDate = String((body[date] !== undefined ? body[date] : current[date]) || '');
+    const nextDate = asText((body[date] !== undefined ? body[date] : current[date]) || '');
     const nextTime = asked !== undefined ? asked : nextDate ? current[time] || '' : '';
     if (nextTime && !isIssueDate(nextDate)) {
       return { error: { code: 'TIME_WITHOUT_DATE', message: `${label}時刻を付けるには${label}日を入力してください` } };

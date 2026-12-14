@@ -1,9 +1,12 @@
+import { and, count, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
 import { json, safeJsonParse } from '#server/http.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
+import { issueCategories, issues } from '#server/schema.ts';
 import type { CategoryRow, MilestoneRow, ProjectMemberRow, StatusRow, UserRow } from '#server/types.ts';
 
 type StatusStat = Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'> & { count: number };
@@ -32,13 +35,6 @@ const MAX_BURNDOWN_DAYS = 730;
  * or else the last one that ended. An issue counts from the day it was added until the day a status change
  * closed it; an issue without status changes stays in the state it has now.
  */
-type IssueStatAggRow = {
-  status_id: number | null;
-  milestone_id: number | null;
-  category_id: number | null;
-  cnt: number;
-};
-
 async function buildBurndown(
   db: D1Database,
   statuses: Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'>[],
@@ -58,7 +54,10 @@ async function buildBurndown(
     .all<{ id: number; created_at: string; is_closed: number }>();
   if (issues.length === 0) return null;
 
+  const closedById = new Map(statuses.map((st) => [st.id, st.is_closed === 1]));
   const closedByName = new Map(statuses.map((st) => [st.name, st.is_closed === 1]));
+  const isClosedEntry = (id: unknown, name: unknown): boolean =>
+    typeof id === 'number' && closedById.has(id) ? closedById.get(id)! : (closedByName.get(String(name)) ?? false);
   const { results: logs } = await db
     .prepare(
       `SELECT issue_id, created_at, change_log_json FROM issue_comments
@@ -73,12 +72,18 @@ async function buildBurndown(
   for (const issue of issues) timelines.set(issue.id, { initiallyClosed: issue.is_closed === 1, changes: [] });
   for (const log of logs) {
     const timeline = timelines.get(log.issue_id);
-    const entry = (safeJsonParse(log.change_log_json, []) as { field?: string; old?: unknown; new?: unknown }[]).find(
-      (e) => e.field === 'status_id'
-    );
+    const entry = (
+      safeJsonParse(log.change_log_json, []) as {
+        field?: string;
+        old?: unknown;
+        new?: unknown;
+        old_id?: unknown;
+        new_id?: unknown;
+      }[]
+    ).find((e) => e.field === 'status_id');
     if (!timeline || !entry) continue;
-    if (timeline.changes.length === 0) timeline.initiallyClosed = closedByName.get(String(entry.old)) ?? false;
-    timeline.changes.push({ day: log.created_at.slice(0, 10), closed: closedByName.get(String(entry.new)) ?? false });
+    if (timeline.changes.length === 0) timeline.initiallyClosed = isClosedEntry(entry.old_id, entry.old);
+    timeline.changes.push({ day: log.created_at.slice(0, 10), closed: isClosedEntry(entry.new_id, entry.new) });
   }
 
   const last = milestone.release_due_date! < today ? milestone.release_due_date! : today;
@@ -131,30 +136,45 @@ export const GET = defineHandler(async (c) => {
   const guestActJoin = guest
     ? 'LEFT JOIN issue_comments cm_vis ON cm_vis.id = a.comment_id LEFT JOIN wikis w_vis ON w_vis.id = a.wiki_id'
     : '';
+  // The flag recorded with an activity wins: the text it copied stays internal after the note is deleted or the page made public.
+  // SQLite raises on JSON nested deeper than it reads, so such an activity is judged by the current flags alone.
+  const recorded = (path: string) => `CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '${path}') END`;
   const guestActWhere = guest
-    ? "AND COALESCE(CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.is_internal') END, cm_vis.is_internal, w_vis.is_internal, 0) = 0"
+    ? `AND COALESCE(${recorded('$.is_internal')}, cm_vis.is_internal, w_vis.is_internal, 0) = 0
+       ${user.link ? `AND NOT ${buildActivityTypeClause('git')} AND ${recorded('$.via')} IS NOT 'github'` : ''}`
     : '';
 
   const activityFilter = url.searchParams.get('activityFilter') || 'all';
   const actTypeClause = buildActivityTypeClause(activityFilter);
+  const db = orm(env.DB);
+  const issueAgg = rawBatchItem(
+    env.DB,
+    db
+      .select({ status_id: issues.status_id, milestone_id: issues.milestone_id, category_id: issues.category_id, cnt: count().as('cnt') })
+      .from(issues)
+      .where(eq(issues.project_id, project.id))
+      .groupBy(issues.status_id, issues.milestone_id, issues.category_id)
+  );
+  const otherCategories = rawBatchItem(
+    env.DB,
+    db
+      .select({ status_id: issues.status_id, category_id: issueCategories.category_id, cnt: count().as('cnt') })
+      .from(issueCategories)
+      .innerJoin(issues, eq(issues.id, issueCategories.issue_id))
+      .where(and(eq(issues.project_id, project.id), sql`${issueCategories.category_id} IS NOT ${issues.category_id}`))
+      .groupBy(issues.status_id, issueCategories.category_id)
+  );
 
   const [statusesRes, milestonesRes, categoriesRes, issueAggRes, otherCategoriesRes, membersRes, activitiesRes] = await env.DB.batch([
     env.DB.prepare('SELECT id, name, color, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order ASC').bind(project.id),
     env.DB.prepare(
       'SELECT id, name, start_date, release_due_date FROM milestones WHERE project_id = ? AND archived = 0 ORDER BY release_due_date ASC, id ASC'
     ).bind(project.id),
-    env.DB.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY name ASC').bind(project.id),
+    env.DB.prepare('SELECT id, name FROM categories WHERE project_id = ? ORDER BY display_order ASC, name ASC, id ASC').bind(project.id),
     // Single covering index scan across `idx_issues_proj_stats` computes status, milestone, and category stats together.
-    env.DB.prepare(
-      'SELECT status_id, milestone_id, category_id, COUNT(*) as cnt FROM issues WHERE project_id = ? GROUP BY status_id, milestone_id, category_id'
-    ).bind(project.id),
+    issueAgg.statement,
     // Non-primary categories attached to issues, which the primary-column aggregation above does not count.
-    env.DB.prepare(
-      `SELECT i.status_id, ic.category_id, COUNT(*) AS cnt
-         FROM issue_categories ic JOIN issues i ON i.id = ic.issue_id
-        WHERE i.project_id = ? AND ic.category_id IS NOT i.category_id
-        GROUP BY i.status_id, ic.category_id`
-    ).bind(project.id),
+    otherCategories.statement,
     env.DB.prepare(
       `SELECT u.id, u.name, u.avatar_color, CASE WHEN u.role = 'guest' THEN 'member' ELSE pm.role END AS role
          FROM project_members pm JOIN users u ON u.id = pm.user_id
@@ -203,7 +223,7 @@ export const GET = defineHandler(async (c) => {
     if (closed) cur.closed += cnt;
     totals.set(id, cur);
   };
-  for (const row of issueAggRes.results as IssueStatAggRow[]) {
+  for (const row of issueAgg.rows(issueAggRes)) {
     const cnt = Number(row.cnt) || 0;
     const closed = isClosed(row.status_id);
     if (row.status_id !== null) statusTotals.set(row.status_id, (statusTotals.get(row.status_id) || 0) + cnt);
@@ -215,7 +235,7 @@ export const GET = defineHandler(async (c) => {
       if (closed) uncategorized.closed_count += cnt;
     }
   }
-  for (const row of otherCategoriesRes.results as { status_id: number | null; category_id: number; cnt: number }[]) {
+  for (const row of otherCategories.rows(otherCategoriesRes)) {
     tally(categoryTotals, row.category_id, Number(row.cnt) || 0, isClosed(row.status_id));
   }
 
@@ -239,7 +259,7 @@ export const GET = defineHandler(async (c) => {
     milestoneStats: msList,
     categoryStats,
     uncategorized,
-    members: membersRes.results as HomeMember[],
+    members: user.link ? [] : (membersRes.results as HomeMember[]),
     burndown,
     activities: (activitiesRes.results as ActivityFeedRow[]).map((a) => ({
       ...a,

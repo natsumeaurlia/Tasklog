@@ -1,32 +1,41 @@
+import { and, asc, count, desc, eq, exists, gte, lt, or, sql } from 'drizzle-orm';
+import type { SQL } from 'drizzle-orm';
+import type { SQLiteColumn } from 'drizzle-orm/sqlite-core';
 import { defineHandler } from 'void';
 import { AUDIT_CATEGORIES, AUDIT_TEXT_MAX_LENGTH } from '#server/audit.ts';
 import { requireAdmin } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, csvEscape } from '#server/http.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
+import { auditLogs, users } from '#server/schema.ts';
 import { isIssueDate } from '#server/time-of-day.ts';
-import type { AuditLogRow, UserRow } from '#server/types.ts';
+import type { AuditLogRow } from '#server/types.ts';
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 // The whole CSV is built in the Worker's memory.
 const MAX_CSV_ROWS = 50_000;
 // Rows written before recordAuditLog cut its free text can be any length.
-const AUDIT_COLUMNS = [
-  'id',
-  'actor_id',
-  ...['actor_name', 'actor_email', 'action', 'category', 'target'].map((col) => `substr(${col}, 1, ${AUDIT_TEXT_MAX_LENGTH}) AS ${col}`),
-  'details_json',
-  'ip_address',
-  'created_at',
-  'user_agent',
-  'location',
-].join(', ');
+const cut = <T extends SQLiteColumn>(column: T) => sql`substr(${column}, 1, ${AUDIT_TEXT_MAX_LENGTH})`.mapWith(column).as(column.name);
+const AUDIT_COLUMNS = {
+  id: auditLogs.id,
+  actor_id: auditLogs.actor_id,
+  actor_name: cut(auditLogs.actor_name),
+  actor_email: cut(auditLogs.actor_email),
+  action: cut(auditLogs.action),
+  category: cut(auditLogs.category),
+  target: cut(auditLogs.target),
+  details_json: auditLogs.details_json,
+  ip_address: auditLogs.ip_address,
+  created_at: auditLogs.created_at,
+  user_agent: auditLogs.user_agent,
+  location: auditLogs.location,
+};
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CATEGORY_LABELS: Map<string, string> = new Map(AUDIT_CATEGORIES.map((c) => [c.id, c.label]));
 
 interface AuditQuery {
-  where: string;
-  params: (string | number)[];
+  where: SQL | undefined;
   limit: number;
   offset: number;
 }
@@ -52,50 +61,46 @@ function integerParam(params: URLSearchParams, name: string, fallback: number, m
  * while `created_at` stays UTC.
  */
 function parseAuditQuery(search: URLSearchParams): AuditQuery | string {
-  const where: string[] = [];
-  const params: (string | number)[] = [];
+  const where: (SQL | undefined)[] = [];
 
   const category = search.get('category') ?? '';
   if (category) {
     if (!CATEGORY_LABELS.has(category)) return `不明なカテゴリです: ${category}`;
-    where.push('category = ?');
-    params.push(category);
+    where.push(eq(auditLogs.category, category));
   }
 
   const actor = search.get('actor') ?? '';
   if (actor) {
     if (!/^\d+$/.test(actor)) return '操作ユーザーの指定が正しくありません';
-    where.push('actor_id = ?');
-    params.push(Number(actor));
+    where.push(eq(auditLogs.actor_id, Number(actor)));
   }
 
   const tz = integerParam(search, 'tz', 0, -14 * 60, 14 * 60);
   if (tz === null) return 'タイムゾーンの指定が正しくありません';
   for (const [name, op, shift] of [
-    ['from', '>=', 0],
-    ['to', '<', DAY_MS],
+    ['from', gte, 0],
+    ['to', lt, DAY_MS],
   ] as const) {
     const value = search.get(name) ?? '';
     if (!value) continue;
     const start = dayStart(value);
     if (start === null) return `日付は YYYY-MM-DD で指定してください: ${value}`;
-    where.push(`created_at ${op} ?`);
-    params.push(sqlTime(start + shift + tz * 60 * 1000));
+    where.push(op(auditLogs.created_at, sqlTime(start + shift + tz * 60 * 1000)));
   }
 
   const q = (search.get('q') ?? '').trim();
   if (q) {
     const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
-    const columns = ['actor_name', 'actor_email', 'action', 'target', 'ip_address', 'location'];
-    where.push(`(${columns.map((col) => `${col} LIKE ? ESCAPE '\\'`).join(' OR ')})`);
-    params.push(...columns.map(() => like));
+    const { actor_name, actor_email, action, target, ip_address, location } = auditLogs;
+    const columns = [actor_name, actor_email, action, target, ip_address, location];
+    where.push(or(...columns.map((col) => sql`${col} LIKE ${like} ESCAPE '\\'`)));
   }
 
   const limit = integerParam(search, 'limit', DEFAULT_LIMIT, 1, MAX_LIMIT);
   const offset = integerParam(search, 'offset', 0, 0, Number.MAX_SAFE_INTEGER);
   if (limit === null || offset === null) return `limit は 1〜${MAX_LIMIT}、offset は 0 以上の整数で指定してください`;
 
-  return { where: where.length ? `WHERE ${where.join(' AND ')}` : '', params, limit, offset };
+  return { where: and(...where), limit, offset };
 }
 
 function csvResponse(logs: AuditLogRow[]): Response {
@@ -124,33 +129,32 @@ export const GET = defineHandler(async (c) => {
   if (denied) return denied;
   const query = parseAuditQuery(url.searchParams);
   if (typeof query === 'string') return error(query, 400, 'INVALID_QUERY');
-  const order = 'ORDER BY created_at DESC, id DESC';
+  const db = orm(env.DB);
+  const logs = (limit: number) =>
+    db.select(AUDIT_COLUMNS).from(auditLogs).where(query.where).orderBy(desc(auditLogs.created_at), desc(auditLogs.id)).limit(limit);
 
   if (url.searchParams.get('format') === 'csv') {
-    const { results } = await env.DB.prepare(`SELECT ${AUDIT_COLUMNS} FROM audit_logs ${query.where} ${order} LIMIT ?`)
-      .bind(...query.params, MAX_CSV_ROWS)
-      .all<AuditLogRow>();
+    // D1's own rows: Drizzle rebuilds every row field by field, which shows at MAX_CSV_ROWS, and no column here decodes.
+    const { results } = await rawBatchItem(env.DB, logs(MAX_CSV_ROWS)).statement.all<AuditLogRow>();
     return csvResponse(results);
   }
 
-  const [countRes, pageRes, actorsRes] = await env.DB.batch([
-    env.DB.prepare(`SELECT COUNT(*) AS total FROM audit_logs ${query.where}`).bind(...query.params),
-    env.DB.prepare(`SELECT ${AUDIT_COLUMNS} FROM audit_logs ${query.where} ${order} LIMIT ? OFFSET ?`).bind(
-      ...query.params,
-      query.limit,
-      query.offset
-    ),
-    env.DB.prepare(
-      'SELECT id, user_id, name FROM users u WHERE EXISTS (SELECT 1 FROM audit_logs a WHERE a.actor_id = u.id) ORDER BY u.name ASC'
-    ),
+  const total = count().as('total');
+  const acted = db
+    .select({ one: sql`1` })
+    .from(auditLogs)
+    .where(eq(auditLogs.actor_id, users.id));
+  const [counted, page, actors] = await db.batch([
+    db.select({ total }).from(auditLogs).where(query.where),
+    logs(query.limit).offset(query.offset),
+    db.select({ id: users.id, user_id: users.user_id, name: users.name }).from(users).where(exists(acted)).orderBy(asc(users.name)),
   ]);
-  const count = countRes.results[0] as { total: number } | undefined;
   return json({
-    logs: pageRes.results as AuditLogRow[],
-    total: count?.total ?? 0,
+    logs: page,
+    total: counted.at(0)?.total ?? 0,
     limit: query.limit,
     offset: query.offset,
     categories: AUDIT_CATEGORIES,
-    actors: actorsRes.results as Pick<UserRow, 'id' | 'user_id' | 'name'>[],
+    actors,
   });
 });

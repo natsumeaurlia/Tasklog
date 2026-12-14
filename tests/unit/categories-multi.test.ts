@@ -225,7 +225,8 @@ describe('multiple categories per issue', () => {
 
     const multi = await call('POST', '/api/projects/TASK/issues', { summary: 'JSON往復', category_ids: [cat2, cat1, dup1, dup2] });
     // A category saved with a blank name is not copied, as on main, and the issue that has it goes in without it.
-    await call('POST', '/api/projects/TASK/issues', { summary: '空名', category_ids: [await addCategory(' '), cat1] });
+    const blank = sqlite.prepare("INSERT INTO categories (project_id, name) SELECT project_id, '' FROM categories WHERE id = ?").run(cat1);
+    await call('POST', '/api/projects/TASK/issues', { summary: '空名', category_ids: [Number(blank.lastInsertRowid), cat1] });
     const exp = await call('GET', '/api/projects/TASK/export/json');
     assert.deepEqual(exp.data.issues.find((i: Row) => i.issue_key === multi.data.issue.issue_key).category_names, [
       '副分類',

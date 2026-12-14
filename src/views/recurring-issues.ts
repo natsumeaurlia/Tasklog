@@ -1,5 +1,6 @@
 import {
   api,
+  asText,
   state,
   esc,
   safeColor,
@@ -402,18 +403,18 @@ export async function renderRecurringIssuesPanel(container: HTMLElement, project
     form.onsubmit = async (e: SubmitEvent) => {
       e.preventDefault();
       const fd = new FormData(form);
-      const frequency = String(fd.get('frequency') || 'weekly');
-      const dueRaw = String(fd.get('due_offset_days') || '').trim();
+      const frequency = asText(fd.get('frequency')) || 'weekly';
+      const dueRaw = asText(fd.get('due_offset_days')).trim();
       const payload: Record<string, unknown> = {
-        name: String(fd.get('name') || '').trim(),
-        summary_template: String(fd.get('summary_template') || '').trim(),
-        description_template: String(fd.get('description_template') || ''),
+        name: asText(fd.get('name')).trim(),
+        summary_template: asText(fd.get('summary_template')).trim(),
+        description_template: asText(fd.get('description_template')),
         frequency,
         interval_value: Number(fd.get('interval_value') || 1),
         day_of_week: frequency === 'weekly' ? Number(fd.get('day_of_week') || 0) : null,
         day_of_month: frequency === 'monthly' ? Number(fd.get('day_of_month') || 1) : null,
         run_hour: Number(fd.get('run_hour') || 9),
-        timezone: String(fd.get('timezone') || 'Asia/Tokyo'),
+        timezone: asText(fd.get('timezone')) || 'Asia/Tokyo',
         due_offset_days: dueRaw === '' ? null : Number(dueRaw),
         issue_type_id: fd.get('issue_type_id') ? Number(fd.get('issue_type_id')) : null,
         priority_id: Number(fd.get('priority_id') || 3),

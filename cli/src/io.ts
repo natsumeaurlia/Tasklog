@@ -35,9 +35,9 @@ export interface Io {
   fetch(connection: Connection, path: string): Promise<Response>;
   /**
    * Runs a program without a terminal to ask on, and waits for it. A captured run returns what it printed instead of
-   * showing it. `env` adds variables to the ones the program inherits.
+   * showing it. `env` adds variables to the ones the program inherits. Optional input is only sent on stdin.
    */
-  run(program: string, args: readonly string[], capture: boolean, env?: Readonly<Record<string, string>>): Ran;
+  run(program: string, args: readonly string[], capture: boolean, env?: Readonly<Record<string, string>>, input?: string): Ran;
   /** Opens a web page in the browser of this machine. Answers whether a browser was started. */
   openBrowser(url: string): Promise<boolean>;
   sleep(ms: number): Promise<void>;

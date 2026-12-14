@@ -2,16 +2,18 @@ import { and, count, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { applyPeopleHydration, hydrateIssuesWithPeople, peopleHydrationStatements } from '#server/assignees.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
+import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
 import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
 import { json, nowSql, safeJsonParse } from '#server/http.ts';
-import { requireIssue, updateIssue } from '#server/issues.ts';
+import { requireIssue, updateIssue, visibleCommentsSql } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { isGuestRole, visibleProjects } from '#server/projects.ts';
-import { githubEventIssues, githubEvents, issues, stars } from '#server/schema.ts';
-import type { AttachmentRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
+import { listedFiles } from '#server/project-share.ts';
+import { visibleProjects } from '#server/projects.ts';
+import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
+import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
 type StatusAndTypeColumns = {
@@ -56,8 +58,6 @@ type ChildIssueItem = IssueRow &
     milestone_name: string | null;
   };
 
-type WatcherItem = Pick<IssueWatcherRow, 'user_id'> & Pick<UserRow, 'name' | 'avatar_color'>;
-
 type RelationItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary'> & StatusAndTypeColumns & { relation_id: number; relation_type: string };
 
 // GET /api/issues/:keyOrId
@@ -65,11 +65,17 @@ export const GET = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
-  const guest = isGuestRole(user, role);
-  const commentVisibilitySql = guest ? 'AND cm.is_internal = 0' : '';
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
   const visible = visibleProjects(user, 'i.project_id');
+  const watchers = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
+      .from(issueWatchers)
+      .innerJoin(users, eq(users.id, issueWatchers.user_id))
+      .where(eq(issueWatchers.issue_id, issue.id))
+  );
   const starCount = rawBatchItem(
     env.DB,
     orm(env.DB)
@@ -118,14 +124,15 @@ export const GET = defineHandler(async (c) => {
          WHERE target_type = 'comment' AND target_id IN (SELECT id FROM issue_comments WHERE issue_id = ?)
          GROUP BY target_id
        ) sc ON sc.target_id = cm.id
-       WHERE cm.issue_id = ? ${commentVisibilitySql}
+       WHERE cm.issue_id = ? ${visibleCommentsSql(user, role)}
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
     env.DB.prepare(
-      `SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
+      `WITH page AS (SELECT id FROM issues WHERE parent_issue_id = ?)
+       SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color,
               u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
-              cu.name as creator_name, c.name as category_name, ${CATEGORIES_JSON_COLUMN}, m.name as milestone_name
+              cu.name as creator_name, c.name as category_name, ${CATEGORIES_JSON_COLUMN}, m.name as milestone_name, ${CHECKLIST_COUNT_COLUMNS}
        FROM issues i
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
@@ -133,17 +140,16 @@ export const GET = defineHandler(async (c) => {
        LEFT JOIN users cu ON cu.id = i.created_by
        LEFT JOIN categories c ON c.id = i.category_id
        LEFT JOIN milestones m ON m.id = i.milestone_id
+       ${CHECKLIST_COUNTS_JOIN}
        WHERE i.parent_issue_id = ? AND ${visible.sql}
        ORDER BY i.key_id ASC`
-    ).bind(issue.id, ...visible.params),
+    ).bind(issue.id, issue.id, ...visible.params),
     env.DB.prepare(
       `SELECT a.*, u.name as uploader_name
        FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
        WHERE a.issue_id = ? ORDER BY a.created_at DESC`
     ).bind(issue.id),
-    env.DB.prepare(
-      `SELECT w.user_id, u.name, u.avatar_color FROM issue_watchers w JOIN users u ON u.id = w.user_id WHERE w.issue_id = ?`
-    ).bind(issue.id),
+    watchers.statement,
     starCount.statement,
     events.statement,
     env.DB.prepare(
@@ -166,6 +172,7 @@ export const GET = defineHandler(async (c) => {
        WHERE r.related_issue_id = ? AND r.issue_id != r.related_issue_id AND ${visible.sql}`
     ).bind(issue.id, ...visible.params, issue.id, ...visible.params),
   ];
+  const checklistIdx = stmts.push(checklistsStatement(env.DB, issue.id)) - 1;
   const muteIdx =
     stmts.push(
       env.DB.prepare('SELECT 1 AS muted FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id)
@@ -180,13 +187,15 @@ export const GET = defineHandler(async (c) => {
     : -1;
   const hydrationStart = stmts.length;
   stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
-  stmts.push(
-    env.DB.prepare(
-      `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
+  if (!user.link) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
        SELECT ?, 'issue', id, ? FROM issues WHERE id = ?
        ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
-    ).bind(user.id, nowSql(), issue.id)
-  );
+      ).bind(user.id, nowSql(), issue.id)
+    );
+  }
 
   const batchRes = await env.DB.batch(stmts);
   const detail = batchRes[0].results[0] as IssueDetail | undefined;
@@ -194,10 +203,11 @@ export const GET = defineHandler(async (c) => {
   const comments = batchRes[1].results as IssueCommentItem[];
   const children = batchRes[2].results as ChildIssueItem[];
   const attachments = batchRes[3].results as (AttachmentRow & { uploader_name: string | null })[];
-  const watcherList = batchRes[4].results as WatcherItem[];
+  const watcherList = watchers.rows(batchRes[4]);
   const starRow = starCount.rows(batchRes[5]).at(0);
   const ghEvents = events.rows(batchRes[6]);
   const relations = batchRes[7].results as RelationItem[];
+  const checklists = checklistsFromResult(batchRes[checklistIdx]);
   const isMuted = batchRes[muteIdx].results.length > 0;
   const parent =
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
@@ -220,10 +230,11 @@ export const GET = defineHandler(async (c) => {
       change_log: safeJsonParse(cm.change_log_json, []),
     })),
     children: hydratedChildren,
+    checklists,
     parent,
-    attachments,
-    watchers: watcherList,
-    githubEvents: ghEvents,
+    attachments: listedFiles(c, attachments, hydratedDetail.description, ...comments.map((cm) => cm.content)),
+    watchers: user.link ? [] : watcherList,
+    githubEvents: user.link ? [] : ghEvents,
     relations,
   });
 });

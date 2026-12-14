@@ -1,7 +1,8 @@
-import { api, bindSelectOnClick, state, esc, toast, navigate, formatDateTime, ICONS } from '../api.ts';
+import { api, bindSelectOnClick, state, esc, refreshView, toast, navigate, formatDateTime, ICONS } from '../api.ts';
 import type { ApiData } from '../api.ts';
 import '../css/email.css';
 import '../css/org.css';
+import { showUpdates } from '../updates.ts';
 
 const PROVIDER_LABELS: Record<string, string> = {
   'dev-inbox': 'ローカル受信箱（開発サーバー）',
@@ -34,6 +35,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     { id: 'audit', label: '監査ログ' },
     { id: 'email', label: 'メールセキュリティ設定' },
     { id: 'ai', label: 'AIアシスタント' },
+    ...(state.canUpdate ? [{ id: 'updates', label: 'バージョンと更新' }] : []),
   ];
   let section = navItems.some((n) => n.id === initialSection) ? initialSection : 'access';
 
@@ -412,9 +414,11 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     container.querySelectorAll<HTMLElement>('[data-org-nav]').forEach((b) => {
       b.onclick = () => {
         section = b.dataset.orgNav!;
-        load();
+        void load();
       };
     });
+
+    if (section === 'updates') showUpdates(container.querySelector<HTMLElement>('.org-main')!, true);
 
     // Bind forms per section
     const aiForm = container.querySelector<HTMLFormElement>('#org-ai-form');
@@ -429,7 +433,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         fd.ai_enabled = aiForm.ai_enabled.checked;
         if (await saveOrgPatch(fd)) {
           document.body.dataset.ai = (await api('/api/bootstrap')).aiAvailable ? 'on' : 'off';
-          load();
+          await load();
         }
       };
     }
@@ -449,7 +453,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         } catch (err) {
           toast((err as Error).message, 'error');
         }
-        load();
+        await load();
       };
     }
 
@@ -460,7 +464,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         const fd: Record<string, unknown> = Object.fromEntries(new FormData(ssoForm).entries());
         fd.sso_enabled = ssoForm.sso_enabled.checked;
         fd.sso_enforce = ssoForm.sso_enforce.checked;
-        if (await saveOrgPatch(fd)) load();
+        if (await saveOrgPatch(fd)) await load();
       };
     }
 
@@ -506,13 +510,16 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     if (invForm) {
       invForm.onsubmit = async (e: SubmitEvent) => {
         e.preventDefault();
+        let res: ApiData;
         try {
-          const res = await api('/api/users', { method: 'POST', body: Object.fromEntries(new FormData(invForm).entries()) });
-          toast(`ユーザーを追加しました。${res.mail.message}`);
-          load();
+          res = await api('/api/users', { method: 'POST', body: Object.fromEntries(new FormData(invForm).entries()) });
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast(`ユーザーを追加しました。${res.mail.message}`);
+        invForm.reset();
+        await refreshView(load);
       };
     }
     container.querySelectorAll<HTMLSelectElement>('[data-user-role]').forEach((sel) => {
@@ -522,7 +529,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
           toast('権限を変更しました');
         } catch (err) {
           toast((err as Error).message, 'error');
-          load();
+          await refreshView(load);
         }
       };
     });
@@ -532,11 +539,12 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         if (!confirm(message)) return;
         try {
           await api(`/api/org/users/${btn.dataset.resetMfa}/mfa`, { method: 'DELETE' });
-          toast('2段階認証をリセットしました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('2段階認証をリセットしました');
+        await refreshView(load);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-del-user]').forEach((btn) => {
@@ -544,7 +552,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         if (!confirm('このユーザーを削除しますか？')) return;
         await api(`/api/org/users/${btn.dataset.delUser}`, { method: 'DELETE' });
         toast('ユーザーを削除しました');
-        load();
+        await load();
       };
     });
 
@@ -553,7 +561,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
       bindSelectOnClick(scimForm);
       scimForm.onsubmit = async (e: SubmitEvent) => {
         e.preventDefault();
-        if (await saveOrgPatch({ scim_enabled: scimForm.scim_enabled.checked })) load();
+        if (await saveOrgPatch({ scim_enabled: scimForm.scim_enabled.checked })) await load();
       };
       container.querySelector<HTMLElement>('#gen-scim-token-btn')!.onclick = async () => {
         const res = await api('/api/org/scim-token', { method: 'POST' });
@@ -585,7 +593,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         fd.email_hide_issue_body = emailForm.email_hide_issue_body.checked;
         fd.email_hide_comment_body = emailForm.email_hide_comment_body.checked;
         await saveOrgPatch(fd);
-        load();
+        await load();
       };
     }
     const testEmailBtn = container.querySelector<HTMLElement>('#send-test-email-btn');

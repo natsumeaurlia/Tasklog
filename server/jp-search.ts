@@ -35,8 +35,24 @@ const UPSERT_CHUNK_SIZE = 10;
 const DEFAULT_BACKFILL_LIMIT = 50;
 const UNICODE_LETTER_OR_NUM = /[\p{L}\p{N}]/u;
 
-/** Tracks D1 handles whose pre-existing rows have already been confirmed indexed in this isolate. */
-const verifiedDbs = new WeakSet<D1Database>();
+interface VerifiedState {
+  epoch: number;
+  issueMin: number | null;
+  issueMax: number | null;
+  metaIssueMin: number | null;
+  metaIssueMax: number | null;
+  wikiMin: number | null;
+  wikiMax: number | null;
+  metaWikiMin: number | null;
+  metaWikiMax: number | null;
+  docMin: number | null;
+  docMax: number | null;
+  metaDocMin: number | null;
+  metaDocMax: number | null;
+}
+
+/** Tracks D1 handles whose pre-existing rows have already been confirmed indexed at an `import_epoch`. */
+const verifiedDbs = new WeakMap<D1Database, VerifiedState>();
 
 function isCjkOrKanaCode(code: number): boolean {
   return (
@@ -480,6 +496,29 @@ export async function reindexIssue(db: D1Database, issueId: number): Promise<voi
   });
 }
 
+// Without an active import the rowid gives the boundary directly. Otherwise seek once
+// per published project, so a large unfinished import never becomes a scan of its rows.
+function publishedBound(table: 'issues' | 'wikis' | 'documents', aggregate: 'MIN' | 'MAX') {
+  return `CASE WHEN EXISTS (SELECT 1 FROM projects WHERE importing = 1)
+    THEN (SELECT ${aggregate}((SELECT ${aggregate}(id) FROM ${table} WHERE project_id = p.id)) FROM projects p WHERE p.importing = 0)
+    ELSE (SELECT ${aggregate}(id) FROM ${table}) END`;
+}
+
+const BACKFILL_BOUNDS = `
+  ${publishedBound('issues', 'MIN')} AS issue_min,
+  ${publishedBound('issues', 'MAX')} AS issue_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
+  ${publishedBound('wikis', 'MIN')} AS wiki_min,
+  ${publishedBound('wikis', 'MAX')} AS wiki_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
+  ${publishedBound('documents', 'MIN')} AS doc_min,
+  ${publishedBound('documents', 'MAX')} AS doc_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max,
+  (SELECT import_epoch FROM space_settings WHERE id = 1) AS import_epoch`;
+
 interface BoundaryCheckRow {
   issue_min: number | null;
   issue_max: number | null;
@@ -493,15 +532,34 @@ interface BoundaryCheckRow {
   doc_max: number | null;
   meta_doc_min: number | null;
   meta_doc_max: number | null;
+  import_epoch: number;
 }
 
-interface CountCheckRow {
+interface CountCheckRow extends BoundaryCheckRow {
   total_issues: number;
   indexed_issues: number;
   total_wikis: number;
   indexed_wikis: number;
   total_docs: number;
   indexed_docs: number;
+}
+
+function verifiedFromBounds(row: BoundaryCheckRow): VerifiedState {
+  return {
+    epoch: row.import_epoch,
+    issueMin: row.issue_min,
+    issueMax: row.issue_max,
+    metaIssueMin: row.meta_issue_min,
+    metaIssueMax: row.meta_issue_max,
+    wikiMin: row.wiki_min,
+    wikiMax: row.wiki_max,
+    metaWikiMin: row.meta_wiki_min,
+    metaWikiMax: row.meta_wiki_max,
+    docMin: row.doc_min,
+    docMax: row.doc_max,
+    metaDocMin: row.meta_doc_min,
+    metaDocMax: row.meta_doc_max,
+  };
 }
 
 function boundaryMismatch(srcMin: number | null, srcMax: number | null, metaMin: number | null, metaMax: number | null): boolean {
@@ -523,48 +581,65 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
   let needIssues = false;
   let needWikis = false;
   let needDocs = false;
+  let verifiedState: VerifiedState | undefined;
+  const cached = verifiedDbs.get(db);
+  let usedBoundary = cached !== undefined;
 
-  if (verifiedDbs.has(db)) {
-    const row = await db
-      .prepare(
-        `SELECT
-           (SELECT id FROM issues ORDER BY id ASC LIMIT 1) AS issue_min,
-           (SELECT id FROM issues ORDER BY id DESC LIMIT 1) AS issue_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
-           (SELECT id FROM wikis ORDER BY id ASC LIMIT 1) AS wiki_min,
-           (SELECT id FROM wikis ORDER BY id DESC LIMIT 1) AS wiki_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
-           (SELECT id FROM documents ORDER BY id ASC LIMIT 1) AS doc_min,
-           (SELECT id FROM documents ORDER BY id DESC LIMIT 1) AS doc_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max`
-      )
-      .first<BoundaryCheckRow>();
+  if (usedBoundary && cached) {
+    const row = await db.prepare(`SELECT ${BACKFILL_BOUNDS}`).first<BoundaryCheckRow>();
     if (!row) return 0;
-    needIssues = boundaryMismatch(row.issue_min, row.issue_max, row.meta_issue_min, row.meta_issue_max);
-    needWikis = boundaryMismatch(row.wiki_min, row.wiki_max, row.meta_wiki_min, row.meta_wiki_max);
-    needDocs = boundaryMismatch(row.doc_min, row.doc_max, row.meta_doc_min, row.meta_doc_max);
-    if (!needIssues && !needWikis && !needDocs) return 0;
-  } else {
+    if (row.import_epoch !== cached.epoch) {
+      verifiedDbs.delete(db);
+      usedBoundary = false;
+    } else {
+      verifiedState = verifiedFromBounds(row);
+      const issueSame =
+        row.issue_min === cached.issueMin &&
+        row.issue_max === cached.issueMax &&
+        row.meta_issue_min === cached.metaIssueMin &&
+        row.meta_issue_max === cached.metaIssueMax;
+      const wikiSame =
+        row.wiki_min === cached.wikiMin &&
+        row.wiki_max === cached.wikiMax &&
+        row.meta_wiki_min === cached.metaWikiMin &&
+        row.meta_wiki_max === cached.metaWikiMax;
+      const docSame =
+        row.doc_min === cached.docMin &&
+        row.doc_max === cached.docMax &&
+        row.meta_doc_min === cached.metaDocMin &&
+        row.meta_doc_max === cached.metaDocMax;
+      needIssues = !issueSame && boundaryMismatch(row.issue_min, row.issue_max, row.meta_issue_min, row.meta_issue_max);
+      needWikis = !wikiSame && boundaryMismatch(row.wiki_min, row.wiki_max, row.meta_wiki_min, row.meta_wiki_max);
+      needDocs = !docSame && boundaryMismatch(row.doc_min, row.doc_max, row.meta_doc_min, row.meta_doc_max);
+      if (!needIssues && !needWikis && !needDocs) {
+        if (!issueSame || !wikiSame || !docSame) verifiedDbs.set(db, verifiedState);
+        return 0;
+      }
+    }
+  }
+  if (!usedBoundary) {
     const counts = await db
       .prepare(
         `SELECT
-           (SELECT COUNT(*) FROM issues) AS total_issues,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'issue') AS indexed_issues,
-           (SELECT COUNT(*) FROM wikis) AS total_wikis,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'wiki') AS indexed_wikis,
-           (SELECT COUNT(*) FROM documents) AS total_docs,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'document') AS indexed_docs`
+           (SELECT COUNT(*) FROM issues) - (SELECT COUNT(*) FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.importing = 1) AS total_issues,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN issues e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'issue' AND p.importing = 0) AS indexed_issues,
+           (SELECT COUNT(*) FROM wikis) - (SELECT COUNT(*) FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.importing = 1) AS total_wikis,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN wikis e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'wiki' AND p.importing = 0) AS indexed_wikis,
+           (SELECT COUNT(*) FROM documents) - (SELECT COUNT(*) FROM documents d JOIN projects p ON p.id = d.project_id WHERE p.importing = 1) AS total_docs,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN documents e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'document' AND p.importing = 0) AS indexed_docs,
+           ${BACKFILL_BOUNDS}`
       )
       .first<CountCheckRow>();
     if (!counts) return 0;
+    verifiedState = verifiedFromBounds(counts);
     needIssues = counts.indexed_issues < counts.total_issues;
     needWikis = counts.indexed_wikis < counts.total_wikis;
     needDocs = counts.indexed_docs < counts.total_docs;
     if (!needIssues && !needWikis && !needDocs) {
-      verifiedDbs.add(db);
+      verifiedDbs.set(db, verifiedState);
       return 0;
     }
   }
@@ -578,7 +653,9 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
       .prepare(
         `SELECT i.id, i.project_id, i.issue_key, i.summary, i.description, i.updated_at
            FROM issues i
-          WHERE NOT EXISTS (
+           JOIN projects p ON p.id = i.project_id
+          WHERE p.importing = 0
+            AND NOT EXISTS (
             SELECT 1 FROM search_index_meta m WHERE m.entity_type = 'issue' AND m.entity_id = i.id
           )
           ORDER BY i.id ASC
@@ -629,75 +706,112 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
     }
   }
 
-  if (needWikis && budget > 0) {
-    const { results: missingWikis } = await db
-      .prepare(
-        `SELECT w.*
-           FROM wikis w
-          WHERE NOT EXISTS (
-            SELECT 1 FROM search_index_meta m WHERE m.entity_type = 'wiki' AND m.entity_id = w.id
-          )
-          ORDER BY w.id ASC
-          LIMIT ?`
-      )
-      .bind(budget + 1)
-      .all<RawWikiIndexRow>();
-
-    if (missingWikis.length > budget) {
+  if (needWikis) {
+    if (budget <= 0) {
       hitLimit = true;
-      missingWikis.length = budget;
+    } else {
+      const { results: missingWikis } = await db
+        .prepare(
+          `SELECT w.*
+             FROM wikis w
+             JOIN projects p ON p.id = w.project_id
+            WHERE p.importing = 0
+              AND NOT EXISTS (
+              SELECT 1 FROM search_index_meta m WHERE m.entity_type = 'wiki' AND m.entity_id = w.id
+            )
+            ORDER BY w.id ASC
+            LIMIT ?`
+        )
+        .bind(budget + 1)
+        .all<RawWikiIndexRow>();
+
+      if (missingWikis.length > budget) {
+        hitLimit = true;
+        missingWikis.length = budget;
+      }
+      for (const wiki of missingWikis) {
+        entries.push({
+          entityType: 'wiki',
+          entityId: wiki.id,
+          projectId: wiki.project_id,
+          entityKey: wiki.name,
+          title: wiki.name,
+          body: wiki.content || '',
+          updatedAt: wiki.updated_at,
+          isInternal: wiki.is_internal ? 1 : 0,
+        });
+      }
+      budget -= missingWikis.length;
     }
-    for (const wiki of missingWikis) {
-      entries.push({
-        entityType: 'wiki',
-        entityId: wiki.id,
-        projectId: wiki.project_id,
-        entityKey: wiki.name,
-        title: wiki.name,
-        body: wiki.content || '',
-        updatedAt: wiki.updated_at,
-        isInternal: wiki.is_internal ? 1 : 0,
-      });
-    }
-    budget -= missingWikis.length;
   }
 
-  if (needDocs && budget > 0) {
-    const { results: missingDocs } = await db
-      .prepare(
-        `SELECT d.id, d.project_id, d.title, d.content, d.updated_at
-           FROM documents d
-          WHERE NOT EXISTS (
-            SELECT 1 FROM search_index_meta m WHERE m.entity_type = 'document' AND m.entity_id = d.id
-          )
-          ORDER BY d.id ASC
-          LIMIT ?`
-      )
-      .bind(budget + 1)
-      .all<RawDocumentIndexRow>();
-
-    if (missingDocs.length > budget) {
+  if (needDocs) {
+    if (budget <= 0) {
       hitLimit = true;
-      missingDocs.length = budget;
+    } else {
+      const { results: missingDocs } = await db
+        .prepare(
+          `SELECT d.id, d.project_id, d.title, d.content, d.updated_at
+             FROM documents d
+             JOIN projects p ON p.id = d.project_id
+            WHERE p.importing = 0
+              AND NOT EXISTS (
+              SELECT 1 FROM search_index_meta m WHERE m.entity_type = 'document' AND m.entity_id = d.id
+            )
+            ORDER BY d.id ASC
+            LIMIT ?`
+        )
+        .bind(budget + 1)
+        .all<RawDocumentIndexRow>();
+
+      if (missingDocs.length > budget) {
+        hitLimit = true;
+        missingDocs.length = budget;
+      }
+      for (const doc of missingDocs) {
+        entries.push({
+          entityType: 'document',
+          entityId: doc.id,
+          projectId: doc.project_id,
+          title: doc.title,
+          body: doc.content || '',
+          updatedAt: doc.updated_at,
+        });
+      }
+      budget -= missingDocs.length;
     }
-    for (const doc of missingDocs) {
-      entries.push({
-        entityType: 'document',
-        entityId: doc.id,
-        projectId: doc.project_id,
-        title: doc.title,
-        body: doc.content || '',
-        updatedAt: doc.updated_at,
-      });
-    }
-    budget -= missingDocs.length;
   }
 
-  if (entries.length > 0) {
-    await upsertSearchIndexBatch(db, entries);
+  // A second handle can fill the gap between the check and the read. Never cache the stale bounds.
+  verifiedDbs.delete(db);
+  if (!entries.length) return 0;
+  if (hitLimit) {
+    try {
+      await db.prepare('UPDATE space_settings SET import_epoch = import_epoch + 1 WHERE id = 1').run();
+    } catch (err) {
+      // A partial write without invalidation could hide the remaining gap from another handle.
+      console.warn('Search index backfill deferred:', err);
+      return 0;
+    }
   }
-  if (!hitLimit) {
-    verifiedDbs.add(db);
+  await upsertSearchIndexBatch(db, entries);
+  if (!hitLimit && verifiedState) {
+    const row = await db.prepare(`SELECT ${BACKFILL_BOUNDS}`).first<BoundaryCheckRow>();
+    if (
+      row &&
+      row.import_epoch === verifiedState.epoch &&
+      row.issue_min === verifiedState.issueMin &&
+      row.issue_max === verifiedState.issueMax &&
+      row.wiki_min === verifiedState.wikiMin &&
+      row.wiki_max === verifiedState.wikiMax &&
+      row.doc_min === verifiedState.docMin &&
+      row.doc_max === verifiedState.docMax &&
+      !boundaryMismatch(row.issue_min, row.issue_max, row.meta_issue_min, row.meta_issue_max) &&
+      !boundaryMismatch(row.wiki_min, row.wiki_max, row.meta_wiki_min, row.meta_wiki_max) &&
+      !boundaryMismatch(row.doc_min, row.doc_max, row.meta_doc_min, row.meta_doc_max)
+    ) {
+      verifiedDbs.set(db, verifiedFromBounds(row));
+    }
   }
   return entries.length;
 }

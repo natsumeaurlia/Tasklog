@@ -3,13 +3,39 @@ import { verifyHmacSha256 } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
+import type { ChangeLogEntry } from '#server/issues.ts';
 import { orm } from '#server/orm.ts';
 import { issueComments } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
-/** GitHub webhook payloads; only the fields read below are relied on. */
-type GithubJson = any;
+interface GithubCommitPayload {
+  id?: string;
+  message?: string;
+  url?: string;
+  author?: { name?: string };
+}
+
+interface GithubPullRequestPayload {
+  number?: number;
+  title?: string;
+  body?: string | null;
+  state?: string;
+  merged?: boolean;
+  html_url?: string;
+  user?: { login?: string };
+  head?: { ref?: string; sha?: string };
+  base?: { ref?: string };
+}
+
+interface GithubWebhookPayload {
+  repository?: { full_name?: string };
+  ref?: string;
+  action?: string;
+  pusher?: { name?: string };
+  commits?: GithubCommitPayload[];
+  pull_request?: GithubPullRequestPayload;
+}
 
 function safeGithubUrl(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -23,7 +49,7 @@ function safeGithubUrl(raw: unknown): string {
 
 function normalizePrState(rawState: unknown, merged: unknown): 'open' | 'closed' | 'merged' {
   if (merged) return 'merged';
-  return String(rawState || 'open').toLowerCase() === 'closed' ? 'closed' : 'open';
+  return typeof rawState === 'string' && rawState.toLowerCase() === 'closed' ? 'closed' : 'open';
 }
 
 // GitHub Webhook receiver (public endpoint verified by HMAC-SHA256)
@@ -32,14 +58,16 @@ export const POST = defineHandler(async (c) => {
   const rawBody = await request.text();
   const eventName = request.headers.get('X-GitHub-Event') || '';
   const sig = request.headers.get('X-Hub-Signature-256') || '';
-  let payload: GithubJson;
+  let parsed: unknown;
   try {
-    payload = JSON.parse(rawBody);
+    parsed = JSON.parse(rawBody);
   } catch {
     return error('Invalid JSON payload', 400);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return json({ ok: true, ignored: true });
+  const payload = parsed as GithubWebhookPayload;
 
-  const fullName = payload?.repository?.full_name || '';
+  const fullName = typeof payload.repository?.full_name === 'string' ? payload.repository.full_name : '';
   const [owner, repo] = fullName.split('/');
   if (!owner || !repo) return json({ ok: true, ignored: true });
 
@@ -94,12 +122,19 @@ export const POST = defineHandler(async (c) => {
 
         const safeUrl = safeGithubUrl(urlLink);
         const commentBody = `**GitHub ${eventLabel}**: ${safeUrl ? `[詳細を見る](${safeUrl})` : ''}\n> ${text.slice(0, 300)}`;
-        const changeLog: { field: string; label: string; old: string; new: string }[] = [];
+        const changeLog: ChangeLogEntry[] = [];
         if (shouldClose && issue.status_id !== closedStatus.id) {
           await env.DB.prepare('UPDATE issues SET status_id = ?, updated_at = ? WHERE id = ?')
             .bind(closedStatus.id, nowSql(), issue.id)
             .run();
-          changeLog.push({ field: 'status_id', label: '状態', old: issue.status_name || '未設定', new: closedStatus.name });
+          changeLog.push({
+            field: 'status_id',
+            label: '状態',
+            old: issue.status_name || '未設定',
+            new: closedStatus.name,
+            old_id: issue.status_id,
+            new_id: closedStatus.id,
+          });
         }
         const comment = await orm(env.DB)
           .insert(issueComments)

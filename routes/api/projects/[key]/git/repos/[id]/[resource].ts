@@ -7,10 +7,29 @@ import { featureDisabled, requireProject } from '#server/projects.ts';
 import { githubEvents, githubRepos, spaceSettings } from '#server/schema.ts';
 import type { Env, GithubRepoRow } from '#server/types.ts';
 
-/** GitHub REST payloads; only the fields read below are relied on. */
-type GithubJson = any;
+interface GithubPullItem {
+  number?: number;
+  title?: string;
+  body?: string | null;
+  state?: string;
+  merged_at?: string | null;
+  html_url?: string;
+  created_at?: string;
+  updated_at?: string;
+  user?: { login?: string; avatar_url?: string };
+  assignee?: { login?: string } | null;
+  head?: { ref?: string };
+  base?: { ref?: string };
+}
 
-type GithubResult = { ok: false; status: number; error: string } | { ok: true; status: number; data: GithubJson };
+interface GithubCommitItem {
+  sha?: string;
+  html_url?: string;
+  commit?: { message?: string; author?: { name?: string; date?: string } };
+  author?: { login?: string; avatar_url?: string } | null;
+}
+
+type GithubResult = { ok: false; status: number; error: string } | { ok: true; status: number; data: unknown };
 
 const RESOURCES = ['pulls', 'commits', 'branches', 'tags', 'contents'];
 const GITHUB_API = 'https://api.github.com';
@@ -139,7 +158,7 @@ export const GET = defineHandler(async (c) => {
 
     const data = res.data;
     if (resource === 'pulls' && Array.isArray(data)) {
-      const items = data.map((pr) => ({
+      const items = (data as GithubPullItem[]).map((pr) => ({
         number: pr.number,
         title: pr.title,
         state: pr.merged_at ? 'merged' : pr.state,
@@ -151,13 +170,13 @@ export const GET = defineHandler(async (c) => {
         url: pr.html_url,
         created_at: pr.created_at,
         updated_at: pr.updated_at,
-        linked_issue_keys: extractIssueKeys(`${pr.title} ${pr.head?.ref || ''} ${pr.body || ''}`),
+        linked_issue_keys: extractIssueKeys(`${pr.title || ''} ${pr.head?.ref || ''} ${pr.body || ''}`),
       }));
       return json({ source: 'github', items });
     }
 
     if (resource === 'commits' && Array.isArray(data)) {
-      const items = data.map((c) => ({
+      const items = (data as GithubCommitItem[]).map((c) => ({
         sha: (c.sha || '').slice(0, 7),
         full_sha: c.sha,
         message: c.commit?.message || '',
