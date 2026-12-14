@@ -36,7 +36,6 @@ export interface DiagramRevision {
   source_url?: string;
   manifest_url?: string;
   manifest_blob?: string;
-  sha256?: string;
   purpose?: string;
   created_at?: string;
 }
