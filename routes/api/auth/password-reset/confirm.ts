@@ -1,10 +1,11 @@
+import { and, eq, gt } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { accountPolicy, hashPassword, passwordPolicyError, passwordSignInBlocked, sha256Hex, ssoRequiredError } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { error, json, nowSql, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '#server/rate-limit.ts';
-import type { UserRow } from '#server/types.ts';
+import { mfaChallenges, passwordResetTokens, sessions, users } from '#server/schema.ts';
 
 const invalid = () =>
   error('このリンクは期限切れか使用済みです。もう一度パスワードの再設定を申請してください。', 400, 'RESET_TOKEN_INVALID');
@@ -15,40 +16,40 @@ const invalid = () =>
  * Refused for accounts that must sign in through SSO.
  */
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
-  const rl = await consumeRateLimit(env.DB, { key: `pwreset-confirm:ip:${clientRateKey(request)}`, limit: 15, windowSec: 900 });
+  const rl = await consumeRateLimit(c.env.DB, { key: `pwreset-confirm:ip:${clientRateKey(c.req.raw)}`, limit: 15, windowSec: 900 });
   if (!rl.allowed) return rateLimitError(rl.retryAfterSec);
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   const password = String(body.password ?? '');
-  const weakPassword = await passwordPolicyError(env.DB, password);
+  const weakPassword = await passwordPolicyError(c.env.DB, password);
   if (weakPassword) return weakPassword;
   if (typeof body.token !== 'string' || !body.token) return invalid();
 
   const tokenHash = await sha256Hex(body.token);
-  const reset = await env.DB.prepare(
-    `SELECT t.id, u.id AS user_id, u.name, u.email, u.role
-     FROM password_reset_tokens t JOIN users u ON u.id = t.user_id
-     WHERE t.token_hash = ? AND t.expires_at > ? AND u.status = 'active'`
-  )
-    .bind(tokenHash, nowSql())
-    .first<{ id: number; user_id: number } & Pick<UserRow, 'name' | 'email' | 'role'>>();
+  const db = orm(c.env.DB);
+  const reset = await db
+    .select({ id: passwordResetTokens.id, user_id: users.id, name: users.name, email: users.email, role: users.role })
+    .from(passwordResetTokens)
+    .innerJoin(users, eq(users.id, passwordResetTokens.user_id))
+    .where(and(eq(passwordResetTokens.token_hash, tokenHash), gt(passwordResetTokens.expires_at, nowSql()), eq(users.status, 'active')))
+    .get();
   if (!reset) return invalid();
-  if (passwordSignInBlocked(await accountPolicy(env.DB), reset.role)) return ssoRequiredError();
-  const used = await env.DB.prepare('DELETE FROM password_reset_tokens WHERE id = ?').bind(reset.id).run();
+  if (passwordSignInBlocked(await accountPolicy(c.env.DB), reset.role)) return ssoRequiredError();
+  const used = await db.delete(passwordResetTokens).where(eq(passwordResetTokens.id, reset.id));
   if (!used.meta.changes) return invalid();
 
-  await env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
-    .bind(await hashPassword(password), nowSql(), reset.user_id)
-    .run();
-  for (const table of ['password_reset_tokens', 'sessions', 'mfa_challenges']) {
-    await env.DB.prepare(`DELETE FROM ${table} WHERE user_id = ?`).bind(reset.user_id).run();
+  await db
+    .update(users)
+    .set({ password_hash: await hashPassword(password), updated_at: nowSql() })
+    .where(eq(users.id, reset.user_id));
+  for (const table of [passwordResetTokens, sessions, mfaChallenges]) {
+    await db.delete(table).where(eq(table.user_id, reset.user_id));
   }
-  await recordAuditLog(env.DB, {
+  await recordAuditLog(c.env.DB, {
     user: { id: reset.user_id, name: reset.name, email: reset.email },
     action: 'パスワードを再設定',
     category: 'security',
     target: reset.email,
-    request,
+    request: c.req.raw,
   });
   return json({ ok: true });
 });

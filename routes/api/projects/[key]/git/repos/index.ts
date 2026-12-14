@@ -1,43 +1,46 @@
+import { eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
-import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, requireProject, requireProjectAdmin } from '#server/projects.ts';
-import type { GithubRepoRow } from '#server/types.ts';
+import { githubRepos } from '#server/schema.ts';
 
-type RepoSummary = Pick<
-  GithubRepoRow,
-  'id' | 'project_id' | 'owner' | 'repo' | 'display_name' | 'default_branch' | 'auto_close_issues' | 'created_at'
->;
+const repoColumns = {
+  id: githubRepos.id,
+  project_id: githubRepos.project_id,
+  owner: githubRepos.owner,
+  repo: githubRepos.repo,
+  display_name: githubRepos.display_name,
+  default_branch: githubRepos.default_branch,
+  auto_close_issues: githubRepos.auto_close_issues,
+};
 
-// List repos
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, project } = await requireProject(c);
   if (denied) return denied;
   const off = featureDisabled(project, 'git');
   if (off) return off;
 
-  const { results } = await env.DB.prepare(
-    `SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues,
-              CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token,
-              CASE WHEN webhook_secret != '' THEN 1 ELSE 0 END as has_webhook_secret,
-              created_at
-       FROM github_repos WHERE project_id = ? ORDER BY id ASC`
-  )
-    .bind(project.id)
-    .all<RepoSummary & { has_token: number; has_webhook_secret: number }>();
-  return json({ repos: results });
+  const repos = await orm(c.env.DB)
+    .select({
+      ...repoColumns,
+      has_token: sql<number>`CASE WHEN ${githubRepos.access_token} != '' THEN 1 ELSE 0 END`,
+      has_webhook_secret: sql<number>`CASE WHEN ${githubRepos.webhook_secret} != '' THEN 1 ELSE 0 END`,
+      created_at: githubRepos.created_at,
+    })
+    .from(githubRepos)
+    .where(eq(githubRepos.project_id, project.id))
+    .orderBy(githubRepos.id);
+  return json({ repos });
 });
 
-// Add GitHub repo
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
   const { denied, user, project } = await requireProjectAdmin(c);
   if (denied) return denied;
   const off = featureDisabled(project, 'git');
   if (off) return off;
 
-  const body = await parseBody(request);
+  const body = await parseBody(c.req.raw);
   let owner = String(body.owner || '').trim();
   let repo = String(body.repo || '').trim();
   if (!owner && body.full_name && body.full_name.includes('/')) {
@@ -56,26 +59,23 @@ export const POST = defineHandler(async (c) => {
   const webhookSecret = String(body.webhook_secret || '').trim();
   // A link with no secret of its own receives whatever the deployment-wide secret signs for the repository it names,
   // and a project admin can name a repository that belongs to another project.
-  if (!webhookSecret && !(user.role === 'admin' && env.GITHUB_WEBHOOK_SECRET)) {
+  if (!webhookSecret && !(user.role === 'admin' && c.env.GITHUB_WEBHOOK_SECRET)) {
     return error('Webhook Secret を入力してください（省略できるのは、GITHUB_WEBHOOK_SECRET を設定した環境のスペース管理者だけです）', 400);
   }
 
-  const created = await env.DB.prepare(
-    `INSERT INTO github_repos (project_id, owner, repo, display_name, access_token, webhook_secret, default_branch, auto_close_issues, space_credentials)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     RETURNING id, project_id, owner, repo, display_name, default_branch, auto_close_issues, created_at`
-  )
-    .bind(
-      project.id,
+  const [created] = await orm(c.env.DB)
+    .insert(githubRepos)
+    .values({
+      project_id: project.id,
       owner,
       repo,
-      String(body.display_name || `${owner}/${repo}`),
-      String(body.access_token || '').trim(),
-      webhookSecret,
-      String(body.default_branch || 'main').trim(),
-      body.auto_close_issues === false ? 0 : 1,
-      user.role === 'admin' ? 1 : 0
-    )
-    .first<RepoSummary>();
+      display_name: String(body.display_name || `${owner}/${repo}`),
+      access_token: String(body.access_token || '').trim(),
+      webhook_secret: webhookSecret,
+      default_branch: String(body.default_branch || 'main').trim(),
+      auto_close_issues: body.auto_close_issues === false ? 0 : 1,
+      space_credentials: user.role === 'admin' ? 1 : 0,
+    })
+    .returning({ ...repoColumns, created_at: githubRepos.created_at });
   return json({ repo: created }, 201);
 });

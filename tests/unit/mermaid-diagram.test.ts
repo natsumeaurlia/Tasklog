@@ -78,6 +78,7 @@ describe('Mermaid diagrams in Markdown', () => {
 
   it('draws SVG text labels into an <img> and strips foreignObject', async () => {
     const flow = await draw('flowchart LR\n  A[Hello] --> B[World]');
+    assert.deepEqual([...flow.host.childNodes], [flow.img]);
     assert.equal(flow.img?.className, 'mermaid-diagram');
     assert.equal(flow.img?.getAttribute('alt'), 'flowchart LR\n  A[Hello] --> B[World]');
     assert.ok(flow.svg?.includes('Hello') && flow.svg.includes('World'));
@@ -130,6 +131,12 @@ describe('Mermaid diagrams in Markdown', () => {
     const info = await draw('info');
     assert.equal(info.img, null);
     assert.equal(info.error, 'Mermaid の図を表示できません: 図に大きさがありません');
+  });
+
+  it('leaves out of the image the characters XML cannot hold, which make a browser refuse it', async () => {
+    const { svg } = await draw('flowchart LR\n  A["a\x1b[31mb\uFFFF\u{20BB7}"] --> B');
+    assert.ok(svg?.includes('a[31mb\u{20BB7}'));
+    assert.ok(!svg?.includes('\uFFFF'));
   });
 
   it('keeps a block Mermaid cannot parse as code, followed by the reason', async () => {

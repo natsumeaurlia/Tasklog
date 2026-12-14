@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
@@ -28,6 +29,8 @@ type SearchHit = Pick<
   | 'milestone_id'
   | 'start_date'
   | 'due_date'
+  | 'start_time'
+  | 'due_time'
   | 'estimated_hours'
   | 'actual_hours'
   | 'created_by'
@@ -46,6 +49,7 @@ type SearchHit = Pick<
   created_user_name: string | null;
   created_user_color: string | null;
   category_name: string | null;
+  categories_json?: string | null;
   milestone_name: string | null;
   parent_issue_key: string | null;
   child_count: number;
@@ -111,8 +115,14 @@ const SORTS: Record<string, { expr: string; nullable: boolean }[]> = {
   priority: [{ expr: '-i.priority_id', nullable: false }],
   milestone: [{ expr: 'm.name', nullable: true }],
   created: [{ expr: 'i.created_at', nullable: false }],
-  startDate: [{ expr: "NULLIF(i.start_date, '')", nullable: true }],
-  dueDate: [{ expr: "NULLIF(i.due_date, '')", nullable: true }],
+  startDate: [
+    { expr: "NULLIF(i.start_date, '')", nullable: true },
+    { expr: 'i.start_time', nullable: false },
+  ],
+  dueDate: [
+    { expr: "NULLIF(i.due_date, '')", nullable: true },
+    { expr: "NULLIF(i.due_time, '')", nullable: true },
+  ],
   estimatedHours: [{ expr: 'i.estimated_hours', nullable: true }],
   actualHours: [{ expr: 'i.actual_hours', nullable: true }],
   updated: [{ expr: 'i.updated_at', nullable: false }],
@@ -135,14 +145,14 @@ const DETAIL_JOINS = `LEFT JOIN issue_types it ON it.id = i.issue_type_id
   LEFT JOIN issues pi ON pi.id = i.parent_issue_id`;
 
 const HIT_BASE_COLUMNS = `i.id, i.project_id, i.key_id, i.issue_key, i.parent_issue_id, i.summary, i.status_id, i.priority_id,
-  i.resolution_id, i.assignee_id, i.category_id, i.milestone_id, i.start_date, i.due_date, i.estimated_hours,
+  i.resolution_id, i.assignee_id, i.category_id, i.milestone_id, i.start_date, i.due_date, i.start_time, i.due_time, i.estimated_hours,
   i.actual_hours, i.created_by, i.created_at, i.updated_at,
   p.project_key, p.name AS project_name,
   st.name AS status_name, st.color AS status_color, st.is_closed,
   it.name AS issue_type_name, it.color AS issue_type_color,
   u.name AS assignee_name, u.avatar_color AS assignee_color,
   cu.name AS created_user_name, cu.avatar_color AS created_user_color,
-  c.name AS category_name, m.name AS milestone_name, pi.issue_key AS parent_issue_key`;
+  c.name AS category_name, ${CATEGORIES_JSON_COLUMN}, m.name AS milestone_name, pi.issue_key AS parent_issue_key`;
 
 const CHILD_COUNTS_JOIN = `LEFT JOIN (
   SELECT ch.parent_issue_id,
@@ -208,10 +218,11 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (ids.some((v) => !/^\d+$/.test(v)) || (!allowsNone && ids.length < values.length)) {
       return { value: null, problem: `${param} には${allowsNone ? '数値か none' : '数値'}を指定してください` };
     }
-    const terms = ids.length ? [`${column} ${IN_JSON_LIST}`] : [];
+    const isCategory = param === 'categoryId';
+    const terms = ids.length ? [isCategory ? ANY_CATEGORY_SQL : `${column} ${IN_JSON_LIST}`] : [];
     if (ids.length < values.length) terms.push(`${column} IS NULL`);
     where.push(`(${terms.join(' OR ')})`);
-    if (ids.length) params.push(JSON.stringify(ids.map(Number)));
+    if (ids.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(ids.map(Number))));
   }
 
   const assigneeValues = sp.getAll('assigneeId');
@@ -443,6 +454,8 @@ async function csvResponse(
     '更新日',
     '親課題',
     ...Array.from({ length: commentColumns }, (_, n) => `コメント${n + 1}`),
+    '開始時刻',
+    '期限時刻',
   ];
   const rows = issues.map((r) => {
     const comments = commentsByIssue.get(r.id) ?? [];
@@ -467,6 +480,8 @@ async function csvResponse(
       csvDate(r.updated_at),
       r.parent_issue_key ?? '',
       ...Array.from({ length: commentColumns }, (_, n) => comments[n] ?? ''),
+      r.start_time,
+      r.due_time,
     ];
   });
   const body = [header, ...rows].map((cells) => cells.map(csvEscape).join(',')).join('\r\n');

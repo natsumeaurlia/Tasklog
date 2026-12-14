@@ -1,25 +1,27 @@
+import { and, eq, gt, notExists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { notifications, notificationSnoozes } from '#server/schema.ts';
 
 export const POST = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  await env.DB.prepare(
-    `UPDATE notifications
-     SET is_read = 1
-     WHERE user_id = ?
-       AND is_read = 0
-       AND NOT EXISTS (
-         SELECT 1 FROM notification_snoozes ns
-         WHERE ns.notification_id = notifications.id
-           AND ns.user_id = notifications.user_id
-           AND ns.snoozed_until > datetime('now')
-       )`
-  )
-    .bind(user.id)
-    .run();
+  const db = orm(c.env.DB);
+  const snoozed = db
+    .select({ one: sql`1` })
+    .from(notificationSnoozes)
+    .where(
+      and(
+        eq(notificationSnoozes.notification_id, notifications.id),
+        eq(notificationSnoozes.user_id, notifications.user_id),
+        gt(notificationSnoozes.snoozed_until, sql`datetime('now')`)
+      )
+    );
+  await db
+    .update(notifications)
+    .set({ is_read: 1 })
+    .where(and(eq(notifications.user_id, user.id), eq(notifications.is_read, 0), notExists(snoozed)));
   return json({ ok: true });
 });

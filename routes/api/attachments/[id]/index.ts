@@ -1,17 +1,24 @@
+import { and, eq, ne, or, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { deleteStorageKeys, joinFolder, normalizeFolder, requireAttachment } from '#server/files.ts';
 import { json, error, parseBody } from '#server/http.ts';
-import type { AttachmentRow } from '#server/types.ts';
+import { orm } from '#server/orm.ts';
+import { attachments } from '#server/schema.ts';
 
-/** SQL for the shared files of a project inside folder `path`, at any depth; bind the project id, `path` and `path + '/'` twice. */
-const IN_FOLDER = `project_id = ? AND is_shared_file = 1 AND (folder_path = ? OR substr(folder_path, 1, length(?)) = ?)`;
+const inFolder = (projectId: number, path: string) =>
+  and(
+    eq(attachments.project_id, projectId),
+    eq(attachments.is_shared_file, 1),
+    or(eq(attachments.folder_path, path), sql`substr(${attachments.folder_path}, 1, length(${`${path}/`})) = ${`${path}/`}`)
+  );
 
 // Update / Rename / Move attachment; a folder takes its contents along.
 export const PATCH = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
   const { denied, att } = await requireAttachment(c);
   if (denied) return denied;
+  const db = orm(env.DB);
   const body = await parseBody(request);
   const nextName = body.filename !== undefined ? String(body.filename).trim().replace(/[\\/]/g, '') || att.filename : att.filename;
   const nextFolder = body.folder_path !== undefined ? normalizeFolder(body.folder_path) : normalizeFolder(att.folder_path);
@@ -21,19 +28,30 @@ export const PATCH = defineHandler(async (c) => {
     const newPath = joinFolder(nextFolder, nextName);
     if (nextFolder === oldPath || nextFolder.startsWith(`${oldPath}/`)) return error('フォルダを自分自身の中には移動できません', 400);
     if (newPath !== oldPath) {
-      const taken = await env.DB.prepare(
-        'SELECT 1 FROM attachments WHERE project_id = ? AND is_shared_file = 1 AND is_folder = 1 AND folder_path = ? AND filename = ? AND id != ?'
-      )
-        .bind(att.project_id, nextFolder, nextName, att.id)
-        .first();
+      const taken = await db
+        .select({ 1: sql`1` })
+        .from(attachments)
+        .where(
+          and(
+            eq(attachments.project_id, att.project_id),
+            eq(attachments.is_shared_file, 1),
+            eq(attachments.is_folder, 1),
+            eq(attachments.folder_path, nextFolder),
+            eq(attachments.filename, nextName),
+            ne(attachments.id, att.id)
+          )
+        )
+        .get();
       if (taken) return error('同じ名前のフォルダが既にあります', 409);
-      await env.DB.prepare(`UPDATE attachments SET folder_path = ? || substr(folder_path, length(?) + 1) WHERE ${IN_FOLDER}`)
-        .bind(newPath, oldPath, att.project_id, oldPath, `${oldPath}/`, `${oldPath}/`)
+      await db
+        .update(attachments)
+        .set({ folder_path: sql`${newPath} || substr(${attachments.folder_path}, length(${oldPath}) + 1)` })
+        .where(inFolder(att.project_id, oldPath))
         .run();
     }
   }
-  await env.DB.prepare('UPDATE attachments SET filename = ?, folder_path = ? WHERE id = ?').bind(nextName, nextFolder, att.id).run();
-  const updated = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(att.id).first<AttachmentRow>();
+  await db.update(attachments).set({ filename: nextName, folder_path: nextFolder }).where(eq(attachments.id, att.id)).run();
+  const updated = (await db.select().from(attachments).where(eq(attachments.id, att.id)).get()) ?? null;
   return json({ attachment: updated });
 });
 
@@ -42,23 +60,17 @@ export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, att } = await requireAttachment(c);
   if (denied) return denied;
+  const db = orm(env.DB);
   const removed = [att];
   const folderPath = att.is_folder ? joinFolder(att.folder_path, att.filename) : null;
   if (folderPath) {
-    const { results } = await env.DB.prepare(`SELECT * FROM attachments WHERE ${IN_FOLDER}`)
-      .bind(att.project_id, folderPath, `${folderPath}/`, `${folderPath}/`)
-      .all<AttachmentRow>();
-    removed.push(...results);
+    removed.push(...(await db.select().from(attachments).where(inFolder(att.project_id, folderPath))));
   }
   await deleteStorageKeys(
     env,
     removed.map((a) => a.r2_key).filter((key): key is string => !!key)
   );
-  if (folderPath) {
-    await env.DB.prepare(`DELETE FROM attachments WHERE ${IN_FOLDER}`)
-      .bind(att.project_id, folderPath, `${folderPath}/`, `${folderPath}/`)
-      .run();
-  }
-  await env.DB.prepare('DELETE FROM attachments WHERE id = ?').bind(att.id).run();
+  if (folderPath) await db.delete(attachments).where(inFolder(att.project_id, folderPath)).run();
+  await db.delete(attachments).where(eq(attachments.id, att.id)).run();
   return json({ ok: true, deleted: removed.length });
 });

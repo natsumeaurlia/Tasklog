@@ -1,3 +1,5 @@
+import { BlockList, isIPv4 } from 'node:net';
+
 export const DEFAULT_EVENTS = [
   'issue.created',
   'issue.updated',
@@ -8,47 +10,31 @@ export const DEFAULT_EVENTS = [
   'file.uploaded',
 ];
 
-function isPrivateIpv4Octets(a: number, b: number): boolean {
-  if (a === 0 || a === 10 || a === 127) return true; // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / metadata)
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a >= 224) return true; // multicast (224/4) and reserved (240/4)
-  return false;
-}
-
-function parseIpv4Host(host: string): [number, number, number, number] | null {
-  const parts = host.split('.');
-  if (parts.length !== 4 || !parts.every((p) => /^(0|[1-9]\d{0,2})$/.test(p))) return null;
-  const nums = parts.map(Number);
-  if (nums.some((n) => n < 0 || n > 255)) return null;
-  return nums as [number, number, number, number];
-}
-
-function isBlockedIpv6(host: string): boolean {
-  const raw = host.slice(1, -1).toLowerCase().split('%')[0];
-  if (!raw) return true;
-  if (raw === '::' || raw === '::1') return true;
-  if (raw.startsWith('fc') || raw.startsWith('fd')) return true; // ULA fc00::/7
-  if (/^fe[89ab]/.test(raw)) return true; // link-local fe80::/10
-  if (raw.startsWith('ff')) return true; // multicast ff00::/8
-  // IPv4-mapped IPv6: ::ffff:a.b.c.d or ::ffff:xxxx:yyyy (URL normalizes to ::ffff:xxxx:yyyy)
-  const mappedDotted = raw.match(/^(?:::|(?:0+:)+)ffff:(\d+\.\d+\.\d+\.\d+)$/);
-  if (mappedDotted) {
-    const octets = parseIpv4Host(mappedDotted[1]);
-    return !octets || isPrivateIpv4Octets(octets[0], octets[1]);
-  }
-  const mappedHex = raw.match(/^(?:::|(?:0+:)+)ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mappedHex) {
-    const hi = parseInt(mappedHex[1], 16);
-    return isPrivateIpv4Octets((hi >> 8) & 0xff, hi & 0xff);
-  }
-  // Full 8-group form starting with 0000:0000:0000:0000:0000:ffff:...
-  if (/^(?:0{1,4}:){5}ffff:/.test(raw)) return true;
-  // Unspecified / loopback in expanded form
-  if (/^(?:0{1,4}:){7}0{0,3}[01]$/.test(raw)) return true;
-  return false;
+// Loopback, private, CGNAT, link-local (cloud metadata), multicast and reserved ranges. An IPv4-mapped IPv6 address is
+// checked against the IPv4 ranges.
+const PRIVATE_RANGES = new BlockList();
+for (const cidr of [
+  '0.0.0.0/8',
+  '10.0.0.0/8',
+  '127.0.0.0/8',
+  '100.64.0.0/10',
+  '169.254.0.0/16',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '224.0.0.0/3',
+  '::/127',
+  'fc00::/7',
+  'fe80::/10',
+  'ff00::/8',
+  // Reserved, unassigned space whose short form reads like the three ranges above (fc0::1, fe8::1, ff::1).
+  '00fc::/15',
+  '0fc0::/11',
+  '0fe8::/14',
+  '00ff::/16',
+  '0ff0::/12',
+]) {
+  const [address, prefix] = cidr.split('/');
+  PRIVATE_RANGES.addSubnet(address, Number(prefix), isIPv4(address) ? 'ipv4' : 'ipv6');
 }
 
 /** Rejects non-http(s) URLs, embedded credentials, localhost/local domains, and loopback/private/link-local IPs. */
@@ -62,14 +48,9 @@ export function isValidHttpUrl(str: string): boolean {
     if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
       return false;
     }
-    if (host.startsWith('[') && host.endsWith(']')) {
-      return !isBlockedIpv6(host);
-    }
-    const ipv4 = parseIpv4Host(host);
-    if (ipv4) return !isPrivateIpv4Octets(ipv4[0], ipv4[1]);
-    // Also reject integer / hex / octal shorthand IP literals (e.g. 2130706433, 0x7f000001)
-    if (/^(0x[0-9a-f]+|0[0-7]+|\d+)$/.test(host)) return false;
-    return true;
+    // The URL parser has already turned integer, hex and octal IPv4 forms (2130706433, 0x7f000001) into dotted decimal.
+    if (host.startsWith('[')) return !PRIVATE_RANGES.check(host.slice(1, -1), 'ipv6');
+    return !(isIPv4(host) && PRIVATE_RANGES.check(host, 'ipv4'));
   } catch {
     return false;
   }

@@ -22,7 +22,7 @@ import {
   deleteImportedProjects,
   finalizeProjectImports,
   linkBundleUsers,
-  stageProjectImport,
+  stageProjectImports,
 } from '../../server/import-export.ts';
 import { ensureSearchIndexBackfilled, upsertSearchIndex } from '../../server/jp-search.ts';
 import type { AuthUser, Env } from '../../server/types.ts';
@@ -59,9 +59,10 @@ async function traceBatches<T>(
   DB: D1Database,
   run: () => Promise<T>,
   onBatch?: (batch: { sql: string; params: unknown[] }[]) => void | Promise<void>
-): Promise<{ result: T; batches: { sql: string; params: unknown[] }[][] }> {
+): Promise<{ result: T; batches: { sql: string; params: unknown[] }[][]; singles: string[] }> {
   const origPrep = DB.prepare.bind(DB);
   const origBatch = DB.batch.bind(DB);
+  const singles: string[] = [];
   const metaMap = new WeakMap<D1PreparedStatement, { sql: string; params: unknown[] }>();
   const batches: { sql: string; params: unknown[] }[][] = [];
   DB.prepare = (sql: string) => {
@@ -71,6 +72,11 @@ async function traceBatches<T>(
     stmt.bind = (...params: unknown[]) => {
       const bound = origBind(...params);
       metaMap.set(bound, { sql, params });
+      const run = bound.run.bind(bound);
+      bound.run = () => {
+        singles.push(sql);
+        return run();
+      };
       return bound;
     };
     return stmt;
@@ -83,7 +89,7 @@ async function traceBatches<T>(
     return res;
   };
   try {
-    return { result: await run(), batches };
+    return { result: await run(), batches, singles };
   } finally {
     DB.prepare = origPrep;
     DB.batch = origBatch;
@@ -219,9 +225,36 @@ describe('project JSON export and import', () => {
 
   it('enforces D1 parameter, SQL length, and value size limits in sqliteAsD1', async () => {
     const { DB } = await workspace();
+    await DB.prepare('CREATE TABLE row_limit (a TEXT, b TEXT)').run();
+    const insert = DB.prepare('INSERT INTO row_limit VALUES (?, ?)');
+    await insert.bind('a'.repeat(1_000_000), 'b'.repeat(999_900)).run();
+    await assert.rejects(insert.bind('a'.repeat(1_000_000), 'b'.repeat(1_000_000)).run(), /too big/i);
     assert.throws(() => DB.prepare(`SELECT ${Array(101).fill('?').join(', ')}`).bind(...Array(101).fill(1)), /too many SQL variables/);
     assert.throws(() => DB.prepare(`SELECT '${'a'.repeat(100_001)}'`), /statement too long/);
     assert.throws(() => DB.prepare('SELECT ?').bind('a'.repeat(2_000_001)), /string or blob too big/);
+  });
+
+  it('keeps numeric defaults and treats non-array comments as empty across projects', async () => {
+    const { app, as, sqlite, DB } = await workspace();
+    const queries = (DB as unknown as { _queries: () => number })._queries;
+    const before = queries();
+    const projects = Array.from({ length: 12 }, (_, i) => ({
+      project: { project_key: 'SMALL' + i, name: 'Small' },
+      statuses: [{ name: '10' }, { name: '2', is_closed: 1 }],
+      issueTypes: [{ name: '10' }, { name: '2' }],
+      issues: [{ summary: 'small', comments: i ? null : { content: 'ignored' } }],
+    }));
+    const res = await app.request('/api/migration/json/import', { method: 'POST', headers: as('sato'), body: { projects } });
+    assert.equal(res.status, 201, JSON.stringify(res.data));
+    assert.ok(queries() - before <= 50);
+    assert.equal(
+      one<{ n: number }>(
+        sqlite,
+        `SELECT count(*) n FROM issues i JOIN statuses s ON i.status_id=s.id JOIN issue_types t ON t.id=i.issue_type_id
+      WHERE i.summary='small' AND s.name='2' AND t.name='2' AND NOT EXISTS(SELECT 1 FROM issue_comments c WHERE c.issue_id=i.id)`
+      ).n,
+      12
+    );
   });
 
   it('imports a 2,000-issue + comment bundle in batched multi-row queries within D1 limits', async () => {
@@ -372,7 +405,7 @@ describe('project JSON export and import', () => {
       [
         ['前', 400_000, null, '2024.0', '7.0', 1, null, null],
         ['後', 0, issues[0].id, '0.0', '0.0', 1, '0.0', '0.0'],
-        ['既定', 0, null, '既定', '未対応', 0, null, null],
+        ['既定', 0, null, '0.0', '0.0', 1, null, null],
       ]
     );
     assert.equal(one<{ n: number }>(sqlite, 'SELECT COUNT(*) AS n FROM issue_relations WHERE issue_id = ?', issues[0].id).n, 1);
@@ -390,6 +423,28 @@ describe('project JSON export and import', () => {
       'Doc\uFFFD'
     );
     assert.equal(rev.content, 'First');
+  });
+
+  it('releases unreferenced invitations even if deleting a staged project fails', async () => {
+    const { app, sqlite, as } = await workspace();
+    sqlite.exec(`CREATE TRIGGER fail_cleanup BEFORE DELETE ON projects WHEN OLD.project_key='STOP'
+      BEGIN SELECT RAISE(ABORT, 'project cleanup failed'); END`);
+    const result = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: {
+        project: { project_key: 'STOP', name: 'Cleanup' },
+        users: [{ ref: 'temp', name: 'Temp', email: 'temp@example.com' }],
+        issues: [
+          { key_id: 1, summary: 'first' },
+          { key_id: 1, summary: 'duplicate' },
+        ],
+      },
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.data.error.message, /UNIQUE constraint failed.*project cleanup failed/);
+    assert.equal(sqlite.prepare("SELECT id FROM users WHERE email='temp@example.com'").get(), undefined);
+    assert.equal(sqlite.prepare("SELECT importing FROM projects WHERE project_key='STOP'").get()?.importing, 1);
   });
 
   it('rejects malformed bundle lists before inviting users or creating projects, and rolls back safely on failure', async () => {
@@ -411,7 +466,7 @@ describe('project JSON export and import', () => {
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, milestones: [{ name: 'v1', description: { text: 'bad' } }] },
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: false },
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: { key_id: 1 } },
-      { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: [{ key_id: 1, summary: 'a', comments: { content: 'bad' } }] },
+      { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, customFields: [{ name: 'x', options: [{ toString: null }] }] },
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, wikis: { name: 'W' } },
       {
         project: { project_key: 'BAD', name: 'Bad' },
@@ -581,10 +636,6 @@ describe('project JSON export and import', () => {
               },
               {
                 project: { project_key: 'STG2', name: 'Staged 2' },
-                issues: [
-                  { key_id: 1, summary: 'a' },
-                  { key_id: 1, summary: 'dup' },
-                ],
               },
             ],
           },
@@ -605,10 +656,12 @@ describe('project JSON export and import', () => {
           const invRes = await app.request(`/api/org/users/${invRow.id}/invite`, { method: 'POST', headers: as('admin') });
           assert.equal(invRes.status, 200);
           issuedToken = invRes.data.token as string;
+          throw new Error('stop after staged reads');
         }
       }
     );
     assert.equal(stagedFail.result.status, 400);
+    assert.match(stagedFail.result.data.error.message, /stop after staged reads/);
     assert.equal(midMemberStatus, 404);
     assert.equal(midAdminStatus, 404);
     assert.equal(midSearchHits, 0);
@@ -859,7 +912,7 @@ describe('project JSON export and import', () => {
     );
     for (let i = 0; i < 2_500; i++) insertMany.run(`sh${i}`, `shared-${i}@example.com`, `Shared ${i}`);
     const epochBeforeFail = one<{ import_epoch: number }>(sqlite, 'SELECT import_epoch FROM space_settings WHERE id = 1').import_epoch;
-    let deletedShared = false;
+    let deletedShared = 0;
     const multiAtomicFail = await traceBatches(
       DB,
       () =>
@@ -875,16 +928,16 @@ describe('project JSON export and import', () => {
         }),
       (entries) => {
         if (!deletedShared && entries.some((s) => s.sql.includes('INSERT INTO project_members '))) {
-          deletedShared = true;
           const del = sqlite
             .prepare(
               "DELETE FROM project_members WHERE project_id = (SELECT id FROM projects WHERE project_key = 'ATM2') AND user_id = (SELECT id FROM users WHERE email = 'shared-2400@example.com')"
             )
             .run();
-          assert.equal(del.changes, 1);
+          deletedShared = Number(del.changes);
         }
       }
     );
+    assert.equal(deletedShared, 1);
     assert.equal(multiAtomicFail.result.status, 400);
     assert.equal(one<{ n: number }>(sqlite, "SELECT COUNT(*) AS n FROM projects WHERE project_key IN ('ATM1', 'ATM2')").n, 0);
     assert.equal(
@@ -1068,14 +1121,18 @@ describe('project JSON export and import', () => {
     assert.equal(linksNonAdmin.byRef.get('m1'), undefined);
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 1);
 
-    const legacyStage = await stageProjectImport(
+    const [legacyStage] = await stageProjectImports(
       DB,
       adminUser,
-      {
-        project: { project_key: 'LEGSTG', name: 'Legacy Staged' },
-        issues: [{ key_id: 1, summary: 'Leg', comments: [{ author: 'Concurrent Staged', content: 'hi' }] }],
-      },
-      { byRef: new Map(), invited: 0 }
+      [
+        {
+          project: { project_key: 'LEGSTG', name: 'Legacy Staged' },
+          issues: [{ key_id: 1, summary: 'Leg', comments: [{ author: 'Concurrent Staged', content: 'hi' }] }],
+        },
+      ],
+      { byRef: new Map(), invited: 0 },
+      [],
+      async () => {}
     );
     assert.equal(
       one<{ created_by: number }>(
@@ -1128,14 +1185,18 @@ describe('project JSON export and import', () => {
     await cleanupInvitedUsers(DB, [...(linksA.invitedIds ?? []), ...(linksA.reservedStagedIds ?? [])]);
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 1);
 
-    const stagedB = await stageProjectImport(
+    const [stagedB] = await stageProjectImports(
       DB,
       adminUser,
-      {
-        project: { project_key: 'CONCB', name: 'Conc B' },
-        users: [{ ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com' }],
-      },
-      linksB
+      [
+        {
+          project: { project_key: 'CONCB', name: 'Conc B' },
+          users: [{ ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com' }],
+        },
+      ],
+      linksB,
+      [],
+      async () => {}
     );
     await finalizeProjectImports(DB, [stagedB], [...(linksB.invitedIds ?? []), ...(linksB.reservedStagedIds ?? [])]);
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 0);
@@ -1176,19 +1237,24 @@ describe('project JSON export and import', () => {
     );
 
     // 2. Multi-project bundle uses one time-gated heartbeat instead of per-bundle touch queries.
-    const bundles10 = Array.from({ length: 10 }, (_, i) => ({
+    const bundles = Array.from({ length: 12 }, (_, i) => ({
       project: { project_key: `HB${i}`, name: `Heartbeat ${i}` },
       issues: [{ key_id: 1, summary: `Issue ${i}` }],
     }));
+    const queries = (DB as unknown as { _queries: () => number })._queries;
+    const start = queries();
     const quickMulti = await traceBatches(DB, () =>
       app.request('/api/migration/json/import', {
         method: 'POST',
         headers: as('admin'),
-        body: { projects: bundles10 },
+        body: { projects: bundles },
       })
     );
     assert.equal(quickMulti.result.status, 201);
-    const heartbeatTouches = quickMulti.batches.flat().filter((s) => s.sql.includes("UPDATE projects SET updated_at = datetime('now')"));
+    assert.equal(quickMulti.result.data.projects.length, 12);
+    assert.ok(queries() - start <= 50);
+    const statements = [...quickMulti.batches.flat().map((s) => s.sql), ...quickMulti.singles];
+    const heartbeatTouches = statements.filter((sql) => sql.includes("UPDATE projects SET updated_at = datetime('now')"));
     assert.equal(heartbeatTouches.length, 0);
 
     // 3. An interrupted importing = 1 project does not prevent ensureSearchIndexBackfilled from using the boundary cache.

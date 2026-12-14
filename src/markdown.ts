@@ -88,6 +88,21 @@ function restrictMediaToOwnOrigin(root: DocumentFragment) {
   });
 }
 
+/** For model output, where a prompt injection could put data into an image URL that loads as soon as it is shown. */
+function blockExternalImages(root: DocumentFragment) {
+  root.querySelectorAll('svg, mglyph, picture').forEach((el) => el.remove());
+  root.querySelectorAll('[srcset], [background]').forEach((el) => {
+    el.removeAttribute('srcset');
+    el.removeAttribute('background');
+  });
+  root.querySelectorAll('img').forEach((img) => {
+    const src = (img.getAttribute('src') || '').trim();
+    if (!isSameOriginPath(src) && !/^data:image\/[a-z0-9.+-]+;/i.test(src)) img.remove();
+  });
+  // Mermaid can load images from other origins while it draws, so these blocks stay code.
+  root.querySelectorAll('code.language-mermaid').forEach((code) => code.removeAttribute('class'));
+}
+
 function renderInnerMarkdown(text: string, allowExternalImages: boolean, dom: MarkdownDom | null): string {
   let html = marked.parse(text) as string;
   // Auto-link issue keys (e.g. TASK-12) and @mentions in text outside of HTML tags/attributes. Whole
@@ -107,16 +122,7 @@ function renderInnerMarkdown(text: string, allowExternalImages: boolean, dom: Ma
     const nav = el.getAttribute('data-nav') || '';
     if (!nav.startsWith('/') || nav.startsWith('//')) el.removeAttribute('data-nav');
   });
-  if (!allowExternalImages) {
-    tpl.content.querySelectorAll('img').forEach((img) => {
-      const src = (img.getAttribute('src') || '').trim();
-      if (!src.startsWith('/') && !/^data:image\/[a-z0-9.+-]+;/i.test(src)) {
-        img.remove();
-      }
-    });
-    // Mermaid can load images from other origins while it draws, so these blocks stay code.
-    tpl.content.querySelectorAll('code.language-mermaid').forEach((code) => code.removeAttribute('class'));
-  }
+  if (!allowExternalImages) blockExternalImages(tpl.content);
   restrictMediaToOwnOrigin(tpl.content);
   return tpl.innerHTML;
 }
@@ -133,9 +139,9 @@ export function renderMarkdown(
   { allowExternalImages = true, dom = pageDom() }: { allowExternalImages?: boolean; dom?: MarkdownDom | null } = {}
 ): string {
   if (!raw) return '<p class="text-muted">（記述なし）</p>';
-  const normalized = String(raw)
-    .replace(/\r\n/g, '\n')
-    .replace(/TASKLOGDETAILBLOCK\d+END/g, '');
+  const normalized = String(raw).replace(/\r\n/g, '\n');
+  // Unguessable, as text can spell a placeholder through entities or markup that sanitizing removes.
+  const placeholder = `TASKLOGDETAIL${crypto.getRandomValues(new Uint32Array(2)).join('X')}X`;
 
   const detailBlocks: string[] = [];
   const withPlaceholders = normalized.replace(/:::details\s*(.*)\n([\s\S]*?):::/g, (_, title, body) => {
@@ -143,15 +149,15 @@ export function renderMarkdown(
     detailBlocks.push(
       `<details class="fold-toggle"><summary>${esc(title.trim() || '詳細を表示')}</summary><div class="fold-toggle-body">${renderInnerMarkdown(body.trim(), allowExternalImages, dom)}</div></details>`
     );
-    return `\n\nTASKLOGDETAILBLOCK${idx}END\n\n`;
+    return `\n\n${placeholder}${idx}END\n\n`;
   });
 
-  let html = renderInnerMarkdown(withPlaceholders, allowExternalImages, dom);
-  detailBlocks.forEach((blk, idx) => {
-    // A function, because a replacement string would expand `$'` and `$&` written in the block after it was sanitized.
-    html = html.replace(new RegExp(`<p>TASKLOGDETAILBLOCK${idx}END</p>|TASKLOGDETAILBLOCK${idx}END`, 'g'), () => blk);
-  });
-  return html;
+  // One pass, so a block is never searched again once it is in place. A function, because a replacement
+  // string would expand `$'` and `$&` written in the block after it was sanitized.
+  return renderInnerMarkdown(withPlaceholders, allowExternalImages, dom).replace(
+    new RegExp(`<p>${placeholder}(\\d+)END</p>|${placeholder}(\\d+)END`, 'g'),
+    (_, a?: string, b?: string) => detailBlocks[Number(a ?? b)]
+  );
 }
 
 /** Images and videos are inserted as `![name](url)` so they show inline; other files as plain links. */

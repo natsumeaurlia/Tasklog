@@ -235,3 +235,17 @@ describe('MCP server', () => {
     assert.ok(stranger.isError && stranger.text.includes('ユーザー「nobody」が見つかりません'));
   });
 });
+
+describe('MCP list arguments', () => {
+  it('refuses a list longer than the limit before looking any name up, and resolves me once', async () => {
+    const { call, requests } = connect();
+    const tooMany = await call('create_issue', { project: 'TASK', summary: '件名', notify: Array(101).fill('me') });
+    assert.equal(tooMany.isError, true);
+    assert.ok(tooMany.text.includes('100件まで'), tooMany.text);
+    assert.equal(requests.filter((r) => r.path === '/api/auth/me').length, 0);
+
+    const many = await call('create_issue', { project: 'TASK', summary: '件名', notify: Array(100).fill('me') });
+    assert.equal(many.isError, false, many.text);
+    assert.equal(requests.filter((r) => r.path === '/api/auth/me').length, 1);
+  });
+});

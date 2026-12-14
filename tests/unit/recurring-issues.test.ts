@@ -409,4 +409,33 @@ describe('manual run and scheduled cron execution', () => {
     ).n;
     assert.equal(remainingDue, 0);
   });
+
+  it('isolates missing cli_auth_requests table from rate-limit cleanup and still throws on rate-limit errors', async () => {
+    const runCron = async (env: Env) => {
+      await scheduledRecurringCron({ cron: recurringCronExpr, scheduledTime: Date.now(), noRetry() {} }, env, {
+        waitUntil() {},
+        passThroughOnException() {},
+        props: {},
+      } as unknown as ExecutionContext);
+    };
+    const origErr = console.error;
+    console.error = () => {};
+    try {
+      const w1 = await setupWorkspace();
+      w1.sqlite.exec('DROP TABLE cli_auth_requests');
+      w1.sqlite.prepare("INSERT INTO rate_limits (bucket_key, count, reset_at) VALUES ('old', 1, '2000-01-01 00:00:00')").run();
+      await runCron(w1.env);
+      assert.equal((w1.sqlite.prepare("SELECT COUNT(*) AS n FROM rate_limits WHERE bucket_key = 'old'").get() as { n: number }).n, 0);
+
+      const w2 = await setupWorkspace();
+      w2.sqlite.exec('DROP TABLE rate_limits');
+      w2.sqlite
+        .prepare("INSERT INTO cli_auth_requests (device_code_hash, user_code_hash, expires_at) VALUES ('d', 'u', '2000-01-01 00:00:00')")
+        .run();
+      await assert.rejects(() => runCron(w2.env), /rate_limits/);
+      assert.equal((w2.sqlite.prepare('SELECT COUNT(*) AS n FROM cli_auth_requests').get() as { n: number }).n, 0);
+    } finally {
+      console.error = origErr;
+    }
+  });
 });

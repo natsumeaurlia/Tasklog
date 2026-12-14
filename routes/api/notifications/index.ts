@@ -1,9 +1,11 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { error, json } from '#server/http.ts';
 import { parseNotificationTab } from '#server/notification-prefs.ts';
+import { orm, rawBatchItem } from '#server/orm.ts';
 import { visibleProjects } from '#server/projects.ts';
+import { userNotificationPrefs as prefs } from '#server/schema.ts';
 import type { NotificationMode, NotificationRow } from '#server/types.ts';
 
 type NotificationListRow = NotificationRow & {
@@ -24,11 +26,10 @@ type NotificationListItem = Omit<NotificationListRow, 'is_snoozed' | 'is_issue_m
 };
 
 export const GET = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
 
-  const tab = parseNotificationTab(new URL(request.url).searchParams.get('tab'));
+  const tab = parseNotificationTab(new URL(c.req.raw.url).searchParams.get('tab'));
   if (!tab) {
     return error('tab は active, snoozed, mentions のいずれかを指定してください', 400, 'INVALID_QUERY');
   }
@@ -44,8 +45,9 @@ export const GET = defineHandler(async (c) => {
       ? 'ns.snoozed_until ASC, n.created_at DESC, n.id DESC'
       : 'MAX(n.created_at, COALESCE(ns.snoozed_until, n.created_at)) DESC, n.id DESC';
 
-  const [listRes, unreadRes, snoozedRes, prefRes] = await env.DB.batch([
-    env.DB.prepare(
+  const prefQuery = rawBatchItem(c.env.DB, orm(c.env.DB).select({ mode: prefs.mode }).from(prefs).where(eq(prefs.user_id, user.id)));
+  const [listRes, unreadRes, snoozedRes, prefRes] = await c.env.DB.batch([
+    c.env.DB.prepare(
       `SELECT n.*, p.project_key, p.name as project_name, i.issue_key, i.summary as issue_summary,
                 s.name as sender_name, s.avatar_color as sender_color,
                 ns.snoozed_until as snoozed_until,
@@ -61,19 +63,19 @@ export const GET = defineHandler(async (c) => {
          ORDER BY ${orderBy}
          LIMIT 50`
     ).bind(user.id, ...visible.params),
-    env.DB.prepare(
+    c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND n.is_read = 0 AND ${activeFilter}`
     ).bind(user.id, ...visible.params),
-    env.DB.prepare(
+    c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND ${snoozedFilter}`
     ).bind(user.id, ...visible.params),
-    env.DB.prepare('SELECT mode FROM user_notification_prefs WHERE user_id = ?').bind(user.id),
+    prefQuery.statement,
   ]);
 
   const rows = listRes.results as NotificationListRow[];
@@ -84,8 +86,7 @@ export const GET = defineHandler(async (c) => {
   }));
   const unread = unreadRes.results[0] as { c: number } | undefined;
   const snoozed = snoozedRes.results[0] as { c: number } | undefined;
-  const pref = prefRes.results[0] as { mode: NotificationMode } | undefined;
-  const mode: NotificationMode = pref?.mode === 'mentions_only' ? 'mentions_only' : 'all';
+  const mode: NotificationMode = prefQuery.rows(prefRes).at(0)?.mode === 'mentions_only' ? 'mentions_only' : 'all';
 
   return json({
     notifications,

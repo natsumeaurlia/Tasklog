@@ -4,6 +4,9 @@ import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { extractMentions } from './http.ts';
 import { upsertSearchIndex } from './jp-search.ts';
+import { orm } from './orm.ts';
+import { issues } from './schema.ts';
+import type { recurringIssues } from './schema.ts';
 import type {
   AuthUser,
   Env,
@@ -21,6 +24,9 @@ import { dispatchProjectWebhooks } from './webhooks.ts';
 export const RECURRING_FREQUENCIES: readonly RecurringFrequency[] = ['daily', 'weekly', 'monthly'];
 export const DEFAULT_RECURRING_TIMEZONE = 'Asia/Tokyo';
 export const MAX_RECURRING_PER_TICK = 50;
+/** A project with a backlog of due rules takes no more of a tick than this, so the rules of other projects still run. */
+const MAX_RECURRING_PER_PROJECT_TICK = 10;
+export const MAX_RECURRING_RULES_PER_PROJECT = 100;
 
 const JA_WEEKDAYS = ['日', '月', '火', '水', '木', '金', '土'] as const;
 const dtfCache = new Map<string, Intl.DateTimeFormat>();
@@ -319,6 +325,7 @@ const RuleDetails = v.object({
   ),
 });
 export type ValidatedRecurringInput = v.InferOutput<typeof RuleBasics> & v.InferOutput<typeof RuleDetails>;
+type StoredRuleInput = Pick<typeof recurringIssues.$inferSelect, keyof ValidatedRecurringInput>;
 
 /** The value each field of a new rule has before the request sets it. */
 const NEW_RULE = {
@@ -344,7 +351,7 @@ const NEW_RULE = {
  */
 export function parseRecurringInput(
   body: RequestBody,
-  existing: RecurringIssueRow | null
+  existing: StoredRuleInput | null
 ): { error: string; input: null } | { error: null; input: ValidatedRecurringInput } {
   const raw = { ...NEW_RULE, ...existing, ...body };
   const basics = v.safeParse(RuleBasics, raw, { abortEarly: true });
@@ -365,7 +372,7 @@ export async function checkRecurringReferences(
   db: D1Database,
   projectId: number,
   input: ValidatedRecurringInput,
-  existing: RecurringIssueRow | null
+  existing: StoredRuleInput | null
 ): Promise<string | null> {
   const checks: { stmt: D1PreparedStatement; message: string }[] = [];
   const owned: [keyof Pick<ValidatedRecurringInput, 'issue_type_id' | 'category_id' | 'milestone_id'>, string, string][] = [
@@ -467,46 +474,39 @@ async function createIssueFromRule(
     needTypeIdx !== -1 ? ((initRes[needTypeIdx].results[0] as Pick<IssueTypeRow, 'id'> | undefined)?.id ?? null) : rule.issue_type_id;
 
   const issueKey = `${project.project_key}-${nextSeq}`;
-  const actorId = options.actor?.id ?? rule.created_by ?? null;
+  const actorId = options.actor?.id ?? rule.updated_by ?? rule.created_by ?? null;
 
-  const created = (await db
-    .prepare(
-      `INSERT INTO issues (
-        project_id, key_id, issue_key, issue_type_id, summary, description,
-        status_id, priority_id, assignee_id, category_id, milestone_id,
-        start_date, due_date, custom_fields_json,
-        created_by, updated_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, '{}', ?, ?, ?, ?)
-      RETURNING *`
-    )
-    .bind(
-      project.id,
-      nextSeq,
-      issueKey,
-      issueTypeId,
+  const created = await orm(db)
+    .insert(issues)
+    .values({
+      project_id: project.id,
+      key_id: nextSeq,
+      issue_key: issueKey,
+      issue_type_id: issueTypeId,
       summary,
       description,
-      statusId,
-      rule.priority_id,
-      rule.assignee_id,
-      rule.category_id,
-      rule.milestone_id,
-      dueDate,
-      actorId,
-      actorId,
-      nowStr,
-      nowStr
-    )
-    .first<IssueRow>())!;
+      status_id: statusId,
+      priority_id: rule.priority_id,
+      assignee_id: rule.assignee_id,
+      category_id: rule.category_id,
+      milestone_id: rule.milestone_id,
+      due_date: dueDate,
+      created_by: actorId,
+      updated_by: actorId,
+      created_at: nowStr,
+      updated_at: nowStr,
+    })
+    .returning()
+    .get();
 
   if (rule.assignee_id) {
-    const syncStmts = buildPeopleSyncStatements(
+    const [first, ...rest] = buildPeopleSyncStatements(
       db,
       created.id,
       { assigneeIds: [rule.assignee_id], reviewerIds: undefined, ballHolderId: undefined },
       nowStr
     );
-    if (syncStmts.length > 0) await db.batch(syncStmts);
+    await orm(db).batch([first, ...rest]);
   }
   await upsertSearchIndex(db, {
     entityType: 'issue',
@@ -623,16 +623,20 @@ export async function runDueRecurringIssues(
 
   const { results: dueRules } = await db
     .prepare(
-      `SELECT r.*, p.project_key
-         FROM recurring_issues r
-         JOIN projects p ON p.id = r.project_id
-        WHERE r.active = 1
-          AND r.next_run_at <= ?
-          AND p.archived = 0
-        ORDER BY r.next_run_at ASC, r.id ASC
+      `SELECT * FROM (
+         SELECT r.*, p.project_key,
+                ROW_NUMBER() OVER (PARTITION BY r.project_id ORDER BY r.next_run_at ASC, r.id ASC) AS project_rank
+           FROM recurring_issues r
+           JOIN projects p ON p.id = r.project_id
+          WHERE r.active = 1
+            AND r.next_run_at <= ?
+            AND p.archived = 0
+       )
+        WHERE project_rank <= ?
+        ORDER BY next_run_at ASC, id ASC
         LIMIT ?`
     )
-    .bind(nowStr, limit)
+    .bind(nowStr, MAX_RECURRING_PER_PROJECT_TICK, limit)
     .all<RecurringIssueRow & { project_key: string }>();
 
   const result: RecurringTickResult = {

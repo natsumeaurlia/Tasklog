@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { sendInviteEmail } from '#server/account-email.ts';
@@ -5,7 +6,8 @@ import { randomHex, requireAdmin, sha256Hex, sqlTime } from '#server/auth.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { describeMailResult } from '#server/email.ts';
 import { error, json, nowSql } from '#server/http.ts';
-import type { UserRow } from '#server/types.ts';
+import { orm } from '#server/orm.ts';
+import { users } from '#server/schema.ts';
 
 const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -28,9 +30,12 @@ export const POST = defineHandler(async (c) => {
     .run();
   if (!res.meta.changes) return error('招待待ちのユーザーにだけ招待リンクを発行できます。', 409, 'NOT_INVITED');
   await recordAuditLog(env.DB, { user, action: '招待リンクを発行', category: 'user', target: `user#${id}`, request });
-  const invitee = (await env.DB.prepare('SELECT name, email FROM users WHERE id = ?')
-    .bind(Number(id))
-    .first<Pick<UserRow, 'name' | 'email'>>())!;
+  // A row deleted in between still fails on null.
+  const invitee = ((await orm(env.DB)
+    .select({ name: users.name, email: users.email })
+    .from(users)
+    .where(eq(users.id, Number(id)))
+    .get()) ?? null)!;
   const mail = await sendInviteEmail(env, { origin: url.origin, invitee, inviter: user, token });
   return json({ token, expires_at: expires, mail: describeMailResult(mail, invitee.email) });
 });

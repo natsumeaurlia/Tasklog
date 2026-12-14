@@ -1,8 +1,11 @@
+import { and, desc, eq, inArray } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam, rawParam } from '#server/context.ts';
 import { json, error, extractIssueKeys, safeJsonParse } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, requireProject } from '#server/projects.ts';
-import type { Env, GithubEventRow, GithubRepoRow, SpaceSettingsRow } from '#server/types.ts';
+import { githubEvents, githubRepos, spaceSettings } from '#server/schema.ts';
+import type { Env, GithubRepoRow } from '#server/types.ts';
 
 /** GitHub REST payloads; only the fields read below are relied on. */
 type GithubJson = any;
@@ -47,9 +50,11 @@ async function resolveToken(env: Env, repoRow: GithubRepoRow): Promise<string> {
   // The space-wide token reads every repository its owner can. A project administrator can link any repository by name,
   // so only a link a space administrator made gets it.
   if (!repoRow.space_credentials) return '';
-  const space = await env.DB.prepare('SELECT github_default_token FROM space_settings WHERE id = 1').first<
-    Pick<SpaceSettingsRow, 'github_default_token'>
-  >();
+  const space = await orm(env.DB)
+    .select({ github_default_token: spaceSettings.github_default_token })
+    .from(spaceSettings)
+    .where(eq(spaceSettings.id, 1))
+    .get();
   if (space?.github_default_token) return space.github_default_token;
   return env.GITHUB_TOKEN || '';
 }
@@ -67,10 +72,12 @@ export const GET = defineHandler(async (c) => {
   const resource = rawParam(c, 'resource');
   if (id === null || !RESOURCES.includes(resource)) return apiNotFound(c);
 
-  const repoId = Number(id);
-  const repoRow = await env.DB.prepare('SELECT * FROM github_repos WHERE id = ? AND project_id = ?')
-    .bind(repoId, project.id)
-    .first<GithubRepoRow>();
+  const db = orm(env.DB);
+  const repoRow = await db
+    .select()
+    .from(githubRepos)
+    .where(and(eq(githubRepos.id, Number(id)), eq(githubRepos.project_id, project.id)))
+    .get();
   if (!repoRow) return error('連携リポジトリが見つかりません', 404);
 
   const token = await resolveToken(env, repoRow);
@@ -106,13 +113,18 @@ export const GET = defineHandler(async (c) => {
         const evType = resource === 'pulls' ? 'pull_request' : 'push';
         const prState = url.searchParams.get('state') || 'open';
         // The pull request tabs filter the received events the way GitHub filters pull requests.
-        const stateClause =
-          resource !== 'pulls' || prState === 'all' ? '' : prState === 'open' ? "AND state = 'open'" : "AND state IN ('closed', 'merged')";
-        const { results: localEvents } = await env.DB.prepare(
-          `SELECT * FROM github_events WHERE repo_id = ? AND event_type = ? ${stateClause} ORDER BY created_at DESC LIMIT 30`
-        )
-          .bind(repoRow.id, evType)
-          .all<GithubEventRow>();
+        const state =
+          resource !== 'pulls' || prState === 'all'
+            ? undefined
+            : prState === 'open'
+              ? eq(githubEvents.state, 'open')
+              : inArray(githubEvents.state, ['closed', 'merged']);
+        const localEvents = await db
+          .select()
+          .from(githubEvents)
+          .where(and(eq(githubEvents.repo_id, repoRow.id), eq(githubEvents.event_type, evType), state))
+          .orderBy(desc(githubEvents.created_at))
+          .limit(30);
         return json({
           source: 'local_cache',
           github_error: `GitHub API (${res.status}): ${res.error}`,

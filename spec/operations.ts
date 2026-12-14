@@ -50,11 +50,14 @@ const issueFields: Fields = {
   assignee_ids: lk('integer[]', '担当者（複数指定可。先頭が主担当者）', 'user', 'assignees'),
   reviewer_ids: lk('integer[]', '確認者（複数指定可）', 'user', 'reviewers'),
   ball_holder_id: lk('integer', 'ボール持ち', 'user', 'ball_holder'),
-  category_id: lk('integer', 'カテゴリー', 'category', 'category'),
+  category_id: lk('integer', 'カテゴリー（指定すると付いているカテゴリーをこの 1 つに置き換える）', 'category', 'category'),
+  category_ids: lk('integer[]', 'カテゴリー（複数指定可。先頭が主カテゴリー。category_id より優先）', 'category', 'categories'),
   milestone_id: lk('integer', 'マイルストーン', 'milestone', 'milestone'),
   parent_issue_id: lk('integer', '親課題', 'issue', 'parent_issue'),
   start_date: str('開始日（YYYY-MM-DD）'),
   due_date: str('期限日（YYYY-MM-DD）'),
+  start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
   estimated_hours: num('予定時間'),
   actual_hours: num('実績時間'),
   custom_fields: obj('カスタム属性の値（属性ID をキーにしたオブジェクト）'),
@@ -79,7 +82,11 @@ const P_REC: Fields = { project, rule: id('繰り返しタスク') };
 const P_WIKI: Fields = { project, wiki };
 const P_DOC: Fields = { project, document: id('ドキュメント') };
 const AT: Fields = { attachment: id('ファイル') };
+const FSHARE_TOKEN: Fields = { token: reqStr('ファイルの共有リンクのトークン') };
 const P_COMMENT: Fields = { issue, comment: id('コメント') };
+const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
+const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
+const CLI_AUTH_CODE: Fields = { code: reqStr('確認コード（例: WDJB-MJHT）') };
 const TEAM_P: Fields = { team: id('チーム') };
 
 const AUTH = '/api/auth';
@@ -209,12 +216,44 @@ const SECTIONS = [
       access: 'public',
       body: { token: reqStr('再設定トークン'), password: reqStr('新しいパスワード') },
     }),
+    post('cliAuth.start', CLI_AUTH_REQUESTS, 'tasklog CLI のブラウザログインを開始する', {
+      description:
+        'device_code（CLI だけが保持する）と user_code（画面に表示する確認コード）を発行する。要求は 10 分で失効する。ログイン済みのブラウザで verification_path を開いて許可すると、POST /api/cli-auth/token で API キーを受け取れる。',
+      access: 'public',
+      body: { client_name: str('CLI を実行している端末の名前（最大60文字）'), client_version: str('CLI のバージョン（最大32文字）') },
+    }),
+    post('cliAuth.token', '/api/cli-auth/token', 'tasklog CLI のブラウザログインの結果を受け取る', {
+      description:
+        'status は pending / approved / denied / expired のいずれか。approved のときだけ api_key を 1 回限り返す。interval 秒ごとに呼び出す。',
+      access: 'public',
+      body: { device_code: reqStr('POST /api/cli-auth/requests が返した device_code') },
+    }),
+    get('cliAuth.get', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求の内容を取得する', {
+      description: 'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。',
+      access: 'session',
+      params: CLI_AUTH_CODE,
+    }),
+    post('cliAuth.decide', CLI_AUTH_REQUEST, 'tasklog CLI のログイン要求を許可または拒否する', {
+      description:
+        'ログインした画面のセッションでだけ呼び出せる（API キーでは呼び出せない）。許可すると、CLI が受け取るときに API キーを発行する。',
+      access: 'session',
+      params: CLI_AUTH_CODE,
+      body: {
+        action: reqStr('approve（許可）または deny（拒否）', { enum: ['approve', 'deny'] }),
+        user_id: reqStr('確認画面に表示したユーザーID。ログイン中のアカウントと違うときは 409 CLI_AUTH_ACCOUNT_CHANGED で、何も変更しない'),
+        expires_in_days: int('発行する API キーの有効日数。null で無期限。省略時は 90', { enum: [30, 90, 365], nullable: true }),
+      },
+    }),
     get('users.loginHistory', `${ME}/login-history`, '自分のログイン履歴（過去30日）を取得する'),
-    get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する'),
+    get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する', { access: 'session' }),
     post('users.createApiKey', `${ME}/api-keys`, '新しい個人 API キーを発行する', {
+      access: 'session',
       body: { memo: str('メモ'), expires_at: str('有効期限（ISO 日時）') },
     }),
-    del('users.deleteApiKey', `${ME}/api-keys/{key}`, '自分の個人 API キーを削除する', { params: { key: id('API キー') } }),
+    del('users.deleteApiKey', `${ME}/api-keys/{key}`, '自分の個人 API キーを削除する', {
+      access: 'session',
+      params: { key: id('API キー') },
+    }),
     get('users.mfaStatus', `${ME}/mfa`, '自分の2段階認証の設定状態を取得する'),
     post('users.mfaSetup', `${ME}/mfa/setup`, '2段階認証のシークレットと QR コード URL を生成する'),
     post('users.mfaEnable', `${ME}/mfa/enable`, '確認コードを検証して2段階認証を有効化する', {
@@ -863,6 +902,43 @@ const SECTIONS = [
     del('attachments.delete', ATT, 'ファイルを削除する', { params: AT, cli: 'file delete' }),
     get('attachments.download', `${ATT}/download`, 'ファイルをダウンロードする', {
       params: AT,
+      produces: 'application/octet-stream',
+    }),
+    pj('GET', 'files.shares.list', '/files/shares', 'ファイルの共有リンクの一覧を取得する', {
+      description: 'ゲスト以外のプロジェクトメンバーが利用できる。URL はハッシュしか保存しないため返さない。',
+      cli: 'file shares',
+      list: ls('links', 'id', 'has_password', 'file_count', 'filenames', 'created_by_name', 'created_at'),
+    }),
+    pj('POST', 'files.shares.create', '/files/shares', 'ファイルの共有リンクを発行する', {
+      description:
+        'リンクを知っている人がログインせずに開ける URL を発行する。URL（token、share_path、share_url）は発行時にだけ返す。ゲスト以外のプロジェクトメンバーが利用できる。',
+      body: {
+        attachment_ids: f('integer[]', '共有する共有ファイルの ID（1〜50件。フォルダは指定できない）', { required: true, arg: 'files' }),
+        password: str('閲覧用のパスワード（8〜128文字）。省略時はリンクを知っている全員が開ける'),
+      },
+      cli: 'file share',
+    }),
+    del('files.shares.delete', `${PJ}/files/shares/{share}`, 'ファイルの共有リンクを削除する', {
+      params: { project, share: id('ファイルの共有リンク') },
+      cli: 'file unshare',
+    }),
+    get('fileShare.get', '/api/share/files/{token}', 'ファイルの共有リンクで共有中のファイルの一覧を取得する', {
+      description:
+        'ログイン不要。パスワード付きのリンクは解錠するまで { "locked": true } だけを返す。存在しない・削除されたリンクは 404 SHARE_NOT_FOUND。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+    }),
+    post('fileShare.unlock', '/api/share/files/{token}/unlock', 'パスワード付きのファイル共有リンクを解錠する', {
+      description: '正しいパスワードなら、そのリンクだけに使える HttpOnly Cookie（12時間）を返す。誤りが続くと 429 になる。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+      body: { password: reqStr('共有リンクのパスワード') },
+    }),
+    get('fileShare.download', '/api/share/files/{token}/items/{attachment}', 'ファイルの共有リンクからファイルを取得する', {
+      description: 'Range ヘッダーには 206 で応える。download=1 で保存用（Content-Disposition: attachment）に返す。',
+      access: 'token',
+      params: { ...FSHARE_TOKEN, attachment: id('ファイル') },
+      query: { download: str('1 で保存用に返す') },
       produces: 'application/octet-stream',
     }),
   ]),

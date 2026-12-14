@@ -1,5 +1,4 @@
 import { defineHandler } from 'void';
-import { apiContext } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
 import { isGuestRole } from '#server/projects.ts';
@@ -11,24 +10,22 @@ function guestShareForbidden(): Response {
 
 // GET /api/issues/:key/share
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
   if (isGuestRole(user, role)) return guestShareForbidden();
 
-  const share = await getShareMetadata(env.DB, issue.id);
+  const share = await getShareMetadata(c.env.DB, issue.id);
   return json({ share });
 });
 
 // POST /api/issues/:key/share
 export const POST = defineHandler(async (c) => {
-  const { request, env } = apiContext(c);
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
   if (isGuestRole(user, role)) return guestShareForbidden();
 
-  const body = await parseBody(request);
-  const result = await upsertShareLink(env.DB, issue.id, user.id, body);
+  const body = await parseBody(c.req.raw);
+  const result = await upsertShareLink(c.env.DB, issue.id, user.id, body);
   return json(
     {
       share: result.share,
@@ -40,11 +37,10 @@ export const POST = defineHandler(async (c) => {
 
 // DELETE /api/issues/:key/share
 export const DELETE = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
   if (isGuestRole(user, role)) return guestShareForbidden();
 
-  await revokeShareLink(env.DB, issue.id);
+  await revokeShareLink(c.env.DB, issue.id);
   return json({ ok: true });
 });

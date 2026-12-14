@@ -1,6 +1,6 @@
 import '../css/drafts-conflict.css';
 import { api, esc, toast, formatDateTime, ICONS, icon, state } from '../api.ts';
-import type { ApiData } from '../api.ts';
+import type { ApiData, ApiError } from '../api.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
   createDraftSession,
@@ -198,6 +198,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
   const requestedDocId = Number(new URLSearchParams(location.search).get('doc')) || null;
   let activeId: number | null = requestedDocId;
   let editMode = false;
+  let loadSeq = 0;
   let draftSession: DraftSession | null = null;
   let previewController: DocumentPreviewController | null = null;
 
@@ -209,11 +210,23 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
   };
 
   async function load() {
+    const seq = ++loadSeq;
     disposeEditorBindings();
-    const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/documents`);
+    const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/documents?summary=1`);
+    // A later load started while this one waited; it renders.
+    if (seq !== loadSeq) return;
     docs = res.documents || [];
     if ((!activeId || !docs.some((d) => d.id === activeId)) && docs.length > 0) activeId = docs[0].id;
-    const current = docs.find((d) => d.id === activeId) || null;
+    const listed = docs.find((d) => d.id === activeId) || null;
+    const detail =
+      listed &&
+      (await api(`/api/projects/${encodeURIComponent(projectKey)}/documents/${listed.id}`).catch((err: ApiError) => {
+        if (err.status !== 404) throw err;
+      }));
+    if (seq !== loadSeq) return;
+    // The page was deleted or saved after the tree loaded.
+    if (listed && detail?.document.updated_at !== listed.updated_at) return load();
+    const current = listed && { ...listed, ...detail.document };
 
     function buildTree(parentId: number | null = null, depth = 0): string {
       return docs
@@ -253,6 +266,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       lockUpdatedAt = current.updated_at;
 
       const saved = await draftStore.load<DocDraftData>(userId, docScope);
+      if (seq !== loadSeq) return;
       if (saved) {
         const merged: DocDraftData = {
           icon: typeof saved.data.icon === 'string' ? saved.data.icon : docBase.icon,

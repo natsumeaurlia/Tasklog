@@ -1949,6 +1949,10 @@ textarea.form-control {
 .filter-field > .form-control {
   display: block;
 }
+/* `display: block` above would otherwise show the select that a searchable box replaces. */
+.filter-field > .form-control[hidden] {
+  display: none;
+}
 .assignee-filter-wrap {
   display: flex;
   align-items: center;
@@ -2366,6 +2370,16 @@ textarea.form-control {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+.issue-time-input {
+  flex: 0 0 auto;
+  width: 104px;
+}
+/* With times shown, start and due each take a row, so the pair needs no more width than the two dates did. */
+.issue-meta-row.has-times .issue-meta-val {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  row-gap: 6px;
 }
 
 .issue-subtasks-toggle {
@@ -4021,4 +4035,42 @@ dialog.lightbox-dialog::backdrop {
 .auth-sso-note {
   margin: 10px 0 16px;
   text-align: center;
+}
+
+/* CLI sign-in approval */
+.cli-auth-code {
+  margin: 4px 0 14px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: 0.15em;
+  text-align: center;
+}
+.cli-auth-code-input {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 18px;
+  letter-spacing: 0.15em;
+  text-transform: uppercase;
+}
+.cli-auth-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 14px;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+.cli-auth-facts dt {
+  color: var(--text-muted);
+}
+.cli-auth-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.cli-auth-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }

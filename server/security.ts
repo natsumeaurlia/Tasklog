@@ -7,7 +7,8 @@ import { error } from './http.ts';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|projects\/[^/]+\/(files\/upload|import\/csv))$/;
-const ATTACHMENT_DOWNLOAD_RE = /^\/api\/attachments\/[^/]+\/download$/;
+/** Responses that carry a stored file rather than an app page, so they get no app CSP. */
+const ATTACHMENT_DOWNLOAD_RE = /^\/api\/(attachments\/[^/]+\/download|share\/files\/[^/]+\/items\/[^/]+)$/;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const LARGE_MAX_BODY_BYTES = 50 * 1024 * 1024;
 
@@ -16,6 +17,14 @@ const BLOCKED_PROBE_PATH_RE =
   /^\/(?:\.env(?:\.|$)|\.git(?:\/|$)|\.hg(?:\/|$)|\.svn(?:\/|$)|\.htaccess$|\.htpasswd$|\.ds_store$|\.aws(?:\/|$)|wp-admin(?:\/|$)|wp-login\.php$|wp-content(?:\/|$)|wp-includes(?:\/|$)|xmlrpc\.php$|phpinfo\.php$|phpmyadmin(?:\/|$)|cgi-bin(?:\/|$)|actuator(?:\/|$)|vendor\/phpunit(?:\/|$))/i;
 
 const HSTS_HEADER = 'max-age=31536000; includeSubDomains';
+
+// These URLs hold a file share token. Every answer, the middleware's own included, stays out of caches,
+// search results and the Referer of a page they lead to.
+const PUBLIC_FILE_SHARE_HEADERS: Readonly<Record<string, string>> = {
+  'X-Robots-Tag': 'noindex, nofollow',
+  'Cache-Control': 'private, no-store',
+  'Referrer-Policy': 'no-referrer',
+};
 
 const BASE_SECURE_HEADER_OPTIONS: NonNullable<Parameters<typeof secureHeaders>[0]> = {
   overwrite: false,
@@ -122,8 +131,8 @@ async function enforceCsrf(c: Context, next: () => Promise<unknown>): Promise<Re
   const request = c.req.raw;
   if (SAFE_METHODS.has(request.method)) return invokeNext(next);
 
-  const url = new URL(request.url);
-  if (!url.pathname.startsWith('/api/') || isCsrfExemptPath(url.pathname) || hasAuthHeaderWithoutSession(request)) {
+  const path = c.req.path;
+  if (!path.startsWith('/api/') || isCsrfExemptPath(path) || hasAuthHeaderWithoutSession(request)) {
     return invokeNext(next);
   }
 
@@ -212,18 +221,21 @@ export async function applyEdgeSecurity(c: Context, next: () => Promise<unknown>
 
   const request = c.req.raw;
   const url = new URL(request.url);
-  const headersMiddleware = ATTACHMENT_DOWNLOAD_RE.test(url.pathname) ? honoAttachmentHeaders : honoSecureHeaders;
+  const path = c.req.path;
+  const headersMiddleware = ATTACHMENT_DOWNLOAD_RE.test(path) ? honoAttachmentHeaders : honoSecureHeaders;
+  // These two are the issue share routes with the token `files`.
+  const shareFiles = /^\/api\/share\/files\/(?!(?:comments|approve)$)/.test(c.req.path);
   const outcome = { shortCircuited: false };
 
   const runProtected = async () => {
-    if (isBlockedEdgeProbe(request.url)) {
+    if (isBlockedEdgeProbe(request.url) || (shareFiles && c.req.path !== url.pathname)) {
       c.res = error('Not Found', 404, 'NOT_FOUND');
       outcome.shortCircuited = true;
       return;
     }
     const res = await enforceCsrf(c, async () => {
-      if (!SAFE_METHODS.has(request.method) && url.pathname.startsWith('/api/')) {
-        return enforceBodyLimit(c, url.pathname, next);
+      if (!SAFE_METHODS.has(request.method) && path.startsWith('/api/')) {
+        return enforceBodyLimit(c, path, next);
       }
       return invokeNext(next);
     });
@@ -238,6 +250,9 @@ export async function applyEdgeSecurity(c: Context, next: () => Promise<unknown>
 
   if (url.protocol === 'https:' && !c.res.headers.has('Strict-Transport-Security')) {
     c.res.headers.set('Strict-Transport-Security', HSTS_HEADER);
+  }
+  if (shareFiles) {
+    for (const [name, value] of Object.entries(PUBLIC_FILE_SHARE_HEADERS)) c.res.headers.set(name, value);
   }
   if (outcome.shortCircuited) return c.res;
 }

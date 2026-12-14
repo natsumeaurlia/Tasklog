@@ -1,12 +1,14 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { randomHex } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { normalizeFolder } from '#server/files.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { featureDisabled, isGuestRole, requireProject } from '#server/projects.ts';
+import { attachments, issues, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
-import type { AttachmentRow } from '#server/types.ts';
 
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 36 * 1024 * 1024;
@@ -71,13 +73,20 @@ export const POST = defineHandler(async (c) => {
   // is not a shared file. The issue or page must be one of this project.
   const isShared = issueId === null && wikiId === null && !inline ? 1 : 0;
   if (issueId !== null) {
-    const owner = await env.DB.prepare('SELECT 1 FROM issues WHERE id = ? AND project_id = ?').bind(issueId, project.id).first();
+    const owner = await orm(env.DB)
+      .select({ 1: sql`1` })
+      .from(issues)
+      .where(and(eq(issues.id, issueId), eq(issues.project_id, project.id)))
+      .get();
     if (!owner) return error('添付先の課題がこのプロジェクトにありません', 400);
   }
   if (wikiId !== null) {
-    const owner = await env.DB.prepare('SELECT is_internal FROM wikis WHERE id = ? AND project_id = ?')
-      .bind(wikiId, project.id)
-      .first<{ is_internal: number }>();
+    // Qualified, so a DB without the column fails as before instead of SQLite reading the name as a string.
+    const owner = await orm(env.DB)
+      .select({ is_internal: sql`${wikis}.${wikis.is_internal}`.mapWith(wikis.is_internal) })
+      .from(wikis)
+      .where(and(eq(wikis.id, wikiId), eq(wikis.project_id, project.id)))
+      .get();
     if (!owner || (owner.is_internal === 1 && isGuestRole(user, role))) {
       return error('添付先のWikiページがこのプロジェクトにありません', 400);
     }
@@ -94,12 +103,19 @@ export const POST = defineHandler(async (c) => {
   const r2Key = `${project.project_key}/${Date.now()}-${randomHex(6)}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
   await env.STORAGE.put(r2Key, dataBuffer, { httpMetadata: { contentType } });
 
-  const res = await env.DB.prepare(
-    `INSERT INTO attachments (project_id, issue_id, wiki_id, folder_path, is_shared_file, is_folder, filename, content_type, size_bytes, r2_key, uploaded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
-  )
-    .bind(project.id, issueId, wikiId, folder, isShared, filename, contentType, dataBuffer.byteLength, r2Key, user.id, nowSql())
-    .run();
+  const res = await orm(env.DB).insert(attachments).values({
+    project_id: project.id,
+    issue_id: issueId,
+    wiki_id: wikiId,
+    folder_path: folder,
+    is_shared_file: isShared,
+    filename,
+    content_type: contentType,
+    size_bytes: dataBuffer.byteLength,
+    r2_key: r2Key,
+    uploaded_by: user.id,
+    created_at: nowSql(),
+  });
 
   if (isShared) {
     await recordActivity(env.DB, {
@@ -116,6 +132,6 @@ export const POST = defineHandler(async (c) => {
     });
   }
 
-  const created = await env.DB.prepare('SELECT * FROM attachments WHERE id = ?').bind(res.meta.last_row_id).first<AttachmentRow>();
+  const created = (await orm(env.DB).select().from(attachments).where(eq(attachments.id, res.meta.last_row_id)).get()) ?? null;
   return json({ attachment: created }, 201);
 });

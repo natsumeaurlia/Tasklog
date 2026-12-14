@@ -1,4 +1,7 @@
+import { eq } from 'drizzle-orm';
 import { safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
+import { orgSettings } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
 /** A parsed address or rule. IPv4 lives in the IPv4-mapped range `::ffff:0:0/96`, so one comparison covers both families. */
@@ -89,6 +92,18 @@ export function ipAllowed(rules: readonly string[], clientIp: string): boolean {
 }
 
 /**
+ * What one rate-limit bucket covers: an IPv4 address, or the /64 of an IPv6 address. An IPv6 client usually
+ * holds a whole /64 and can send from any address in it.
+ */
+export function rateLimitSubject(clientIp: string): string {
+  const range = parseRange(clientIp);
+  if (!range || range.prefix !== 128) return clientIp.trim().toLowerCase();
+  if (range.value >> 32n === 0xffffn) return [24n, 16n, 8n, 0n].map((shift) => (range.value >> shift) & 0xffn).join('.');
+  const groups = [112n, 96n, 80n, 64n].map((shift) => ((range.value >> shift) & 0xffffn).toString(16));
+  return `${groups.join(':')}::/64`;
+}
+
+/**
  * Cloudflare sets `CF-Connecting-IP` on every request it forwards and overwrites a client-sent one.
  * Without it the request did not come through Cloudflare, which only happens on a local dev server.
  */
@@ -110,9 +125,8 @@ export function evaluateIpRestriction(
 /** Enforces the organization's IP allowlist when `ip_restriction_enabled = 1`. */
 export async function checkIpRestriction(request: Request, env: Pick<Env, 'DB'>): Promise<{ allowed: boolean; clientIp?: string }> {
   try {
-    const org = await env.DB.prepare('SELECT ip_restriction_enabled, allowed_ips_json FROM org_settings WHERE id = 1').first<
-      Pick<OrgSettingsRow, 'ip_restriction_enabled' | 'allowed_ips_json'>
-    >();
+    const { ip_restriction_enabled, allowed_ips_json } = orgSettings;
+    const org = await orm(env.DB).select({ ip_restriction_enabled, allowed_ips_json }).from(orgSettings).where(eq(orgSettings.id, 1)).get();
     return evaluateIpRestriction(request, org);
   } catch (err) {
     console.error('IP restriction could not be checked, so the request is allowed:', err);

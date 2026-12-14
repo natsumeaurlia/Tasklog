@@ -1,10 +1,14 @@
+import { eq } from 'drizzle-orm';
 import { randomHex, sha256Hex } from './auth.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
+import { sanitizeDisplayName } from './email.ts';
 import { error, json, nowSql } from './http.ts';
 import { PRIORITY_MAP } from './issues.ts';
 import { reindexIssue } from './jp-search.ts';
+import { orm } from './orm.ts';
 import { parseBoolFlag } from './projects.ts';
+import { issueComments, issues } from './schema.ts';
 import type { Env, IssueShareLinkRow, IssueWatcherRow, RequestBody, ShareApprovalStatus } from './types.ts';
 
 const SHARE_TOKEN_RE = /^[a-zA-Z0-9_-]{16,128}$/;
@@ -47,6 +51,8 @@ interface ActiveShareRow {
   priority_id: number;
   start_date: string | null;
   due_date: string | null;
+  start_time: string;
+  due_time: string;
   assignee_id: number | null;
   created_by: number | null;
   issue_created_at: string;
@@ -187,7 +193,7 @@ export async function revokeShareLink(db: D1Database, issueId: number): Promise<
   await db.prepare('DELETE FROM issue_share_links WHERE issue_id = ?').bind(issueId).run();
 }
 
-function decodeShareToken(rawParamValue: string): string | null {
+export function decodeShareToken(rawParamValue: string): string | null {
   let decoded: string;
   try {
     decoded = decodeURIComponent(rawParamValue).trim();
@@ -206,7 +212,7 @@ async function resolveActiveShare(db: D1Database, rawParamValue: string): Promis
       `SELECT l.id, l.issue_id, l.enabled, l.allow_comments, l.allow_approval,
               l.approval_status, l.approved_by_name, l.approved_at, l.approval_note,
               i.project_id, i.issue_key, i.summary, i.description, i.priority_id,
-              i.start_date, i.due_date, i.assignee_id, i.created_by,
+              i.start_date, i.due_date, i.start_time, i.due_time, i.assignee_id, i.created_by,
               i.created_at AS issue_created_at, i.updated_at AS issue_updated_at,
               st.name AS status_name, st.color AS status_color, st.is_closed,
               it.name AS issue_type_name, it.color AS issue_type_color
@@ -225,7 +231,9 @@ function shareNotFound(): Response {
 }
 
 function validateAuthorName(raw: unknown): { value: string; problem: null } | { value: null; problem: Response } {
-  const authorName = String(raw || '').trim();
+  const authorName = String(raw || '')
+    .replace(/\p{Cc}+/gu, ' ')
+    .trim();
   if (!authorName) return { value: null, problem: error('お名前を入力してください', 400, 'INVALID_INPUT') };
   if (authorName.length > AUTHOR_NAME_MAX) {
     return { value: null, problem: error(`お名前は${AUTHOR_NAME_MAX}文字以内で入力してください`, 400, 'INVALID_INPUT') };
@@ -279,7 +287,8 @@ async function notifyShareStakeholders(
 
   await notifyUsersAndEmail(env, ctx, {
     userIds: notifyIds,
-    sender: { id: null, name: `${authorName} (外部共有)` },
+    // The mail cuts a name at 60 characters, so the guest's name is cut first and the mark always stays.
+    sender: { id: null, name: `${sanitizeDisplayName(authorName, 53)} (外部共有)` },
     origin,
     projectId: link.project_id,
     issueId: link.issue_id,
@@ -323,6 +332,8 @@ export async function handlePublicShareGet(db: D1Database, rawParamValue: string
       priority_name: PRIORITY_MAP[link.priority_id] || '中',
       start_date: link.start_date || '',
       due_date: link.due_date || '',
+      start_time: link.start_time || '',
+      due_time: link.due_time || '',
       created_at: link.issue_created_at,
       updated_at: link.issue_updated_at,
     },
@@ -337,6 +348,15 @@ export async function handlePublicShareGet(db: D1Database, rawParamValue: string
       updated_at: cm.updated_at,
     })),
   });
+}
+
+async function addClientComment(db: D1Database, issueId: number, content: string, authorName: string, now: string): Promise<number> {
+  const cmRes = await orm(db)
+    .insert(issueComments)
+    .values({ issue_id: issueId, content, guest_author_name: authorName, created_at: now, updated_at: now })
+    .run();
+  await orm(db).update(issues).set({ updated_at: now }).where(eq(issues.id, issueId)).run();
+  return cmRes.meta.last_row_id;
 }
 
 /** Public client comment submission for an active share token with `allow_comments = 1`. */
@@ -364,15 +384,7 @@ export async function handlePublicShareComment(
   }
 
   const now = nowSql();
-  const cmRes = await env.DB.prepare(
-    `INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, guest_author_name, created_by, created_at, updated_at)
-     VALUES (?, ?, '[]', 0, ?, NULL, ?, ?)`
-  )
-    .bind(link.issue_id, content, authorName, now, now)
-    .run();
-  const commentId = cmRes.meta.last_row_id;
-
-  await env.DB.prepare('UPDATE issues SET updated_at = ? WHERE id = ?').bind(now, link.issue_id).run();
+  const commentId = await addClientComment(env.DB, link.issue_id, content, authorName, now);
   await reindexIssue(env.DB, link.issue_id);
 
   await notifyShareStakeholders(env, ctx, origin, link, {
@@ -443,15 +455,7 @@ export async function handlePublicShareApprove(
     .bind(status, authorName, now, note, now, link.id)
     .run();
 
-  const cmRes = await env.DB.prepare(
-    `INSERT INTO issue_comments (issue_id, content, change_log_json, is_internal, guest_author_name, created_by, created_at, updated_at)
-     VALUES (?, ?, '[]', 0, ?, NULL, ?, ?)`
-  )
-    .bind(link.issue_id, summaryComment, authorName, now, now)
-    .run();
-  const commentId = cmRes.meta.last_row_id;
-
-  await env.DB.prepare('UPDATE issues SET updated_at = ? WHERE id = ?').bind(now, link.issue_id).run();
+  const commentId = await addClientComment(env.DB, link.issue_id, summaryComment, authorName, now);
   await reindexIssue(env.DB, link.issue_id);
 
   await notifyShareStakeholders(env, ctx, origin, link, {

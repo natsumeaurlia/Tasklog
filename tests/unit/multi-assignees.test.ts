@@ -394,6 +394,121 @@ describe('multi-assignees, reviewers, and explicit ball holder', () => {
     assert.equal(searchSecondary.data.issues[0].ball_holder_id, tanakaId);
   });
 
+  it('leaves the issue and its people lists as they were when any statement in the batch fails', async () => {
+    for (const trigger of ['BEFORE INSERT ON issue_assignees', 'BEFORE UPDATE ON issues']) {
+      const { app, sqlite, as, userId } = await workspace();
+      const admin = as('admin');
+      const setup = await app.request('/api/issues/TASK-1', {
+        method: 'PATCH',
+        headers: admin,
+        body: {
+          assignee_ids: [userId('admin'), userId('suzuki')],
+          reviewer_ids: [userId('tanaka')],
+          ball_holder_id: userId('tanaka'),
+        },
+      });
+      assert.equal(setup.status, 200);
+      const id = setup.data.issue.id as number;
+      const snapshot = () => ({
+        issue: sqlite.prepare('SELECT summary, assignee_id, updated_at FROM issues WHERE id = ?').get(id),
+        assignees: sqlite.prepare('SELECT user_id, role FROM issue_assignees WHERE issue_id = ? ORDER BY role, user_id').all(id) as {
+          user_id: number;
+          role: string;
+        }[],
+        ball: sqlite.prepare('SELECT user_id FROM issue_ball_holders WHERE issue_id = ?').get(id),
+      });
+      const before = snapshot();
+      assert.deepEqual(
+        before.assignees.filter((r) => r.role === 'assignee').map((r) => r.user_id),
+        [userId('admin'), userId('suzuki')]
+      );
+
+      sqlite.exec(`CREATE TRIGGER refuse_write ${trigger} BEGIN SELECT RAISE(ABORT, 'refused'); END`);
+      const res = await app.request('/api/issues/TASK-1', {
+        method: 'PATCH',
+        headers: admin,
+        body: {
+          summary: '書き換えた件名',
+          assignee_ids: [userId('sato'), userId('tanaka')],
+          reviewer_ids: [userId('sato')],
+          ball_holder_id: userId('sato'),
+          expected_updated_at: setup.data.issue.updated_at,
+        },
+      });
+
+      assert.equal(res.status, 500);
+      assert.deepEqual(snapshot(), before);
+    }
+  });
+
+  it('writes none of an edit, people lists included, when the issue changed before the write', async () => {
+    const { DB, sqlite, app, as, userId } = await workspace();
+    const admin = as('admin');
+    const initial = await app.request('/api/issues/TASK-1', { headers: admin });
+    const setup = await app.request('/api/issues/TASK-1', {
+      method: 'PATCH',
+      headers: admin,
+      body: {
+        assignee_ids: [userId('admin'), userId('suzuki')],
+        reviewer_ids: [userId('tanaka')],
+        ball_holder_id: userId('tanaka'),
+        expected_updated_at: initial.data.issue.updated_at,
+      },
+    });
+    assert.equal(setup.status, 200);
+    const issue = setup.data.issue as {
+      id: number;
+      updated_at: string;
+      assignee_ids: number[];
+      reviewer_ids: number[];
+      ball_holder_id: number | null;
+    };
+    assert.deepEqual(issue.assignee_ids, [userId('admin'), userId('suzuki')]);
+    assert.deepEqual(issue.reviewer_ids, [userId('tanaka')]);
+    assert.equal(issue.ball_holder_id, userId('tanaka'));
+    const people = () => ({
+      assignees: sqlite.prepare('SELECT user_id, role FROM issue_assignees WHERE issue_id = ? ORDER BY role, user_id').all(issue.id) as {
+        user_id: number;
+        role: string;
+      }[],
+      ball: sqlite.prepare('SELECT user_id FROM issue_ball_holders WHERE issue_id = ?').get(issue.id),
+    });
+    const before = people();
+    assert.deepEqual(
+      before.assignees.filter((r) => r.role === 'assignee').map((r) => r.user_id),
+      [userId('admin'), userId('suzuki')]
+    );
+
+    let raced = false;
+    const realBatch = DB.batch.bind(DB);
+    DB.batch = async (stmts) => {
+      if (stmts.length > 2) {
+        DB.batch = realBatch;
+        raced = true;
+        const first = await app.request('/api/issues/TASK-1', { method: 'PATCH', headers: admin, body: { summary: '先に入った編集' } });
+        assert.equal(first.status, 200);
+      }
+      return realBatch(stmts);
+    };
+    try {
+      const pending = await app.request('/api/issues/TASK-1', {
+        method: 'PATCH',
+        headers: admin,
+        body: {
+          assignee_ids: [userId('sato'), userId('tanaka')],
+          reviewer_ids: [userId('sato')],
+          ball_holder_id: userId('sato'),
+          expected_updated_at: issue.updated_at,
+        },
+      });
+      assert.equal(raced, true);
+      assert.equal(pending.status, 409);
+      assert.deepEqual(people(), before);
+    } finally {
+      DB.batch = realBatch;
+    }
+  });
+
   it('hydrates many issues with a constant batched D1 query count (no N+1) and backfills existing assignee_id', async () => {
     const { DB, sqlite, app, as, userId } = await workspace();
     const admin = as('admin');
@@ -452,8 +567,9 @@ describe('multi-assignees, reviewers, and explicit ball holder', () => {
     assert.equal(largeHydrated.length, 20);
     assert.equal(smallCounts.batchCalls, 1);
     assert.equal(largeCounts.batchCalls, 1);
-    assert.equal(smallCounts.preparedStatements, 2);
-    assert.equal(largeCounts.preparedStatements, 2);
+    // People, ball holders, and categories: three statements in the one batch.
+    assert.equal(smallCounts.preparedStatements, 3);
+    assert.equal(largeCounts.preparedStatements, 3);
     assert.ok(largeHydrated.every((i) => i.assignee_ids.length === 2 && i.reviewer_ids.length === 1 && i.ball_holder_id !== null));
   });
 });

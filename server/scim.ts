@@ -1,10 +1,13 @@
+import { and, count, eq, ne, sql } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { recordAuditLog } from './audit.ts';
 import { hashPassword, randomHex, sha256Hex } from './auth.ts';
 import { apiContext } from './context.ts';
 import { nowSql } from './http.ts';
+import { orm } from './orm.ts';
+import { orgSettings, sessions, users } from './schema.ts';
 import { AVATAR_COLORS, deleteUserRow, validEmail } from './users.ts';
-import type { OrgSettingsRow, UserRow, UserStatus } from './types.ts';
+import type { UserRow, UserStatus } from './types.ts';
 
 // SCIM 2.0 (RFC 7643 / 7644) user provisioning for identity providers such as Okta and Microsoft Entra ID.
 // A SCIM user is a Tasklog account: `userName` is its email and `active` is whether it may sign in.
@@ -33,9 +36,11 @@ export function scimError(status: number, detail: string, scimType?: string): Re
 /** Answers 401 unless SCIM is switched on and the request carries the organization's current bearer token. */
 export async function requireScimToken(c: CloudContext): Promise<Response | null> {
   const { request, env } = apiContext(c);
-  const org = await env.DB.prepare('SELECT scim_enabled, scim_token_hash FROM org_settings WHERE id = 1').first<
-    Pick<OrgSettingsRow, 'scim_enabled' | 'scim_token_hash'>
-  >();
+  const org = await orm(env.DB)
+    .select({ scim_enabled: orgSettings.scim_enabled, scim_token_hash: orgSettings.scim_token_hash })
+    .from(orgSettings)
+    .where(eq(orgSettings.id, 1))
+    .get();
   const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers.get('Authorization') || '')?.[1];
   if (!org?.scim_enabled || !org.scim_token_hash || !bearer || (await sha256Hex(bearer)) !== org.scim_token_hash) {
     return scimError(401, 'SCIM is disabled or the bearer token is not valid.');
@@ -150,8 +155,14 @@ export async function findUser(db: D1Database, id: string): Promise<ScimUser | n
     : null;
 }
 
-async function emailTaken(db: D1Database, email: string, exceptId = 0): Promise<boolean> {
-  return !!(await db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?').bind(email.toLowerCase(), exceptId).first());
+async function emailConflict(db: D1Database, email: string, exceptId = 0): Promise<Response | null> {
+  const where = and(eq(sql`LOWER(${users.email})`, email.toLowerCase()), ne(users.id, exceptId));
+  const row = await orm(db).select({ staged: users.import_staging }).from(users).where(where).get();
+  if (!row) return null;
+  if (!row.staged) return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  const retry = scimError(503, 'An import has reserved this userName. Search again before retrying.');
+  retry.headers.set('Retry-After', '60');
+  return retry;
 }
 
 /** A free login ID from the email's local part, made unique with a suffix when it is taken. */
@@ -163,34 +174,39 @@ async function freeUserId(db: D1Database, email: string): Promise<string> {
       .replace(/[^a-z0-9_.-]/g, '')
       .slice(0, 24) || 'user';
   for (let candidate = base; ; candidate = `${base}-${randomHex(3)}`) {
-    if (!(await db.prepare('SELECT id FROM users WHERE user_id = ?').bind(candidate).first())) return candidate;
+    if (!(await orm(db).select({ id: users.id }).from(users).where(eq(users.user_id, candidate)).get())) return candidate;
   }
 }
 
 /** Refuses to take the space's last active admin away, which would leave nobody able to administer it. */
 async function lastActiveAdmin(db: D1Database, user: ScimUser): Promise<boolean> {
   if (user.role !== 'admin' || user.status !== 'active') return false;
-  const row = await db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'admin' AND status = 'active'").first<{ c: number }>();
+  const row = await orm(db)
+    .select({ c: count() })
+    .from(users)
+    .where(and(eq(users.role, 'admin'), eq(users.status, 'active')))
+    .get();
   return (row?.c ?? 0) <= 1;
 }
 
 export async function createUser(db: D1Database, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
   const email = changes.email?.toLowerCase();
   if (!validEmail(email)) return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
-  if (await emailTaken(db, email)) return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  const conflict = await emailConflict(db, email);
+  if (conflict) return conflict;
   const status: UserStatus = changes.active === false ? 'suspended' : 'active';
   const name = changedName(changes) || email.split('@')[0];
-  const res = await db
-    .prepare('INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(
-      await freeUserId(db, email),
+  const res = await orm(db)
+    .insert(users)
+    .values({
+      user_id: await freeUserId(db, email),
       email,
       name,
-      await hashPassword(randomHex(16)),
-      'member',
+      password_hash: await hashPassword(randomHex(16)),
+      role: 'member',
       status,
-      AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)]
-    )
+      avatar_color: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+    })
     .run();
   await recordAuditLog(db, { action: 'SCIMでユーザーを作成', category: 'user', target: email, request });
   return (await findUser(db, String(res.meta.last_row_id)))!;
@@ -203,9 +219,11 @@ export async function createUser(db: D1Database, changes: UserChanges, request: 
  */
 export async function updateUser(db: D1Database, user: ScimUser, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
   const email = changes.email?.toLowerCase();
-  if (email !== undefined && !validEmail(email)) return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
-  if (email && email !== user.email && (await emailTaken(db, email, user.id))) {
-    return scimError(409, `A user with userName ${email} already exists.`, 'uniqueness');
+  if (email !== undefined && email !== user.email && !validEmail(email))
+    return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
+  if (email && email !== user.email) {
+    const conflict = await emailConflict(db, email, user.id);
+    if (conflict) return conflict;
   }
   const deactivate = changes.active === false && user.status === 'active';
   if (deactivate && (await lastActiveAdmin(db, user))) {
@@ -213,16 +231,17 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
   }
   const status: UserStatus = changes.active === undefined ? user.status : changes.active ? 'active' : 'suspended';
   const name = changedName(changes) || user.name;
-  await db
-    .prepare(
-      `UPDATE users SET email = ?, name = ?, status = ?, updated_at = ?,
-              invite_token_hash = CASE WHEN ? = 'active' THEN NULL ELSE invite_token_hash END,
-              invite_expires_at = CASE WHEN ? = 'active' THEN NULL ELSE invite_expires_at END
-         WHERE id = ?`
-    )
-    .bind(email || user.email, name, status, nowSql(), status, status, user.id)
-    .run();
-  if (deactivate) await db.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id).run();
+  await orm(db)
+    .update(users)
+    .set({
+      email: email || user.email,
+      name,
+      status,
+      updated_at: nowSql(),
+      ...(status === 'active' && { invite_token_hash: null, invite_expires_at: null }),
+    })
+    .where(eq(users.id, user.id));
+  if (deactivate) await orm(db).delete(sessions).where(eq(sessions.user_id, user.id));
   if (status !== user.status) {
     const action = status === 'active' ? 'SCIMでユーザーを有効化' : 'SCIMでユーザーを無効化';
     await recordAuditLog(db, { action, category: 'user', target: email || user.email, request });

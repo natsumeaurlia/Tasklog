@@ -1,11 +1,15 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { RESOLUTIONS } from '#server/db.ts';
-import { json, error, parseBody, nowSql } from '#server/http.ts';
+import { csvUnguard, json, error, parseBody, nowSql } from '#server/http.ts';
 import { checkCustomFields, PRIORITY_MAP } from '#server/issues.ts';
 import type { CustomFieldValues } from '#server/issues.ts';
+import { insertEach, orm, rawBatchItem } from '#server/orm.ts';
 import { requireProject } from '#server/projects.ts';
-import type { CategoryRow, CustomFieldRow, IssueTypeRow, MilestoneRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
+import { customFields, issues, issueTypes, milestones, projectMembers, projects, users } from '#server/schema.ts';
+import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
+import type { CategoryRow, StatusRow } from '#server/types.ts';
 
 function parseCsvRows(text: string): string[][] {
   const rows: string[][] = [];
@@ -48,7 +52,8 @@ function parseCsvRows(text: string): string[][] {
     row.push(field);
     rows.push(row);
   }
-  return rows;
+  // A Tasklog export puts `'` before text that starts like a formula.
+  return rows.map((cells) => cells.map(csvUnguard));
 }
 
 /** Accepted header names for each issue column (Japanese and English). */
@@ -76,6 +81,13 @@ function csvDate(text: string): string | null {
   return m ? `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}` : null;
 }
 
+/** `9:30` or `09:30:00` as `09:30`; null when the text is not a time of day. */
+function csvTime(text: string): string | null {
+  const m = /^(\d{1,2}):(\d{2})(?::[0-5]\d)?$/.exec(text);
+  const time = m ? `${m[1].padStart(2, '0')}:${m[2]}` : '';
+  return isTimeOfDay(time) ? time : null;
+}
+
 // Import a CSV of issues into an existing project
 export const POST = defineHandler(async (c) => {
   const { request, env } = apiContext(c);
@@ -97,22 +109,45 @@ export const POST = defineHandler(async (c) => {
   if (col.summary === -1) return error('CSVに「件名」または「Summary」列が必要です', 400);
 
   const db = env.DB;
-  const [types, statuses, categories, milestones, members, customFields] = await db.batch([
-    db.prepare('SELECT id, name FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
+  const q = orm(db);
+  const typeItem = rawBatchItem(
+    db,
+    q
+      .select({ id: issueTypes.id, name: issueTypes.name })
+      .from(issueTypes)
+      .where(eq(issueTypes.project_id, project.id))
+      .orderBy(issueTypes.display_order)
+  );
+  const milestoneItem = rawBatchItem(
+    db,
+    q.select({ id: milestones.id, name: milestones.name }).from(milestones).where(eq(milestones.project_id, project.id))
+  );
+  const memberItem = rawBatchItem(
+    db,
+    q
+      .select({ id: users.id, name: users.name, user_id: users.user_id })
+      .from(projectMembers)
+      .innerJoin(users, eq(users.id, projectMembers.user_id))
+      .where(eq(projectMembers.project_id, project.id))
+  );
+  const fieldItem = rawBatchItem(
+    db,
+    q.select().from(customFields).where(eq(customFields.project_id, project.id)).orderBy(customFields.display_order, customFields.id)
+  );
+  const [types, statuses, categories, milestoneRes, members, cfRes] = await db.batch([
+    typeItem.statement,
     db.prepare('SELECT id, name FROM statuses WHERE project_id = ? ORDER BY display_order').bind(project.id),
     db.prepare('SELECT id, name FROM categories WHERE project_id = ?').bind(project.id),
-    db.prepare('SELECT id, name FROM milestones WHERE project_id = ?').bind(project.id),
-    db
-      .prepare('SELECT u.id, u.name, u.user_id FROM project_members pm JOIN users u ON u.id = pm.user_id WHERE pm.project_id = ?')
-      .bind(project.id),
-    db.prepare('SELECT * FROM custom_fields WHERE project_id = ? ORDER BY display_order, id').bind(project.id),
+    milestoneItem.statement,
+    memberItem.statement,
+    fieldItem.statement,
   ]);
-  const typeRows = types.results as Pick<IssueTypeRow, 'id' | 'name'>[];
+  const typeRows = typeItem.rows(types);
   const statusRows = statuses.results as Pick<StatusRow, 'id' | 'name'>[];
   const categoryRows = categories.results as Pick<CategoryRow, 'id' | 'name'>[];
-  const milestoneRows = milestones.results as Pick<MilestoneRow, 'id' | 'name'>[];
-  const memberRows = members.results as Pick<UserRow, 'id' | 'name' | 'user_id'>[];
-  const cfRows = customFields.results as CustomFieldRow[];
+  const milestoneRows = milestoneItem.rows(milestoneRes);
+  const memberRows = memberItem.rows(members);
+  const cfRows = fieldItem.rows(cfRes);
   const byName = <T extends { id: number; name: string }>(list: T[]) => new Map(list.map((x) => [x.name, x.id]));
   const typeIds = byName(typeRows);
   const statusIds = byName(statusRows);
@@ -127,6 +162,10 @@ export const POST = defineHandler(async (c) => {
   ]);
   const resolutionIds = new Map(RESOLUTIONS.map((r) => [r.name, r.id]));
   const fieldColumns = cfRows.map((f) => ({ field: f, at: header.indexOf(f.name) })).filter((f) => f.at !== -1);
+  // A project export puts the times last, after a custom field that may bear the same name.
+  const fieldAt = new Set(fieldColumns.map((f) => f.at));
+  const timeAt = (names: string[]) => header.findLastIndex((h, i) => names.includes(h) && !fieldAt.has(i));
+  const timeCol = { start: timeAt(['開始時刻', 'Start Time', 'start_time']), due: timeAt(['期限時刻', 'Due Time', 'due_time']) };
 
   // Values that cannot be used are left empty and reported once per column and value.
   const unmatched = new Map<string, number>();
@@ -161,6 +200,15 @@ export const POST = defineHandler(async (c) => {
     if (!Number.isFinite(n) || n < 0) miss(label, value, '時間として読めない');
     return Number.isFinite(n) && n >= 0 ? n : null;
   };
+  const time = (r: string[], at: number, dateAt: number, label: string) => {
+    const value = pick(r, at);
+    if (!value) return '';
+    const t = csvTime(value);
+    const dated = isIssueDate(csvDate(pick(r, dateAt)));
+    if (t === null) miss(label, value, '時刻として読めない');
+    else if (!dated) miss(label, value, `${label.replace('時刻', '日')}が無い`);
+    return (dated && t) || '';
+  };
 
   const skipped: string[] = [];
   const prepared = [];
@@ -178,22 +226,24 @@ export const POST = defineHandler(async (c) => {
       id: 0,
       oldKey: pick(r, col.key),
       parentKey: pick(r, col.parent),
-      values: [
-        lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
+      values: {
+        issue_type_id: lookup(r, col.type, typeIds, '種別') ?? typeRows.at(0)?.id ?? null,
         summary,
-        col.description === -1 ? '' : r[col.description] || '',
-        lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
-        lookup(r, col.priority, priorityIds, '優先度') ?? 3,
-        lookup(r, col.resolution, resolutionIds, '完了理由'),
-        lookup(r, col.assignee, memberIds, '担当者'),
-        lookup(r, col.category, categoryIds, 'カテゴリー'),
-        lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
-        date(r, col.start, '開始日'),
-        date(r, col.due, '期限日'),
-        hours(r, col.estimated, '予定時間'),
-        hours(r, col.actual, '実績時間'),
-        JSON.stringify(fields.values satisfies CustomFieldValues),
-      ],
+        description: col.description === -1 ? '' : r[col.description] || '',
+        status_id: lookup(r, col.status, statusIds, '状態') ?? statusRows.at(0)?.id ?? null,
+        priority_id: lookup(r, col.priority, priorityIds, '優先度') ?? 3,
+        resolution_id: lookup(r, col.resolution, resolutionIds, '完了理由'),
+        assignee_id: lookup(r, col.assignee, memberIds, '担当者'),
+        category_id: lookup(r, col.category, categoryIds, 'カテゴリー'),
+        milestone_id: lookup(r, col.milestone, milestoneIds, 'マイルストーン'),
+        start_date: date(r, col.start, '開始日'),
+        due_date: date(r, col.due, '期限日'),
+        estimated_hours: hours(r, col.estimated, '予定時間'),
+        actual_hours: hours(r, col.actual, '実績時間'),
+        custom_fields_json: JSON.stringify(fields.values satisfies CustomFieldValues),
+        start_time: time(r, timeCol.start, col.start, '開始時刻'),
+        due_time: time(r, timeCol.due, col.due, '期限時刻'),
+      },
     });
   }
 
@@ -201,22 +251,19 @@ export const POST = defineHandler(async (c) => {
   const newIds = new Map<string, number>();
   if (prepared.length > 0) {
     // Reserve the keys in one step so a concurrent issue cannot take one of them.
-    const reserved = await db
-      .prepare('UPDATE projects SET issue_seq = issue_seq + ?, updated_at = ? WHERE id = ? RETURNING issue_seq')
-      .bind(prepared.length, now, project.id)
-      .first<Pick<ProjectRow, 'issue_seq'>>();
+    // A project deleted in between still fails on null.
+    const [reserved = null] = await q
+      .update(projects)
+      .set({ issue_seq: sql`${projects.issue_seq} + ${prepared.length}`, updated_at: now })
+      .where(eq(projects.id, project.id))
+      .returning({ issue_seq: projects.issue_seq });
     let seq = reserved!.issue_seq - prepared.length;
+    const stamps = { created_by: user.id, updated_by: user.id, created_at: now, updated_at: now };
+    const insertIssue = insertEach(db, issues);
     const insertRes = await db.batch(
       prepared.map((row) => {
         seq++;
-        return db
-          .prepare(
-            `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, resolution_id,
-               assignee_id, category_id, milestone_id, start_date, due_date, estimated_hours, actual_hours, custom_fields_json,
-               created_by, updated_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .bind(project.id, seq, `${project.project_key}-${seq}`, ...row.values, user.id, user.id, now, now);
+        return insertIssue({ project_id: project.id, key_id: seq, issue_key: `${project.project_key}-${seq}`, ...row.values, ...stamps });
       })
     );
     prepared.forEach((row, idx) => {
@@ -230,13 +277,15 @@ export const POST = defineHandler(async (c) => {
   const unresolvedKeys = [...new Set(prepared.map((r) => r.parentKey).filter((k) => k && !newIds.has(k)))];
   const existingParents = new Map<string, number>();
   if (unresolvedKeys.length > 0 && project.subtasking_enabled) {
-    const { results } = await db
-      .prepare('SELECT id, issue_key FROM issues WHERE project_id = ? AND issue_key IN (SELECT value FROM json_each(?))')
-      .bind(project.id, JSON.stringify(unresolvedKeys))
-      .all<{ id: number; issue_key: string }>();
+    const results = await q
+      .select({ id: issues.id, issue_key: issues.issue_key })
+      .from(issues)
+      .where(
+        and(eq(issues.project_id, project.id), sql`${issues.issue_key} IN (SELECT value FROM json_each(${JSON.stringify(unresolvedKeys)}))`)
+      );
     for (const r of results) existingParents.set(r.issue_key, r.id);
   }
-  const parentUpdates: D1PreparedStatement[] = [];
+  const parentUpdates = [];
   for (const row of prepared) {
     if (!row.parentKey) continue;
     if (!project.subtasking_enabled) {
@@ -252,11 +301,14 @@ export const POST = defineHandler(async (c) => {
       parentProblems.push(`親課題「${row.parentKey}」を設定できませんでした: この課題自身やその子課題は親課題にできません`);
       continue;
     }
-    parentUpdates.push(db.prepare('UPDATE issues SET parent_issue_id = ? WHERE id = ?').bind(parentId, row.id));
+    parentUpdates.push(q.update(issues).set({ parent_issue_id: parentId }).where(eq(issues.id, row.id)));
   }
-  if (parentUpdates.length > 0) await db.batch(parentUpdates);
+  if (parentUpdates.length > 0) {
+    const [first, ...rest] = parentUpdates;
+    await q.batch([first, ...rest]);
+  }
 
-  const read = new Set([...Object.values(col), ...fieldColumns.map((f) => f.at)]);
+  const read = new Set([...Object.values(col), ...Object.values(timeCol), ...fieldColumns.map((f) => f.at)]);
   const ignoredColumns = header.filter((h, i) => h && !read.has(i));
   const warnings = [...skipped, ...parentProblems, ...[...unmatched].map(([what, n]) => `${what}（${n}件）`)];
   return json({ ok: true, imported: prepared.length, skipped: skipped.length, warnings, ignoredColumns }, 201);

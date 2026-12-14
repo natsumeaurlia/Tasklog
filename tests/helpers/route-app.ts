@@ -50,7 +50,7 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
       const res = await app.request(`${origin}${path}`, { method: options.method ?? 'GET', headers, body }, env, executionCtx);
       await background.flush();
       const isJson = (res.headers.get('Content-Type') ?? '').includes('application/json');
-      return { status: res.status, headers: res.headers, data: isJson ? await res.json() : await res.text() };
+      return { status: res.status, headers: res.headers, data: isJson && res.body ? await res.json() : await res.text() };
     },
   };
 }

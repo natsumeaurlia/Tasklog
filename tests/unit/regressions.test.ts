@@ -276,9 +276,10 @@ describe('server and client regressions', () => {
       const env = { DB, APP_URL: 'https://tasklog.example.net' } as unknown as Env;
       const ctx = { waitUntil: (p: Promise<unknown>) => void p } as unknown as ExecutionContext;
 
+      const mail = { from: 'sato@tasklog.example', headerFrom: 'sato@tasklog.example', authResults: [], to: 'issues+TASK@example.net' };
       const outcomes = await Promise.all([
-        handleInboundEmail({ from: 'sato@tasklog.example', to: 'issues+TASK@example.net', subject: 'Mail 1', text: 'body 1' }, env, ctx),
-        handleInboundEmail({ from: 'sato@tasklog.example', to: 'issues+TASK@example.net', subject: 'Mail 2', text: 'body 2' }, env, ctx),
+        handleInboundEmail({ ...mail, subject: 'Mail 1', text: 'body 1' }, env, ctx),
+        handleInboundEmail({ ...mail, subject: 'Mail 2', text: 'body 2' }, env, ctx),
       ]);
       const keys = outcomes.map((o) => ('issueKey' in o ? o.issueKey : '')).sort();
       assert.equal(new Set(keys).size, 2);

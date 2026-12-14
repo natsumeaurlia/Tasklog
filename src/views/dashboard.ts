@@ -324,7 +324,7 @@ export async function renderDashboard(container: HTMLElement) {
                 <td style="text-align:center;">${priorityIconHtml(i.priority_id)}</td>
                 <td style="text-align:center;"><span class="pill pill-status" style="min-width:74px;--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '未対応')}</span></td>
                 <td class="text-sm ${overdue ? 'due-overdue' : 'text-muted'}" style="white-space:nowrap;">
-                  ${i.due_date ? `${esc(formatMonthDayJa(i.due_date))}${overdue ? flameIconHtml() : ''}` : '-'}
+                  ${i.due_date ? `${esc(formatMonthDayJa(i.due_date))}${i.due_time ? ` ${esc(i.due_time)}` : ''}${overdue ? flameIconHtml() : ''}` : '-'}
                 </td>
               </tr>
             `;

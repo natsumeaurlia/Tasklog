@@ -1,4 +1,7 @@
+import { eq } from 'drizzle-orm';
 import { decodeBase64Url, encodeBase64Url } from 'hono/utils/encode';
+import { orm } from './orm.ts';
+import { orgSettings } from './schema.ts';
 import type { OrgSettingsRow } from './types.ts';
 
 export type SsoSettings = Pick<
@@ -29,13 +32,20 @@ export function ssoReady<T extends SsoReadiness>(org: T | null | undefined): org
 
 /** The SSO settings when SSO is switched on and complete, otherwise null. */
 export async function loadReadySso(db: D1Database): Promise<ReadySso | null> {
-  const org = await db
-    .prepare(
-      `SELECT sso_enabled, sso_provider_name, sso_issuer, sso_login_url, sso_token_url, sso_userinfo_url,
-              sso_client_id, sso_client_secret
-         FROM org_settings WHERE id = 1`
-    )
-    .first<SsoSettings>();
+  const org = await orm(db)
+    .select({
+      sso_enabled: orgSettings.sso_enabled,
+      sso_provider_name: orgSettings.sso_provider_name,
+      sso_issuer: orgSettings.sso_issuer,
+      sso_login_url: orgSettings.sso_login_url,
+      sso_token_url: orgSettings.sso_token_url,
+      sso_userinfo_url: orgSettings.sso_userinfo_url,
+      sso_client_id: orgSettings.sso_client_id,
+      sso_client_secret: orgSettings.sso_client_secret,
+    })
+    .from(orgSettings)
+    .where(eq(orgSettings.id, 1))
+    .get();
   return ssoReady(org) ? org : null;
 }
 

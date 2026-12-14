@@ -11,12 +11,16 @@ export interface ApiRequest {
   query: Record<string, string>;
   /** JSON body, or undefined when the request has none. */
   body?: Record<string, unknown>;
+  /** Stops the request, and the wait for its answer, when it aborts. */
+  signal?: AbortSignal;
 }
 
 export interface ApiResponse {
   status: number;
   /** Parsed JSON, or the text of a response that is not JSON. */
   data: unknown;
+  /** The seconds a `Retry-After` header asked the client to wait, when the answer had one. */
+  retryAfter?: number;
 }
 
 /** Sends one request to a Tasklog server and returns its answer, whatever the status. */
@@ -26,12 +30,15 @@ export type Transport = (request: ApiRequest) => Promise<ApiResponse>;
 export class ApiError extends Error {
   status: number;
   code: string;
+  /** The seconds the server asked the client to wait before trying again, when it said. */
+  retryAfter?: number;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, retryAfter?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -73,7 +80,7 @@ export async function send(transport: Transport, request: ApiRequest): Promise<u
   const response = await transport(request);
   if (response.status < 400) return response.data;
   const failure = (response.data as { error?: { code?: string; message?: string } } | null)?.error;
-  throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`);
+  throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`, response.retryAfter);
 }
 
 const get = (transport: Transport, path: string): Promise<any> => send(transport, { method: 'GET', path, query: {} });
@@ -110,6 +117,7 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
   let projectKey: Promise<string> | undefined;
   let settings: Promise<any> | undefined;
   let users: Promise<any[]> | undefined;
+  let me: Promise<any> | undefined;
 
   async function findProjectKey(): Promise<string> {
     const project = values.get('project');
@@ -145,9 +153,10 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
   async function findUser(value: unknown): Promise<number> {
     const wanted = normalize(value);
     if (wanted === 'me') {
-      const me = (await get(transport, '/api/auth/me')).user;
-      if (!me) throw new UsageError('me を解決できません。認証情報を確認してください');
-      return me.id;
+      me ??= get(transport, '/api/auth/me');
+      const { user } = await me;
+      if (!user) throw new UsageError('me を解決できません。認証情報を確認してください');
+      return user.id;
     }
     users ??= get(transport, '/api/users').then((data) => data.users);
     const found = (await users).find((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
@@ -168,12 +177,17 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
   };
 }
 
-function splitList(value: unknown): unknown[] {
-  if (Array.isArray(value)) return value;
-  return String(value)
-    .split(',')
-    .map((part) => part.trim())
-    .filter(Boolean);
+const MAX_LIST_ITEMS = 100;
+
+function splitList(value: unknown, name: string): unknown[] {
+  const items = Array.isArray(value)
+    ? value
+    : String(value)
+        .split(',')
+        .map((part) => part.trim())
+        .filter(Boolean);
+  if (items.length > MAX_LIST_ITEMS) throw new UsageError(`${name} に指定できるのは${MAX_LIST_ITEMS}件までです`);
+  return items;
 }
 
 function toNumber(value: unknown, name: string): number {
@@ -206,9 +220,9 @@ function coerce(value: unknown, field: Field, name: string): unknown {
       if (['false', '0'].includes(normalize(value))) return false;
       throw new UsageError(`${name} には true または false を指定してください`);
     case 'string[]':
-      return splitList(value).map(String);
+      return splitList(value, name).map(String);
     case 'integer[]':
-      return splitList(value).map((item) => toNumber(item, name));
+      return splitList(value, name).map((item) => toNumber(item, name));
     case 'object': {
       const parsed = parseJson(value, name);
       if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed))
@@ -224,11 +238,11 @@ function coerce(value: unknown, field: Field, name: string): unknown {
 }
 
 /** Resolves names to ids. The result keeps the shape of the field: a list, comma-separated text, or one id. */
-async function lookUp(value: unknown, field: Field, lookup: Lookup, resolver: Resolver): Promise<unknown> {
+async function lookUp(value: unknown, name: string, field: Field, lookup: Lookup, resolver: Resolver): Promise<unknown> {
   const one = async (item: unknown): Promise<string | number> =>
     field.keep?.includes(String(item).trim()) ? String(item).trim() : resolver(lookup, item);
-  if (field.type === 'integer[]') return Promise.all(splitList(value).map(one));
-  if (field.type === 'string') return (await Promise.all(splitList(value).map(one))).join(',');
+  if (field.type === 'integer[]') return Promise.all(splitList(value, name).map(one));
+  if (field.type === 'string') return (await Promise.all(splitList(value, name).map(one))).join(',');
   return one(value);
 }
 
@@ -254,9 +268,12 @@ export async function buildRequest(op: Operation, args: Readonly<Record<string, 
   for (const { name, key, field, in: where } of accepted) {
     const given = values.get(name);
     if (given === undefined) continue;
-    const value = field.lookup ? await lookUp(given, field, field.lookup, resolver) : coerce(given, field, name);
-    if (where === 'path') path = path.replace(`{${key}}`, encodeURIComponent(String(value)));
-    else if (where === 'query') query[key] = Array.isArray(value) ? value.join(',') : String(value);
+    const value = field.lookup ? await lookUp(given, name, field, field.lookup, resolver) : coerce(given, field, name);
+    if (where === 'path') {
+      // encodeURIComponent leaves `.` and `..` as they are, and a URL reads them as steps up: `wikis/..` is the project.
+      if (value === '.' || value === '..') throw new UsageError(`${name} に「.」「..」は指定できません`);
+      path = path.replace(`{${key}}`, encodeURIComponent(String(value)));
+    } else if (where === 'query') query[key] = Array.isArray(value) ? value.join(',') : String(value);
     else body[key] = value;
   }
   return { method: op.method, path, query, body: op.body ? body : undefined };

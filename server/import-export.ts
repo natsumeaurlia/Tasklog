@@ -2,6 +2,7 @@ import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
 import type { AuthUser, RequestBody, UserRole, UserRow } from './types.ts';
 import { DEFAULT_THEME, isThemeId } from './themes.ts';
+import { isIssueDate, isTimeOfDay } from './time-of-day.ts';
 import { AVATAR_COLORS, validEmail } from './users.ts';
 
 export interface ImportedProject {
@@ -9,7 +10,7 @@ export interface ImportedProject {
   counts: { issues: number; comments: number; wikis: number };
 }
 
-export interface BatchStatement {
+interface BatchStatement {
   stmt: D1PreparedStatement;
   bytes: number;
   returnsRows?: boolean;
@@ -85,7 +86,7 @@ export async function linkBundleUsers(
     const choice = choices[u.ref];
     if (choice === null) continue;
     if (typeof choice === 'number') choiceIds.add(choice);
-    else if (validEmail(u.email)) lookupEmails.add(u.email);
+    else if (u.email) lookupEmails.add(u.email);
   }
 
   const existingById = new Map<number, boolean>();
@@ -174,11 +175,10 @@ export async function linkBundleUsers(
         continue;
       }
       // Sign-in reads one field as an email address or a user ID, so an address with no `@` could shadow a user ID.
-      if (!validEmail(u.email)) continue;
       const existing = existingByEmail.get(u.email);
       if (existing !== undefined) {
         byRef.set(u.ref, existing.id);
-      } else if (importer.role === 'admin') {
+      } else if (importer.role === 'admin' && validEmail(u.email)) {
         let inviteIdx = pendingByEmail.get(u.email);
         if (inviteIdx === undefined) {
           const base =
@@ -301,6 +301,26 @@ function chunkJsonArrays(values: readonly unknown[], maxBytes = MAX_INSERT_PAYLO
   return chunks;
 }
 
+/** Rejects malformed or unknown `category_refs` before creating users or projects during JSON import. */
+export function validateBundleCategories(bundle: RequestBody): void {
+  // A category without a name is not created, as on main. A ref to it is known, and the issue goes in without it.
+  const declaredRefs = new Set<string>();
+  for (const cat of Array.isArray(bundle.categories) ? bundle.categories : []) {
+    if (cat && cat.ref !== undefined && cat.ref !== null) declaredRefs.add(String(cat.ref));
+  }
+  for (const item of Array.isArray(bundle.issues) ? bundle.issues : []) {
+    if (!item || item.category_refs === undefined) continue;
+    if (!Array.isArray(item.category_refs)) {
+      throw new Error('category_refs は配列で指定してください');
+    }
+    for (const rawRef of item.category_refs) {
+      if ((typeof rawRef !== 'string' && typeof rawRef !== 'number') || !declaredRefs.has(String(rawRef))) {
+        throw new Error(`不明なカテゴリー参照が含まれています: ${String(rawRef)}`);
+      }
+    }
+  }
+}
+
 /** Validates bundle list shapes before creating a project or inviting users. */
 export function bundleListsError(bundle: unknown): string | null {
   if (!isRecord(bundle)) return 'プロジェクトの内容がありません';
@@ -335,18 +355,17 @@ export function bundleListsError(bundle: unknown): string | null {
       if (fields.some((f) => it[f] !== undefined && !isScalar(it[f]))) return `${key} の項目に使えない値があります`;
     }
   }
+  validateBundleCategories(bundle);
   if (Array.isArray(bundle.customFields)) {
     for (const f of bundle.customFields) {
-      if (isRecord(f) && f.options !== undefined && !Array.isArray(f.options)) return 'options は配列で指定してください';
+      if (!isRecord(f) || f.options === undefined) continue;
+      if (!Array.isArray(f.options) || !f.options.every(isScalar)) return 'options は値の配列で指定してください';
     }
   }
   if (Array.isArray(bundle.issues)) {
     for (const it of bundle.issues) {
       if (!isRecord(it)) continue;
       if (it.created_at !== undefined && !isScalar(it.created_at)) return 'issues の項目に使えない値があります';
-      if (it.comments !== undefined && !Array.isArray(it.comments)) {
-        return 'comments は配列で指定してください';
-      }
       if (Array.isArray(it.comments)) {
         for (const cm of it.comments) {
           if (!isRecord(cm)) continue;
@@ -436,7 +455,7 @@ function buildMultiInsert(
 
 async function runBatched(
   db: D1Database,
-  entries: readonly (D1PreparedStatement | BatchStatement)[],
+  entries: readonly BatchStatement[],
   onBatch?: (batchRes: D1Result[]) => void | Promise<void>
 ): Promise<D1Result[]> {
   if (entries.length === 0) return [];
@@ -451,10 +470,7 @@ async function runBatched(
     batch = [];
     batchBytes = 2;
   };
-  for (const entry of entries) {
-    const stmt = 'stmt' in entry ? entry.stmt : entry;
-    const bytes = 'stmt' in entry ? entry.bytes : 256;
-    const returnsRows = 'stmt' in entry && Boolean(entry.returnsRows);
+  for (const { stmt, bytes, returnsRows } of entries) {
     if (bytes + 2 > MAX_BATCH_PAYLOAD_BYTES) {
       await flush();
       const single = returnsRows ? await stmt.all() : await stmt.run();
@@ -656,65 +672,81 @@ export async function finalizeProjectImports(
   }
 }
 
-export async function stageProjectImport(
+// Each project yields the statements for the next phase. Batch those statements across projects
+// so importing several small projects costs one round trip per phase, not per project.
+export async function stageProjectImports(
   db: D1Database,
   importer: AuthUser,
-  bundle: RequestBody,
+  bundles: RequestBody[],
   links: UserLinks,
-  activeProjectIds?: number[],
-  onHeartbeat?: () => void | Promise<void>
-): Promise<StagedImport> {
-  const listsError = bundleListsError(bundle);
-  if (listsError) throw new Error(listsError);
-  const p = isRecord(bundle.project) ? bundle.project : {};
-  let projectKey = sanitizeProjectKey(p.project_key || 'IMPORT');
-  if (projectKey.length < 2) projectKey = 'IMPORT';
-
-  // Ensure unique project key in one query
-  const { results: existingKeys } = await db
-    .prepare(
-      "SELECT UPPER(project_key) AS k FROM projects WHERE UPPER(project_key) = UPPER(?) OR UPPER(project_key) LIKE UPPER(?) ESCAPE '\\'"
-    )
-    .bind(projectKey, `${projectKey.replace(/[\\%_]/g, '\\$&')}\\_%`)
-    .all<{ k: string }>();
-  const takenKeys = new Set(existingKeys.map((r) => r.k));
-  let candidateKey = projectKey;
-  for (let suffix = 2; takenKeys.has(candidateKey); suffix++) candidateKey = `${projectKey}_${suffix}`;
-  projectKey = candidateKey;
-
-  const projName = String(p.name || projectKey);
-  const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
-  const res = await db
-    .prepare(
+  activeIds: number[],
+  maybeTouch: () => Promise<void>
+): Promise<StagedImport[]> {
+  const keys = await db.prepare('SELECT UPPER(project_key) AS k FROM projects').all<{ k: string }>();
+  const taken = new Set(keys.results.map((row) => row.k));
+  const byName =
+    importer.role === 'admin'
+      ? await usersByUniqueName(db, [...(links.invitedIds ?? []), ...(links.reservedStagedIds ?? [])])
+      : new Map<string, number>();
+  const plans = bundles.map((bundle) => {
+    const p = isRecord(bundle.project) ? bundle.project : {};
+    const key = sanitizeProjectKey(p.project_key || 'IMPORT');
+    const base = key.length < 2 ? 'IMPORT' : key;
+    let projectKey = base;
+    for (let suffix = 2; taken.has(projectKey); suffix++) projectKey = `${base}_${suffix}`;
+    taken.add(projectKey);
+    const projName = String(p.name || projectKey);
+    const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
+    const insert = bindSql(
+      db,
       `INSERT INTO projects (project_key, name, description, icon_color, theme, chart_enabled, subtasking_enabled, wiki_enabled, files_enabled, git_enabled, importing, created_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
-    )
-    .bind(
-      projectKey,
-      projName,
-      String(p.description || ''),
-      typeof p.icon_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.icon_color) ? p.icon_color : '#4655C4',
-      isThemeId(p.theme) ? p.theme : DEFAULT_THEME,
-      flag(p.chart_enabled),
-      flag(p.subtasking_enabled),
-      flag(p.wiki_enabled),
-      flag(p.files_enabled),
-      flag(p.git_enabled),
-      importer.id
-    )
-    .run();
-  const projectId = res.meta.last_row_id;
-  activeProjectIds?.push(projectId);
-
-  try {
-    return await populateImportedProject(db, importer, bundle, links, projectId, projectKey, projName, activeProjectIds, onHeartbeat);
-  } catch (err) {
-    await deleteImportedProjects(db, [projectId], err);
-    throw err;
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+      [
+        projectKey,
+        projName,
+        String(p.description || ''),
+        typeof p.icon_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(p.icon_color) ? p.icon_color : '#4655C4',
+        isThemeId(p.theme) ? p.theme : DEFAULT_THEME,
+        flag(p.chart_enabled),
+        flag(p.subtasking_enabled),
+        flag(p.wiki_enabled),
+        flag(p.files_enabled),
+        flag(p.git_enabled),
+        importer.id,
+      ]
+    );
+    return { bundle, projectKey, projName, insert };
+  });
+  await runBatched(
+    db,
+    plans.map((plan) => plan.insert),
+    async (rows) => {
+      for (const row of rows) activeIds.push(row.meta.last_row_id);
+      await maybeTouch();
+    }
+  );
+  const projects = plans.map(({ bundle, projectKey, projName }, i) =>
+    populateImportedProject(db, importer, bundle, links, activeIds[i], projectKey, projName, byName)
+  );
+  let steps = projects.map((project) => project.next());
+  for (;;) {
+    if (steps.every((step) => step.done === true)) return steps.map((step) => step.value);
+    const rows = await runBatched(
+      db,
+      steps.flatMap((step) => (step.done ? [] : step.value)),
+      maybeTouch
+    );
+    let offset = 0;
+    steps = steps.map((step, i) => {
+      if (step.done) return step;
+      const start = offset;
+      offset += step.value.length;
+      return projects[i].next(rows.slice(start, offset));
+    });
   }
 }
 
-async function populateImportedProject(
+function* populateImportedProject(
   db: D1Database,
   importer: AuthUser,
   bundle: RequestBody,
@@ -722,9 +754,8 @@ async function populateImportedProject(
   projectId: number,
   projectKey: string,
   projName: string,
-  activeProjectIds?: readonly number[],
-  onHeartbeat?: () => void | Promise<void>
-): Promise<StagedImport> {
+  byName: Map<string, number>
+): Generator<BatchStatement[], StagedImport, D1Result[]> {
   const userId = importer.id;
   const linked = (ref: unknown) => (ref === null || ref === undefined ? undefined : links.byRef.get(String(ref)));
   // A record says who wrote it. Only a space administrator's import may say that of other people; in anyone else's,
@@ -789,6 +820,7 @@ async function populateImportedProject(
       ]),
     (s) => String(s.name)
   );
+  const catStart = setupStmts.length;
   const getCategoryMap = stageGroup(
     categoriesToCreate,
     (c) => bindSql(db, 'INSERT INTO categories (project_id, name) VALUES (?, ?)', [projectId, c.name]),
@@ -826,16 +858,15 @@ async function populateImportedProject(
     (f) => String(f.name)
   );
 
-  const maybeTouch =
-    onHeartbeat ??
-    createImportHeartbeat(db, () => (activeProjectIds && activeProjectIds.length > 0 ? activeProjectIds : [projectId]), [
-      ...(links.invitedIds ?? []),
-      ...(links.reservedStagedIds ?? []),
-    ]);
-  const setupRes = await runBatched(db, setupStmts, maybeTouch);
+  const setupRes = yield setupStmts;
   const typeMap = getTypeMap();
   const statusMap = getStatusMap();
   const categoryMap = getCategoryMap();
+  const categoryByRef = new Map<string, number>();
+  categoriesToCreate.forEach((c, i) => {
+    if (c.ref !== undefined && c.ref !== null) categoryByRef.set(String(c.ref), setupRes[catStart + i].meta.last_row_id);
+  });
+
   const milestoneMap = getMilestoneMap();
   const customFieldIds = getCustomFieldMap();
 
@@ -848,8 +879,9 @@ async function populateImportedProject(
       )
     );
 
-  const defaultTypeId = typeMap.values().next().value ?? null;
-  const defaultStatusId = statusMap.values().next().value ?? null;
+  // Older bundles rely on JS property order, where integer names precede other names.
+  const defaultTypeId = Object.values(Object.fromEntries(typeMap)).at(0) ?? null;
+  const defaultStatusId = Object.values(Object.fromEntries(statusMap)).at(0) ?? null;
 
   // Issues & comments
   let maxKeyId = 0;
@@ -857,10 +889,6 @@ async function populateImportedProject(
   const parentLinks: { issueId: number; parentKey: string }[] = [];
   const now = nowSql();
 
-  const byName =
-    importer.role === 'admin'
-      ? await usersByUniqueName(db, [...(links.invitedIds ?? []), ...(links.reservedStagedIds ?? [])])
-      : new Map<string, number>();
   const issueItems = (Array.isArray(bundle.issues) ? bundle.issues : []).filter(isRecord);
   const issueKeys = issueItems.map((item) => {
     const keyId = Number(item.key_id) || maxKeyId + 1;
@@ -869,6 +897,15 @@ async function populateImportedProject(
   });
   const lookupName = (map: Map<string, number>, name: unknown, fallback: number | null) =>
     name !== undefined && name !== null ? (map.get(String(name)) ?? fallback) : fallback;
+  const importedTime = (date: unknown, time: unknown) => (isIssueDate(date) && isTimeOfDay(time) ? time : '');
+  const issueCategoryIds = issueItems.map((item) => {
+    const ids = Array.isArray(item.category_refs)
+      ? item.category_refs.map((ref: unknown) => categoryByRef.get(String(ref)))
+      : [item.category_name, ...(Array.isArray(item.category_names) ? item.category_names : [])].map((name) =>
+          categoryMap.get(String(name))
+        );
+    return [...new Set<number>(ids.filter((id: number | undefined) => id !== undefined))];
+  });
   const issueRows = issueItems.map((item, i) => {
     const { keyId, issueKey } = issueKeys[i];
     const creatorId = author(item.created_by_ref) ?? userId;
@@ -881,11 +918,13 @@ async function populateImportedProject(
       String(item.description || ''),
       lookupName(statusMap, item.status_name, defaultStatusId),
       Number(item.priority_id) || 3,
-      lookupName(categoryMap, item.category_name, null),
+      issueCategoryIds[i].at(0) ?? null,
       lookupName(milestoneMap, item.milestone_name, null),
       linked(item.assignee_ref) ?? null,
       String(item.start_date || ''),
       String(item.due_date || ''),
+      importedTime(item.start_date, item.start_time),
+      importedTime(item.due_date, item.due_time),
       importedHours(item.estimated_hours),
       importedHours(item.actual_hours),
       [0, 1, 2, 3, 4].includes(item.resolution_id) ? item.resolution_id : null,
@@ -910,6 +949,8 @@ async function populateImportedProject(
     'assignee_id',
     'start_date',
     'due_date',
+    'start_time',
+    'due_time',
     'estimated_hours',
     'actual_hours',
     'resolution_id',
@@ -919,16 +960,18 @@ async function populateImportedProject(
     'created_at',
     'updated_at',
   ] as const;
-  const issueRes = await runBatched(db, buildMultiInsert(db, 'issues', issueCols, issueRows, { returning: 'id, issue_key' }), maybeTouch);
+  const issueRes = yield buildMultiInsert(db, 'issues', issueCols, issueRows, { returning: 'id, issue_key' });
   const idByIssueKey = new Map<string, number>();
   for (const r of issueRes) {
     for (const row of r.results as { id: number; issue_key: string }[]) idByIssueKey.set(row.issue_key, row.id);
   }
 
+  const categoryRows: number[][] = [];
   const commentRows: unknown[][] = [];
   issueItems.forEach((item, idx) => {
     const newIssueId = idByIssueKey.get(issueKeys[idx].issueKey);
     if (newIssueId === undefined) throw new Error('課題の作成結果を取得できませんでした');
+    for (const id of issueCategoryIds[idx].slice(1)) categoryRows.push([newIssueId, id]);
     if (item.issue_key) oldKeyToNewId.set(String(item.issue_key), newIssueId);
     oldKeyToNewId.set(issueKeys[idx].issueKey, newIssueId);
     if (item.parent_issue_key) parentLinks.push({ issueId: newIssueId, parentKey: String(item.parent_issue_key) });
@@ -959,6 +1002,7 @@ async function populateImportedProject(
   }
 
   const followUpStmts: BatchStatement[] = [
+    ...buildMultiInsert(db, 'issue_categories', ['issue_id', 'category_id'], categoryRows),
     ...buildMultiInsert(
       db,
       'issue_comments',
@@ -987,16 +1031,12 @@ async function populateImportedProject(
     w.created_at || now,
     w.updated_at || now,
   ]);
-  const wikiRes = await runBatched(
+  const wikiRes = yield buildMultiInsert(
     db,
-    buildMultiInsert(
-      db,
-      'wikis',
-      ['project_id', 'name', 'content', 'tags_json', 'version', 'created_by', 'updated_by', 'created_at', 'updated_at'],
-      wikiRows,
-      { ignore: true, returning: 'id, name, content' }
-    ),
-    maybeTouch
+    'wikis',
+    ['project_id', 'name', 'content', 'tags_json', 'version', 'created_by', 'updated_by', 'created_at', 'updated_at'],
+    wikiRows,
+    { ignore: true, returning: 'id, name, content' }
   );
   const insertedWikis = wikiRes.flatMap((r) => r.results as { id: number; name: string; content: string }[]);
   const revisionRows = insertedWikis.map((w) => [w.id, 1, w.name, w.content, userId, now]);
@@ -1012,7 +1052,7 @@ async function populateImportedProject(
       )
     );
   }
-  await runBatched(db, followUpStmts, maybeTouch);
+  yield followUpStmts;
 
   return {
     project: { id: projectId, project_key: projectKey, name: projName },

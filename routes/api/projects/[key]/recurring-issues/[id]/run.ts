@@ -1,8 +1,11 @@
+import { and, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
 import { projectFallback, requireProject } from '#server/projects.ts';
 import { executeRecurringRule } from '#server/recurring.ts';
+import { recurringIssues } from '#server/schema.ts';
 
 export const POST = defineHandler(async (c) => {
   const id = digitsParam(c, 'id');
@@ -17,9 +20,11 @@ export const POST = defineHandler(async (c) => {
   const ruleId = Number(id);
   if (!ruleId) return apiNotFound(c);
 
-  const existing = await env.DB.prepare('SELECT id FROM recurring_issues WHERE id = ? AND project_id = ?')
-    .bind(ruleId, project.id)
-    .first<{ id: number }>();
+  const existing = await orm(env.DB)
+    .select({ id: recurringIssues.id })
+    .from(recurringIssues)
+    .where(and(eq(recurringIssues.id, ruleId), eq(recurringIssues.project_id, project.id)))
+    .get();
   if (!existing) return error('繰り返しタスクが見つかりません', 404, 'NOT_FOUND');
 
   const executed = await executeRecurringRule(env.DB, ruleId, new Date(), {

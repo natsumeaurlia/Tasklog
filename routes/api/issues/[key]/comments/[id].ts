@@ -1,10 +1,13 @@
+import { eq } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
+import { orm } from '#server/orm.ts';
 import { isGuestRole } from '#server/projects.ts';
+import { issueComments } from '#server/schema.ts';
 import type { IssueCommentRow } from '#server/types.ts';
 
 /** The comment named by `:id` on the issue, when the signed-in user wrote it or administers its project. */
@@ -35,8 +38,10 @@ export const PATCH = defineHandler(async (c) => {
   const { denied, comment } = await requireOwnComment(c);
   if (denied) return denied;
   const body = await parseBody(request);
-  await env.DB.prepare('UPDATE issue_comments SET content = ?, updated_at = ? WHERE id = ?')
-    .bind(String(body.content || ''), nowSql(), comment.id)
+  await orm(env.DB)
+    .update(issueComments)
+    .set({ content: String(body.content || ''), updated_at: nowSql() })
+    .where(eq(issueComments.id, comment.id))
     .run();
   await reindexIssue(env.DB, comment.issue_id);
   return json({ ok: true });
@@ -47,7 +52,7 @@ export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, comment } = await requireOwnComment(c);
   if (denied) return denied;
-  await env.DB.prepare('DELETE FROM issue_comments WHERE id = ?').bind(comment.id).run();
+  await orm(env.DB).delete(issueComments).where(eq(issueComments.id, comment.id));
   await reindexIssue(env.DB, comment.issue_id);
   return json({ ok: true });
 });

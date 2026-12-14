@@ -1,4 +1,5 @@
 import type { CloudBindings } from 'void';
+import type { issues } from './schema.ts';
 
 declare global {
   interface VoidGeneratedEnvBindings {
@@ -86,6 +87,22 @@ export interface ApiKeyRow {
   created_at: string;
 }
 
+/** A sign-in the tasklog CLI started, waiting for a signed-in browser to approve or deny it. Only hashes of its codes are kept. */
+export interface CliAuthRequestRow {
+  id: number;
+  device_code_hash: string;
+  user_code_hash: string;
+  client_name: string;
+  client_version: string;
+  requester_ip: string;
+  requester_location: string;
+  status: 'pending' | 'approved' | 'denied' | 'consumed';
+  approved_by: number | null;
+  key_expires_at: string | null;
+  expires_at: string;
+  created_at: string;
+}
+
 export interface SessionRow {
   id: number;
   token_hash: string;
@@ -168,31 +185,7 @@ export interface CustomFieldRow {
   display_order: number;
 }
 
-export interface IssueRow {
-  id: number;
-  project_id: number;
-  key_id: number;
-  issue_key: string;
-  parent_issue_id: number | null;
-  issue_type_id: number | null;
-  summary: string;
-  description: string | null;
-  status_id: number | null;
-  priority_id: number;
-  resolution_id: number | null;
-  assignee_id: number | null;
-  category_id: number | null;
-  milestone_id: number | null;
-  start_date: string | null;
-  due_date: string | null;
-  estimated_hours: number | null;
-  actual_hours: number | null;
-  custom_fields_json: string | null;
-  created_by: number | null;
-  updated_by: number | null;
-  created_at: string;
-  updated_at: string;
-}
+export type IssueRow = typeof issues.$inferSelect;
 
 export interface IssueCommentRow {
   id: number;
@@ -222,6 +215,16 @@ export interface IssueShareLinkRow {
   created_by: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface FileShareLinkRow {
+  id: number;
+  project_id: number;
+  token_hash: string;
+  /** `hashPassword` of the link's password, or null for anyone with the link. */
+  password_hash: string | null;
+  created_by: number | null;
+  created_at: string;
 }
 
 export interface IssueWatcherRow {
@@ -530,6 +533,8 @@ export interface RecurringIssueRow {
   last_run_at: string | null;
   last_issue_key: string | null;
   created_by: number | null;
+  /** Null until someone edits the rule. */
+  updated_by: number | null;
   created_at: string;
   updated_at: string;
 }

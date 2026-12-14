@@ -1,19 +1,17 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
-import { apiContext } from '#server/context.ts';
 import { visibleProjects } from '#server/projects.ts';
 import type { IssueRow } from '#server/types.ts';
 
-type CalendarIssue = Pick<IssueRow, 'issue_key' | 'summary' | 'start_date' | 'due_date'> & { project_name: string };
+type CalendarIssue = Pick<IssueRow, 'issue_key' | 'summary' | 'start_date' | 'due_date' | 'due_time'> & { project_name: string };
 
 // iCalendar (.ics) export for "カレンダー取込"
 export const GET = defineHandler(async (c) => {
-  const { env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
   const visible = visibleProjects(user, 'p.id');
-  const { results } = await env.DB.prepare(
-    `SELECT i.issue_key, i.summary, i.start_date, i.due_date, p.name as project_name
+  const { results } = await c.env.DB.prepare(
+    `SELECT i.issue_key, i.summary, i.start_date, i.due_date, i.due_time, p.name as project_name
        FROM issues i
        JOIN projects p ON p.id = i.project_id
        LEFT JOIN statuses st ON st.id = i.status_id
@@ -38,7 +36,8 @@ export const GET = defineHandler(async (c) => {
       `UID:${r.issue_key}@tasklog`,
       `DTSTART;VALUE=DATE:${dt}`,
       `DTEND;VALUE=DATE:${dt}`,
-      `SUMMARY:[${r.issue_key}] ${(r.summary || '').replace(/[\r\n]+/g, ' ')}`,
+      // Keep all-day VEVENT because issue times carry no time zone.
+      `SUMMARY:[${r.issue_key}] ${(r.summary || '').replace(/[\r\n]+/g, ' ')}${r.due_time ? `（期限 ${r.due_time}）` : ''}`,
       `DESCRIPTION:Project: ${(r.project_name || '').replace(/[\r\n]+/g, ' ')}`,
       'END:VEVENT'
     );

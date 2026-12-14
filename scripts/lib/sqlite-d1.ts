@@ -1,5 +1,6 @@
 /** The synchronous statement API that `node:sqlite` and `better-sqlite3` share. */
 export interface SqliteHandle {
+  limits?: { length: number };
   prepare(sql: string): {
     get(...params: unknown[]): unknown;
     all(...params: unknown[]): unknown[];
@@ -24,6 +25,8 @@ const RETURNS_ROWS = /^\s*(SELECT|WITH|PRAGMA|EXPLAIN)\b|\bRETURNING\b/i;
  * (`prepare().bind().first()/all()/run()` and `batch()`), so seeding and tests can run that code in plain Node.
  */
 export function sqliteAsD1(sqlite: SqliteHandle): D1Database {
+  // SQLite enforces this on the encoded row as well as each value, including multi-row inserts.
+  if (sqlite.limits) sqlite.limits.length = Math.min(sqlite.limits.length, D1_MAX_VALUE_BYTES);
   const cloneRows = (rows: unknown[]) => (rows as Record<string, unknown>[]).map((r) => ({ ...r }));
   const metaOf = (info: { changes: number | bigint; lastInsertRowid: number | bigint }) => ({
     changes: Number(info.changes || 0),
@@ -76,6 +79,7 @@ export function sqliteAsD1(sqlite: SqliteHandle): D1Database {
       _execSync: () => runSync(sql, boundParams),
       // Drizzle reads rows as arrays: objects would merge same-named columns of a JOIN.
       async raw(options?: { columnNames?: boolean }) {
+        queries += 1;
         if (options?.columnNames) throw new Error('raw({ columnNames }) is not implemented here');
         // better-sqlite3 refuses raw() on a statement that returns no rows, where D1 runs it.
         if (!RETURNS_ROWS.test(sql)) return runSync(sql, boundParams).results;

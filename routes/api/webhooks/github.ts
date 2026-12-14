@@ -3,6 +3,8 @@ import { verifyHmacSha256 } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
+import { orm } from '#server/orm.ts';
+import { issueComments } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
@@ -99,10 +101,15 @@ export const POST = defineHandler(async (c) => {
             .run();
           changeLog.push({ field: 'status_id', label: '状態', old: issue.status_name || '未設定', new: closedStatus.name });
         }
-        const comment = await env.DB.prepare(
-          'INSERT INTO issue_comments (issue_id, content, change_log_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-        )
-          .bind(issue.id, commentBody, JSON.stringify(changeLog), nowSql(), nowSql())
+        const comment = await orm(env.DB)
+          .insert(issueComments)
+          .values({
+            issue_id: issue.id,
+            content: commentBody,
+            change_log_json: JSON.stringify(changeLog),
+            created_at: nowSql(),
+            updated_at: nowSql(),
+          })
           .run();
         if (changeLog.length > 0) {
           await recordActivity(env.DB, {
@@ -188,7 +195,8 @@ export const POST = defineHandler(async (c) => {
       const state = normalizePrState(pr.state, pr.merged);
       const prUrl = safeGithubUrl(pr.html_url);
       const text = `${pr.title || ''} ${pr.body || ''} ${pr.head?.ref || ''}`;
-      const mergedToDefaultBranch = state === 'merged' && pr.base?.ref === defaultBranch;
+      // Later deliveries for a merged pull request (an edit, a label) only link, or they would close a reopened issue again.
+      const mergedToDefaultBranch = action === 'closed' && state === 'merged' && pr.base?.ref === defaultBranch;
       const linked = await processLinkedIssues(text, `PR #${pr.number} (${state})`, prUrl, mergedToDefaultBranch);
       const evRes = await env.DB.prepare(
         `INSERT INTO github_events (project_id, repo_id, event_type, ref_number, title, body, author, url, sha, state, linked_issue_keys_json, created_at)

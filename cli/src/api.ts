@@ -79,6 +79,8 @@ export async function api(argv: readonly string[], io: Io): Promise<number> {
     throw new UsageError(`使えないメソッドです: ${method}。${METHODS.join(' / ')} のいずれかを指定してください`);
 
   const url = new URL(target.startsWith('/') ? target : `/api/${target}`, 'http://tasklog.invalid');
+  if (url.host !== 'tasklog.invalid' || !url.pathname.startsWith('/api/'))
+    throw new UsageError(`API のパスは /api/ で始めてください: ${target}`);
   const request: ApiRequest = { method: method as Method, path: url.pathname, query: Object.fromEntries(url.searchParams) };
   if (method === 'GET') {
     for (const [name, value] of Object.entries(fields)) request.query[name] = typeof value === 'string' ? value : JSON.stringify(value);

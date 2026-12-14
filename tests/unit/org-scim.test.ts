@@ -116,6 +116,9 @@ describe('SCIM 2.0 provisioning', () => {
     assert.equal((await scim(`/${stagedId}`)).status, 404);
     assert.equal((await scim(`/${stagedId}`, 'PATCH', { active: true })).status, 404);
 
+    const busy = await scim('', 'POST', { userName: 'scim-staged@tasklog.example' });
+    assert.equal(busy.status, 503);
+    assert.equal((await scim(`/${created.data.id}`, 'PUT', { userName: 'scim-staged@tasklog.example' })).status, 503);
     const duplicate = await scim('', 'POST', NEW_USER);
     assert.equal(duplicate.status, 409);
     assert.equal(duplicate.data.scimType, 'uniqueness');

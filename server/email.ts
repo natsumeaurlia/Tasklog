@@ -1,6 +1,9 @@
+import { eq } from 'drizzle-orm';
 import { sendEmail } from 'void/email';
 import type { SendEmailError, SendEmailErrorCode, SendEmailResult } from 'void/email';
 import { safeJsonParse } from './http.ts';
+import { orm } from './orm.ts';
+import { orgSettings } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
 /**
@@ -108,8 +111,8 @@ export async function resolveMailTransport(env: MailEnv, org: MailOrgSettings | 
   return { ready: true, provider, from: undefined, summary: PROVIDER_SUMMARIES[provider] };
 }
 
-export async function readMailSettings(db: D1Database): Promise<(MailOrgSettings & EmailContentSettings) | null> {
-  return db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>();
+export async function readMailSettings(db: D1Database): Promise<OrgSettingsRow | null> {
+  return (await orm(db).select().from(orgSettings).where(eq(orgSettings.id, 1)).get()) ?? null;
 }
 
 export interface MailInput {
@@ -133,8 +136,7 @@ export async function sendMail(
   if (!toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const safeSubject = sanitizeHeader(subject);
 
-  const org =
-    preloadedOrg === undefined ? await db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>() : preloadedOrg;
+  const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const allowedDomains: string[] = safeJsonParse(org?.email_allowed_domains_json, []);
   const domain = toEmail.split('@')[1]?.toLowerCase() || '';
   if (allowedDomains.length > 0 && !allowedDomains.some((d) => d.toLowerCase() === domain)) {
@@ -245,6 +247,19 @@ const ACTION_LABELS: Record<string, string> = {
   test: 'テストメールを送信しました',
 };
 
+/** A name someone chose, for the body of a mail: one line, no link a mail client would make clickable, `max` characters at most. */
+export function sanitizeDisplayName(value: string, max = 60): string {
+  return (
+    value
+      .replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ')
+      .trim()
+      .replace(/(?:https?:)?\/\/\S+|\bwww\.\S+/gi, '[url]')
+      .slice(0, max)
+      // The cut can fall inside an emoji, which leaves half of it.
+      .replace(/[\uD800-\uDBFF]$/, '')
+  );
+}
+
 /** Long text fields appear in the change list as changed, not with their old and new text. */
 const TEXT_FIELDS = new Set(['summary', 'description']);
 
@@ -270,7 +285,7 @@ export function buildNotificationEmail(
   const hideComment = restrict || (settings ? !!settings.email_hide_comment_body : true);
   const action = ACTION_LABELS[reason] ?? '課題を更新しました';
 
-  const sections: string[] = [`${actorName} さんが ${issueKey} で${action}。`];
+  const sections: string[] = [`${sanitizeDisplayName(actorName) || 'Tasklog'} さんが ${issueKey} で${action}。`];
   if (restrict) {
     sections.push('（メールセキュリティ設定により、課題の内容は記載していません）');
   } else {
@@ -302,8 +317,7 @@ export async function sendNotificationEmail(
   preloadedOrg?: OrgSettingsRow | null
 ): Promise<EmailSendResult> {
   if (!input.toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
-  const org =
-    preloadedOrg === undefined ? await db.prepare('SELECT * FROM org_settings WHERE id = 1').first<OrgSettingsRow>() : preloadedOrg;
+  const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const { subject, text } = buildNotificationEmail(org, input);
   return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org);
 }

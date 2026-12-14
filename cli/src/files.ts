@@ -45,7 +45,7 @@ const DOWNLOAD_HELP = [
   `  ${usage('file download')}`,
   '',
   'オプション:',
-  '  -o, --output <保存先>  保存先のパス。省略時は元のファイル名でカレントディレクトリに保存する。- で標準出力',
+  '  -o, --output <保存先>  保存先のパス。省略時は元のファイル名でカレントディレクトリに保存する（同じ名前のファイルがあれば保存しない）。- で標準出力',
 ].join('\n');
 
 interface Uploaded {
@@ -108,6 +108,16 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
   return 0;
 }
 
+/**
+ * The name the uploader chose, as its last path segment so it stays in the current directory. A hidden name such as
+ * `.envrc`, or one with control characters, is replaced by a plain one.
+ */
+function nameFrom(response: Response, id: string): string {
+  const named = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get('Content-Disposition') ?? '')?.[1];
+  const name = path.basename(named ? decodeURIComponent(named) : '');
+  return !name || name.startsWith('.') || /\p{Cc}/u.test(name) ? `attachment-${id}` : name;
+}
+
 export async function download(argv: readonly string[], io: Io): Promise<number> {
   const parsed = parseArgs(argv, [
     { name: 'output', short: 'o' },
@@ -133,10 +143,13 @@ export async function download(argv: readonly string[], io: Io): Promise<number>
     process.stdout.write(content);
     return 0;
   }
-  const named = /filename\*=UTF-8''([^;]+)/.exec(response.headers.get('Content-Disposition') ?? '')?.[1];
-  // Only the last path segment of the name the server sends is used, so it cannot point outside the current directory.
-  const target = output ?? path.basename(named ? decodeURIComponent(named) : `attachment-${id}`);
-  writeFileSync(target, content);
+  const target = output ?? nameFrom(response, id);
+  try {
+    writeFileSync(target, content, { flag: output === undefined ? 'wx' : 'w' });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    throw new UsageError(`同じ名前のファイルがあるため保存しませんでした: ${target}。-o で保存先を指定してください`);
+  }
   io.out(`保存しました: ${target}（${content.length} バイト）`);
   return 0;
 }

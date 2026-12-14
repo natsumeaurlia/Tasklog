@@ -1,17 +1,26 @@
+import { and, eq, sql } from 'drizzle-orm';
 import { Parser } from 'htmlparser2';
+import { authUserColumns } from './auth.ts';
 import { recordActivity } from './db.ts';
 import { nowSql, extractIssueKeys } from './http.ts';
 import { reindexIssue, upsertSearchIndex } from './jp-search.ts';
+import { orm, rawBatchItem } from './orm.ts';
 import { projectRole } from './projects.ts';
+import { consumeRateLimit } from './rate-limit.ts';
+import { users } from './schema.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type { ParsedEmail } from 'void/email';
-import type { AuthUser, Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
+import type { Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
 
 /** An inbound message with its subject and body already decoded by `parseEmail` from `void/email`. */
 export interface InboundEmail {
   /** Envelope sender and recipient, as Cloudflare received them. */
   from: string;
   to: string;
+  /** The address of the From header, which DMARC protects. */
+  headerFrom: string | null;
+  /** Every Authentication-Results and ARC-Authentication-Results value, those the sender wrote included. */
+  authResults: string[];
   subject: string;
   text: string;
 }
@@ -56,15 +65,45 @@ function htmlToText(html: string): string {
 /** The decoded fields of a parsed message. A mail with only an HTML part keeps its text without the tags. */
 export function inboundFromParsed(
   envelope: { from: string; to: string },
-  parsed: Pick<ParsedEmail, 'subject' | 'text' | 'html'>
+  parsed: Pick<ParsedEmail, 'subject' | 'text' | 'html' | 'from' | 'headers'>
 ): InboundEmail {
-  const text = parsed.text || htmlToText(parsed.html || '');
-  return { from: envelope.from, to: envelope.to, subject: parsed.subject || '', text };
+  // From the parsed headers, not `message.headers`, which joins repeated fields into one value.
+  const authResults = parsed.headers
+    .filter(({ key }) => key === 'authentication-results' || key === 'arc-authentication-results')
+    .map(({ value }) => value);
+  return {
+    from: envelope.from,
+    to: envelope.to,
+    headerFrom: parsed.from?.address ?? null,
+    authResults,
+    subject: parsed.subject || '',
+    text: parsed.text || htmlToText(parsed.html || ''),
+  };
 }
+
+/**
+ * True when one result says the sender failed: DMARC failed, or SPF failed and that same result shows no DKIM pass
+ * of the sender's domain or a parent of it. Each result stands alone, so a header the sender wrote can make the mail
+ * fail but cannot excuse another header's failure.
+ */
+function failedAuthentication(results: string[], senderDomain: string): boolean {
+  return results.some((value) => {
+    const parts = value.split(';').map((part) => part.trim());
+    const says = (verdict: RegExp) => parts.some((part) => verdict.test(part));
+    const signedBySender = parts.some((part) => {
+      const signer = /^dkim\s*=\s*pass\b.*\bheader\.d\s*=\s*(\S+)/i.exec(part)?.[1].toLowerCase().replace(/\.$/, '');
+      return signer !== undefined && (senderDomain === signer || senderDomain.endsWith(`.${signer}`));
+    });
+    return says(/^dmarc\s*=\s*fail\b/i) || (says(/^spf\s*=\s*(soft)?fail\b/i) && !signedBySender);
+  });
+}
+
+const SENDER_HOURLY_LIMIT = 60;
 
 /** What became of an inbound mail. A refused mail changed nothing. */
 export type InboundOutcome =
-  { accepted: 'issue' | 'comment'; issueKey: string } | { refused: 'unknown_project' | 'unknown_sender' | 'not_a_member' };
+  | { accepted: 'issue' | 'comment'; issueKey: string }
+  | { refused: 'unauthenticated' | 'unknown_project' | 'unknown_sender' | 'not_a_member' | 'rate_limited' };
 
 /**
  * Inbound Email-to-Issue. A mail acts as the Tasklog user whose address sent it, with that user's access:
@@ -73,8 +112,8 @@ export type InboundOutcome =
  * - A subject carrying the key of an issue in that project (e.g. `[TASK-12]`) appends a comment to it,
  *   any other subject creates a new issue.
  *
- * The sender is the envelope address, so this is only as strong as the sender authentication of the mail
- * platform in front of it.
+ * The sender is the envelope address, and the From header must name the same address. A domain without DMARC is
+ * still only as strong as the sender authentication of the mail platform in front of it.
  */
 export async function handleInboundEmail(
   message: InboundEmail,
@@ -87,21 +126,29 @@ export async function handleInboundEmail(
   const toEmail = String(message.to || '').trim();
   const subject = message.subject.trim() || '(件名なし)';
   const bodyText = message.text.trim().slice(0, 10000);
+  if (
+    message.headerFrom?.trim().toLowerCase() !== fromEmail ||
+    failedAuthentication(message.authResults, fromEmail.slice(fromEmail.lastIndexOf('@') + 1))
+  ) {
+    return { refused: 'unauthenticated' };
+  }
 
   const localPart = toEmail.split('@')[0] || '';
   const candidateKey = (localPart.includes('+') ? localPart.split('+').pop()! : localPart).toUpperCase();
+  const activeSender = and(eq(sql`LOWER(${users.email})`, fromEmail), eq(users.status, 'active'));
+  const senderQuery = rawBatchItem(env.DB, orm(env.DB).select(authUserColumns).from(users).where(activeSender));
   const [projRes, senderRes] = await env.DB.batch([
     env.DB.prepare('SELECT * FROM projects WHERE project_key = UPPER(?)').bind(candidateKey),
-    env.DB.prepare(
-      "SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE LOWER(email) = ? AND status = 'active'"
-    ).bind(fromEmail),
+    senderQuery.statement,
   ]);
   const project = projRes.results[0] as ProjectRow | undefined;
   if (!project || project.importing) return { refused: 'unknown_project' };
 
-  const sender = senderRes.results[0] as AuthUser | undefined;
+  const sender = senderQuery.rows(senderRes).at(0);
   if (!sender) return { refused: 'unknown_sender' };
   if (!(await projectRole(env.DB, sender, project.id))) return { refused: 'not_a_member' };
+  const quota = await consumeRateLimit(env.DB, { key: `inbound:sender:${sender.id}`, limit: SENDER_HOURLY_LIMIT, windowSec: 3600 });
+  if (!quota.allowed) return { refused: 'rate_limited' };
   const now = nowSql();
 
   const subjectKeys = extractIssueKeys(subject);

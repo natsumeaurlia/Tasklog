@@ -31,7 +31,7 @@ npx wrangler login
 npx tasklog-cli@latest deploy
 ```
 
-- 最後に Worker の URL を表示します。最初に登録した人が管理者になるため、すぐ開いて登録します。
+- 最後に Worker の URL を表示します。最初に登録した人が管理者になるため、すぐ開いて登録します。すぐに登録できないときは、デプロイが終わったら登録より前に `npx wrangler secret put SETUP_TOKEN --name tasklog`（`--name` は Worker の名前）で [`SETUP_TOKEN`](#環境変数) を設定します。設定するまでの間は誰でも最初の管理者になれるので、設定後に開いた登録画面にトークンの欄があることを確かめます。
 - 更新も同じコマンドです。いまの D1・R2 のままマイグレーションを適用し、`workers.dev`・カスタムドメイン・ルート・cron は変えません。
 - 版固定は `npx tasklog-cli@<版> deploy`、名前変更は `--name`、確認省略は `--yes` を使います。
 - 失敗したら原因を直して再実行します。
@@ -55,6 +55,8 @@ npx tasklog-cli@latest deploy
 - **課題管理**:
   - 親子課題（サブタスク展開・進捗バッジ `X/Y`）、関連課題、Markdown ツールバー＋ライブプレビュー＋`@メンション`（課題とコメントで通知）＋`TASK-123` 自動リンク＋`mermaid` コードブロックの図表示（Wiki・ドキュメント・公開共有ページでも）
   - 課題一覧の右スライド詳細パネル、一括編集（まとめて操作）、**一括登録**、列表示設定、保存済みフィルタ、CSV 出力（絞り込みに合う全件、カスタム属性つき）
+  - 開始日・期限日に時刻を付けられます（任意）。同じ日付の中では時刻順に並び、時刻の無い期限日はその日の最後に並びます。CSV では末尾の「開始時刻」「期限時刻」列になります
+  - 課題にカテゴリーを複数付けられます（1 つ目が主カテゴリー）。カテゴリーで絞り込むと、付いているどのカテゴリーにも当たります。CSV の出力と取り込みが扱うのは主カテゴリーだけです
 - **ボード（カンバン）**:
   - ステータス列ごとのドラッグ＆ドロップ状態更新、列内クイック課題追加、担当者／種別／カテゴリー／マイルストーン絞り込み
 - **ガントチャート（単体 & プロジェクト横断）**:
@@ -65,6 +67,7 @@ npx tasklog-cli@latest deploy
 - **ファイル共有**:
   - Cloudflare R2 バックエンドのフォルダ階層管理、一括操作（名前変更／削除／ダウンロード）、最近更新されたファイル＆検索サイドバー
   - ブラウザーでそのまま開くのは画像（PNG・JPEG・GIF・WebP など）、PDF、テキスト、音声、動画だけです。HTML や SVG などはファイルとして保存されます。アップロードされたスクリプトを Tasklog の画面として動かさないためです
+  - 選んだファイルを、ログインせずに開ける共有リンクにできます。リンクを知っている全員に公開するか、パスワードを付けるかを選べます。作成と削除は監査ログに残ります
 - **GitHub 連携（Git タブ）**:
   - プロジェクトごとに自分の GitHub リポジトリを接続し（複数可）、ファイルブラウザ・コミット履歴・ブランチ・タグ・プルリクエストを閲覧
   - GitHub Webhook（HMAC-SHA256 署名検証、Webhook Secret は必須）により、`TASK-12` の自動コメントリンクと、デフォルトブランチへの push と、デフォルトブランチへマージされた PR にある `fixes TASK-12` での課題自動完了に対応
@@ -108,8 +111,10 @@ Tasklog は、プロジェクト全体の JSON 入出力、課題 CSV のイン�
 
 **プロジェクト設定 → インポート・エクスポート** または `POST /api/projects/{project}/import/csv` から、課題データを既存プロジェクトへ追加取り込みできます。Web UI で CSV ファイルを選択した場合は UTF-8 と Shift_JIS を自動判定して読み込み、API へ直接送る場合は JSON の `csv` フィールドに UTF-8 文字列を渡します。
 
-- 読む列: キー、件名（必須）、詳細、種別、状態、優先度、完了理由、担当者、カテゴリー、マイルストーン、開始日、期限日、予定時間、実績時間、親課題、カスタム属性（日本語・英語の列名に対応）
+- 読む列: キー、件名（必須）、詳細、種別、状態、優先度、完了理由、担当者、カテゴリー、マイルストーン、開始日、期限日、予定時間、実績時間、親課題、カスタム属性、開始時刻、期限時刻（日本語・英語の列名に対応）
+- 「開始時刻」「期限時刻」と同じ名前のカスタム属性があるプロジェクトでは、その名前の列が 1 つならカスタム属性として読みます。時刻も取り込むときは、時刻の列名を `Start Time`・`Due Time` にするか、同じ名前の列を 2 つ置きます（後ろの列が時刻）。
 - 使えなかった値と行、知らない列は結果画面に表示します。
+- Tasklog が書き出す CSV（課題一覧・課題検索・監査ログ）では、`=` `+` `-` `@`・タブ・CR で始まるセルの先頭に `'` を 1 つ付けます。表計算ソフトで開いたときに数式として実行させないためです。`'` の後にこれらの文字が続くセルにも付けます。`-5` のような数値だけのセルには付けません。取り込みでは、この形のセルから先頭の `'` を 1 つ外し、書き出す前の文字に戻します。
 
 ### 3. Backlog からの移行
 
@@ -172,10 +177,13 @@ curl -X POST -H "X-API-Key: $TASKLOG_API_KEY" -H "Content-Type: application/json
 ```bash
 npm install -g tasklog-cli   # tasklog コマンドとして登録（npx tasklog-cli でも実行できます）
 
-tasklog auth login --url https://<your-tasklog-domain>   # API キーを入力して保存（~/.config/tasklog/config.json）
+tasklog auth login --url https://<your-tasklog-domain>   # ブラウザで許可すると API キーを発行して保存（~/.config/tasklog/config.json）
 ```
 
 リポジトリからビルドする場合は、`bun run build:cli` で `cli/dist/tasklog.mjs` を生成し、`npm install -g ./cli` で登録します（Releases に添付した `tasklog.mjs` も使えます）。
+
+- `tasklog auth login` はブラウザを開き、ターミナルと同じ確認コードが表示された画面で「この CLI を許可」を押すと、API キーを発行して保存します。有効期限は既定で 90 日で、許可する画面で 30 日・1 年・無期限にも変えられます。SSH 先などでは、表示された URL を手元のブラウザで開いて許可します。ブラウザでのログインに対応していない Tasklog では、今までどおり API キーを入力します。
+- API キーを自分で用意する場合は `tasklog auth login --url <URL> --with-token < key.txt` で標準入力から渡します。端末以外から実行するときは `--with-token` が必要です。
 
 `tasklog auth login` の代わりに、環境変数 `TASKLOG_URL` / `TASKLOG_API_KEY` / `TASKLOG_PROJECT` でも設定できます（CI や AI エージェント向け。環境変数が優先されます）。
 
@@ -323,7 +331,10 @@ GITHUB_TOKEN=...
 GITHUB_WEBHOOK_SECRET=...
 RESEND_API_KEY=...
 APP_URL=https://tasklog.example.com
+SETUP_TOKEN=...
 ```
+
+`SETUP_TOKEN` を設定すると、ユーザーがまだいないときの最初の登録（スペース管理者になるアカウント）で、この値の入力を求めます。公開した直後に第三者が先に管理者になるのを防ぐため、本番では設定してください。2人目以降の登録には使いません。
 
 `APP_URL` は、ブラウザーのリクエストなしで発火する Webhook（受信メールで登録した課題など）のリンクを絶対 URL にするときだけ使います。メール本文のリンクはリクエストの origin から作るので、`APP_URL` は要りません。メールの送信元は `.env` ではなく [メール送信の設定](#メール送信の設定) で決めます。
 
@@ -353,6 +364,7 @@ bunx void secret put GITHUB_TOKEN
 bunx void secret put GITHUB_WEBHOOK_SECRET
 bunx void secret put RESEND_API_KEY
 bunx void secret put APP_URL
+bunx void secret put SETUP_TOKEN
 ```
 
 Void がリソース ID を記録した `void.lock.json` が生成された場合はコミットしてください。
@@ -465,7 +477,7 @@ Secret を省略できるのは、`GITHUB_WEBHOOK_SECRET` を設定した環境�
 
 - **SAML には対応していません。** SSO は OpenID Connect だけです。ID トークンは、トークンエンドポイントから TLS で直接受け取ったものだけを使い、iss・aud・nonce・有効期限・`email_verified` を検証します。署名は検証しません（OpenID Connect Core 3.1.3.7 が認める方法です）。
 - **SSO はユーザーを作りません。** IdP が確認したメールアドレスと同じアドレスの、有効なアカウントだけがログインできます。ユーザーは管理者が追加するか、SCIM で作成します。
-- **受信メールは、差出人アドレスをメール基盤の検証結果のまま信用します。** 差出人を偽装できる経路で受信ドメインを運用しないでください。
+- **受信メールは、差出人アドレスをメール基盤の検証結果のまま信用します。** エンベロープの差出人と From ヘッダーのアドレスが一致しないメールと、認証結果で DMARC が失敗したメール、SPF が失敗（softfail を含む）し、同じ認証結果に差出人ドメインの DKIM の成功もないメールは受け付けません。それでも、DMARC を設定していないドメインのアドレスは偽装されることがあります。メンバーのメールドメインには DMARC（`p=quarantine` 以上）を設定し、差出人を偽装できる経路で受信ドメインを運用しないでください。1人のメンバーが登録できるのは、最初の1通から数えて1時間に60通までです。
 
 連携後の設定（表示名、デフォルトブランチ、トークン、Webhook Secret、自動完了の有効・無効）は、Git タブの **連携設定** から変更できます。CLI では `tasklog repo add -p TASK owner/repo` / `tasklog repo edit -p TASK <ID> --default-branch main`、API では `PATCH /api/projects/{project}/git/repos/{repo}` です。トークンと Secret は保存後に画面や API へ返されません。
 

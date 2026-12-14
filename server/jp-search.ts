@@ -1,3 +1,7 @@
+import { and, eq, notExists, sql } from 'drizzle-orm';
+import { orm, rawBatchItem } from './orm.ts';
+import { documents, issues, searchIndexMeta } from './schema.ts';
+
 export type SearchEntityType = 'issue' | 'wiki' | 'document';
 
 export interface SearchIndexEntry {
@@ -282,26 +286,41 @@ function buildIndexedPayload(entry: SearchIndexEntry): {
   };
 }
 
+function upsertMeta(db: D1Database, items: { entry: SearchIndexEntry; payload: ReturnType<typeof buildIndexedPayload> }[]) {
+  return orm(db)
+    .insert(searchIndexMeta)
+    .values(
+      items.map(({ entry, payload }) => ({
+        entity_type: entry.entityType,
+        entity_id: entry.entityId,
+        project_id: entry.projectId,
+        entity_key: payload.entityKey,
+        title: payload.title,
+        snippet_source: payload.snippetSource,
+        is_internal: payload.isInternal,
+        updated_at: entry.updatedAt,
+      }))
+    )
+    .onConflictDoUpdate({
+      target: [searchIndexMeta.entity_type, searchIndexMeta.entity_id],
+      set: {
+        project_id: sql`excluded.project_id`,
+        entity_key: sql`excluded.entity_key`,
+        title: sql`excluded.title`,
+        snippet_source: sql`excluded.snippet_source`,
+        is_internal: sql`excluded.is_internal`,
+        updated_at: sql`excluded.updated_at`,
+      },
+    });
+}
+
 /** Upserts a single entity into `search_index_meta` and `search_index_fts`. */
 export async function upsertSearchIndex(db: D1Database, entry: SearchIndexEntry): Promise<void> {
   const p = buildIndexedPayload(entry);
-  const meta = await db
-    .prepare(
-      `INSERT INTO search_index_meta (entity_type, entity_id, project_id, entity_key, title, snippet_source, is_internal, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-         project_id = excluded.project_id,
-         entity_key = excluded.entity_key,
-         title = excluded.title,
-         snippet_source = excluded.snippet_source,
-         is_internal = excluded.is_internal,
-         updated_at = excluded.updated_at
-       RETURNING id`
-    )
-    .bind(entry.entityType, entry.entityId, entry.projectId, p.entityKey, p.title, p.snippetSource, p.isInternal, entry.updatedAt)
-    .first<{ id: number }>();
+  const meta = await upsertMeta(db, [{ entry, payload: p }])
+    .returning({ id: searchIndexMeta.id })
+    .get();
 
-  if (!meta) return;
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid = ?').bind(meta.id),
     db
@@ -316,36 +335,11 @@ export async function upsertSearchIndexBatch(db: D1Database, entries: SearchInde
     const chunk = entries.slice(offset, offset + UPSERT_CHUNK_SIZE);
     const payloads = chunk.map((e) => ({ entry: e, payload: buildIndexedPayload(e) }));
 
-    const metaPlaceholders = payloads.map(() => '(?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
-    const metaParams: (string | number)[] = [];
-    for (const { entry, payload } of payloads) {
-      metaParams.push(
-        entry.entityType,
-        entry.entityId,
-        entry.projectId,
-        payload.entityKey,
-        payload.title,
-        payload.snippetSource,
-        payload.isInternal,
-        entry.updatedAt
-      );
-    }
-
-    const { results: metaRows } = await db
-      .prepare(
-        `INSERT INTO search_index_meta (entity_type, entity_id, project_id, entity_key, title, snippet_source, is_internal, updated_at)
-         VALUES ${metaPlaceholders}
-         ON CONFLICT(entity_type, entity_id) DO UPDATE SET
-           project_id = excluded.project_id,
-           entity_key = excluded.entity_key,
-           title = excluded.title,
-           snippet_source = excluded.snippet_source,
-           is_internal = excluded.is_internal,
-           updated_at = excluded.updated_at
-         RETURNING id, entity_type, entity_id`
-      )
-      .bind(...metaParams)
-      .all<{ id: number; entity_type: SearchEntityType; entity_id: number }>();
+    const metaRows = await upsertMeta(db, payloads).returning({
+      id: searchIndexMeta.id,
+      entity_type: searchIndexMeta.entity_type,
+      entity_id: searchIndexMeta.entity_id,
+    });
 
     const idByKey = new Map<string, number>();
     for (const row of metaRows) {
@@ -376,14 +370,15 @@ export async function upsertSearchIndexBatch(db: D1Database, entries: SearchInde
 
 /** Removes one entity from both `search_index_fts` and `search_index_meta`. */
 export async function deleteSearchIndex(db: D1Database, entityType: SearchEntityType, entityId: number): Promise<void> {
-  const existing = await db
-    .prepare('SELECT id FROM search_index_meta WHERE entity_type = ? AND entity_id = ?')
-    .bind(entityType, entityId)
-    .first<{ id: number }>();
+  const existing = await orm(db)
+    .select({ id: searchIndexMeta.id })
+    .from(searchIndexMeta)
+    .where(and(eq(searchIndexMeta.entity_type, entityType), eq(searchIndexMeta.entity_id, entityId)))
+    .get();
   if (!existing) return;
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid = ?').bind(existing.id),
-    db.prepare('DELETE FROM search_index_meta WHERE id = ?').bind(existing.id),
+    rawBatchItem(db, orm(db).delete(searchIndexMeta).where(eq(searchIndexMeta.id, existing.id))).statement,
   ]);
 }
 
@@ -391,34 +386,42 @@ export async function deleteSearchIndex(db: D1Database, entityType: SearchEntity
 export async function deleteProjectSearchIndex(db: D1Database, projectId: number): Promise<void> {
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid IN (SELECT id FROM search_index_meta WHERE project_id = ?)').bind(projectId),
-    db.prepare('DELETE FROM search_index_meta WHERE project_id = ?').bind(projectId),
+    rawBatchItem(db, orm(db).delete(searchIndexMeta).where(eq(searchIndexMeta.project_id, projectId))).statement,
   ]);
 }
 
 /** Removes index rows for documents in `projectId` that were deleted directly or via parent cascade. */
 export async function pruneProjectDocumentSearchIndex(db: D1Database, projectId: number): Promise<void> {
-  const { results: stale } = await db
-    .prepare(
-      `SELECT m.id FROM search_index_meta m
-       WHERE m.project_id = ? AND m.entity_type = 'document'
-         AND NOT EXISTS (SELECT 1 FROM documents d WHERE d.id = m.entity_id)`
-    )
-    .bind(projectId)
-    .all<{ id: number }>();
+  const q = orm(db);
+  const stale = await q
+    .select({ id: searchIndexMeta.id })
+    .from(searchIndexMeta)
+    .where(
+      and(
+        eq(searchIndexMeta.project_id, projectId),
+        eq(searchIndexMeta.entity_type, 'document'),
+        notExists(
+          q
+            .select({ one: sql`1` })
+            .from(documents)
+            .where(eq(documents.id, searchIndexMeta.entity_id))
+        )
+      )
+    );
   if (stale.length === 0) return;
   const idsJson = JSON.stringify(stale.map((r) => r.id));
   await db.batch([
     db.prepare('DELETE FROM search_index_fts WHERE rowid IN (SELECT value FROM json_each(?))').bind(idsJson),
-    db.prepare('DELETE FROM search_index_meta WHERE id IN (SELECT value FROM json_each(?))').bind(idsJson),
+    rawBatchItem(db, q.delete(searchIndexMeta).where(sql`${searchIndexMeta.id} IN (SELECT value FROM json_each(${idsJson}))`)).statement,
   ]);
 }
 
 /** Updates only `updated_at` in `search_index_meta` when an issue edit changed non-text fields. */
 export async function touchIssueSearchUpdatedAt(db: D1Database, issueId: number, updatedAt: string): Promise<void> {
-  await db
-    .prepare("UPDATE search_index_meta SET updated_at = ? WHERE entity_type = 'issue' AND entity_id = ?")
-    .bind(updatedAt, issueId)
-    .run();
+  await orm(db)
+    .update(searchIndexMeta)
+    .set({ updated_at: updatedAt })
+    .where(and(eq(searchIndexMeta.entity_type, 'issue'), eq(searchIndexMeta.entity_id, issueId)));
 }
 
 interface RawCommentRow {
@@ -458,12 +461,17 @@ interface RawDocumentIndexRow {
  * Comments carrying `is_internal = 1` are excluded from the search body automatically when present.
  */
 export async function reindexIssue(db: D1Database, issueId: number): Promise<void> {
+  const { id, project_id, issue_key, summary, description, updated_at } = issues;
+  const issueItem = rawBatchItem(
+    db,
+    orm(db).select({ id, project_id, issue_key, summary, description, updated_at }).from(issues).where(eq(issues.id, issueId))
+  );
   const [issueRes, commentRes] = await db.batch([
-    db.prepare('SELECT id, project_id, issue_key, summary, description, updated_at FROM issues WHERE id = ?').bind(issueId),
+    issueItem.statement,
     db.prepare("SELECT * FROM issue_comments WHERE issue_id = ? AND content != '' ORDER BY id ASC LIMIT 200").bind(issueId),
   ]);
 
-  const issue = issueRes.results[0] as RawIssueIndexRow | undefined;
+  const issue = issueItem.rows(issueRes).at(0);
   if (!issue) {
     await deleteSearchIndex(db, 'issue', issueId);
     return;

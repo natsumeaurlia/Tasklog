@@ -12,9 +12,8 @@ import {
   finalizeProjectImports,
   linkBundleUsers,
   parseBundleUsers,
-  stageProjectImport,
+  stageProjectImports,
 } from '#server/import-export.ts';
-import type { ImportedProject, StagedImport } from '#server/import-export.ts';
 import type { RequestBody } from '#server/types.ts';
 
 // Import portable JSON bundle (single project or multi-project space bundle).
@@ -41,21 +40,21 @@ export const POST = defineHandler(async (c) => {
       bundles.flatMap((b) => parseBundleUsers(b.users)),
       choices
     );
-    const results: ImportedProject[] = [];
-    const stagedImports: StagedImport[] = [];
+    let results;
     const activeIds: number[] = [];
     const stagedUserIds = [...(links.invitedIds ?? []), ...(links.reservedStagedIds ?? [])];
     const maybeTouch = createImportHeartbeat(env.DB, () => activeIds, stagedUserIds);
     try {
-      for (const bundle of bundles) {
-        const staged = await stageProjectImport(env.DB, user, bundle, links, activeIds, maybeTouch);
-        stagedImports.push(staged);
-        results.push({ project: staged.project, counts: staged.counts });
-        await maybeTouch();
-      }
+      const stagedImports = await stageProjectImports(env.DB, user, bundles, links, activeIds, maybeTouch);
+      results = stagedImports.map(({ project, counts }) => ({ project, counts }));
       await finalizeProjectImports(env.DB, stagedImports, stagedUserIds, maybeTouch);
-    } catch (err) {
-      await deleteImportedProjects(env.DB, activeIds, err);
+    } catch (cause) {
+      let err = cause;
+      try {
+        await deleteImportedProjects(env.DB, activeIds, err);
+      } catch (projectError) {
+        err = projectError;
+      }
       try {
         await cleanupInvitedUsers(env.DB, stagedUserIds);
       } catch (cleanupErr) {

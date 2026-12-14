@@ -63,13 +63,16 @@ async function runCli(argv: string[], options: RunOpts = {}) {
         const qs = new URLSearchParams(req.query).toString();
         const r = await options.routeApp.request(qs ? `${req.path}?${qs}` : req.path, {
           method: req.method,
-          headers: { 'X-API-Key': connection.apiKey },
+          headers: connection.apiKey ? { 'X-API-Key': connection.apiKey } : {},
           body: req.body,
         });
         return { status: r.status, data: r.data };
       };
     },
     fetch: () => Promise.reject(new Error('unused')),
+    openBrowser: () => Promise.resolve(false),
+    sleep: () => Promise.resolve(),
+    now: () => 0,
   };
   const deps: BacklogImportDeps = {
     fetch: options.deps?.fetch ?? (() => Promise.reject(new Error('unexpected fetch'))),
@@ -407,11 +410,13 @@ describe('tasklog import backlog CLI', () => {
     );
     const realFetch = globalThis.fetch;
     const seenCalls: Array<{ url: string; redirect?: RequestInit['redirect'] }> = [];
-    const refused = new Response('moved', { status: 307, headers: { Location: 'https://attacker.example/steal' } });
+    const refusedSameOrigin = new Response('moved', { status: 307, headers: { Location: 'https://attacker.example/steal' } });
+    const refusedDefault = new Response('moved', { status: 307, headers: { Location: 'https://attacker.example/steal' } });
     try {
+      let nextResponse = refusedSameOrigin;
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         seenCalls.push({ url: String(input), redirect: init?.redirect });
-        return init?.redirect === 'manual' ? refused : jsonRes({ ok: true });
+        return nextResponse;
       }) as typeof fetch;
       await assert.rejects(
         () =>
@@ -421,15 +426,19 @@ describe('tasklog import backlog CLI', () => {
             { method: 'POST', body: '{}' },
             { sameOriginOnly: true }
           ),
-        (e) => e instanceof ConnectionError && /リダイレクト先へ認証情報を転送できません/.test(e.message)
+        (e) => e instanceof ConnectionError && /別の origin/.test(e.message)
       );
       assert.deepEqual(seenCalls, [{ url: 'https://tasklog.test/api/auth/me', redirect: 'manual' }]);
-      assert.equal(refused.bodyUsed, true);
+      assert.equal(refusedSameOrigin.bodyUsed, true);
 
       seenCalls.length = 0;
-      const compatRes = await fetchFrom({ url: 'https://tasklog.test', apiKey: 'pk_secret' }, '/api/issues/PROJ-1');
-      assert.equal(compatRes.status, 200);
-      assert.deepEqual(seenCalls, [{ url: 'https://tasklog.test/api/issues/PROJ-1', redirect: undefined }]);
+      nextResponse = refusedDefault;
+      await assert.rejects(
+        () => fetchFrom({ url: 'https://tasklog.test', apiKey: 'pk_secret' }, '/api/issues/PROJ-1'),
+        (e) => e instanceof ConnectionError && /別の origin/.test(e.message)
+      );
+      assert.deepEqual(seenCalls, [{ url: 'https://tasklog.test/api/issues/PROJ-1', redirect: 'manual' }]);
+      assert.equal(refusedDefault.bodyUsed, true);
     } finally {
       globalThis.fetch = realFetch;
     }

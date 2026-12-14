@@ -1179,4 +1179,18 @@ describe('Tasklog API', () => {
       assert.ok(page.data.includes('<title>Tasklog'));
     }
   });
+
+  it('keeps the CLI sign-in page, whose URL carries the code, out of Referer headers, caches and search indexes', async () => {
+    const page = await req('/cli-auth?code=ABCD-EFGH', { cookie: null });
+    assert.equal(page.status, 200);
+    assert.deepEqual(
+      ['Referrer-Policy', 'Cache-Control', 'X-Robots-Tag'].map((name) => page.headers.get(name)),
+      ['strict-origin', 'no-store', 'noindex']
+    );
+    assert.ok(page.headers.get('Content-Security-Policy')?.includes("frame-ancestors 'none'"));
+
+    const home = await req('/', { cookie: null });
+    assert.equal(home.headers.get('Referrer-Policy'), 'strict-origin-when-cross-origin');
+    assert.equal(home.headers.get('X-Robots-Tag'), null);
+  });
 });

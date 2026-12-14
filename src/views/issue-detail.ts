@@ -13,9 +13,10 @@ import {
   ICONS,
   priorityIconHtml,
   priorityLabel,
+  categoryNamesHtml,
   avatarHtml,
   formatDateTime,
-  formatDateShort,
+  formatDateWithTime,
   isOverdue,
   flameIconHtml,
   canManageProject,
@@ -409,8 +410,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             <button type="button" class="btn-circle" id="copy-issue-key" title="課題キーと件名をコピー">${ICONS.copy}</button>
           </div>
           <div class="flex items-center gap-3" style="position:relative;">
-            <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateShort(i.start_date) || '-')}</strong></span>
-            <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateShort(i.due_date) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
+            <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateWithTime(i.start_date, i.start_time) || '-')}</strong></span>
+            <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
             <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:pointer;--pill:${safeColor(i.status_color, '#E5484D')}" title="クリックして状態を変更">
               ${esc(i.status_name || '未対応')}
             </button>
@@ -507,7 +508,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 ['担当者', renderPersonChipsHtml(resolveIssueAssignees(i), { variant: 'assignee', showPrimaryTag: true })],
                 ['確認者', renderPersonChipsHtml(resolveIssueReviewers(i), { variant: 'reviewer' })],
                 ['ボール持ち', renderBallPillHtml(i)],
-                ['カテゴリー', esc(i.category_name || '')],
+                ['カテゴリー', categoryNamesHtml(i)],
                 ['マイルストーン', esc(i.milestone_name || '')],
                 ['予定時間', i.estimated_hours != null ? `${esc(i.estimated_hours)} h` : ''],
                 ['実績時間', i.actual_hours != null ? `${esc(i.actual_hours)} h` : ''],
@@ -696,7 +697,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (passed) {
           subLeft.innerHTML = `<strong style="font-size:13px;color:#333;">${esc(i.issue_key)}</strong> <span style="font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(i.summary)}</span>`;
           subRight.innerHTML = `
-            ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateShort(i.due_date))}${overdue ? flameIconHtml() : ''}</span>` : ''}
+            ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
             <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" title="編集">${ICONS.edit}</a>
           `;
@@ -1062,7 +1063,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       host.innerHTML = `<div class="ai-review-card mb-3 flex items-center gap-2">${ICONS.sparkle} AIが課題とコメントを要約しています...</div>`;
       try {
         const res = await api('/api/ai/summarize-issue', { method: 'POST', body: { issueKey: i.issue_key } });
-        host.innerHTML = `<div class="ai-review-card mb-3"><div class="flex justify-between items-center mb-2"><strong style="color:var(--ai-purple);display:inline-flex;align-items:center;gap:5px;">${ICONS.sparkle} AI要約</strong><button type="button" class="btn btn-xs" id="close-ai-sum">閉じる</button></div><div class="md-body">${renderMarkdown(res.summary)}</div></div>`;
+        host.innerHTML = `<div class="ai-review-card mb-3"><div class="flex justify-between items-center mb-2"><strong style="color:var(--ai-purple);display:inline-flex;align-items:center;gap:5px;">${ICONS.sparkle} AI要約</strong><button type="button" class="btn btn-xs" id="close-ai-sum">閉じる</button></div><div class="md-body">${renderMarkdown(res.summary, { allowExternalImages: false })}</div></div>`;
         host.querySelector<HTMLElement>('#close-ai-sum')!.onclick = () => {
           host.innerHTML = '';
         };

@@ -1,6 +1,6 @@
 {
   "name": "tasklog",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Self-hosted project management for Cloudflare Workers, D1 and R2: issues, boards, Gantt charts, wiki and files.",
   "type": "module",
   "license": "MIT",

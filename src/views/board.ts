@@ -6,10 +6,11 @@ import {
   toast,
   navigate,
   ICONS,
-  formatDateShort,
+  formatDateWithTime,
   isOverdue,
   flameIconHtml,
   optionsHtml,
+  categoryNamesHtml,
   type ApiData,
   type ApiError,
 } from '../api.ts';
@@ -107,10 +108,11 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             </div>
                           </div>
                           <div style="font-size:13px;color:#222;margin-bottom:8px;line-height:1.45;">${esc(i.summary)}</div>
+                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : ''}
                           <div class="flex justify-between items-center">
                             <div class="flex items-center gap-2">
                               ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}
-                              ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">${esc(formatDateShort(i.due_date))}${overdue ? flameIconHtml() : ''}</span>` : ''}
+                              ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
                             </div>
                             ${hasChildren ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>` : ''}
                           </div>

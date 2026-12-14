@@ -188,3 +188,16 @@ describe('a merged pull request', () => {
     assert.equal(statusOf('TASK-3'), '完了');
   });
 });
+
+describe('a pull request delivery after the merge', () => {
+  it('links the issues its text names but closes none of them', async () => {
+    const { app, sqlite, statusOf } = await workspace();
+    sqlite.exec("UPDATE github_repos SET webhook_secret = 'task-secret', default_branch = 'main' WHERE owner = 'tasklog-demo'");
+    const edited = { ...mergedPullRequest(903, 'main'), action: 'edited' };
+    const res = await deliver(app, 'pull_request', edited, 'task-secret');
+    assert.deepEqual([res.status, res.data], [200, { ok: true, processed: 1 }]);
+    const linked = sqlite.prepare('SELECT linked_issue_keys_json AS keys FROM github_events WHERE ref_number = 903').get();
+    assert.deepEqual({ ...linked }, { keys: '["TASK-3"]' });
+    assert.equal(statusOf('TASK-3'), '処理中');
+  });
+});

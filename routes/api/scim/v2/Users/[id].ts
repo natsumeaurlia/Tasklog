@@ -19,7 +19,7 @@ import type { ScimUser, UserChanges } from '#server/scim.ts';
 async function scimTarget(c: CloudContext): Promise<{ denied: Response; user: null } | { denied: null; user: ScimUser }> {
   const denied = await requireScimToken(c);
   if (denied) return { denied, user: null };
-  const user = await findUser(apiContext(c).env.DB, rawParam(c, 'id'));
+  const user = await findUser(c.env.DB, rawParam(c, 'id'));
   if (!user) return { denied: scimError(404, 'User not found.'), user: null };
   return { denied: null, user };
 }
@@ -50,6 +50,5 @@ export const PATCH = defineHandler((c) => changeUser(c, patchChanges));
 export const DELETE = defineHandler(async (c) => {
   const { denied, user } = await scimTarget(c);
   if (denied) return denied;
-  const { request, env } = apiContext(c);
-  return (await deleteUser(env.DB, user, request)) ?? new Response(null, { status: 204 });
+  return (await deleteUser(c.env.DB, user, c.req.raw)) ?? new Response(null, { status: 204 });
 });

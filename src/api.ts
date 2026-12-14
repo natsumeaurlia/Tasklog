@@ -272,6 +272,11 @@ export function formatDateShort(str: unknown): string {
   return d ? `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}` : String(str).slice(0, 10).replace(/-/g, '/');
 }
 
+export function formatDateWithTime(date: unknown, time: unknown): string {
+  const day = formatDateShort(date);
+  return day && time ? `${day} ${String(time)}` : day;
+}
+
 export function formatMonthDayJa(str: string | null | undefined): string {
   if (!str) return '';
   const d = parseDateValue(str, true);
@@ -328,6 +333,12 @@ export function priorityIconHtml(priorityId: number): string {
 
 export function priorityLabel(priorityId: number): string {
   return priorityId === 2 ? '高' : priorityId === 4 ? '低' : '中';
+}
+
+/** Category names of an issue, primary first, joined by `、`; empty when none are set. */
+export function categoryNamesHtml(issue: ApiData): string {
+  const list: ApiData[] = Array.isArray(issue?.categories) ? issue.categories : issue?.category_name ? [{ name: issue.category_name }] : [];
+  return list.map((c) => esc(c.name)).join('<span class="text-muted">、</span>');
 }
 
 export function safeColor(color: unknown, fallback = '#4655C4'): string {
