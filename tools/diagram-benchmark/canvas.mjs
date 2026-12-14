@@ -13,6 +13,9 @@ const require = createRequire(join(output, 'package.json'));
 const { chromium } = require('playwright');
 const full = process.argv.includes('--full');
 const wheelTrace = process.argv.includes('--wheel-trace');
+const pinchInput = process.argv.includes('--pinch-input');
+const zoomOnly = process.argv.includes('--zoom-only');
+assert(!zoomOnly || pinchInput || wheelTrace, 'Use --zoom-only only for a wheel diagnostic');
 const only = process.argv.find((arg) => arg.startsWith('--only='))?.slice(7);
 const ms = full ? 10000 : 1000;
 const repeat = full ? 5 : 1;
@@ -59,12 +62,22 @@ const report = {
   ms,
   repeat,
   wheelTrace,
+  zoomOnly,
+  zoomInput: pinchInput ? 'synthetic-mouse-source-pinch' : 'synthetic-ctrl-wheel',
   completed: false,
   cells: [],
 };
 const save = () =>
   writeFileSync(
-    join(out, (wheelTrace ? 'wheel-' : '') + (only ? only.replaceAll(',', '-') + '-' : '') + (full ? 'full' : 'quick') + '.json'),
+    join(
+      out,
+      (zoomOnly ? 'zoom-only-' : '') +
+        (pinchInput ? 'pinch-' : '') +
+        (wheelTrace ? 'wheel-' : '') +
+        (only ? only.replaceAll(',', '-') + '-' : '') +
+        (full ? 'full' : 'quick') +
+        '.json'
+    ),
     JSON.stringify(report, null, 2)
   );
 const round = (n) => Math.round(n * 100) / 100;
@@ -91,12 +104,51 @@ async function input(page, op, x, y) {
   return sent - (op === 'zoom' ? 1 : 0);
 }
 
+// A separate diagnostic, not a replacement for the Ctrl+wheel matrix:
+// Chromium inserts a visual-state callback before forwarding CDP mouse-wheel
+// dispatch. Its synthesized mouse-source pinch instead takes the touchpad path.
+async function pinch(page, cdp, x, y) {
+  await page.evaluate(() => {
+    const controller = new AbortController();
+    let nonzero = 0,
+      consumed = 0;
+    addEventListener(
+      'wheel',
+      (event) => {
+        if (!event.target?.classList?.contains('tld-stage') || !event.deltaY) return;
+        nonzero++;
+        if (event.ctrlKey && event.isTrusted && event.defaultPrevented) consumed++;
+      },
+      { signal: controller.signal, passive: true }
+    );
+    window.endPinchInputCheck = () => {
+      controller.abort();
+      return { nonzero, consumed, viewportScale: visualViewport.scale };
+    };
+  });
+  const begin = performance.now();
+  let gestures = 0;
+  do {
+    await cdp.send('Input.synthesizePinchGesture', {
+      x,
+      y,
+      gestureSourceType: 'mouse',
+      scaleFactor: Math.exp(((gestures % 2 ? -1 : 1) * Math.log(1.15)) / 1.2),
+      relativeSpeed: 300,
+    });
+    gestures++;
+  } while (performance.now() - begin < ms);
+  const check = await page.evaluate(() => window.endPinchInputCheck());
+  assert(check.nonzero && check.nonzero === check.consumed && check.viewportScale === 1, 'Pinch did not exercise the app zoom');
+  return { gestures, ...check };
+}
 async function measure(page, cdp, op, trace) {
   const [x, y] = await page.evaluate((operation) => window.workload.reset(operation), op);
   const button = op === 'pan' ? 'middle' : 'left';
   await page.mouse.move(x, y);
-  if (op === 'zoom') await page.keyboard.down('Control');
-  else await page.mouse.down({ button });
+  if (op === 'zoom') {
+    if (!pinchInput) await page.keyboard.down('Control');
+  } else await page.mouse.down({ button });
   const events = [];
   const diagnostic = wheelTrace && op === 'zoom';
   // The renderer reports async tracks only at trace completion. Keep only
@@ -111,7 +163,8 @@ async function measure(page, cdp, op, trace) {
     transferMode: 'ReportEvents',
   });
   await page.evaluate(() => window.workload.startFrames());
-  const sent = await input(page, op, x, y);
+  const alternate = op === 'zoom' && pinchInput ? await pinch(page, cdp, x, y) : null;
+  const sent = alternate?.nonzero ?? (await input(page, op, x, y));
   const { samples: frames, vsync, transforms } = await page.evaluate(() => window.stopFrames());
   if (op !== 'drag') assert(transforms > 2, 'Gesture did not move the canvas');
   // Include presentation of the final queued input, but keep pointer-up and
@@ -141,8 +194,9 @@ async function measure(page, cdp, op, trace) {
   trace.sent += sent;
   if (op === 'drag') await page.mouse.move(x + 40, y + 30);
   const release = performance.now();
-  if (op === 'zoom') await page.keyboard.up('Control');
-  else {
+  if (op === 'zoom') {
+    if (!pinchInput) await page.keyboard.up('Control');
+  } else {
     // End at a fixed nonzero offset. This includes the cost of finalizing
     // the change in the model and drawing the committed page again.
     await page.mouse.up({ button });
@@ -153,7 +207,11 @@ async function measure(page, cdp, op, trace) {
     await page.evaluate(() => window.workload.verifyDrag());
   }
   assert(frames.length, 'Missing rAF samples');
-  trace.runs.push({ framesP95: summary(frames).p95, displayP95: summary(samples)?.p95 ?? null });
+  trace.runs.push({
+    framesP95: summary(frames).p95,
+    displayP95: summary(samples)?.p95 ?? null,
+    ...(alternate ? { pinch: alternate } : {}),
+  });
 }
 async function heap(cdp) {
   await cdp.send('HeapProfiler.collectGarbage');
@@ -196,7 +254,7 @@ async function run(cell) {
     };
     report.cells.push(record);
     save();
-    const ops = ['pan', 'zoom', 'drag'];
+    const ops = zoomOnly ? ['zoom'] : ['pan', 'zoom', 'drag'];
     const traces = Object.fromEntries(
       ops.map((op) => [op, { frames: [], vsync: [], display: [], finish: [], sent: 0, unmatched: 0, runs: [] }])
     );
