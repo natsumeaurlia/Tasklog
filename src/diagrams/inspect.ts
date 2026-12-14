@@ -1,17 +1,33 @@
-import { api, esc, toast } from '../api.ts';
+import { api, esc, state, toast } from '../api.ts';
 import { diagramsPath, type DiagramDetail } from './client.ts';
+import { canLink, type DisplayOption, type InspectorContext } from './view-modes.ts';
 
-type Panel = 'links' | 'review' | 'backlinks';
+type Panel = 'links' | 'review' | 'progress' | 'backlinks';
 
 interface Item {
   id: string;
+  anchor_id: string;
+  role: string;
   issue_id: number;
   issue_key: string;
   summary: string;
-  status_name?: string;
+  status_name: string | null;
+  is_closed: number | null;
+  due_date: string | null;
+  assignee_id: number | null;
+  assignee_name: string | null;
+  assignees?: Array<{ id: number; name: string }>;
+}
+interface Source {
+  source_type: string;
+  source_id: number;
+  label: string;
+  pinned_rev: number | null;
+  project_id: number;
 }
 interface Review {
   id: string;
+  anchor_id: string;
   rev: number;
   resolved_at: string | null;
 }
@@ -21,12 +37,115 @@ interface ReviewMessage {
   body: string;
 }
 
-export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDetail, panel: Panel, anchor = 'whole'): Promise<void> {
+async function allRows<T>(path: string, active: () => boolean) {
+  const rows: T[] = [];
+  const seen = new Set<string>();
+  let next = '';
+  while (active()) {
+    const page: { items: T[]; next_cursor?: string | number | null } = await api(path + next);
+    rows.push(...page.items);
+    if (!page.next_cursor) break;
+    next = '?cursor=' + encodeURIComponent(page.next_cursor);
+    if (seen.has(next)) throw new Error('一覧の続きを取得できません。');
+    seen.add(next);
+  }
+  return rows;
+}
+
+function unique(items: Item[]) {
+  return [...new Map(items.map((item) => [item.issue_id, item])).values()];
+}
+
+function perAnchor<T extends { anchor_id: string }>(items: T[]) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    if (!groups.has(item.anchor_id)) groups.set(item.anchor_id, []);
+    groups.get(item.anchor_id)!.push(item);
+  }
+  return [...groups];
+}
+
+function counts(items: Item[]) {
+  const open = items.filter((item) => item.is_closed === 0).length;
+  const closed = items.filter((item) => item.is_closed === 1).length;
+  const unknown = items.length - open - closed;
+  return [open + closed ? '未完了' + open + '/' + (open + closed) : '', unknown ? '状態不明 ' + unknown : ''].filter(Boolean).join('・');
+}
+
+function extras(item: Item, { options }: InspectorContext) {
+  return [
+    options.status ? item.status_name || '状態不明' : '',
+    options.assignee ? '担当：' + (item.assignees?.map((user) => user.name).join('、') || item.assignee_name || '未設定') : '',
+    options.due ? '期限：' + (item.due_date || '未設定') : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function optionBar(host: HTMLElement, ctx: InspectorContext, fields: [DisplayOption, string][], change: () => void) {
+  const bar = document.createElement('div');
+  bar.className = 'diagrams-bar diagram-options';
+  for (const [key, label] of fields) {
+    const control = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.name = key;
+    input.checked = ctx.options[key];
+    input.onchange = () => {
+      ctx.setOption(key, input.checked);
+      change();
+    };
+    control.append(input, label);
+    bar.append(control);
+  }
+  host.append(bar);
+}
+
+function sourcePath(item: Source) {
+  if (item.source_type === 'issue' || item.source_type === 'comment') return '/view/' + encodeURIComponent(item.label);
+  const key: unknown = state.projects.find((project) => project.id === item.project_id)?.project_key;
+  if (typeof key !== 'string' || !key) return '';
+  const base = '/projects/' + encodeURIComponent(key);
+  if (item.source_type === 'wiki') return base + '/wiki?page=' + encodeURIComponent(item.label);
+  if (item.source_type === 'document') return base + '/docs?doc=' + encodeURIComponent(item.source_id);
+  return '';
+}
+
+function sourceList(host: HTMLElement, sources: Source[]) {
+  const grouped = new Map<string, { item: Source; count: number }>();
+  for (const item of sources) {
+    const key = item.source_type + ':' + item.source_id + ':' + (item.pinned_rev ?? '');
+    const group = grouped.get(key);
+    if (group) group.count++;
+    else grouped.set(key, { item, count: 1 });
+  }
+  host.innerHTML =
+    '<h2>参照元</h2>' +
+    (grouped.size
+      ? [...grouped.values()]
+          .map(({ item, count }) => {
+            const type = { issue: '課題本文', comment: 'コメント', wiki: 'Wiki', document: 'ドキュメント' }[item.source_type] ?? '参照';
+            const href = sourcePath(item);
+            const label = href ? `<a href="${esc(href)}" data-nav="${esc(href)}">${esc(item.label)}</a>` : esc(item.label);
+            return `<p>${esc(type)} · ${label}${item.pinned_rev ? '（版' + esc(item.pinned_rev) + '）' : ''} · ${count}件</p>`;
+          })
+          .join('')
+      : '<p>表示できる参照元はありません。</p>');
+}
+
+function issueLabel(item: Item) {
+  const href = '/view/' + encodeURIComponent(item.issue_key);
+  return `<a href="${esc(href)}" data-nav="${esc(href)}"><strong>${esc(item.issue_key)}</strong> ${esc(item.summary)}</a>`;
+}
+
+export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDetail, panel: Panel, ctx: InspectorContext): Promise<void> {
   const { diagram, revision, capabilities } = detail;
   if (!revision) {
     host.textContent = '先に図の版を保存してください。';
     return;
   }
+  const { signal, options } = ctx;
+  const active = () => !signal.aborted && host.isConnected;
   const path = diagramsPath(diagram.id);
   const url = (value: string) => path + value;
   const write = (route: string, method: string, body?: unknown): Promise<unknown> =>
@@ -35,81 +154,180 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
       headers: { 'Idempotency-Key': crypto.randomUUID() },
       body,
     });
+  const error = (err: unknown) => {
+    if (active()) toast(err instanceof Error ? err.message : '図の情報を更新できません', 'error');
+  };
 
   if (panel === 'backlinks') {
-    const result: { items: Array<{ source_type: string; label: string; pinned_rev: number | null }> } = await api(url('/backlinks'));
-    if (!host.isConnected) return;
-    host.innerHTML =
-      '<h2>参照元</h2>' +
-      (result.items.length
-        ? result.items
-            .map((item) => {
-              const type = { issue: '課題', comment: 'コメント', wiki: 'Wiki', document: 'ドキュメント' }[item.source_type] ?? '参照';
-              return `<p>${esc(type)} · ${esc(item.label)}${item.pinned_rev ? '（版' + item.pinned_rev + '）' : ''}</p>`;
-            })
-            .join('')
-        : '<p>表示できる参照元はありません。</p>');
+    const items = await allRows<Source>(url('/backlinks'), active);
+    if (active()) sourceList(host, items);
     return;
   }
 
-  const error = (err: unknown) => toast(err instanceof Error ? err.message : '図の情報を更新できません', 'error');
-
-  if (panel === 'links') {
-    const result: { items: Item[]; counts: { total: number; open: number; closed: number; unknown: number } } = await api(url('/issues'));
-    if (!host.isConnected) return;
-    const { total, open, closed, unknown } = result.counts;
-    host.innerHTML = `<h2>関連課題</h2>
-      <p>${total ? `完了 ${closed}/${total}、未完了 ${open}${unknown ? '、状態不明 ' + unknown : ''}` : 'まだ関連課題はありません'}</p>
-      <ul>${result.items
-        .map((item) => {
-          const href = '/view/' + encodeURIComponent(item.issue_key);
-          return `<li><a href="${esc(href)}" data-nav="${esc(href)}">${esc(item.issue_key)} ${esc(item.summary)}</a> · ${esc(item.status_name ?? '状態不明')}
-          ${capabilities.can_edit ? `<button type="button" class="btn btn-sm" data-remove="${esc(item.id)}">解除</button>` : ''}</li>`;
-        })
-        .join('')}</ul>
-      ${capabilities.can_edit ? '<form data-link-form class="diagrams-bar"><label>課題キー <input name="key" required maxlength="96"></label><button type="submit" class="btn">既存課題を関連づける</button></form><form data-new-issue class="diagrams-bar"><label>件名 <input name="summary" required maxlength="200"></label><button type="submit" class="btn">図から課題を作成</button></form>' : ''}`;
-    for (const button of host.querySelectorAll<HTMLButtonElement>('[data-remove]')) {
-      button.onclick = () => {
-        button.disabled = true;
-        void write('/links/' + encodeURIComponent(button.dataset.remove ?? ''), 'DELETE')
-          .then(() => mountDiagramInspector(host, detail, panel, anchor))
-          .catch(error)
-          .finally(() => {
-            button.disabled = false;
-          });
-      };
+  if (panel === 'links' || panel === 'progress') {
+    const progress = panel === 'progress';
+    const canEdit = !progress && !ctx.pinned && canLink(detail);
+    let rows: Item[] = [];
+    host.innerHTML = progress
+      ? `<h2>現在の進捗</h2>${ctx.pinned ? '<p>図は版' + revision.rev + '、課題の情報は現在のものです。</p>' : ''}`
+      : '<h2>関連課題</h2>';
+    if (progress) {
+      optionBar(
+        host,
+        ctx,
+        [
+          ['assignee', '担当者'],
+          ['due', '期限'],
+          ['status', '状態名'],
+          ['open', '未完了のみ'],
+          ['mine', '自分の課題'],
+        ],
+        draw
+      );
     }
-    const linkForm = host.querySelector<HTMLFormElement>('[data-link-form]');
-    formAction(
-      linkForm,
-      async (fields) => {
-        const key = fields.get('key');
-        if (typeof key !== 'string' || !key.trim()) return;
-        const issue: { issue: { id: number } } = await api('/api/issues/' + encodeURIComponent(key.trim()));
-        await write('/links', 'POST', { anchor_id: anchor, issue_id: issue.issue.id, role: 'work' });
-        await mountDiagramInspector(host, detail, panel, anchor);
-      },
-      error
-    );
-    formAction(
-      host.querySelector<HTMLFormElement>('[data-new-issue]'),
-      async (fields) => {
-        const summary = fields.get('summary');
-        if (typeof summary !== 'string' || !summary.trim()) return;
-        await write('/issues', 'POST', { anchor_id: anchor, role: 'work', embed: true, issue: { summary: summary.trim() } });
-        await mountDiagramInspector(host, detail, panel, anchor);
-      },
-      error
-    );
+    const summary = document.createElement('p');
+    summary.setAttribute('role', 'status');
+    const list = document.createElement('ul');
+    list.className = 'diagram-issue-list';
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'btn btn-sm';
+    refresh.textContent = '課題を更新';
+    refresh.onclick = () => void reload();
+    host.append(summary, refresh, list);
+    function draw() {
+      const filtered = progress
+        ? rows.filter(
+            (item) =>
+              (!options.open || item.is_closed === 0) &&
+              (!options.mine || item.assignee_id === ctx.userId || item.assignees?.some((user) => user.id === ctx.userId))
+          )
+        : rows;
+      const shown = progress ? unique(filtered) : filtered;
+      const all = unique(rows);
+      const selection = progress && (options.open || options.mine) ? ' · 表示 ' + shown.length + '件' : '';
+      summary.textContent = !all.length
+        ? 'まだ関連課題はありません'
+        : '全体 ' + all.length + '件' + (progress ? ' · ' + counts(all) : '') + selection;
+      const targets = new Map<number | string, HTMLElement>();
+      list.replaceChildren();
+      for (const item of shown) {
+        const li = document.createElement('li');
+        const label = progress ? extras(item, ctx) : ({ work: '作業', bug: '不具合', review: 'レビュー', test: 'テスト' }[item.role] ?? '');
+        li.innerHTML = issueLabel(item) + (label ? `<small>${esc(label)}</small>` : '');
+        if (canEdit) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'btn btn-sm';
+          button.dataset.remove = item.id;
+          button.textContent = '解除';
+          button.onclick = () => {
+            button.disabled = true;
+            void write('/links/' + encodeURIComponent(item.id), 'DELETE')
+              .then(reload)
+              .catch(error)
+              .finally(() => {
+                button.disabled = false;
+              });
+          };
+          li.append(button);
+        }
+        targets.set(progress ? item.issue_id : item.id, li);
+        list.append(li);
+      }
+      if (all.length && !shown.length) list.textContent = '条件に合う課題はありません。';
+      ctx.pins(
+        perAnchor(filtered).map(([anchor, linked]) => {
+          const issues = unique(linked);
+          const first = issues[0];
+          const label = progress
+            ? '現在 · ' + (issues.length > 1 ? counts(issues) : [first.issue_key, extras(first, ctx)].filter(Boolean).join(' · '))
+            : first.issue_key + (issues.length > 1 ? ' ほか' + (issues.length - 1) + '件' : '');
+          return { anchor, label, row: targets.get(progress ? first.issue_id : first.id)! };
+        })
+      );
+    }
+    let generation = 0;
+    async function reload() {
+      if (!active()) return;
+      const current = ++generation;
+      const relevant = () => active() && generation === current;
+      refresh.disabled = true;
+      if (!rows.length) summary.textContent = '課題を読み込み中…';
+      try {
+        const items = await allRows<Item>(url('/issues'), relevant);
+        if (!relevant()) return;
+        rows = items;
+        draw();
+      } catch (err) {
+        if (!relevant()) return;
+        rows = [];
+        draw();
+        summary.textContent = err instanceof Error ? err.message : '課題を取得できません。';
+      } finally {
+        if (relevant()) refresh.disabled = false;
+      }
+    }
+    if (canEdit) {
+      host.insertAdjacentHTML(
+        'beforeend',
+        '<form data-link-form class="diagrams-bar"><label>課題キー <input name="key" required maxlength="96"></label><button type="submit" class="btn">既存課題を関連づける</button></form><form data-new-issue class="diagrams-bar"><label>件名 <input name="summary" required maxlength="200"></label><button type="submit" class="btn">図から課題を作成</button></form>'
+      );
+      formAction(
+        host.querySelector<HTMLFormElement>('[data-link-form]'),
+        async (fields) => {
+          const key = fields.get('key');
+          if (typeof key !== 'string' || !key.trim()) return;
+          const anchor_id = await ctx.anchor();
+          const issue: { issue: { id: number } } = await api('/api/issues/' + encodeURIComponent(key.trim()));
+          if (!active()) return;
+          await write('/links', 'POST', { anchor_id, issue_id: issue.issue.id, role: 'work' });
+          await reload();
+        },
+        error
+      );
+      formAction(
+        host.querySelector<HTMLFormElement>('[data-new-issue]'),
+        async (fields) => {
+          const summary = fields.get('summary');
+          if (typeof summary !== 'string' || !summary.trim()) return;
+          const anchor_id = await ctx.anchor();
+          if (!active()) return;
+          await write('/issues', 'POST', { anchor_id, role: 'work', embed: true, issue: { summary: summary.trim() } });
+          await reload();
+        },
+        error
+      );
+    }
+    if (progress) {
+      const visible = () => {
+        if (!document.hidden && !refresh.disabled && active()) void reload();
+      };
+      window.addEventListener('focus', visible, { signal });
+      document.addEventListener('visibilitychange', visible, { signal });
+      const timer = window.setInterval(visible, 60_000);
+      signal.addEventListener('abort', () => window.clearInterval(timer), { once: true });
+    }
+    await reload();
     return;
   }
 
-  const result: { items: Review[]; messages: ReviewMessage[] } = await api(url('/threads?anchor_id=' + encodeURIComponent(anchor)));
-  if (!host.isConnected) return;
-  host.innerHTML = `<h2>レビュー</h2>
-    ${result.items
-      .map(
-        (item) => `<article class="diagram-review-entry"><header>版${item.rev} · ${item.resolved_at ? '解決済み' : '未解決'}</header>
+  async function reloadReviews() {
+    if (active()) await mountDiagramInspector(host, detail, 'review', ctx);
+  }
+  const result: { items: Review[]; messages: ReviewMessage[] } = await api(url('/threads'));
+  if (!active()) return;
+  const reviews = result.items.filter((thread) => thread.rev <= revision.rev);
+  host.innerHTML = '<h2>レビュー</h2><button type="button" class="btn btn-sm" data-changes>版の変更箇所を見る</button>';
+  host.querySelector<HTMLButtonElement>('[data-changes]')!.onclick = () => ctx.compare();
+  optionBar(host, ctx, [['unresolved', '未解決のみ']], drawReviews);
+  const status = document.createElement('p');
+  status.setAttribute('role', 'status');
+  host.append(status);
+  const articles = document.createElement('div');
+  articles.innerHTML = reviews
+    .map(
+      (item) => `<article class="diagram-review-entry"><header>版${esc(item.rev)} · ${item.resolved_at ? '解決済み' : '未解決'}</header>
        ${result.messages
          .filter((m) => m.thread_id === item.id)
          .reverse()
@@ -123,15 +341,43 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           : ''
       }
       </article>`
-      )
-      .join('')}
-    ${capabilities.can_comment ? '<form data-new-thread class="diagrams-bar"><label>指摘 <textarea name="body" required maxlength="10000"></textarea></label><button class="btn">この版に指摘を追加</button></form>' : ''}`;
-  const reload = () => mountDiagramInspector(host, detail, panel, anchor);
+    )
+    .join('');
+  host.append(articles);
+  function drawReviews() {
+    const shown: Review[] = [];
+    const targets = new Map<string, HTMLElement>();
+    const elements = articles.querySelectorAll<HTMLElement>('article');
+    reviews.forEach((item, i) => {
+      const el = elements[i];
+      el.hidden = options.unresolved && !!item.resolved_at;
+      if (!el.hidden) {
+        targets.set(item.id, el);
+        shown.push(item);
+      }
+    });
+    status.textContent =
+      (shown.length ? '指摘 ' + shown.length + '件' : '表示する指摘はありません。') +
+      (result.items.length === 100 || result.messages.length === 500 ? '（最新100件・メッセージ500件まで）' : '');
+    ctx.pins(
+      perAnchor(shown).map(([anchor, threads]) => ({
+        anchor,
+        label: '指摘 ' + threads.length + '件 · 未解決 ' + threads.filter((t) => !t.resolved_at).length,
+        row: targets.get(threads[0].id)!,
+      }))
+    );
+  }
+  drawReviews();
+  if (capabilities.can_comment)
+    host.insertAdjacentHTML(
+      'beforeend',
+      '<form data-new-thread class="diagrams-bar"><label>指摘 <textarea name="body" required maxlength="10000"></textarea></label><button class="btn">この版に指摘を追加</button></form>'
+    );
   for (const button of host.querySelectorAll<HTMLButtonElement>('[data-thread]')) {
     button.onclick = () => {
       button.disabled = true;
       void write('/threads/' + encodeURIComponent(button.dataset.thread ?? ''), 'PATCH', { resolved: button.dataset.resolved !== 'true' })
-        .then(reload)
+        .then(reloadReviews)
         .catch(error)
         .finally(() => {
           button.disabled = false;
@@ -145,7 +391,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
         const body = data.get('body');
         if (typeof body === 'string' && body.trim())
           await write('/threads/' + encodeURIComponent(form.dataset.reply ?? '') + '/messages', 'POST', { body });
-        await reload();
+        await reloadReviews();
       },
       error
     );
@@ -154,8 +400,11 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     host.querySelector<HTMLFormElement>('[data-new-thread]'),
     async (data) => {
       const body = data.get('body');
-      if (typeof body === 'string' && body.trim()) await write('/threads', 'POST', { body, anchor_id: anchor, rev: revision.rev });
-      await reload();
+      if (typeof body !== 'string' || !body.trim()) return;
+      const anchor_id = await ctx.anchor();
+      if (!active()) return;
+      await write('/threads', 'POST', { body, anchor_id, rev: revision.rev });
+      await reloadReviews();
     },
     error
   );
@@ -168,6 +417,7 @@ function formAction(form: HTMLFormElement | null, run: (data: FormData) => Promi
     const button = form.querySelector('button');
     if (button) button.disabled = true;
     void run(new FormData(form))
+      .then(() => form.reset())
       .catch(report)
       .finally(() => {
         if (button) button.disabled = false;

@@ -1,5 +1,5 @@
 import { api, esc, navigate, openModal, state, toast } from '../api.ts';
-import { createBlankScene, parseScene, type Box, type Scene } from '../../spec/diagrams/scene.ts';
+import { createBlankScene, parseScene, type Scene } from '../../spec/diagrams/scene.ts';
 import {
   blobPath,
   cloneDiagram,
@@ -17,6 +17,7 @@ import {
   type RevisionEntry,
 } from '../diagrams/client.ts';
 import { clearDiagramDraft, draftKey, readDiagramDraft, writeDiagramDraft } from '../diagrams/drafts.ts';
+import { modeControls, mountDiagramModes, sceneChanges, type ViewerTarget } from '../diagrams/view-modes.ts';
 import '../css/diagrams.css';
 
 interface Options {
@@ -64,14 +65,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const atRevision = Number.isSafeInteger(rev) && rev > 0 ? rev : undefined;
       const detail = await readDiagram(id, atRevision, search.get('archived') === '1');
       const pinnedAnchor = search.get('anchor');
-      if (pinnedAnchor && !options.edit) {
-        const resolved: { items: Array<{ page_id?: string; state: string }> } = await api('/api/diagrams/resolve', {
+      let target: ViewerTarget | undefined;
+      if (pinnedAnchor && !options.edit && !detail.diagram.archived_at && detail.revision) {
+        const resolved: { items: ViewerTarget[] } = await api('/api/diagrams/resolve', {
           method: 'POST',
-          body: { items: [{ id, anchor_id: pinnedAnchor, rev: atRevision }] },
+          body: { items: [{ id, anchor_id: pinnedAnchor, rev: detail.revision.rev }] },
         });
-        const target = resolved.items.at(0);
+        target = resolved.items.at(0);
         if (target?.page_id) search.set('page', target.page_id);
-        if (target?.state === 'detached') search.set('detached', '1');
       }
       if (!stillHere()) return;
       if (options.edit && atRevision === undefined && detail.capabilities.can_edit && detail.diagram.format === 'scene') {
@@ -79,7 +80,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         const scene = original ? parseScene(await original.json()) : createBlankScene();
         if (stillHere()) await mountEditor(scene, detail);
       } else {
-        showDetail(detail, search);
+        showDetail(detail, search, target);
       }
       return;
     }
@@ -280,7 +281,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     }
   }
 
-  function showDetail(detail: DiagramDetail, params: URLSearchParams): void {
+  function showDetail(detail: DiagramDetail, params: URLSearchParams, target?: ViewerTarget): void {
     const { diagram, revision, capabilities } = detail;
     const href = diagramHref(diagram.id);
     const requested = params.get('page');
@@ -307,64 +308,28 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         .map((item) => {
           const query = new URLSearchParams({ page: item.page_id });
           if (diagram.archived_at) query.set('archived', '1');
-          if (revision && revision.rev !== diagram.head) query.set('rev', String(revision.rev));
+          if (revision && (params.has('rev') || revision.rev !== diagram.head)) query.set('rev', String(revision.rev));
           const pageHref = href + '?' + query;
           return `<a class="btn" href="${esc(pageHref)}" data-nav="${esc(pageHref)}" ${item === page ? 'aria-current="page"' : ''}>${esc(item.name)}</a>`;
         })
         .join('')}</nav>
-      ${params.get('detached') === '1' ? '<p role="status">指定された要素はこの版にありません。</p>' : ''}
+      <p role="status" data-detached hidden></p>
+      <div class="diagrams-bar">${!diagram.archived_at ? modeControls : ''}
+      ${voteRevision ? '<button type="button" class="btn" data-votes>投票</button>' : ''}</div>
+      <div class="diagram-view-layout">
       <div class="diagram-preview">${
         safePreview
-          ? `<img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" />`
+          ? `<div class="diagram-preview-surface"><img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" /><div data-diagram-overlay></div></div>`
           : revision?.preview_pending
             ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
             : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
       }</div>
-      ${
-        !diagram.archived_at
-          ? `<div class="diagrams-bar"><button type="button" class="btn" data-links>関連課題</button>
-        <button type="button" class="btn" data-backlinks>参照元</button><button type="button" class="btn" data-review>レビュー</button>
-        ${voteRevision ? '<button type="button" class="btn" data-votes>投票</button>' : ''}</div>`
-          : ''
-      }
+      <aside data-inspector hidden aria-label="図の情報"></aside></div>
       <div data-vote-panel></div>
-      <div data-inspector></div>
       <div data-history-panel></div>
       <div data-public-panel></div>
     </section>`;
-    const previewImage = host.querySelector<HTMLImageElement>('.diagram-preview img');
-    if (
-      diagram.format === 'scene' &&
-      previewImage &&
-      page &&
-      revision?.manifest_url &&
-      capabilities.can_edit &&
-      revision.rev === diagram.head
-    ) {
-      const manifestUrl = revision.manifest_url;
-      previewImage.title = '図形をクリックして編集画面でフォーカス';
-      previewImage.onclick = (event) => {
-        const bounds = previewImage.getBoundingClientRect();
-        if (!bounds.width || !bounds.height || !manifestUrl.startsWith(diagramsPath(diagram.id) + '/revisions/')) return;
-        const [left, top, width, height] = page.world_bounds;
-        const x = left + ((event.clientX - bounds.left) / bounds.width) * width;
-        const y = top + ((event.clientY - bounds.top) / bounds.height) * height;
-        void fetch(manifestUrl, { signal, credentials: 'same-origin' })
-          .then(async (response) => {
-            if (!response.ok || !stillHere()) return;
-            const manifest: { pages: Array<{ pageId: string; elements: Array<{ id: string; bounds: Box }> }> } = await response.json();
-            const elements = manifest.pages.find((record) => record.pageId === page.page_id)?.elements ?? [];
-            const hit = [...elements].reverse().find(({ bounds: [bx, by, bw, bh] }) => x >= bx && x <= bx + bw && y >= by && y <= by + bh);
-            if (!stillHere()) return;
-            const query = new URLSearchParams({ page: page.page_id });
-            if (hit) query.set('element', hit.id);
-            navigate(href + '/edit?' + query);
-          })
-          .catch((e: unknown) => {
-            if (stillHere()) toast(message(e), 'error');
-          });
-      };
-    }
+    mountDiagramModes(host, detail, params, page, target, signal);
     const action = (selector: string, run: () => Promise<void>) => {
       const button = host.querySelector<HTMLButtonElement>(selector);
       if (button)
@@ -381,14 +346,6 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     };
     const print = host.querySelector<HTMLButtonElement>('[data-print]');
     if (print) print.onclick = () => window.print();
-    for (const name of ['links', 'backlinks', 'review'] as const) {
-      action('[data-' + name + ']', async () => {
-        const panel = host.querySelector<HTMLElement>('[data-inspector]');
-        if (!panel) return;
-        const { mountDiagramInspector } = await import('../diagrams/inspect.ts');
-        if (stillHere()) await mountDiagramInspector(panel, detail, name, params.get('anchor') ?? 'whole');
-      });
-    }
     action('[data-votes]', async () => {
       const panel = host.querySelector<HTMLElement>('[data-vote-panel]');
       if (!panel || !voteRevision) return;
@@ -526,6 +483,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const compareResult = document.createElement('div');
       compareResult.className = 'diagrams-compare';
       panel.append(compareResult);
+      panel.tabIndex = -1;
+      panel.focus();
       for (const button of panel.querySelectorAll<HTMLButtonElement>('button[data-compare]')) {
         button.onclick = () => {
           button.disabled = true;
@@ -545,17 +504,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
                   return parseScene(await data.json());
                 })
               );
-              const before = new Map(old.pages.flatMap((p) => p.elements.map((e) => [e.id, JSON.stringify(e)])));
-              const after = new Map(fresh.pages.flatMap((p) => p.elements.map((e) => [e.id, JSON.stringify(e)])));
-              const summary = document.createElement('p');
-              summary.textContent =
-                '追加 ' +
-                [...after.keys()].filter((id) => !before.has(id)).length +
-                '・削除 ' +
-                [...before.keys()].filter((id) => !after.has(id)).length +
-                '・変更 ' +
-                [...after].filter(([id, value]) => before.has(id) && before.get(id) !== value).length;
-              if (stillHere()) compareResult.append(summary);
+              if (!stillHere()) return;
+              const { summary, changes } = sceneChanges(old, fresh);
+              const list = document.createElement('details');
+              list.innerHTML = `<summary>${esc(summary)}</summary><ul>${[...changes].map(([id, labels]) => `<li>${esc(id)}：${labels.join('・')}</li>`).join('')}</ul>`;
+              compareResult.append(list);
             }
           })()
             .catch((e: unknown) => {
