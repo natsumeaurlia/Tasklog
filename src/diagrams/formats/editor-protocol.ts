@@ -12,7 +12,7 @@ type Snapshot = {
   commit: () => Promise<void>;
 };
 type EditorHandlers = {
-  authorize: () => Promise<void>;
+  authorize: () => Promise<boolean>;
   prepare: (xml: string) => Promise<Snapshot>;
   backupLocally: (xml: string) => void;
   saved: (latestUnsaved?: string) => void;
@@ -146,6 +146,26 @@ export function createEditorProtocol(
     if (next && next.xml !== saved) await save(next.xml, next.exit);
     else if ((job.exit || next?.exit) && latest === saved) exit();
   }
+  let markFrameReady!: () => void;
+  const readySignal = new Promise<void>((resolve) => {
+    markFrameReady = resolve;
+  });
+  // Frame readiness only establishes transport. The fresh server decision and
+  // the local consent gate authorize disclosing the original bytes.
+  const loadSource = readySignal.then(async () => {
+    if (!canLoad() || !editorUrl(access)) return;
+    try {
+      const permit = await handlers.authorize();
+      if (!canLoad()) return;
+      if (permit !== true || !editorUrl(access)) throw new Error('現在の編集権限を確認できません。');
+      state = 'loaded';
+      send({ action: 'load', xml: latest, autosave: 1 });
+    } catch (error) {
+      dispose();
+      handlers.failed(error);
+    }
+  });
+
   async function receive(event: MessageEvent) {
     if (state === 'closed' || event.origin !== origin || event.source !== frame || typeof event.data !== 'string') return;
     if (event.data.length > 64 * 1024 * 1024) return handlers.failed(new Error('応答サイズの上限を超えました。'));
@@ -159,15 +179,8 @@ export function createEditorProtocol(
     const data = payload as Record<string, unknown>;
     if (data.event === 'init' && state === 'waiting') {
       state = 'authorizing';
-      try {
-        await handlers.authorize();
-        if (!canLoad()) return;
-        state = 'loaded';
-        send({ action: 'load', xml: latest, autosave: 1 });
-      } catch (error) {
-        dispose();
-        handlers.failed(error);
-      }
+      markFrameReady();
+      await loadSource;
       return;
     }
     if (!active()) return;

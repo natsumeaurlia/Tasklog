@@ -65,6 +65,13 @@ try {
   let host = (await mf.ready).origin;
   await seed();
   const editor = 'https://embed.diagrams.net/?embed=1&proto=json';
+  const editorOrigin = new URL(editor).origin;
+  const frameSources = (policy) =>
+    policy
+      .split(';')
+      .map((directive) => directive.trim().split(/\s+/))
+      .find(([name]) => name === 'frame-src')
+      ?.slice(1) ?? [];
   const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
   const graph =
     '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="x" parent="1" vertex="1" value="受付"><mxGeometry width="180" height="80"/></mxCell></root></mxGraphModel>';
@@ -127,7 +134,8 @@ window.send({event:'init'});
   try {
     await context.addCookies([{ name: 'tasklog_session', value: token, url: host, httpOnly: true, sameSite: 'Strict' }]);
     const main = await page.goto(host + '/diagrams');
-    assert(!main.headers()['content-security-policy']?.includes('embed.diagrams.net'));
+    assert.ok(main.headers()['content-security-policy']);
+    assert.ok(frameSources(main.headers()['content-security-policy']).every((source) => source !== editorOrigin));
     await upload(page.locator('#diagram-open-file'), 'confidential-name.drawio', initial);
     await page.locator('[data-converted] img').waitFor();
     await page.locator('[data-keep]').click();
@@ -163,7 +171,7 @@ window.send({event:'init'});
     await page.locator('[data-external-editor]').click();
     const doc = await docPromise;
     const csp = doc.headers()['content-security-policy'];
-    assert(csp.includes('frame-src https://embed.diagrams.net'));
+    assert.deepEqual(frameSources(csp), [editorOrigin]);
     assert(!csp.includes('unsafe-inline'));
     await page.locator('#start:enabled').waitFor();
     assert.equal(await page.locator('iframe').count(), 0);

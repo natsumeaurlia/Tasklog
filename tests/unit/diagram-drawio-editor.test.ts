@@ -189,7 +189,7 @@ describe('external draw.io editing', () => {
     }));
 });
 
-function protocol(authorize: () => Promise<void> = async () => {}, publish?: () => Promise<void>) {
+function protocol(authorize: () => Promise<boolean> = async () => true, publish?: () => Promise<void>) {
   const posts: Record<string, unknown>[] = [];
   const backedUp: string[] = [];
   const failures: unknown[] = [];

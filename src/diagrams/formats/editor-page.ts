@@ -117,10 +117,11 @@ async function mount() {
           async authorize() {
             // Re-read the server gate after init. A slow or reloaded frame never inherits stale permissions.
             await authorized(diagram);
-            if (!frame.isConnected) return;
+            if (!frame.isConnected || signal.aborted) return false;
             loaded = true;
             clearTimeout(timeout);
             inform(version() + (draft ? '・端末から復元しました。保存して新しい版を作成してください。' : '・外部編集中'));
+            return true;
           },
           async prepare(value) {
             inform('XMLを検証中…');

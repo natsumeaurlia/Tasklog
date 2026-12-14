@@ -7,8 +7,14 @@ const worker = self as unknown as {
   postMessage: (data: ImportResponse, transfer?: Transferable[]) => void;
 };
 
-worker.onmessage = ({ data: { file, format } }) => {
-  void readFile(file, format);
+worker.onmessage = (event) => {
+  // A dedicated worker has one owner endpoint; its MessageEvent has an empty origin in Chromium.
+  // Do not accept a foreign-origin or Window/MessagePort-originated event.
+  if (event.origin !== '' && event.origin !== self.location.origin) return;
+  if (event.source !== null) return;
+  const data = event.data;
+  if (!(data?.file instanceof Blob) || !['drawio', 'mermaid', 'scene'].includes(data.format)) return;
+  void readFile(data.file, data.format);
 };
 
 async function readFile(file: Blob, format: DiagramFormat) {

@@ -158,6 +158,37 @@ describe('Diagram file exchange', () => {
 });
 
 describe('Optional draw.io editor protocol', () => {
+  it('accepts frame readiness but never sends XML when the fresh access decision is denied', async () => {
+    const posted: string[] = [];
+    const failures: unknown[] = [];
+    const frame = {
+      postMessage(data: string) {
+        posted.push(data);
+      },
+    };
+    const protocol = createEditorProtocol({ enabledByAdmin: true, consented: true }, frame, model(''), {
+      authorize: async () => false,
+      prepare: async () => {
+        throw new Error('an unauthorized frame must not save');
+      },
+      backupLocally: () => {},
+      saved: () => {},
+      failed: (error: unknown) => {
+        failures.push(error);
+      },
+      confirmDiscard: () => false,
+      close: () => {},
+    });
+    await protocol.receive({ origin: 'https://embed.diagrams.net', source: frame, data: JSON.stringify({ event: 'init' }) });
+    await protocol.receive({
+      origin: 'https://embed.diagrams.net',
+      source: frame,
+      data: JSON.stringify({ event: 'save', xml: model(rect) }),
+    });
+    assert.deepEqual(posted, []);
+    assert.equal(failures.length, 1);
+  });
+
   it('is unavailable without both authorizations, then commits only a matching PNG for an explicit save', async () => {
     assert.equal(editorUrl(), null);
     assert.equal(editorUrl({ enabledByAdmin: true }), null);
@@ -176,7 +207,7 @@ describe('Optional draw.io editor protocol', () => {
     let closed = false;
     const backups: string[] = [];
     const protocol = createEditorProtocol(access, frame, model(''), {
-      authorize: async () => {},
+      authorize: async () => true,
       prepare: async (xml: string) => ({
         pageIds: [''],
         preview: async (index: number, data: Uint8Array) => {
