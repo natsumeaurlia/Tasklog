@@ -81,6 +81,11 @@ export async function register(env: ConnectorEnv, request: Request) {
   );
 }
 
+function hasDuplicateKeys(params: URLSearchParams) {
+  const keys = [...params.keys()];
+  return new Set(keys).size !== keys.length;
+}
+
 export async function authorization(env: ConnectorEnv, url: URL) {
   const q = url.searchParams;
   const redirect = q.get('redirect_uri') ?? '';
@@ -98,7 +103,7 @@ export async function authorization(env: ConnectorEnv, url: URL) {
     (q.has('resource') && q.get('resource') !== resource) ||
     !scope.includes('tasks:read') ||
     scope.some((s) => !SCOPES.includes(s)) ||
-    [...q.keys()].some((k) => q.getAll(k).length > 1)
+    hasDuplicateKeys(q)
   )
     return null;
   return { name, id, redirect, pkce, resource, scope };
@@ -183,7 +188,7 @@ export async function exchange(env: ConnectorEnv, request: Request) {
   const limited = await publicLimit(env, request);
   if (limited) return limited;
   const params = new URLSearchParams(await request.text());
-  if ([...params.keys()].some((k) => params.getAll(k).length > 1)) return invalid();
+  if (hasDuplicateKeys(params)) return invalid();
   const client = params.get('client_id');
   const resource = new URL(request.url).origin + RESOURCE_PATH;
   const type = params.get('grant_type');

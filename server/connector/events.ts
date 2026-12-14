@@ -12,6 +12,10 @@ const names = new Map([
   ['issue.updated', '課題の状態・担当・期限などが変更されたとき。AI 連携からの更新を除く。'],
   ['issue.commented', '課題に公開コメントだけが追加されたとき。AI 連携からの返信を除く。'],
 ]);
+const DELIVERY_BATCH = 20;
+const canSubscribe = `${LIVE_USER} AND p.archived=0 AND p.importing=0
+  AND instr(' '||g.scope||' ',' events:subscribe ')>0 AND p.id IN (SELECT value FROM json_each(g.project_ids))
+  AND (u.role='admin' OR EXISTS (SELECT 1 FROM project_members WHERE user_id=u.id AND project_id=p.id))`;
 const DAY = 86400_000;
 const record = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
@@ -88,12 +92,18 @@ export async function eventRequest(env: EventEnv, grant: Connection, method: str
     .bind(grant.id, hash, now - 300_000, now)
     .first<{ verified_at: number }>();
   if (!cached) await verifyCallback(env, target, id);
-  await env.DB.prepare(
+  // Callback verification may complete after the user changed the shared projects.
+  const saved = await env.DB.prepare(
     `INSERT INTO mcp_subscriptions (id,grant_id,project_id,name,destination_hash,sealed,verified_at,expires_at)
-    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at,expires_at=excluded.expires_at`
+    SELECT ?,g.id,p.id,?,?,?,?,? FROM mcp_grants g JOIN projects p ON p.id=?
+    JOIN users u ON u.id=g.user_id JOIN org_settings o ON o.id=1
+    WHERE g.id=? AND g.expires_at>? AND ${canSubscribe}
+    ON CONFLICT(id) DO UPDATE SET sealed=excluded.sealed,verified_at=excluded.verified_at,expires_at=excluded.expires_at
+    RETURNING id`
   )
-    .bind(id, grant.id, project.id, name, hash, await seal(env, id, target), cached?.verified_at ?? now, expires)
-    .run();
+    .bind(id, name, hash, await seal(env, id, target), cached?.verified_at ?? now, expires, project.id, grant.id, Date.now())
+    .first();
+  if (!saved) throw new RpcError(-32602, 'Project no longer shared');
   await recordAuditLog(env.DB, { category: 'webhook', action, user: grant.user, target: key + ' / ' + name, request });
   return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false };
 }
@@ -138,7 +148,7 @@ export async function enqueueEvents(env: EventEnv, change: Change) {
     ).bind(eventId, body, timestamp.getTime(), s.id);
   });
   await env.DB.batch(statements);
-  await deliverPending(env, eventId);
+  for (let i = 0; i < statements.length; i += DELIVERY_BATCH) await deliverPending(env, eventId);
 }
 
 // Take a short lease per delivery. Check current membership and the grant again, including on a scheduled retry.
@@ -147,7 +157,7 @@ export async function deliverPending(env: EventEnv, eventId?: string) {
   const now = Date.now();
   const rows = await env.DB.prepare(
     `UPDATE mcp_deliveries SET due_at=?, attempts=attempts+1 WHERE rowid IN
-    (SELECT rowid FROM mcp_deliveries WHERE due_at<=? AND attempts<3 ${eventId ? 'AND event_id=?' : ''} ORDER BY due_at LIMIT 20)
+    (SELECT rowid FROM mcp_deliveries WHERE due_at<=? AND attempts<3 ${eventId ? 'AND event_id=? AND attempts=0' : ''} ORDER BY due_at LIMIT ${DELIVERY_BATCH})
     RETURNING subscription_id,event_id,body,attempts`
   )
     .bind(now + 60_000, now, ...(eventId ? [eventId] : []))
@@ -158,9 +168,7 @@ export async function deliverPending(env: EventEnv, eventId?: string) {
       const sub = await env.DB.prepare(
         `SELECT s.sealed FROM mcp_subscriptions s JOIN mcp_grants g ON g.id=s.grant_id
       JOIN users u ON u.id=g.user_id JOIN org_settings o ON o.id=1 JOIN projects p ON p.id=s.project_id
-      WHERE s.id=? AND s.expires_at>? AND g.expires_at>? AND ${LIVE_USER} AND p.archived=0 AND p.importing=0
-      AND instr(' '||g.scope||' ',' events:subscribe ')>0 AND p.id IN (SELECT value FROM json_each(g.project_ids))
-      AND (u.role='admin' OR EXISTS (SELECT 1 FROM project_members WHERE user_id=u.id AND project_id=p.id))`
+      WHERE s.id=? AND s.expires_at>? AND g.expires_at>? AND ${canSubscribe}`
       )
         .bind(id, now, now)
         .first<{ sealed: string }>();

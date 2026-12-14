@@ -94,6 +94,12 @@ describe('Tasklog AI connections', () => {
     const denied = await h.post(h.consent, { action: 'deny', userId: h.userId }, h.headers);
     assert.equal(new URL(denied.data.redirect).searchParams.get('error'), 'access_denied');
     assert.equal((await h.post(h.consent, { action: 'allow', userId: h.userId, projects: [] }, h.headers)).status, 400);
+    assert.equal((await h.app.request(h.consent + '&state=second', { headers: h.headers })).status, 400);
+    const repeated = new URLSearchParams([
+      ['grant_type', 'authorization_code'],
+      ['grant_type', 'refresh_token'],
+    ]);
+    assert.equal((await h.post('/api/connector/token', repeated)).data.error, 'invalid_request');
     const code = await h.approve();
     assert.equal((await h.redeem(code, 'x'.repeat(43))).status, 400);
     const token = await h.redeem(code);
@@ -412,6 +418,64 @@ describe('Tasklog AI connections', () => {
       assert.equal((await h.app.request(grants + '/1', { method: 'DELETE', headers: h.headers })).status, 200);
       await h.post('/api/projects/TASK/issues', { summary: '解除後' }, human);
       assert.equal(incoming.length, 1);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('does not save a subscription when the project is removed during callback verification', async () => {
+    const h = await setup();
+    const { call } = await h.connect();
+    const original = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(typeof init?.body === 'string');
+      const { challenge } = JSON.parse(init.body);
+      const edited = await h.app.request(grants + '/1', { method: 'PATCH', headers: h.headers, body: { userId: h.userId, projects: [2] } });
+      assert.equal(edited.status, 200);
+      return Response.json({ challenge });
+    }, original);
+    try {
+      const result = await call('events/subscribe', {
+        name: 'issue.created',
+        arguments: { project: 'TASK' },
+        delivery: { mode: 'webhook', url: callback, secret: secret() },
+      });
+      assert.equal(result.data.error?.code, -32602);
+      assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM mcp_subscriptions').get()!.n, 0);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('attempts every new delivery in batches and leaves retries scheduled', async () => {
+    const h = await setup();
+    const { call, tool } = await h.connect();
+    const original = globalThis.fetch;
+    const received: string[] = [];
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(typeof init?.body === 'string');
+      const { challenge } = JSON.parse(init.body);
+      if (challenge) return Response.json({ challenge });
+      assert.ok(typeof input === 'string');
+      received.push(input);
+      return new Response(null, { status: received.length === 1 ? 503 : 204 });
+    }, original);
+    try {
+      for (let i = 0; i < 21; i++) {
+        const delivery = { mode: 'webhook', url: callback + '/' + i, secret: secret() };
+        const result = await call('events/subscribe', { name: 'issue.created', arguments: { project: 'TASK' }, ttlMs: 60000, delivery });
+        assert.ok(result.data.result.id);
+      }
+      await tool('create_issue', { project: 'TASK', summary: '一斉通知' });
+      assert.equal(new Set(received).size, 21);
+      assert.equal(received.length, 21);
+      assert.deepEqual(
+        h.sqlite
+          .prepare('SELECT attempts FROM mcp_deliveries')
+          .all()
+          .map((row) => row.attempts),
+        [1]
+      );
     } finally {
       globalThis.fetch = original;
     }
