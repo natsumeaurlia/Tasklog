@@ -218,8 +218,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     detail.className = 'diagrams-page';
     const scope = imported.format;
     detail.innerHTML = `<header class="diagrams-header"><div><h1>${esc(title)}</h1><p>${esc(scope)} ・ ${imported.scene.pages.length}ページ</p></div></header>
-      <div class="diagrams-bar"><button class="btn btn-primary" type="button" data-keep>原本のまま保存</button>
-      ${scope === 'drawio' ? '<button class="btn" type="button" data-convert>標準図に変換して複製</button>' : ''}
+      <div class="diagrams-bar"><button class="btn btn-primary" type="button" data-keep disabled>原本のまま保存</button>
+      ${scope === 'drawio' ? '<button class="btn" type="button" data-convert disabled>標準図に変換して複製</button>' : ''}
       <a href="${esc(listHref)}" data-nav="${esc(listHref)}">一覧へ</a></div>
       <p role="status" class="diagram-notice">${
         imported.warnings.length
@@ -297,7 +297,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         navigate(diagramHref(info.id));
       }
     };
-    for (const button of detail.querySelectorAll<HTMLButtonElement>('button')) {
+    for (const button of detail.querySelectorAll<HTMLButtonElement>('[data-keep], [data-convert]')) {
+      button.disabled = false;
       button.onclick = () => {
         for (const candidate of detail.querySelectorAll<HTMLButtonElement>('button')) candidate.disabled = true;
         void startImport(button.hasAttribute('data-convert')).catch((e: unknown) => {
@@ -341,7 +342,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div class="diagram-preview">${
         safePreview
           ? `<img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" />`
-          : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
+          : revision?.preview_pending
+            ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
+            : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
       }</div>
       ${
         !diagram.archived_at
@@ -938,6 +941,24 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       room?.dispose();
     };
     if (roomMode && info && options.realtime) {
+      const roomId = info.id;
+      let previewJob: Promise<void> = Promise.resolve();
+      let newestRequested = 0;
+      function queueRoomPreview(rev: number, throughSeq: number) {
+        if (rev <= newestRequested || !stillHere()) return;
+        newestRequested = rev;
+        previewJob = previewJob
+          .then(async () => {
+            if (rev !== newestRequested || !stillHere()) return;
+            const { finishRoomPreview } = await import('../diagrams/room-preview.ts');
+            await finishRoomPreview(roomId, rev, throughSeq, signal);
+          })
+          .catch((e: unknown) => {
+            if (!stillHere()) return;
+            if (newestRequested === rev) newestRequested = 0;
+            console.error('保存版の表示用画像を生成できません', e);
+          });
+      }
       const { connectRoom } = await import('../diagrams/sync.ts');
       if (!stillHere()) return;
       room = connectRoom({
@@ -962,6 +983,10 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             }[s]
           );
         },
+        onCheckpoint: (rev, throughSeq, renderPreview) => {
+          base = Math.max(base, rev);
+          if (renderPreview) queueRoomPreview(rev, throughSeq);
+        },
         onPresence: (presence) => editor.updatePresence(presence),
         onRecovery: (scene) => {
           const button = document.createElement('button');
@@ -972,6 +997,13 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           stage.before(button);
         },
       });
+      const revision = detail?.revision;
+      if (revision?.preview_pending && typeof revision.room_seq === 'number') {
+        // The most recent change may have checkpointed after the last editor left.
+        // On opening, stagger contenders; the server still finalizes a revision only once.
+        const timer = window.setTimeout(() => queueRoomPreview(revision.rev, revision.room_seq!), 500 + Math.random() * 1500);
+        signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+      }
     }
     if (recoveredTitle !== undefined) queue();
   }

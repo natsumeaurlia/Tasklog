@@ -1,0 +1,60 @@
+import { parseScene } from '../../spec/diagrams/scene.ts';
+import { api } from '../api.ts';
+import { blobPath, diagramsPath, loadOriginal, readDiagram, uploadDiagramBlob } from './client.ts';
+import { PageIndex } from './editor-geometry.ts';
+import { renderPreview } from './editor-paint.ts';
+
+/** Render the committed scene for this specific sequence, never the live draft. */
+export async function finishRoomPreview(id: string, rev: number, seq: number, signal: AbortSignal): Promise<void> {
+  const current = await readDiagram(id, rev);
+  const revision = current.revision;
+  if (!revision?.preview_pending || !current.capabilities.can_edit) return;
+  if (revision.rev !== rev || revision.room_seq !== seq || !revision.sha256) throw new Error('保存版のプレビューを照合できません。');
+  signal.throwIfAborted();
+  const scene = parseScene(await (await loadOriginal(id, revision, signal)).json());
+  const assets = new Map<string, Blob>();
+  const load = async (asset: string) => {
+    if (assets.has(asset)) return assets.get(asset)!;
+    const response = await fetch(blobPath(id, rev, asset), { signal, credentials: 'same-origin' });
+    if (!response.ok) throw new Error('保存版の画像を読み込めません。');
+    const file = await response.blob();
+    assets.set(asset, file);
+    return file;
+  };
+  const pages = [];
+  for (const page of scene.pages) {
+    signal.throwIfAborted();
+    const { blob, width, height, bounds, elements } = await renderPreview(new PageIndex(page), load);
+    signal.throwIfAborted();
+    pages.push({
+      pageId: page.id,
+      name: page.name,
+      worldBounds: bounds,
+      pixelWidth: width,
+      pixelHeight: height,
+      previewId: await uploadDiagramBlob(id, 'preview', blob),
+      elements: Object.entries(elements).map(([elementId, bounds]) => ({ id: elementId, bounds })),
+    });
+  }
+  signal.throwIfAborted();
+  const manifest_blob = await uploadDiagramBlob(
+    id,
+    'manifest',
+    new Blob([JSON.stringify({ schema: 1, pages })], { type: 'application/json' })
+  );
+  signal.throwIfAborted();
+  try {
+    await api(diagramsPath(id) + '/preview', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': crypto.randomUUID() },
+      body: { rev, through_seq: seq, source_sha256: revision.sha256, manifest_blob },
+    });
+  } catch (err) {
+    // A reconnect or another authorized editor can finish the same immutable revision first.
+    if (err instanceof Error && 'status' in err && err.status === 409) {
+      const final = await readDiagram(id, rev);
+      if (final.revision?.rev === rev && final.revision.preview_pending === false) return;
+    }
+    throw err;
+  }
+}

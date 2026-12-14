@@ -142,6 +142,12 @@ export class DiagramRoom {
     for (const ws of recipients) send(ws, body);
   }
 
+  private async announceCheckpoint(result: { rev: number; throughSeq: number }, requestId?: string, preferred?: RoomSocket) {
+    const recipients = await this.recipients();
+    const renderer = preferred && recipients.includes(preferred) ? preferred : recipients[0];
+    for (const ws of recipients) send(ws, { type: 'checkpointed', requestId, ...result, render_preview: ws === renderer });
+  }
+
   private async announceMembers() {
     const recipients = await this.recipients();
     for (const ws of recipients) send(ws, { type: 'members', count: recipients.length });
@@ -236,7 +242,7 @@ export class DiagramRoom {
     }
     if (message.type === 'checkpoint' && validId(message.requestId) && validSeq(message.throughSeq)) {
       const result = await this.log.checkpoint(who.actor, message.requestId, 'manual', message.throughSeq);
-      await this.broadcast({ type: 'checkpointed', requestId: message.requestId, ...result });
+      await this.announceCheckpoint(result, message.requestId, ws);
       return;
     }
     throw new InvalidOperation('Unknown diagram message');
@@ -299,7 +305,7 @@ export class DiagramRoom {
     const actor = this.log.lastActor;
     if (!actor) return;
     const checkpoint = await this.log.checkpoint(actor);
-    await this.broadcast({ type: 'checkpointed', ...checkpoint });
+    await this.announceCheckpoint(checkpoint);
   }
 
   alarm() {

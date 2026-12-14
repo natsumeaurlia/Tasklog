@@ -35,7 +35,7 @@ interface Outbox {
 export interface RoomOptions extends Scope {
   onScene: (scene: Scene) => void;
   onStatus: (status: RoomStatus) => void;
-  onCheckpoint?: (rev: number, throughSeq: number) => void;
+  onCheckpoint?: (rev: number, throughSeq: number, renderPreview: boolean) => void;
   onPresence?: (p: Presence & { actor: number }) => void;
   onRecovery?: (scene: Scene) => void;
 }
@@ -54,6 +54,7 @@ type Control = Partial<Presence & Checkpoint> & {
   seq?: number;
   count?: number;
   requestId?: string;
+  render_preview?: boolean;
   permissions?: { edit: boolean };
 };
 
@@ -290,7 +291,7 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
         return;
       case 'checkpointed':
         if (!validSeq(message.rev) || !validSeq(message.throughSeq)) return;
-        options.onCheckpoint?.(message.rev, message.throughSeq);
+        options.onCheckpoint?.(message.rev, message.throughSeq, message.render_preview === true);
         if (wait && wait.requestId === message.requestId && wait.throughSeq !== undefined && message.throughSeq >= wait.throughSeq) {
           clearTimeout(wait.timer);
           wait.resolve({ rev: message.rev, throughSeq: message.throughSeq });

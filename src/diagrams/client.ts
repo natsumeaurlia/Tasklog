@@ -29,6 +29,9 @@ export interface PreviewPage {
 
 export interface DiagramRevision {
   rev: number;
+  room_seq?: number | null;
+  preview_pending?: boolean;
+  sha256?: string;
   source_blob?: string;
   source_url?: string;
   manifest_url?: string;
