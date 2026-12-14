@@ -429,7 +429,8 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
   foot.append(pages, addPage, node('span', 'tld-spacer'), action('zoomOut', '縮小', Minus), zoom, action('zoomIn', '拡大', Plus), fit);
 
   function updateZoom(value: number) {
-    zoom.textContent = Math.round(value * 100) + '%';
+    const label = Math.round(value * 100) + '%';
+    if (zoom.textContent !== label) zoom.textContent = label;
   }
   let nameField: HTMLInputElement | undefined, editingPageId: string | undefined;
   let composing = false;

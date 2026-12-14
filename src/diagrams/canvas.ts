@@ -171,10 +171,24 @@ export function mountCanvas(
     dirty = true;
     schedule();
   }
+  function transformStatic(): boolean {
+    if (!previous || dirty) return false;
+    const k = view.zoom / previous.zoom;
+    const dx = view.pan[0] - (previous.pan[0] + overdraw) * k;
+    const dy = view.pan[1] - (previous.pan[1] + overdraw) * k;
+    const [width, height] = size;
+    if (k < 0.75 || k > 1.5 || dx > 0 || dy > 0 || dx + (width + 2 * overdraw) * k < width || dy + (height + 2 * overdraw) * k < height)
+      return false;
+    still.canvas.style.transform = 'translate3d(' + dx + 'px,' + dy + 'px,0) scale(' + k + ')';
+    return true;
+  }
+
   function setView(next: View) {
     view = { zoom: clampZoom(next.zoom), pan: next.pan };
     options.onView(view);
-    schedule();
+    // A reusable, unobscured raster can be moved in the input frame without
+    // waiting for another animation callback. Overlays still draw together.
+    if (hasMotion || hasOverlay || !transformStatic()) schedule();
     clearTimeout(settle);
     settle = window.setTimeout(invalidate, 90);
   }
@@ -195,14 +209,7 @@ export function mountCanvas(
     const { zoom, pan } = view;
     // Reuse the overdrawn static bitmap while panning. Repaint when its edges
     // would be exposed, zoom changes materially, or the gesture settles.
-    if (previous && !dirty) {
-      const k = zoom / previous.zoom;
-      const dx = pan[0] - (previous.pan[0] + overdraw) * k,
-        dy = pan[1] - (previous.pan[1] + overdraw) * k;
-      if (k < 0.75 || k > 1.5 || dx > 0 || dy > 0 || dx + (width + 2 * overdraw) * k < width || dy + (height + 2 * overdraw) * k < height)
-        dirty = true;
-      else still.canvas.style.transform = 'translate(' + dx + 'px,' + dy + 'px) scale(' + k + ')';
-    }
+    if (previous && !transformStatic()) dirty = true;
     const chosen = new Set(state.selected);
     function paintShape(ctx: CanvasRenderingContext2D, shape: Shape, path?: Point[]) {
       const bitmap = shape.kind === 'image' ? images.get(shape.assetId, Math.max(shape.box[2], shape.box[3]) * zoom * dpr) : undefined;
@@ -230,7 +237,7 @@ export function mountCanvas(
         }
       }
       still.fill();
-      still.canvas.style.transform = 'translate(-128px,-128px)';
+      still.canvas.style.transform = 'translate3d(-128px,-128px,0)';
       still.translate(...pan);
       still.scale(zoom, zoom);
       for (const shape of index.query(visible)) {
