@@ -16,9 +16,9 @@ export const COMMON_FLAGS: readonly FlagSpec[] = [
   { name: 'help', short: 'h', boolean: true },
 ];
 
-/** The command the leading words name: two words such as `issue list`, or one such as `search`. */
+/** The command the leading words name: three words such as `issue checklist add`, two such as `issue list`, or one such as `search`. */
 export function findCommand(argv: readonly string[]): { op: Operation; rest: readonly string[] } | null {
-  for (const length of [2, 1]) {
+  for (const length of [3, 2, 1]) {
     const name = argv.slice(0, length).join(' ');
     const op = argv.length >= length ? OPERATIONS.find((candidate) => candidate.cli === name) : undefined;
     if (op) return { op, rest: argv.slice(length) };

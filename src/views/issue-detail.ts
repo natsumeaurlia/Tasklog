@@ -48,6 +48,7 @@ import {
   resolveIssueReviewers,
 } from './assignee-ui.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
+import { mountIssueChecklists } from './issue-checklists.ts';
 
 function shareApprovalBadgeHtml(share: ApiData | null): string {
   if (!share) return '';
@@ -128,6 +129,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   let lastIssuedSharePath: string | null = null;
   let commentDraftSession: DraftSession | null = null;
   let descDraftSession: DraftSession | null = null;
+  let checklistSection: ReturnType<typeof mountIssueChecklists> | undefined;
+  let loadSeq = 0;
 
   function cleanupScroll() {
     if (scrollHandler) {
@@ -152,15 +155,15 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   }
 
   async function load() {
-    cleanupScroll();
-    disposeDrafts();
+    const seq = ++loadSeq;
+    const clVersion = checklistSection?.version ?? 0;
     const isGuest = state.user?.role === 'guest' || state.projectMeta?.project?.my_role === 'guest';
     if (isGuest) commentIsInternal = false;
     const [data, shareRes] = await Promise.all([
       api(`/api/issues/${encodeURIComponent(issueKey)}`),
       isGuest ? Promise.resolve(null) : api(`/api/issues/${encodeURIComponent(issueKey)}/share`),
     ]);
-    shareInfo = shareRes?.share ?? null;
+    if (seq !== loadSeq) return;
     const i = data.issue;
     const meta = state.projectMeta;
     const overdue = isOverdue(i.due_date, i.is_closed);
@@ -217,6 +220,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     let existingIssueEditPayload: InlineIssueDraftData = {};
 
     const savedIssueEditDraft = await draftStore.load<InlineIssueDraftData>(userId, issueEditScope);
+    // A later load can finish reading its drafts first, and has then drawn already.
+    if (seq !== loadSeq) return;
+    // The page on screen keeps saving its drafts until this answer replaces it: one that failed or was overtaken draws nothing.
+    cleanupScroll();
+    disposeDrafts();
+    shareInfo = shareRes?.share ?? null;
     if (savedIssueEditDraft && typeof savedIssueEditDraft.data.description === 'string') {
       existingIssueEditPayload = savedIssueEditDraft.data;
       if (savedIssueEditDraft.data.description !== descBase) {
@@ -543,6 +552,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         </div>
 
         <!-- Parent/Child Subtasks Pill & Expandable Panel -->
+        <div id="issue-checklists-host"></div>
+
         <div class="mb-3">
           <div class="flex items-center gap-2 mb-2">
             <button type="button" class="issue-subtasks-toggle" id="toggle-subtasks-btn">
@@ -551,6 +562,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span class="board-count-pill">${doneChildren}/${data.children.length}</span>
             </button>
             ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" style="height:30px;">+ 子課題を追加</a>` : ''}
+            <span id="issue-checklist-add-host"></span>
           </div>
           ${subtasksOpen ? `<div class="card">${childRows}</div>` : ''}
         </div>
@@ -1060,6 +1072,15 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         await load();
       };
     });
+    checklistSection = mountIssueChecklists(
+      container.querySelector<HTMLElement>('#issue-checklists-host')!,
+      container.querySelector<HTMLElement>('#issue-checklist-add-host')!,
+      i.issue_key,
+      data.checklists || [],
+      meta?.members || [],
+      checklistSection,
+      clVersion
+    );
 
     container.querySelector<HTMLElement>('#ai-summarize-issue-btn')!.onclick = async () => {
       const host = container.querySelector<HTMLElement>('#ai-summary-host')!;

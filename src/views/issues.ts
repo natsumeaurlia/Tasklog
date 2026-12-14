@@ -18,7 +18,7 @@ import {
   toggleAnchoredMenu,
   categoryNamesHtml,
 } from '../api.ts';
-import type { ApiData } from '../api.ts';
+import type { ApiData, ApiError } from '../api.ts';
 import { makeSearchable } from '../searchable-select.ts';
 import { isImeComposing } from '../ime.ts';
 import {
@@ -31,6 +31,8 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
+import { checklistBadgeHtml, checklistItemRowsHtml, expandSubjectLabel, hasChecklistItems, withListedItems } from './checklist-rows.ts';
+import type { ChecklistRowCol } from './checklist-rows.ts';
 
 interface IssueFilter {
   statusId: string;
@@ -79,8 +81,9 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
   let searchMode: string = 'simple';
   let bulkMode = false;
   let selectedIds = new Set<number>();
-  let expandedParents = new Map<number, ApiData[]>(); // parentId -> children[]
+  let expandedParents = new Map<number, { children: ApiData[]; checklists: ApiData[] }>();
   let activeIssueKey: string | null = null;
+  let loadSeq = 0;
   const visibleCols: Record<string, boolean> = {
     category: true,
     priority: true,
@@ -360,10 +363,34 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     return `aria-sort="${filter.order === 'asc' ? 'ascending' : 'descending'}"`;
   }
 
-  async function load() {
+  async function load(refreshExpanded = true) {
+    const seq = ++loadSeq;
     const qs = buildQuery(true);
     const qsAll = buildQuery(false);
     const data = await api(`/api/projects/${encodeURIComponent(projectKey)}/issues?${qs}`);
+    if (seq !== loadSeq) return;
+    const visibleById = new Map<number, ApiData>(data.issues.map((i: ApiData) => [i.id, i]));
+    for (const id of expandedParents.keys()) {
+      const item = visibleById.get(id);
+      if (!item || (Number(item.child_count || 0) === 0 && !hasChecklistItems(item))) expandedParents.delete(id);
+    }
+    if (refreshExpanded && expandedParents.size > 0) {
+      await Promise.all(
+        [...expandedParents.keys()].map(async (id) => {
+          const item = visibleById.get(id)!;
+          try {
+            const detail = await api(`/api/issues/${encodeURIComponent(item.issue_key)}`);
+            if (seq === loadSeq && expandedParents.has(id)) {
+              expandedParents.set(id, { children: detail.children || [], checklists: detail.checklists || [] });
+            }
+          } catch (err) {
+            if (seq === loadSeq) expandedParents.delete(id);
+            if ((err as ApiError).status !== 404) toast((err as Error).message, 'error');
+          }
+        })
+      );
+      if (seq !== loadSeq) return;
+    }
     const total = Number(data.total || 0);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const startNum = total === 0 ? 0 : (filter.page - 1) * pageSize + 1;
@@ -410,6 +437,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       const overdue = isOverdue(i.due_date, i.is_closed);
       const isExpanded = expandedParents.has(i.id);
       const hasChildren = Number(i.child_count || 0) > 0;
+      const hasItems = hasChecklistItems(i);
       const doneChildren = Number(i.child_closed_count || 0);
       return `
         <tr class="${selectedIds.has(i.id) ? 'row-selected' : ''} ${isChildRow ? 'child-expanded-row' : ''}" data-row-key="${esc(i.issue_key)}">
@@ -422,8 +450,8 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           }
           <td style="width:24px;padding-right:0;text-align:center;" data-stop-row-click>
             ${
-              hasChildren && !isChildRow
-                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="子課題を展開">${isExpanded ? '⌄' : '›'}</button>`
+              (hasChildren || hasItems) && !isChildRow
+                ? `<button type="button" class="icon-btn" style="width:22px;height:22px;font-size:12px;" data-expand-parent="${i.id}" data-parent-key="${esc(i.issue_key)}" title="${expandSubjectLabel(hasChildren, hasItems)}を展開">${isExpanded ? '⌄' : '›'}</button>`
                 : isChildRow
                   ? '<span class="text-muted">↳</span>'
                   : ''
@@ -438,9 +466,10 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
               <a href="/view/${esc(i.issue_key)}" data-nav="/view/${esc(i.issue_key)}" style="color:#222;">${esc(i.summary)}</a>
             </div>
             ${
-              hasChildren || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
+              hasChildren || hasItems || i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
                 ? `<div class="issue-people-meta-inline">
                     ${hasChildren ? `<span class="subtask-badge" style="margin:0;" title="子課題">${ICONS.subtask} ${doneChildren}/${i.child_count}</span>` : ''}
+                    ${hasItems ? checklistBadgeHtml(i, 'margin:0;') : ''}
                     ${renderBallMiniHtml(i)}
                     ${renderReviewerMiniHtml(i)}
                   </div>`
@@ -470,13 +499,42 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       `;
     };
 
+    const itemCols: ChecklistRowCol[] = [
+      { attrs: 'style="width:88px;"' },
+      { attrs: 'style="width:128px;"' },
+      { kind: 'summary', attrs: 'style="min-width:240px;"' },
+      { kind: 'assignee', attrs: 'style="width:150px;white-space:nowrap;"' },
+      { attrs: 'style="width:104px;"' },
+      ...(visibleCols.category ? [{}] : []),
+      ...(visibleCols.priority ? [{}] : []),
+      ...(visibleCols.milestone ? [{}] : []),
+      ...(visibleCols.created ? [{}] : []),
+      ...(visibleCols.start_date ? [{ kind: 'start' as const, attrs: 'class="text-xs text-muted" style="white-space:nowrap;"' }] : []),
+      ...(visibleCols.due_date
+        ? [
+            {
+              kind: 'due' as const,
+              attrs: 'class="text-xs text-muted" style="white-space:nowrap;"',
+              overdueAttrs: 'class="text-xs due-overdue" style="white-space:nowrap;"',
+            },
+          ]
+        : []),
+      ...(visibleCols.updated ? [{}] : []),
+    ];
+
     const tableRowsHtml = data.issues.length
       ? data.issues
           .map((i: ApiData) => {
-            const parentHtml = renderIssueRow(i, false);
-            const children = expandedParents.get(i.id);
-            const childHtml = children ? children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
-            return parentHtml + childHtml;
+            const opened = expandedParents.get(i.id);
+            const childrenHtml = opened ? opened.children.map((c: ApiData) => renderIssueRow(c, true)).join('') : '';
+            const itemsHtml = opened
+              ? checklistItemRowsHtml(opened.checklists, i.is_closed, {
+                  trAttrs: `class="child-expanded-row checklist-item-row" data-row-key="${esc(i.issue_key)}"`,
+                  leadHtml: `${bulkMode ? '<td style="width:30px;" data-stop-row-click></td>' : ''}<td style="width:24px;padding-right:0;text-align:center;"><span class="text-muted">↳</span></td>`,
+                  cols: itemCols,
+                })
+              : '';
+            return renderIssueRow(withListedItems(i, opened?.checklists), false) + childrenHtml + itemsHtml;
           })
           .join('')
       : `<tr><td colspan="14"><div class="empty-state">条件に一致する課題はありません</div></td></tr>`;
@@ -627,12 +685,12 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     // Bind filter controls
     container.querySelector<HTMLElement>('#toggle-search-panel')!.onclick = () => {
       searchOpen = !searchOpen;
-      void load();
+      void load(false);
     };
     container.querySelectorAll<HTMLElement>('[data-smode]').forEach((b) => {
       b.onclick = () => {
         searchMode = b.dataset.smode!;
-        void load();
+        void load(false);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-f-status]').forEach((b) => {
@@ -744,7 +802,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
     onAction('toggle-bulk', () => {
       bulkMode = !bulkMode;
       if (!bulkMode) selectedIds.clear();
-      void load();
+      void load(false);
     });
     onAction('bulk-edit', openBulkModal);
     onAction('batch-create', openBatchCreateModal);
@@ -780,7 +838,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         cb.onchange = () => {
           visibleCols[cb.dataset.colToggle!] = cb.checked;
           menu.remove();
-          void load();
+          void load(false);
         };
       });
     });
@@ -817,9 +875,9 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
           expandedParents.delete(pid);
         } else {
           const detail = await api(`/api/issues/${encodeURIComponent(btn.dataset.parentKey!)}`);
-          expandedParents.set(pid, detail.children || []);
+          expandedParents.set(pid, { children: detail.children || [], checklists: detail.checklists || [] });
         }
-        await load();
+        await load(false);
       };
     });
 
@@ -829,7 +887,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
       chkAll.onchange = () => {
         if (chkAll.checked) data.issues.forEach((i: ApiData) => selectedIds.add(i.id));
         else selectedIds.clear();
-        void load();
+        void load(false);
       };
     }
     container.querySelectorAll<HTMLInputElement>('.issue-chk').forEach((cb) => {
@@ -837,7 +895,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
         const id = Number(cb.dataset.chkId);
         if (cb.checked) selectedIds.add(id);
         else selectedIds.delete(id);
-        void load();
+        void load(false);
       };
     });
 
