@@ -1,7 +1,7 @@
 // Match Chrome's EventLatency slices to actual presentation notifications.
 // One async track is reused across events. A wheel may also yield a second
 // (non-presented) slice. Do not count an ACK as a displayed frame.
-export function presentation(events, kind) {
+export function presentation(events, kind, onPair) {
   const frames = new Set(events.filter((e) => e.name === 'Display::FrameDisplayed').map((e) => e.ts));
   const active = new Map();
   const samples = [];
@@ -17,7 +17,10 @@ export function presentation(events, kind) {
     const data = start?.args.event_latency;
     if (data?.event_type !== kind || data.display_trace_id == null) continue;
     matched++;
-    if (frames.has(event.ts)) samples.push((event.ts - start.ts) / 1000);
+    if (frames.has(event.ts)) {
+      samples.push((event.ts - start.ts) / 1000);
+      onPair?.(start.ts, event.ts);
+    }
   }
   return { samples, unmatched: matched - samples.length };
 }

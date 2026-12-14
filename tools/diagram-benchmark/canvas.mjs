@@ -6,11 +6,13 @@ import { arch, cpus, platform, release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { summary } from './fixture.mjs';
 import { presentation } from './presentation.mjs';
+import { wheelCorrelation, wheelEvent } from './wheel.mjs';
 
 const output = resolve(process.argv[2]);
 const require = createRequire(join(output, 'package.json'));
 const { chromium } = require('playwright');
 const full = process.argv.includes('--full');
+const wheelTrace = process.argv.includes('--wheel-trace');
 const only = process.argv.find((arg) => arg.startsWith('--only='))?.slice(7);
 const ms = full ? 10000 : 1000;
 const repeat = full ? 5 : 1;
@@ -56,12 +58,13 @@ const report = {
   seed: 42,
   ms,
   repeat,
+  wheelTrace,
   completed: false,
   cells: [],
 };
 const save = () =>
   writeFileSync(
-    join(out, (only ? only.replaceAll(',', '-') + '-' : '') + (full ? 'full' : 'quick') + '.json'),
+    join(out, (wheelTrace ? 'wheel-' : '') + (only ? only.replaceAll(',', '-') + '-' : '') + (full ? 'full' : 'quick') + '.json'),
     JSON.stringify(report, null, 2)
   );
 const round = (n) => Math.round(n * 100) / 100;
@@ -95,13 +98,18 @@ async function measure(page, cdp, op, trace) {
   if (op === 'zoom') await page.keyboard.down('Control');
   else await page.mouse.down({ button });
   const events = [];
+  const diagnostic = wheelTrace && op === 'zoom';
   // The renderer reports async tracks only at trace completion. Keep only
   // timing metadata in memory; neither coordinates nor page content are saved.
   const collect = ({ value }) => {
-    for (const item of value) if (item.name === 'EventLatency' || item.name === 'Display::FrameDisplayed') events.push(item);
+    for (const item of value)
+      if (item.name === 'EventLatency' || item.name === 'Display::FrameDisplayed' || (diagnostic && wheelEvent(item))) events.push(item);
   };
   cdp.on('Tracing.dataCollected', collect);
-  await cdp.send('Tracing.start', { categories: '-*,benchmark', transferMode: 'ReportEvents' });
+  await cdp.send('Tracing.start', {
+    categories: diagnostic ? '-*,benchmark,devtools.timeline' : '-*,benchmark',
+    transferMode: 'ReportEvents',
+  });
   await page.evaluate(() => window.workload.startFrames());
   const sent = await input(page, op, x, y);
   const { samples: frames, vsync, transforms } = await page.evaluate(() => window.stopFrames());
@@ -113,7 +121,19 @@ async function measure(page, cdp, op, trace) {
   await cdp.send('Tracing.end');
   await ended;
   cdp.off('Tracing.dataCollected', collect);
-  const { samples, unmatched } = presentation(events, op === 'zoom' ? 'MOUSE_WHEEL' : 'MOUSE_DRAGGED');
+  const primary = new Map();
+  const { samples, unmatched } = presentation(
+    events,
+    op === 'zoom' ? 'MOUSE_WHEEL' : 'MOUSE_DRAGGED',
+    diagnostic ? (start, end) => primary.set(start, end) : undefined
+  );
+  if (diagnostic) {
+    const { samples: alternate, ...counts } = wheelCorrelation(events, primary);
+    trace.wheelDiagnostics ??= { samples: [], runs: [] };
+    trace.wheelDiagnostics.samples.push(...alternate);
+    trace.wheelDiagnostics.runs.push({ ...counts, display: summary(alternate) });
+    console.log('Wheel diagnostic', counts, summary(alternate));
+  }
   trace.frames.push(...frames);
   trace.vsync.push(...vsync);
   trace.display.push(...samples);
@@ -193,6 +213,10 @@ async function run(cell) {
           unmatched: trace.unmatched,
           releaseToSecondFrame: summary(trace.finish),
           runs: trace.runs,
+          wheelDiagnostic: trace.wheelDiagnostics && {
+            display: summary(trace.wheelDiagnostics.samples),
+            runs: trace.wheelDiagnostics.runs,
+          },
         };
         record.stats[op] = stats;
         console.log(cell.name, i + 1, op, stats.frames.p95, stats.display?.p95, stats.display?.count, stats.unmatched);
