@@ -615,11 +615,14 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
       .prepare(
         `SELECT
            (SELECT COUNT(*) FROM issues) - (SELECT COUNT(*) FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.importing = 1) AS total_issues,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'issue') AS indexed_issues,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN issues e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'issue' AND p.importing = 0) AS indexed_issues,
            (SELECT COUNT(*) FROM wikis) - (SELECT COUNT(*) FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.importing = 1) AS total_wikis,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'wiki') AS indexed_wikis,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN wikis e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'wiki' AND p.importing = 0) AS indexed_wikis,
            (SELECT COUNT(*) FROM documents) - (SELECT COUNT(*) FROM documents d JOIN projects p ON p.id = d.project_id WHERE p.importing = 1) AS total_docs,
-           (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'document') AS indexed_docs,
+           (SELECT COUNT(*) FROM search_index_meta m JOIN documents e ON e.id = m.entity_id
+              JOIN projects p ON p.id = e.project_id WHERE m.entity_type = 'document' AND p.importing = 0) AS indexed_docs,
            ${BACKFILL_BOUNDS}`
       )
       .first<CountCheckRow>();

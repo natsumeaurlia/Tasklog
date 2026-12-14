@@ -164,6 +164,29 @@ export interface CategoryRow {
   name: string;
 }
 
+export interface IssueChecklistRow {
+  id: number;
+  issue_id: number;
+  title: string;
+  position: number;
+  created_at: string;
+}
+
+export interface IssueChecklistItemRow {
+  id: number;
+  checklist_id: number;
+  content: string;
+  checked: number;
+  assignee_id: number | null;
+  start_date: string;
+  due_date: string;
+  start_time: string;
+  due_time: string;
+  position: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface MilestoneRow {
   id: number;
   project_id: number;

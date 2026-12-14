@@ -37,7 +37,7 @@ export const POST = defineHandler(async (c) => {
     const links = await linkBundleUsers(
       env.DB,
       user,
-      bundles.flatMap((b) => parseBundleUsers(b.users)),
+      bundles.map((b) => parseBundleUsers(b.users)),
       choices
     );
     let results;
@@ -63,7 +63,7 @@ export const POST = defineHandler(async (c) => {
       }
       throw err;
     }
-    const users = { linked: links.byRef.size, invited: links.invited };
+    const users = { linked: new Set(links.byBundle.flatMap((refs) => [...refs.values()])).size, invited: links.invited };
     if (multiProject) return json({ ok: true, multiProject: true, projects: results, users }, 201);
     return json({ ok: true, ...results[0], users }, 201);
   } catch (e) {

@@ -267,9 +267,9 @@ describe('project JSON export and import', () => {
         projects: [
           {
             ...projects[0],
-            categories: [{ name: 'undefined' }, { name: 'null' }],
+            categories: [{ name: 'undefined' }, { name: 'null' }, { name: 'true' }],
             issues: [
-              { summary: 'omitted' },
+              { summary: 'omitted', category_names: [{ toString: null }, true] },
               { summary: 'empty', category_name: null, category_names: [null] },
               { summary: 'literal', category_name: 'undefined' },
             ],
@@ -290,6 +290,42 @@ describe('project JSON export and import', () => {
       rows.map((row) => row.name),
       [null, null, 'undefined']
     );
+  });
+
+  it('replans only the uncommitted projects after another writer claims a key', async () => {
+    const { app, as, sqlite, DB } = await workspace();
+    const projects = Array.from({ length: 251 }, (_, i) => ({ project: { project_key: 'PLAN' + i, name: 'Plan' } }));
+    let firstId: number | undefined;
+    const { result } = await traceBatches(
+      DB,
+      () =>
+        app.request('/api/migration/json/import', {
+          method: 'POST',
+          headers: as('admin'),
+          body: { projects },
+        }),
+      (entries) => {
+        if (firstId === undefined && entries.some((s) => s.sql.includes('INSERT INTO projects ') && s.params.includes('PLAN0'))) {
+          firstId = one<{ id: number }>(sqlite, "SELECT id FROM projects WHERE project_key='PLAN0'").id;
+          sqlite.prepare("INSERT INTO projects (project_key, name, created_by) VALUES ('PLAN250','Concurrent',1)").run();
+        }
+      }
+    );
+    assert.ok(firstId);
+    assert.equal(result.status, 201, JSON.stringify(result.data.error));
+    assert.equal(result.data.projects[0].project.id, firstId);
+    assert.equal(result.data.projects[250].project.project_key, 'PLAN250_2');
+    assert.equal(sqlite.prepare("SELECT name FROM projects WHERE project_key='PLAN250'").get()?.name, 'Concurrent');
+  });
+
+  it('backfills a newly published issue even when stale metadata hides the count gap', async () => {
+    const { DB, sqlite } = await workspace();
+    while (await ensureSearchIndexBackfilled(DB)) {}
+    sqlite.exec(`INSERT INTO search_index_meta (entity_type,entity_id,project_id,title,updated_at) VALUES ('issue',999999,1,'Removed',datetime('now'));
+      INSERT INTO issues (project_id,key_id,issue_key,summary,created_by,updated_by) VALUES (1,990,'TASK-990','Newly published',1,1);
+      UPDATE space_settings SET import_epoch=import_epoch+1 WHERE id=1;`);
+    assert.equal(await ensureSearchIndexBackfilled(DB), 1);
+    assert.ok(sqlite.prepare("SELECT 1 FROM search_index_meta WHERE entity_type='issue' AND entity_key='TASK-990'").get());
   });
 
   it('imports a 2,000-issue + comment bundle in batched multi-row queries within D1 limits', async () => {
@@ -491,6 +527,11 @@ describe('project JSON export and import', () => {
     const lastIds = () => sqlite.prepare("SELECT name, seq FROM sqlite_sequence WHERE name IN ('users','projects') ORDER BY name").all();
     const initial = lastIds();
     for (const bad of [
+      {
+        project: { project_key: 'BAD', name: 'Bad' },
+        users: invitee,
+        issues: [{ summary: 'x', comments: [{ content: { toString: null } }] }],
+      },
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: [{ summary: { toString: null } }] },
       { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: [{ description: { toString: null } }] },
       { project: { project_key: 'BAD', name: 'Bad' }, users: {} },
@@ -1134,7 +1175,7 @@ describe('project JSON export and import', () => {
     // 1. Staged invitee stays hidden from /api/users?status=invited and /api/org/users/:id/invite,
     // and survives a rolling-back concurrent import when reserved by another import.
     const linksA = await linkBundleUsers(DB, adminUser, [
-      { ref: 'u1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
+      [{ ref: 'u1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' }],
     ]);
     const stagedId = linksA.invitedIds![0];
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 1);
@@ -1166,9 +1207,9 @@ describe('project JSON export and import', () => {
     // and display-name comment attribution excludes staged invitees too.
     const memberUser = one<AuthUser>(sqlite, "SELECT * FROM users WHERE user_id = 'suzuki'");
     const linksNonAdmin = await linkBundleUsers(DB, memberUser, [
-      { ref: 'm1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
+      [{ ref: 'm1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' }],
     ]);
-    assert.equal(linksNonAdmin.byRef.get('m1'), undefined);
+    assert.equal(linksNonAdmin.byBundle[0].get('m1'), undefined);
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 1);
 
     const [legacyStage] = await stageProjectImports(
@@ -1180,7 +1221,7 @@ describe('project JSON export and import', () => {
           issues: [{ key_id: 1, summary: 'Leg', comments: [{ author: 'Concurrent Staged', content: 'hi' }] }],
         },
       ],
-      { byRef: new Map(), invited: 0 },
+      { byBundle: [new Map()], invited: 0 },
       [],
       async () => {}
     );
@@ -1204,8 +1245,10 @@ describe('project JSON export and import', () => {
       await assert.rejects(
         () =>
           linkBundleUsers(DB, adminUser, [
-            { ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
-            { ref: 'b2', name: 'Failing New', email: 'failing-new@example.com', role: 'member' },
+            [
+              { ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
+              { ref: 'b2', name: 'Failing New', email: 'failing-new@example.com', role: 'member' },
+            ],
           ]),
         /simulated invite insert error/
       );
@@ -1216,14 +1259,16 @@ describe('project JSON export and import', () => {
 
     // Duplicate ref shadowing a different staged account never acquires an unused reservation.
     const unusedStaged = await linkBundleUsers(DB, adminUser, [
-      { ref: 'x1', name: 'Unused Shadow', email: 'unused-shadow@example.com', role: 'member' },
+      [{ ref: 'x1', name: 'Unused Shadow', email: 'unused-shadow@example.com', role: 'member' }],
     ]);
     const unusedStagedId = unusedStaged.invitedIds![0];
     const linksB = await linkBundleUsers(DB, adminUser, [
-      { ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
-      { ref: 'b1', name: 'Unused Shadow', email: 'unused-shadow@example.com', role: 'member' },
+      [
+        { ref: 'b1', name: 'Concurrent Staged', email: 'concurrent-staged@example.com', role: 'member' },
+        { ref: 'b1', name: 'Unused Shadow', email: 'unused-shadow@example.com', role: 'member' },
+      ],
     ]);
-    assert.equal(linksB.byRef.get('b1'), stagedId);
+    assert.equal(linksB.byBundle[0].get('b1'), stagedId);
     assert.equal(one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', stagedId).import_staging, 2);
     assert.equal(
       one<{ import_staging: number }>(sqlite, 'SELECT import_staging FROM users WHERE id = ?', unusedStagedId).import_staging,
