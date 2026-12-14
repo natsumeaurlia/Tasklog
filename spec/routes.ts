@@ -19,7 +19,7 @@ export function routePattern(file: string): string {
   const segments = fileSegments(file).map((segment) => {
     if (!isFileParam(segment)) return segment;
     const name = segment.slice(1, -1);
-    return name.startsWith('...') ? `:${name.slice(3)}{.+}` : `:${name}`;
+    return name === '...' ? '*' : name.startsWith('...') ? `:${name.slice(3)}{.+}` : `:${name}`;
   });
   return `/${segments.join('/')}`;
 }

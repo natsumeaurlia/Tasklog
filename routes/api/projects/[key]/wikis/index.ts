@@ -43,9 +43,10 @@ export const GET = defineHandler(async (c) => {
                WHERE w.project_id = ? ${guestFilter}`;
   const params: (string | number)[] = [project.id, project.id];
   if (q) {
-    await ensureSearchIndexBackfilled(env.DB);
+    // Filling the index writes, and a link writes nothing, so it searches the pages themselves.
+    if (!user.link) await ensureSearchIndexBackfilled(env.DB);
     const ftsQuery = buildFtsQuery(q);
-    if (ftsQuery !== null) {
+    if (ftsQuery !== null && !user.link) {
       sql +=
         " AND w.id IN (SELECT m.entity_id FROM search_index_fts JOIN search_index_meta m ON m.id = search_index_fts.rowid WHERE search_index_fts MATCH ? AND m.entity_type = 'wiki' AND m.project_id = ?)";
       params.push(ftsQuery, project.id);

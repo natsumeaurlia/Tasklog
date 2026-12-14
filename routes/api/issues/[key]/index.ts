@@ -7,10 +7,11 @@ import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
 import { json, nowSql, safeJsonParse } from '#server/http.ts';
-import { requireIssue, updateIssue } from '#server/issues.ts';
+import { requireIssue, updateIssue, visibleCommentsSql } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { isGuestRole, visibleProjects } from '#server/projects.ts';
+import { listedFiles } from '#server/project-share.ts';
+import { visibleProjects } from '#server/projects.ts';
 import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
 import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -64,8 +65,6 @@ export const GET = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
-  const guest = isGuestRole(user, role);
-  const commentVisibilitySql = guest ? 'AND cm.is_internal = 0' : '';
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
   const visible = visibleProjects(user, 'i.project_id');
@@ -125,7 +124,7 @@ export const GET = defineHandler(async (c) => {
          WHERE target_type = 'comment' AND target_id IN (SELECT id FROM issue_comments WHERE issue_id = ?)
          GROUP BY target_id
        ) sc ON sc.target_id = cm.id
-       WHERE cm.issue_id = ? ${commentVisibilitySql}
+       WHERE cm.issue_id = ? ${visibleCommentsSql(user, role)}
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
     env.DB.prepare(
@@ -188,13 +187,15 @@ export const GET = defineHandler(async (c) => {
     : -1;
   const hydrationStart = stmts.length;
   stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
-  stmts.push(
-    env.DB.prepare(
-      `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
+  if (!user.link) {
+    stmts.push(
+      env.DB.prepare(
+        `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
        SELECT ?, 'issue', id, ? FROM issues WHERE id = ?
        ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
-    ).bind(user.id, nowSql(), issue.id)
-  );
+      ).bind(user.id, nowSql(), issue.id)
+    );
+  }
 
   const batchRes = await env.DB.batch(stmts);
   const detail = batchRes[0].results[0] as IssueDetail | undefined;
@@ -231,9 +232,9 @@ export const GET = defineHandler(async (c) => {
     children: hydratedChildren,
     checklists,
     parent,
-    attachments,
-    watchers: watcherList,
-    githubEvents: ghEvents,
+    attachments: listedFiles(c, attachments, hydratedDetail.description, ...comments.map((cm) => cm.content)),
+    watchers: user.link ? [] : watcherList,
+    githubEvents: user.link ? [] : ghEvents,
     relations,
   });
 });

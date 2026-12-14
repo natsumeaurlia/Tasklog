@@ -52,6 +52,7 @@
               "routes/api/auth/password-reset/confirm.ts",
               "routes/api/auth/password-reset/index.ts",
               "routes/api/auth/register.ts",
+              "routes/api/auth/share-link.ts",
               "routes/api/auth/sso/callback.ts",
               "routes/api/auth/sso/login.ts",
               "routes/api/bootstrap.ts",

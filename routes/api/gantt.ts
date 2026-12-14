@@ -47,6 +47,39 @@ type GanttIssue = Pick<
 
 const MAX_BARS = 1000;
 const MAX_UNDATED = 50;
+const MAX_ITEMS = 1000;
+
+type GanttChecklistItem = {
+  id: number;
+  issue_id: number;
+  checklist_title: string;
+  content: string;
+  checked: number;
+  start_date: string;
+  due_date: string;
+  start_time: string;
+  due_time: string;
+  assignee_id: number | null;
+  assignee_name: string | null;
+  assignee_color: string | null;
+};
+
+const DATED = "(COALESCE(i.start_date, '') != '' OR COALESCE(i.due_date, '') != '')";
+const DATED_WITH_ITEMS = `(COALESCE(i.start_date, '') != '' OR COALESCE(i.due_date, '') != ''
+  OR EXISTS (SELECT 1 FROM issue_checklists cl
+               JOIN issue_checklist_items ci ON ci.checklist_id = cl.id
+              WHERE cl.issue_id = i.id AND (ci.start_date != '' OR ci.due_date != '')))`;
+
+const ITEMS_SQL = `SELECT ci.id, cl.issue_id, cl.title AS checklist_title, ci.content, ci.checked,
+         ci.start_date, ci.due_date, ci.start_time, ci.due_time,
+         ci.assignee_id, u.name AS assignee_name, u.avatar_color AS assignee_color
+    FROM issue_checklists cl
+    JOIN issue_checklist_items ci ON ci.checklist_id = cl.id
+    LEFT JOIN users u ON u.id = ci.assignee_id
+   WHERE cl.issue_id IN (SELECT value FROM json_each(?))
+     AND (ci.start_date != '' OR ci.due_date != '')
+   ORDER BY cl.issue_id, cl.position, cl.id, ci.position, ci.id
+   LIMIT ${MAX_ITEMS + 1}`;
 
 // Gantt endpoint (Single project & Cross-Project)
 export const GET = defineHandler(async (c) => {
@@ -64,6 +97,7 @@ export const GET = defineHandler(async (c) => {
   const milestoneId = sp.get('milestoneId');
   const statusIds = (sp.get('statusIds') || '').split(',').map(Number).filter(Boolean);
   const includeClosed = sp.get('includeClosed') !== 'false';
+  const withItems = sp.get('checklistItems') === 'true';
 
   const visible = visibleProjects(user, 'p.id');
   const where = ['p.archived = 0', 'p.chart_enabled = 1', visible.sql];
@@ -124,7 +158,7 @@ export const GET = defineHandler(async (c) => {
     statusIds.length === 0 && !includeClosed
       ? 'FROM issues i JOIN projects p ON p.id = i.project_id LEFT JOIN statuses st ON st.id = i.status_id'
       : 'FROM issues i JOIN projects p ON p.id = i.project_id';
-  const dated = "(COALESCE(i.start_date, '') != '' OR COALESCE(i.due_date, '') != '')";
+  const dated = withItems ? DATED_WITH_ITEMS : DATED;
 
   const stmts: D1PreparedStatement[] = [
     env.DB.prepare(
@@ -157,18 +191,22 @@ export const GET = defineHandler(async (c) => {
 
   const allShown = [...datedIssues, ...undatedIssues];
   const childCountMap = new Map<number, number>();
+  let items: GanttChecklistItem[] = [];
   let hydratedAll: Omit<HydratedIssue<GanttIssue>, 'assignee_handle'>[] = [];
   if (allShown.length > 0) {
     const allShownIdsJson = JSON.stringify(allShown.map((i) => i.id));
-    const [childRes, roleRes, ballRes, categoryRes] = await env.DB.batch([
+    const includeItems = withItems && datedIssues.length > 0;
+    const [childRes, roleRes, ballRes, categoryRes, itemRes] = await env.DB.batch([
       env.DB.prepare(
         'SELECT parent_issue_id, COUNT(*) AS c FROM issues WHERE parent_issue_id IN (SELECT value FROM json_each(?)) GROUP BY parent_issue_id'
       ).bind(allShownIdsJson),
       ...peopleHydrationStatements(env.DB, allShownIdsJson),
+      ...(includeItems ? [env.DB.prepare(ITEMS_SQL).bind(JSON.stringify(datedIssues.map((i) => i.id)))] : []),
     ]);
     for (const row of childRes.results as { parent_issue_id: number; c: number }[]) {
       childCountMap.set(row.parent_issue_id, row.c);
     }
+    if (includeItems) items = itemRes.results as GanttChecklistItem[];
     for (const issue of allShown) issue.child_count = childCountMap.get(issue.id) ?? 0;
     hydratedAll = (await applyPeopleHydration(env.DB, allShown, [roleRes, ballRes, categoryRes])).map(
       ({ assignee_handle: _handle, ...rest }) => rest
@@ -185,5 +223,6 @@ export const GET = defineHandler(async (c) => {
     undatedCount,
     undatedIssues: hydratedUndated,
     milestones,
+    ...(withItems ? { checklistItems: items.slice(0, MAX_ITEMS), checklistItemsTruncated: items.length > MAX_ITEMS } : {}),
   });
 });

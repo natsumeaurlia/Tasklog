@@ -7,6 +7,7 @@ import { claimInlineAttachments, deleteStoredFiles } from '#server/files.ts';
 import { conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
+import { listedFiles } from '#server/project-share.ts';
 import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
 import { activities, attachments as attachmentsTable, recentlyViewed, stars, users, wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -68,13 +69,19 @@ export const GET = defineHandler(async (c) => {
     );
   const userName = (id: number) => db.select({ name: users.name }).from(users).where(eq(users.id, id));
   const [, revs, attachments, [starRow], ...names] = await db.batch([
-    db
-      .insert(recentlyViewed)
-      .values({ user_id: user.id, target_type: 'wiki', target_id: wiki.id, viewed_at: nowSql() })
-      .onConflictDoUpdate({
-        target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
-        set: { viewed_at: sql`excluded.viewed_at` },
-      }),
+    // A link's visit is not recorded: its place in the batch reads nothing.
+    user.link
+      ? db
+          .select({ one: sql`1` })
+          .from(recentlyViewed)
+          .where(sql`0`)
+      : db
+          .insert(recentlyViewed)
+          .values({ user_id: user.id, target_type: 'wiki', target_id: wiki.id, viewed_at: nowSql() })
+          .onConflictDoUpdate({
+            target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
+            set: { viewed_at: sql`excluded.viewed_at` },
+          }),
     db
       .select({ ...getTableColumns(wikiRevisions), updated_by_name: sql<string | null>`${users.name}`.as('updated_by_name') })
       .from(wikiRevisions)
@@ -102,8 +109,9 @@ export const GET = defineHandler(async (c) => {
       created_by_name: creator?.name || '',
       updated_by_name: updater?.name || '',
     },
-    revisions: revs,
-    attachments,
+    // A version saved without its internal flag (an older install, a save cut short) reads as public, so a link gets no history.
+    revisions: user.link ? [] : revs,
+    attachments: listedFiles(c, attachments, wiki.content),
   });
 });
 

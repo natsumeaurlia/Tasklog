@@ -238,7 +238,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             <div>
               <div class="doc-tree-item${activeClass}" style="--doc-depth:${depth}" data-doc-id="${d.id}">
                 <span class="doc-tree-label">${docIconHtml(d.icon, 14)} ${esc(d.title)}</span>
-                <button type="button" class="icon-btn doc-tree-add-btn" data-add-child="${d.id}" title="子ドキュメントを追加">+</button>
+                <button type="button" class="icon-btn doc-tree-add-btn" data-needs="member" data-add-child="${d.id}" title="子ドキュメントを追加">+</button>
               </div>
               ${childrenHtml}
             </div>
@@ -299,9 +299,9 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
               <span class="doc-view-title">${esc(current.title)}</span>
             </div>
             <div class="flex gap-2">
-              <button type="button" class="btn-pill" id="doc-edit-btn">${ICONS.edit} 編集</button>
-              <button type="button" class="btn-pill" id="doc-add-sub-btn">+ 子ページ</button>
-              <button type="button" class="btn-pill doc-del-btn" id="doc-del-btn">削除</button>
+              <button type="button" class="btn-pill" id="doc-edit-btn" data-needs="member">${ICONS.edit} 編集</button>
+              <button type="button" class="btn-pill" id="doc-add-sub-btn" data-needs="member">+ 子ページ</button>
+              <button type="button" class="btn-pill doc-del-btn" id="doc-del-btn" data-needs="member">削除</button>
             </div>
           </div>
           <div class="card-body doc-view-body">
@@ -319,7 +319,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             <div class="doc-empty-icon">${icon('docs', 30)}</div>
             <p class="doc-empty-title">ドキュメントがまだありません</p>
             <p class="text-sm text-muted doc-empty-desc">階層構造で仕様書・議事録・設計ドキュメントを整理できます。</p>
-            <button type="button" class="btn btn-primary" id="doc-empty-create">+ 最初のドキュメントを作成</button>
+            <button type="button" class="btn btn-primary" id="doc-empty-create" data-needs="member">+ 最初のドキュメントを作成</button>
           </div>
         </div>
       `;
@@ -328,7 +328,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
     container.innerHTML = `
       <div class="bl-section-head">
         <span class="doc-section-title">ドキュメント</span>
-        <button type="button" class="btn-pill" id="doc-new-root">+ ドキュメントを追加</button>
+        <button type="button" class="btn-pill" id="doc-new-root" data-needs="member">+ ドキュメントを追加</button>
       </div>
       <div class="docs-layout">
         <div class="card doc-tree-card">

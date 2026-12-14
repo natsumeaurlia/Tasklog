@@ -165,7 +165,7 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
               <strong style="font-size:14px;">マイルストーン</strong>
               <div class="flex gap-1">
                 ${data.project.chart_enabled ? `<a href="/projects/${esc(projectKey)}/gantt" data-nav="/projects/${esc(projectKey)}/gantt" class="btn-circle" title="ガントチャートを見る">${ICONS.gantt}</a>` : ''}
-                <a href="/projects/${esc(projectKey)}/settings?tab=milestones" data-nav="/projects/${esc(projectKey)}/settings?tab=milestones" class="btn-circle" title="マイルストーンを編集">${ICONS.edit}</a>
+                <a href="/projects/${esc(projectKey)}/settings?tab=milestones" data-nav="/projects/${esc(projectKey)}/settings?tab=milestones" class="btn-circle" data-needs="member" title="マイルストーンを編集">${ICONS.edit}</a>
               </div>
             </div>
             <div class="card">${milestoneList}</div>
@@ -174,7 +174,7 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
           <section>
             <div class="bl-section-head">
               <strong style="font-size:14px;">カテゴリー</strong>
-              <a href="/projects/${esc(projectKey)}/settings?tab=categories" data-nav="/projects/${esc(projectKey)}/settings?tab=categories" class="btn-circle" title="カテゴリーを編集">${ICONS.edit}</a>
+              <a href="/projects/${esc(projectKey)}/settings?tab=categories" data-nav="/projects/${esc(projectKey)}/settings?tab=categories" class="btn-circle" data-needs="member" title="カテゴリーを編集">${ICONS.edit}</a>
             </div>
             <div class="card">${catList}</div>
           </section>

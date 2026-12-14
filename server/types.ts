@@ -72,7 +72,9 @@ export interface UserRow {
 }
 
 /** The user columns loaded for every authenticated request. */
-export type AuthUser = Pick<UserRow, 'id' | 'user_id' | 'email' | 'name' | 'role' | 'avatar_color' | 'avatar_url' | 'created_at'>;
+export type AuthUser = Pick<UserRow, 'id' | 'user_id' | 'email' | 'name' | 'role' | 'avatar_color' | 'avatar_url' | 'created_at'> & {
+  link?: { id: number; project_id: number; project_key: string };
+};
 
 /** A personal API key. Times are UTC 'YYYY-MM-DD HH:MM:SS'; a null `expires_at` never expires. */
 export interface ApiKeyRow {
@@ -235,6 +237,15 @@ export interface IssueShareLinkRow {
   created_by: number | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface ProjectShareLinkRow {
+  id: number;
+  project_id: number;
+  token_hash: string;
+  password_hash: string | null;
+  created_by: number | null;
+  created_at: string;
 }
 
 export interface FileShareLinkRow {

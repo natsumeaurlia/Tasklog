@@ -4,6 +4,7 @@ import {
   api,
   asText,
   state,
+  isShareLink,
   esc,
   safeColor,
   safeHttpUrl,
@@ -277,7 +278,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                   <img src="/api/attachments/${a.id}/download" alt="${esc(a.filename)}" data-lightbox-src="/api/attachments/${a.id}/download" data-lightbox-title="${esc(a.filename)}" loading="lazy" />
                   <div class="attachment-thumb-meta">
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(a.filename)}">${esc(a.filename)}</span>
-                    <button type="button" class="icon-btn" style="width:20px;height:20px;" data-del-att="${a.id}" title="削除">${ICONS.close}</button>
+                    <button type="button" class="icon-btn" style="width:20px;height:20px;" data-needs="member" data-del-att="${a.id}" title="削除">${ICONS.close}</button>
                   </div>
                 </div>
               `
@@ -295,7 +296,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     <a href="/api/attachments/${a.id}/download" target="_blank" rel="noopener" style="font-weight:600;">${esc(a.filename)}</a>
                     <span class="text-xs text-muted">(${Math.max(1, Math.round((a.size_bytes || 0) / 1024))} KB)</span>
                   </div>
-                  <button type="button" class="btn btn-xs" data-del-att="${a.id}">削除</button>
+                  <button type="button" class="btn btn-xs" data-needs="member" data-del-att="${a.id}">削除</button>
                 </div>
               `
                 )
@@ -319,7 +320,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 </div>
                 <div class="flex items-center gap-2">
                   <span class="pill pill-status" style="min-width:74px;--pill:${safeColor(r.status_color, '#E5484D')}">${esc(r.status_name || '')}</span>
-                  <button type="button" class="btn btn-xs" data-del-rel="${r.relation_id}">解除</button>
+                  <button type="button" class="btn btn-xs" data-needs="member" data-del-rel="${r.relation_id}">解除</button>
                 </div>
               </div>
             `
@@ -377,13 +378,13 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 </div>
               </div>
               <div class="flex items-center gap-1" style="position:relative;">
-                <button type="button" class="star-btn ${c.star_count > 0 ? 'starred' : ''}" data-star-type="comment" data-star-id="${c.id}">
+                <button type="button" class="star-btn ${c.star_count > 0 ? 'starred' : ''}" data-star-type="comment" data-needs="member" data-star-id="${c.id}">
                   ${c.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${c.star_count || 0}</span>
                 </button>
-                <button type="button" class="btn-circle" style="width:26px;height:26px;" data-cm-quote="${esc(c.content || '')}" title="このコメントを引用">${ICONS.quote}</button>
+                <button type="button" class="btn-circle" style="width:26px;height:26px;" data-needs="member" data-cm-quote="${esc(c.content || '')}" title="このコメントを引用">${ICONS.quote}</button>
                 ${
                   c.created_by === state.user?.id || canManageProject(state.projectMeta?.project)
-                    ? `<button type="button" class="btn-circle" style="width:26px;height:26px;color:#888;" data-cm-del="${c.id}" title="コメントを削除">${ICONS.close}</button>`
+                    ? `<button type="button" class="btn-circle" style="width:26px;height:26px;color:#888;" data-needs="member" data-cm-del="${c.id}" title="コメントを削除">${ICONS.close}</button>`
                     : ''
                 }
               </div>
@@ -423,7 +424,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           <div class="flex items-center gap-3" style="position:relative;">
             <span class="text-xs text-muted">開始日 <strong style="color:#333;">${esc(formatDateWithTime(i.start_date, i.start_time) || '-')}</strong></span>
             <span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '-')}</strong>${overdue ? flameIconHtml() : ''}</span>
-            <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:pointer;--pill:${safeColor(i.status_color, '#E5484D')}" title="クリックして状態を変更">
+            <button type="button" class="pill pill-status-lg" id="inline-status-btn" style="border:none;cursor:${isShareLink() ? 'default' : 'pointer'};--pill:${safeColor(i.status_color, '#E5484D')}" ${isShareLink() ? 'disabled' : 'title="クリックして状態を変更"'}>
               ${esc(i.status_name || '未対応')}
             </button>
           </div>
@@ -436,22 +437,22 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             <span>${esc(i.summary)}</span>
           </h1>
           <div class="flex items-center gap-2" style="position:relative;">
-            <button type="button" class="btn-pill ai-pill" id="ai-summarize-issue-btn">${ICONS.sparkle} AI要約</button>
+            <button type="button" class="btn-pill ai-pill" id="ai-summarize-issue-btn" data-needs="member">${ICONS.sparkle} AI要約</button>
             ${
               !isGuest
-                ? `<button type="button" class="btn-pill share-trigger-btn ${shareInfo?.active ? 'active' : ''}" id="share-issue-btn">
+                ? `<button type="button" class="btn-pill share-trigger-btn ${shareInfo?.active ? 'active' : ''}" id="share-issue-btn" data-needs="member">
                     ${ICONS.link} 外部共有${shareApprovalBadgeHtml(shareInfo)}
                   </button>`
                 : ''
             }
-            <button type="button" class="btn-pill ${i.is_watching ? 'active' : ''}" id="watch-issue-btn">
+            <button type="button" class="btn-pill ${i.is_watching ? 'active' : ''}" id="watch-issue-btn" data-needs="member">
               ${ICONS.eye} ${i.is_watching ? 'ウォッチ中' : 'ウォッチ'}
             </button>
-            <button type="button" class="btn-pill ${i.is_muted ? 'notif-muted-pill' : ''}" id="mute-issue-btn" title="通常の更新通知を停止します（@メンションのみ届きます）">
+            <button type="button" class="btn-pill ${i.is_muted ? 'notif-muted-pill' : ''}" id="mute-issue-btn" data-needs="member" title="通常の更新通知を停止します（@メンションのみ届きます）">
               ${i.is_muted ? ICONS.bellOff : ICONS.bell} ${i.is_muted ? 'ミュート解除' : '通知ミュート'}
             </button>
-            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-pill">${ICONS.edit} 編集</a>
-            <button type="button" class="btn-circle" id="issue-more-btn" title="その他の操作">${ICONS.dots}</button>
+            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-pill" data-needs="member">${ICONS.edit} 編集</a>
+            <button type="button" class="btn-circle" id="issue-more-btn" data-needs="member" title="その他の操作">${ICONS.dots}</button>
           </div>
         </div>
 
@@ -464,7 +465,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             ${renderBallPillHtml(i)}
           </div>
           <div class="ball-pass-wrap">
-            <button type="button" class="ball-pass-btn" id="pass-ball-btn">${ICONS.arrowRight} ボールを渡す</button>
+            <button type="button" class="ball-pass-btn" id="pass-ball-btn" data-needs="member">${ICONS.arrowRight} ボールを渡す</button>
           </div>
         </div>
 
@@ -479,11 +480,11 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               </div>
             </div>
             <div class="flex items-center gap-2">
-              <button type="button" class="btn-pill" id="inline-edit-desc-btn" style="height:28px;">
+              <button type="button" class="btn-pill" id="inline-edit-desc-btn" data-needs="member" style="height:28px;">
                 ${ICONS.edit} ${descEditMode ? '編集中' : '詳細を編集'}${!descEditMode && restoredDescDraft ? ' (下書きあり)' : ''}
               </button>
-              <button type="button" class="btn-pill" id="quote-desc-btn" style="height:28px;">${ICONS.quote} 引用</button>
-              <button type="button" class="star-btn ${i.star_count > 0 ? 'starred' : ''}" data-star-type="issue" data-star-id="${i.id}" style="height:28px;">
+              <button type="button" class="btn-pill" id="quote-desc-btn" data-needs="member" style="height:28px;">${ICONS.quote} 引用</button>
+              <button type="button" class="star-btn ${i.star_count > 0 ? 'starred' : ''}" data-star-type="issue" data-needs="member" data-star-id="${i.id}" style="height:28px;">
                 ${i.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${i.star_count || 0}</span>
               </button>
             </div>
@@ -536,7 +537,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span class="issue-meta-label">添付ファイル (${data.attachments.length})</span>
               <div class="issue-meta-val" style="flex-direction:column;align-items:stretch;">
                 <div style="display:flex;flex-direction:column;gap:5px;">${attachRows}</div>
-                <label style="margin-top:6px;color:var(--link);font-size:12px;font-weight:600;cursor:pointer;display:inline-block;">
+                <label data-needs="member" style="margin-top:6px;color:var(--link);font-size:12px;font-weight:600;cursor:pointer;display:inline-block;">
                   + ファイルを添付
                   <input type="file" id="detail-upload-input" style="display:none;" />
                 </label>
@@ -561,8 +562,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
               <span>親子課題</span>
               <span class="board-count-pill">${doneChildren}/${data.children.length}</span>
             </button>
-            ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" style="height:30px;">+ 子課題を追加</a>` : ''}
-            <span id="issue-checklist-add-host"></span>
+            ${meta?.project.subtasking_enabled ? `<a href="/projects/${esc(i.project_key)}/add?parentId=${i.id}" data-nav="/projects/${esc(i.project_key)}/add?parentId=${i.id}" class="btn-pill" data-needs="member" style="height:30px;">+ 子課題を追加</a>` : ''}
+            <span id="issue-checklist-add-host" data-needs="member"></span>
           </div>
           ${subtasksOpen ? `<div class="card">${childRows}</div>` : ''}
         </div>
@@ -585,7 +586,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       </div>
 
       <!-- Sticky Bottom Comment Dock -->
-      <div class="sticky-comment-dock" id="sticky-comment-dock">
+      <div class="sticky-comment-dock" id="sticky-comment-dock" data-needs="member">
         <div class="comment-dock-collapsed" id="dock-collapsed" style="${dockExpanded ? 'display:none;' : ''}">
           <label class="btn-circle" title="ファイルを添付" style="cursor:pointer;">
             ${ICONS.paperclip}
@@ -713,7 +714,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           subRight.innerHTML = `
             ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">期限日 ${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
             <span class="pill pill-status" style="--pill:${safeColor(i.status_color, '#E5484D')}">${esc(i.status_name || '')}</span>
-            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" title="編集">${ICONS.edit}</a>
+            <a href="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" data-nav="/projects/${esc(i.project_key)}/edit/${esc(i.issue_key)}" class="btn-circle" data-needs="member" title="編集">${ICONS.edit}</a>
           `;
         } else {
           subLeft.innerHTML = origLeftHtml;
