@@ -17,6 +17,7 @@ import {
 } from '../api.ts';
 import { attachImeGuard, isImeComposing } from '../ime.ts';
 import { renderAvatarStackHtml, renderBallMiniHtml, renderReviewerMiniHtml } from './assignee-ui.ts';
+import { checklistBadgeHtml, hasChecklistItems } from './checklist-rows.ts';
 
 const PAGE_SIZE = 500;
 
@@ -100,6 +101,12 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             const overdue = isOverdue(i.due_date, s.is_closed);
                             const hasChildren = Number(i.child_count || 0) > 0;
                             const doneCh = Number(i.child_closed_count || 0);
+                            const childBadge = hasChildren
+                              ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>`
+                              : '';
+                            const badges = hasChecklistItems(i)
+                              ? `<div class="flex items-center gap-1">${childBadge}${checklistBadgeHtml(i, 'margin:0;')}</div>`
+                              : childBadge;
                             return `
                         <div class="board-card" draggable="${!isShareLink()}" data-issue-key="${esc(i.issue_key)}">
                           <div class="flex justify-between items-center" style="margin-bottom:6px;">
@@ -115,7 +122,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                               ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}
                               ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
                             </div>
-                            ${hasChildren ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>` : ''}
+                            ${badges}
                           </div>
                           ${
                             i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)

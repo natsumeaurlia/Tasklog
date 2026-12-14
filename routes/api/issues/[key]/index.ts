@@ -2,6 +2,7 @@ import { and, count, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { applyPeopleHydration, hydrateIssuesWithPeople, peopleHydrationStatements } from '#server/assignees.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
+import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
 import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { deleteStoredFiles } from '#server/files.ts';
@@ -127,10 +128,11 @@ export const GET = defineHandler(async (c) => {
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
     env.DB.prepare(
-      `SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
+      `WITH page AS (SELECT id FROM issues WHERE parent_issue_id = ?)
+       SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color,
               u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
-              cu.name as creator_name, c.name as category_name, ${CATEGORIES_JSON_COLUMN}, m.name as milestone_name
+              cu.name as creator_name, c.name as category_name, ${CATEGORIES_JSON_COLUMN}, m.name as milestone_name, ${CHECKLIST_COUNT_COLUMNS}
        FROM issues i
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
@@ -138,9 +140,10 @@ export const GET = defineHandler(async (c) => {
        LEFT JOIN users cu ON cu.id = i.created_by
        LEFT JOIN categories c ON c.id = i.category_id
        LEFT JOIN milestones m ON m.id = i.milestone_id
+       ${CHECKLIST_COUNTS_JOIN}
        WHERE i.parent_issue_id = ? AND ${visible.sql}
        ORDER BY i.key_id ASC`
-    ).bind(issue.id, ...visible.params),
+    ).bind(issue.id, issue.id, ...visible.params),
     env.DB.prepare(
       `SELECT a.*, u.name as uploader_name
        FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
@@ -169,6 +172,7 @@ export const GET = defineHandler(async (c) => {
        WHERE r.related_issue_id = ? AND r.issue_id != r.related_issue_id AND ${visible.sql}`
     ).bind(issue.id, ...visible.params, issue.id, ...visible.params),
   ];
+  const checklistIdx = stmts.push(checklistsStatement(env.DB, issue.id)) - 1;
   const muteIdx =
     stmts.push(
       env.DB.prepare('SELECT 1 AS muted FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id)
@@ -203,6 +207,7 @@ export const GET = defineHandler(async (c) => {
   const starRow = starCount.rows(batchRes[5]).at(0);
   const ghEvents = events.rows(batchRes[6]);
   const relations = batchRes[7].results as RelationItem[];
+  const checklists = checklistsFromResult(batchRes[checklistIdx]);
   const isMuted = batchRes[muteIdx].results.length > 0;
   const parent =
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
@@ -225,6 +230,7 @@ export const GET = defineHandler(async (c) => {
       change_log: safeJsonParse(cm.change_log_json, []),
     })),
     children: hydratedChildren,
+    checklists,
     parent,
     attachments: listedFiles(c, attachments, hydratedDetail.description, ...comments.map((cm) => cm.content)),
     watchers: user.link ? [] : watcherList,

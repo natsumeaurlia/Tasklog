@@ -96,7 +96,7 @@ describe('an account registered before addresses were checked this strictly', ()
   it('still links to the same person in an imported project', async () => {
     const { env, sqlite, sato, admin } = await legacyHarness();
     const importer = sqlite.prepare('SELECT * FROM users WHERE id = ?').get(admin) as unknown as AuthUser;
-    const links = await linkBundleUsers(env.DB, importer, [{ ref: 'u1', name: '佐藤', email: LEGACY, role: 'member' }]);
-    assert.equal(links.byRef.get('u1'), sato);
+    const links = await linkBundleUsers(env.DB, importer, [[{ ref: 'u1', name: '佐藤', email: LEGACY, role: 'member' }]]);
+    assert.equal(links.byBundle[0].get('u1'), sato);
   });
 });

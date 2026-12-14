@@ -21,6 +21,12 @@ const ORIGIN = 'http://localhost:8787';
 // Every control that calls a route a link may not call, or opens a page a link may not open.
 const HIDDEN = [
   '#watch-issue-btn',
+  '[data-cl-add]',
+  '[data-cl-item-form]',
+  '[data-cl-rename]',
+  '[data-cl-del]',
+  '[data-cl-item-edit]',
+  '[data-cl-item-del]',
   '#mute-issue-btn',
   '#share-issue-btn',
   '#save-filter-btn',
@@ -118,6 +124,8 @@ describe('the project share entry', () => {
     const admin = { 'X-API-Key': seededApiKey(sqlite, 'admin') };
     const call = (method: string, url: string, body?: unknown) => app.request(url, { method, headers: admin, body });
     const issueId = (await call('GET', '/api/issues/TASK-1')).data.issue.id;
+    const list = (await call('POST', '/api/issues/TASK-1/checklists', { title: 'Tasks' })).data.checklist;
+    await call('POST', `/api/issues/TASK-1/checklists/${list.id}/items`, { content: 'Task' });
     await call('POST', '/api/issues/TASK-1/comments', { content: 'a comment' });
     await call('POST', '/api/issues/TASK-1/relations', { related_issue_key: 'TASK-2' });
     await call('POST', '/api/projects/TASK/files/upload', { filename: 'a.txt', content_base64: 'eA==', issue_id: issueId });
@@ -192,6 +200,7 @@ describe('the project share entry', () => {
         ['false']
       );
       await render('issue-detail', 'renderIssueDetail', 'TASK-1', '/view/TASK-1');
+      assert.equal(main.querySelector('[data-cl-check]')!.hasAttribute('disabled'), true);
       const status = main.querySelector('#inline-status-btn')!;
       assert.deepEqual([status.hasAttribute('disabled'), status.hasAttribute('title')], [true, false]);
       assert.match(String(status.getAttribute('style')), /cursor:default;/);
