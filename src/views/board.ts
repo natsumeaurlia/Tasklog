@@ -10,6 +10,7 @@ import {
   isOverdue,
   flameIconHtml,
   optionsHtml,
+  isShareLink,
   categoryNamesHtml,
   type ApiData,
   type ApiError,
@@ -75,7 +76,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
           <label for="b-assignee">担当者</label>
           <div class="assignee-filter-wrap">
             <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.members, filter.assigneeId)}</select>
-            <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" title="自分が担当">${ICONS.me}</button>
+            <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
           </div>
         </div>
       </div>
@@ -95,7 +96,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                     <span class="board-count-pill">${cards.length}</span>
                   </div>
                   <div class="flex items-center gap-1">
-                    <button type="button" class="icon-btn" style="width:26px;height:26px;" data-quick-add-st="${s.id}" title="この列に課題をクイック追加">${ICONS.plus}</button>
+                    <button type="button" class="icon-btn" style="width:26px;height:26px;" data-needs="member" data-quick-add-st="${s.id}" title="この列に課題をクイック追加">${ICONS.plus}</button>
                   </div>
                 </div>
                 <div class="board-col-body" data-drop-status="${s.id}">
@@ -114,7 +115,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                               ? `<div class="flex items-center gap-1">${childBadge}${checklistBadgeHtml(i, 'margin:0;')}</div>`
                               : childBadge;
                             return `
-                        <div class="board-card" draggable="true" data-issue-key="${esc(i.issue_key)}">
+                        <div class="board-card" draggable="${!isShareLink()}" data-issue-key="${esc(i.issue_key)}">
                           <div class="flex justify-between items-center" style="margin-bottom:6px;">
                             <div class="flex items-center gap-2">
                               <span class="pill pill-type-board" style="--pill:${safeColor(i.issue_type_color, '#1C7ED6')}">${esc(i.issue_type_name || 'タスク')}</span>
@@ -219,7 +220,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
     });
 
     // Drag & drop
-    container.querySelectorAll<HTMLElement>('.board-card[draggable="true"]').forEach((card) => {
+    container.querySelectorAll<HTMLElement>('.board-card[data-issue-key]').forEach((card) => {
       card.onclick = () => navigate(`/view/${card.dataset.issueKey}`);
       card.ondragstart = (e: DragEvent) => {
         draggedIssueKey = card.dataset.issueKey!;

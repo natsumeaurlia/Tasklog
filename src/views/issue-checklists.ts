@@ -1,4 +1,4 @@
-import { api, esc, formatDateWithTime, optionsHtml, toast, type ApiData, type ApiError } from '../api.ts';
+import { api, esc, isShareLink, formatDateWithTime, optionsHtml, toast, type ApiData, type ApiError } from '../api.ts';
 
 interface EditInitial {
   id: number;
@@ -54,13 +54,13 @@ function itemHtml({ editing, members, pendingChecks }: Section, it: ApiData): st
     .join(' / ');
   return `<div class="flex justify-between items-center gap-2" style="padding:6px 16px;">
     <label class="flex items-center gap-2" style="flex:1;min-width:0;cursor:pointer;">
-      <input type="checkbox" id="cl-check-${it.id}" data-cl-check="${it.id}" ${checked ? 'checked' : ''} />
+      <input type="checkbox" id="cl-check-${it.id}" data-cl-check="${it.id}" ${isShareLink() ? 'disabled' : ''} ${checked ? 'checked' : ''} />
       <span style="${checked ? 'text-decoration:line-through;color:#888;' : ''}word-break:break-word;">${esc(it.content)}</span>
     </label>
     <div class="flex items-center gap-2" style="flex-shrink:0;">
       ${side ? `<span class="text-xs text-muted">${side}</span>` : ''}
-      <button type="button" class="btn btn-xs" data-cl-item-edit="${it.id}">編集</button>
-      <button type="button" class="btn btn-xs" data-cl-item-del="${it.id}">削除</button>
+      <button type="button" class="btn btn-xs" data-needs="member" data-cl-item-edit="${it.id}">編集</button>
+      <button type="button" class="btn btn-xs" data-needs="member" data-cl-item-del="${it.id}">削除</button>
     </div>
   </div>`;
 }
@@ -75,11 +75,11 @@ function listHtml(section: Section, list: ApiData): string {
           <button type="button" class="btn btn-xs" data-cl-cancel>キャンセル</button>
         </form>`
       : `<div class="flex items-center gap-2" style="min-width:0;"><strong style="word-break:break-word;">${esc(list.title)}</strong><span class="board-count-pill">${doneCount(list)}/${items.length}</span></div>
-        <div class="flex items-center gap-2" style="flex-shrink:0;"><button type="button" class="btn btn-xs" data-cl-rename="${list.id}">名前を変更</button><button type="button" class="btn btn-xs" data-cl-del="${list.id}">削除</button></div>`;
+        <div class="flex items-center gap-2" style="flex-shrink:0;"><button type="button" class="btn btn-xs" data-needs="member" data-cl-rename="${list.id}">名前を変更</button><button type="button" class="btn btn-xs" data-needs="member" data-cl-del="${list.id}">削除</button></div>`;
   return `<div style="border-bottom:1px solid #ececec;padding-bottom:6px;">
     <div class="flex justify-between items-center gap-2" style="padding:8px 16px;">${head}</div>
     ${items.map((it) => itemHtml(section, it)).join('')}
-    <form class="flex items-center gap-2" id="cl-items-${list.id}" data-cl-item-form="${list.id}" style="padding:6px 16px;">
+    <form class="flex items-center gap-2" id="cl-items-${list.id}" data-needs="member" data-cl-item-form="${list.id}" style="padding:6px 16px;">
       <input class="form-control" name="content" placeholder="項目を追加" maxlength="1000" required style="flex:1;" aria-label="追加する項目" />
       <button type="submit" class="btn btn-xs">追加</button>
     </form>
@@ -102,7 +102,7 @@ function render(section: Section, forms = [...section.host.querySelectorAll('for
   host.innerHTML = empty
     ? ''
     : `<div class="card mb-3">
-        <div class="card-header"><span>チェックリスト</span>${adding ? '' : '<button type="button" class="btn btn-xs" data-cl-add>+ チェックリストを追加</button>'}</div>
+        <div class="card-header"><span>チェックリスト</span>${adding ? '' : '<button type="button" class="btn btn-xs" data-needs="member" data-cl-add>+ チェックリストを追加</button>'}</div>
         ${checklists.map((list) => listHtml(section, list)).join('')}${adding ? ADD_FORM : ''}
       </div>`;
   for (const form of forms) host.querySelector(`#${form.id}`)?.replaceWith(form);

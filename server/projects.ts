@@ -17,6 +17,7 @@ import type { AuthUser, ProjectRow, RequestBody, UserRole } from './types.ts';
  * everyone else holds the role of their `project_members` row, and null means no access.
  */
 export async function projectRole(db: D1Database, user: AuthUser, projectId: number): Promise<UserRole | null> {
+  if (user.link) return user.link.project_id === projectId ? 'guest' : null;
   if (user.role === 'admin') return 'admin';
   const row = await db
     .prepare('SELECT role FROM project_members WHERE project_id = ? AND user_id = ?')
@@ -90,6 +91,7 @@ export function visibleInternalWhere(user: AuthUser, projectCol: SQLWrapper, int
 }
 
 export function visibleProjectsWhere(user: AuthUser, column: SQLWrapper): SQL {
+  if (user.link) return eq(column, user.link.project_id);
   if (user.role === 'admin') return sql`1 = 1`;
   return inArray(
     column,
@@ -392,15 +394,15 @@ export async function deleteProjectResource(
   c: CloudContext,
   guard: ProjectGuard,
   table: string,
-  { idCol = 'id', checkZeroId = false }: { idCol?: string; checkZeroId?: boolean } = {}
+  { idCol = 'id', checkZeroId = false, notFoundMessage }: { idCol?: string; checkZeroId?: boolean; notFoundMessage?: string } = {}
 ): Promise<Response> {
   if (guard.denied) return guard.denied;
   const id = digitsParam(c, 'id');
-  if (id === null || (checkZeroId && !Number(id))) return apiNotFound(c);
+  if (id === null || (checkZeroId && !Number(id))) return notFoundMessage ? error(notFoundMessage, 404) : apiNotFound(c);
   const remove = c.env.DB.prepare(`DELETE FROM ${table} WHERE ${idCol} = ? AND project_id = ?`).bind(Number(id), guard.project.id);
   if (table !== 'statuses' && table !== 'categories') {
-    await remove.run();
-    return json({ ok: true });
+    const res = await remove.run();
+    return notFoundMessage && !res.meta.changes ? error(notFoundMessage, 404) : json({ ok: true });
   }
   const before = table === 'categories' ? categoryRemovalStatements(c.env.DB, guard.project.id, Number(id), guard.user.id, nowSql()) : [];
   const results = await c.env.DB.batch([...before, remove, listStatement(c.env.DB, table, guard.project.id)]);

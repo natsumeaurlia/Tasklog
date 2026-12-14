@@ -307,8 +307,8 @@ describe('issue checklists', () => {
         },
         {
           project: { project_key: 'MC', name: 'C' },
-          users: [{ ref: 'u1', name: '佐藤', email: 'sato@tasklog.example', role: 'member' }],
-          issues: [{ key_id: 1, summary: 'c', checklists: [{ title: 'L', items: [{ content: 'i3', checked: '1', assignee_ref: 'u1' }] }] }],
+          users: [{ ref: 'u2', name: '佐藤', email: 'sato@tasklog.example', role: 'member' }],
+          issues: [{ key_id: 1, summary: 'c', checklists: [{ title: 'L', items: [{ content: 'i3', checked: '1', assignee_ref: 'u2' }] }] }],
         },
       ],
     });
@@ -354,16 +354,20 @@ describe('issue checklists', () => {
     }
   });
 
-  it('imports each item under its own checklist, a repeated ref by its first row, and a ref that is no text as nobody', async () => {
+  it('keeps checklist items together, rejects ambiguous refs and ignores non-scalar assignee refs', async () => {
     const { DB, sqlite, req, userId } = await workspace();
     const bundle = (key: string, checklists: unknown[]) => ({
       project: { project_key: key, name: key },
-      users: [
-        { ref: 'u1', name: '田中', email: 'tanaka@tasklog.example', role: 'member', project_role: null },
-        { ref: 'u1', name: '佐藤', email: 'sato@tasklog.example', role: 'member', project_role: 'member' },
-      ],
+      users: [{ ref: 'u1', name: '田中', email: 'tanaka@tasklog.example', role: 'member', project_role: null }],
       issues: [{ key_id: 1, summary: 'a', checklists }],
     });
+    const conflict = bundle('AMBIGUOUS', []);
+    const ambiguous = await req('/api/migration/json/import', 'POST', {
+      ...conflict,
+      users: [...conflict.users, { ref: 'u1', name: '佐藤', email: 'sato@tasklog.example', role: 'member' }],
+    });
+    assert.equal(ambiguous.status, 400);
+    assert.equal(ambiguous.data.error.code, 'IMPORT_FAILED');
     let batches = 0;
     const batch = DB.batch.bind(DB);
     DB.batch = (statements) => (batches++, batch(statements));

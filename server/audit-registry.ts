@@ -124,6 +124,8 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'PATCH /api/projects/:key/categories/:id': settingUpdated('カテゴリーを更新', 'カテゴリー', 'category'),
   'PUT /api/projects/:key/statuses/order': proj('状態を並べ替え'),
   'PUT /api/projects/:key/categories/order': proj('カテゴリーを並べ替え'),
+  'POST /api/projects/:key/shares': proj('プロジェクト共有リンクを作成', (s) => inProject(s, numbered('共有リンク', s.result?.link?.id))),
+  'DELETE /api/projects/:key/shares/:id': proj('プロジェクト共有リンクを削除', (s) => inProject(s, numbered('共有リンク', s.params.id))),
 
   'POST /api/projects/:key/issues': issueEntry('課題を追加'),
   'PATCH /api/issues/:key': issueEntry('課題を更新'),

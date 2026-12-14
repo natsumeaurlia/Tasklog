@@ -1,11 +1,39 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Hono } from 'hono';
 import type { Handler, MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import type { Env } from '../../server/types.ts';
+import { routePattern } from '../../spec/routes.ts';
 import { createBackgroundContext } from './memory-db.ts';
 
-const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
-type RouteModule = Partial<Record<(typeof METHODS)[number], unknown>>;
+export const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+export type RouteModule = Partial<Record<(typeof METHODS)[number], unknown>>;
+
+// Of two routes that match a URL, a fixed segment answers before `:param`, which answers before `*` or `:rest{.+}`.
+const routeRank = (pattern: string) =>
+  pattern
+    .split('/')
+    .map((s) => (s === '*' || s.endsWith('{.+}') ? 2 : s.startsWith(':') ? 1 : 0))
+    .join('');
+
+/** The router pattern of a file under `routes/`, or null for one the router leaves out. */
+export function routeFilePattern(file: string): string | null {
+  if (!/\.(ts|tsx|js|jsx|mts|mjs)$/.test(file) || file.split('/').some((s) => /^[_.]/.test(s))) return null;
+  return routePattern(file.replace(/(\.(dev|prod))?\.\w+$/, '.ts'));
+}
+
+/** Every route module under `routes/api`, keyed by its router pattern and ordered from most to least specific. */
+export async function loadApiRoutes(): Promise<Record<string, RouteModule>> {
+  const apiDir = path.join(import.meta.dirname, '../../routes/api');
+  const entries = await Promise.all(
+    fs.readdirSync(apiDir, { recursive: true, encoding: 'utf8' }).flatMap((file) => {
+      const pattern = routeFilePattern(`api/${file.split(path.sep).join('/')}`);
+      return pattern ? [import(path.join(apiDir, file)).then((module: RouteModule) => [pattern, module] as const)] : [];
+    })
+  );
+  return Object.fromEntries(entries.sort(([a], [b]) => routeRank(a).localeCompare(routeRank(b))));
+}
 
 export interface RouteResponse {
   status: number;
@@ -14,7 +42,7 @@ export interface RouteResponse {
 }
 
 export interface RouteApp {
-  /** Sends a request, with a URLSearchParams body as a form and any other body as JSON, and waits for the background work it scheduled. */
+  /** Sends a request, with a URLSearchParams or FormData body as a form and any other body as JSON, and waits for the background work it scheduled. */
   request(path: string, options?: { method?: string; body?: unknown; headers?: Record<string, string> }): Promise<RouteResponse>;
 }
 
@@ -40,8 +68,8 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
   return {
     async request(path, options = {}) {
       const headers = { ...options.headers };
-      let body: URLSearchParams | string | undefined;
-      if (options.body instanceof URLSearchParams) {
+      let body: URLSearchParams | FormData | string | undefined;
+      if (options.body instanceof URLSearchParams || options.body instanceof FormData) {
         body = options.body;
       } else if (options.body !== undefined) {
         headers['Content-Type'] ??= 'application/json';

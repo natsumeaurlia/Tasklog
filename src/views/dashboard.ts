@@ -104,7 +104,7 @@ export function renderActivityList(activities: ApiData[] | null | undefined, new
                       ? `<a href="/view/${esc(a.issue_key)}" data-nav="/view/${esc(a.issue_key)}" class="btn-circle" style="width:26px;height:26px;" title="コメントを見る">${ICONS.comment}</a>`
                       : ''
                   }
-                  <button type="button" class="star-btn ${a.star_count > 0 ? 'starred' : ''}" data-star-type="activity" data-star-id="${a.id}" title="スターを付ける">
+                  <button type="button" class="star-btn ${a.star_count > 0 ? 'starred' : ''}" data-star-type="activity" data-needs="member" data-star-id="${a.id}" title="スターを付ける">
                     ${a.star_count > 0 ? ICONS.starFilled : ICONS.star} <span>${a.star_count || 0}</span>
                   </button>
                 </div>

@@ -21,6 +21,7 @@ import { CUSTOM_FIELD_TYPE_LABELS } from './custom-fields.ts';
 import { renderRecurringIssuesPanel } from './recurring-issues.ts';
 import { bindSettingsLists, categorySettingsHtml, readProject, statusTableHtml } from './settings-lists.ts';
 import '../css/apikeys.css';
+import '../css/share.css';
 
 const PROJECT_FEATURES: [string, string][] = [
   ['chart_enabled', 'チャートを使用する（ガントチャート・バーンダウンチャート）'],
@@ -51,6 +52,7 @@ export async function renderProjectSettings(
     { id: 'recurring', label: '繰り返しタスク' },
     { id: 'custom', label: 'カスタム属性' },
     { id: 'integrations', label: 'インテグレーション / Webhook' },
+    { id: 'share', label: '共有リンク' },
     { id: 'migration', label: 'インポート・エクスポート' },
   ];
 
@@ -496,9 +498,10 @@ export async function renderProjectSettings(
       };
     });
 
-    if (tab === 'recurring') {
-      const pane = container.querySelector<HTMLElement>('.settings-content-pane');
-      if (pane) await renderRecurringIssuesPanel(pane, projectKey, meta);
+    if (tab === 'recurring' || tab === 'share') {
+      const pane = container.querySelector<HTMLElement>('.settings-content-pane')!;
+      if (tab === 'recurring') await renderRecurringIssuesPanel(pane, projectKey, meta);
+      else await renderProjectSharesPanel(pane, projectKey);
       return;
     }
 
@@ -673,14 +676,18 @@ export async function renderProjectSettings(
     const jsonInput = container.querySelector<HTMLInputElement>('#mig-json-file');
     if (jsonInput) {
       jsonInput.onchange = async (e: Event) => {
-        const file = (e.target as HTMLInputElement).files?.[0];
+        const input = e.target as HTMLInputElement;
+        const file = input.files?.[0];
         if (!file) return;
+        // Picking the same file again, after an import that was refused, has to fire this handler again.
+        input.value = '';
         try {
           const parsed = JSON.parse(await file.text());
           const exported = exportedUsersOf(parsed);
-          const userLinks = exported.length > 0 ? await chooseUserLinks(exported) : {};
-          if (!userLinks) return;
-          const res = await api('/api/migration/json/import', { method: 'POST', body: { ...parsed, user_links: userLinks } });
+          const picked =
+            exported.length > 0 ? await chooseUserLinks(exported) : { userLinks: {}, expectedUserLinks: {}, overrideUserLinks: [] };
+          if (!picked) return;
+          const res = await api('/api/migration/json/import', { method: 'POST', body: importRequestBody(parsed, picked) });
           if (res.multiProject) {
             const invited = res.users?.invited ? `（招待待ち ${res.users.invited}人）` : '';
             toast(`${res.projects.length}プロジェクトを一括インポートしました！${invited}`);
@@ -728,6 +735,107 @@ export async function renderProjectSettings(
   await load();
 }
 
+function showProjectShareUrl(url: string, withPassword: boolean): void {
+  // Keep every one-time URL in its own top-layer dialog so a slow response never replaces another URL or open modal.
+  let dlg = document.querySelector<HTMLDialogElement>('#pshare-result-dialog[open]');
+  if (!dlg) {
+    dlg = document.createElement('dialog');
+    dlg.id = 'pshare-result-dialog';
+    dlg.className = 'tasklog-dialog';
+    dlg.setAttribute('closedby', 'any');
+    dlg.innerHTML = `
+      <div class="modal-header">
+        <h1>共有リンクを作成しました</h1>
+        <button type="button" class="icon-btn" id="pshare-result-close" aria-label="閉じる">${ICONS.close}</button>
+      </div>
+      <div class="modal-body"><div class="share-modal-body" id="pshare-result-list"></div></div>
+    `;
+    dlg.addEventListener('close', () => dlg!.remove());
+    dlg.querySelector<HTMLElement>('#pshare-result-close')!.onclick = () => dlg!.close();
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+  const box = document.createElement('div');
+  box.className = 'share-url-box';
+  box.innerHTML = `
+    <strong style="font-size:12px;color:#334155;">共有URL</strong>
+    <div class="share-url-row">
+      <input class="form-control" readonly value="${esc(url)}" aria-label="共有URL" />
+      <button type="button" class="btn btn-sm">${ICONS.copy} コピー</button>
+    </div>
+    <div class="text-xs text-muted">このURLは今だけ表示されます。閉じると再表示できません。${withPassword ? 'パスワードは別の方法で伝えてください。' : ''}</div>
+  `;
+  box.querySelector<HTMLElement>('button')!.onclick = () => void copyText(url, '共有URLをコピーしました');
+  dlg.querySelector<HTMLElement>('#pshare-result-list')!.appendChild(box);
+}
+
+async function renderProjectSharesPanel(pane: HTMLElement, projectKey: string): Promise<void> {
+  const sharesPath = `/api/projects/${encodeURIComponent(projectKey)}/shares`;
+  const { links }: { links: ApiData[] } = await api(sharesPath);
+  const rows = links
+    .map(
+      (l) => `<tr>
+        <td class="text-xs text-muted">#${l.id}</td>
+        <td class="text-sm">${l.has_password ? `${ICONS.lock} パスワード` : 'リンクを知っている全員'}</td>
+        <td class="text-xs text-muted">${esc(l.created_by_name || '')}<br>${esc(formatDateTime(l.created_at).slice(0, 16))}</td>
+        <td><button type="button" class="btn btn-xs share-btn-danger" data-unshare="${l.id}">${ICONS.trash} 削除</button></td>
+      </tr>`
+    )
+    .join('');
+  pane.innerHTML = `
+    <h2 style="margin:0 0 12px;font-size:17px;">共有リンク</h2>
+    <p class="text-xs text-muted" style="margin-top:0;">ログインせずにこのプロジェクトを閲覧できる URL を作ります。URL は作成した直後にだけ表示されます。</p>
+    <form id="add-share-form" class="card card-body mb-3 share-toggle-list" style="max-width:820px;">
+      <div class="form-label">開ける人</div>
+      <label class="share-toggle-item"><input type="radio" name="access" value="open" checked /><span>リンクを知っている全員</span></label>
+      <label class="share-toggle-item"><input type="radio" name="access" value="password" /><span>パスワードを知っている人</span></label>
+      <input class="form-control" type="password" name="password" placeholder="パスワード（8〜128文字）" maxlength="128" autocomplete="new-password" style="max-width:320px;" hidden />
+      <div><button type="submit" class="btn btn-primary btn-sm">${ICONS.link} 共有リンクを作成</button></div>
+    </form>
+    ${
+      links.length
+        ? `<table class="data-table" style="max-width:820px;border:1px solid #e5e5e5;">
+            <thead><tr><th style="width:60px;">ID</th><th>開ける人</th><th>作成者 / 作成日</th><th style="width:90px;"></th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>`
+        : '<div class="text-xs text-muted">共有リンクはまだありません。</div>'
+    }
+  `;
+  const form = pane.querySelector<HTMLFormElement>('#add-share-form')!;
+  const locked = () => (form.elements.namedItem('access') as RadioNodeList).value === 'password';
+  form.onchange = () => {
+    form.password.hidden = !locked();
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const withPassword = locked();
+    const button = form.querySelector('button')!;
+    const userId = state.user?.id;
+    button.disabled = true;
+    try {
+      const created = await api(sharesPath, { method: 'POST', body: withPassword ? { password: form.password.value } : {} });
+      if (state.user?.id !== userId) return;
+      showProjectShareUrl(`${location.origin}/${created.share_path}`, withPassword);
+      await renderProjectSharesPanel(pane, projectKey);
+    } catch (err) {
+      button.disabled = false;
+      toast((err as Error).message, 'error');
+    }
+  };
+  pane.querySelectorAll<HTMLElement>('[data-unshare]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('この共有リンクを削除しますか？URLを知っている人も開けなくなります。')) return;
+      try {
+        await api(`${sharesPath}/${btn.dataset.unshare}`, { method: 'DELETE' });
+        toast('共有リンクを削除しました');
+        await renderProjectSharesPanel(pane, projectKey);
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    };
+  });
+}
+
 /** A person an export file names, as the user-linking dialog lists them. */
 interface ExportedUser {
   ref: string;
@@ -735,25 +843,53 @@ interface ExportedUser {
   email: string;
 }
 
-function exportedUsersOf(parsed: ApiData): ExportedUser[] {
+export function exportedUsersOf(parsed: ApiData): ExportedUser[] {
   const bundles: ApiData[] = Array.isArray(parsed?.projects) ? parsed.projects : [parsed];
   const byRef = new Map<string, ExportedUser>();
   for (const bundle of bundles) {
-    for (const u of Array.isArray(bundle?.users) ? bundle.users : []) {
-      const ref = String(u?.ref ?? '');
-      if (!ref || byRef.has(ref)) continue;
-      byRef.set(ref, { ref, name: String(u.name || ref), email: String(u.email || '').toLowerCase() });
+    for (const list of [bundle?.users, bundle?.space_admins, bundle?.authors]) {
+      if (!Array.isArray(list)) continue;
+      for (const u of list) {
+        const ref = String(u?.ref ?? '').trim();
+        if (!ref || byRef.has(ref)) continue;
+        byRef.set(ref, {
+          ref,
+          name: String(u.name || ref),
+          email: String(u.email || '')
+            .trim()
+            .toLowerCase(),
+        });
+      }
     }
   }
   return [...byRef.values()];
 }
 
+export interface ChosenUserLinks {
+  userLinks: Record<string, number | null>;
+  expectedUserLinks: Record<string, number>;
+  overrideUserLinks: string[];
+}
+
+export function importRequestBody(parsed: ApiData, picked: ChosenUserLinks): ApiData {
+  return {
+    ...parsed,
+    user_links: picked.userLinks,
+    expected_user_links: picked.expectedUserLinks,
+    override_user_links: picked.overrideUserLinks,
+  };
+}
+
+// The server invites only an address of this shape (`validEmail` in server/users.ts).
+const INVITABLE_EMAIL = /^[^\s@]+@[^\s@]+$/;
+
 /**
  * Asks which Tasklog user each exported user stands for, preselecting the user with the same email address.
- * Resolves to the import's `user_links` (a user id, or null for no link; a ref left out gets an invite-pending
- * account), or to null when the dialog is closed without importing.
+ * Returns explicit `userLinks` overrides, `overrideUserLinks` refs switched to another account in the dialog,
+ * and `expectedUserLinks` for untouched email matches shown in the dialog (unmatched refs are linked by email
+ * server-side or invited when missing), or null when cancelled.
  */
-async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string, number | null> | null> {
+export async function chooseUserLinks(exported: ExportedUser[]): Promise<ChosenUserLinks | null> {
   const admin = isSpaceAdmin();
   const [active, invited] = await Promise.all([
     api('/api/users'),
@@ -765,8 +901,9 @@ async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string,
   ];
   const rows = exported
     .map((u) => {
-      const match = candidates.find((cand) => u.email && cand.email.toLowerCase() === u.email);
-      const canInvite = admin && !!u.email && !match;
+      const normalizedEmail = (u.email || '').trim().toLowerCase();
+      const match = candidates.find((cand) => normalizedEmail && cand.email.trim().toLowerCase() === normalizedEmail);
+      const canInvite = admin && INVITABLE_EMAIL.test(normalizedEmail) && !match;
       const options = [
         canInvite ? '<option value="invite" selected>招待待ちとして追加</option>' : '',
         `<option value="none" ${!match && !canInvite ? 'selected' : ''}>割り当てない（担当者なし）</option>`,
@@ -776,8 +913,8 @@ async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string,
         ),
       ].join('');
       return `<tr>
-          <td><div>${esc(u.name)}</div><div class="text-xs text-muted">${esc(u.email)}</div></td>
-          <td><select class="form-control" data-user-ref="${esc(u.ref)}">${options}</select></td>
+          <td><div>${esc(u.name)}</div><div class="text-xs text-muted">${esc(normalizedEmail)}</div></td>
+          <td><select class="form-control" data-user-ref="${esc(u.ref)}" data-default-id="${match ? match.id : ''}">${options}</select></td>
         </tr>`;
     })
     .join('');
@@ -804,14 +941,23 @@ async function chooseUserLinks(exported: ExportedUser[]): Promise<Record<string,
         });
         dlg.querySelector<HTMLElement>('#user-links-cancel')!.onclick = close;
         dlg.querySelector<HTMLElement>('#user-links-submit')!.onclick = () => {
-          const links: Record<string, number | null> = {};
+          const userLinks: Record<string, number | null> = Object.create(null);
+          const expectedUserLinks: Record<string, number> = Object.create(null);
+          const overrideUserLinks: string[] = [];
           dlg.querySelectorAll<HTMLSelectElement>('[data-user-ref]').forEach((sel) => {
+            const ref = sel.dataset.userRef!;
             if (sel.value === 'invite') return;
-            links[sel.dataset.userRef!] = sel.value === 'none' ? null : Number(sel.value);
+            if (sel.dataset.defaultId && sel.value === sel.dataset.defaultId) {
+              expectedUserLinks[ref] = Number(sel.value);
+              return;
+            }
+            const targetId = sel.value === 'none' ? null : Number(sel.value);
+            userLinks[ref] = targetId;
+            if (targetId !== null) overrideUserLinks.push(ref);
           });
           submitted = true;
           close();
-          resolve(links);
+          resolve({ userLinks, expectedUserLinks, overrideUserLinks });
         };
       }
     );

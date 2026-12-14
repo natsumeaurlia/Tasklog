@@ -185,8 +185,8 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         </label>
         <div class="flex items-center gap-2">
           <span class="text-xs text-muted">チェックした項目の</span>
-          <button type="button" class="btn btn-xs file-act-rename" ${selectedIds.size !== 1 ? 'disabled' : ''}>名前を変更</button>
-          <button type="button" class="btn btn-xs file-act-delete" ${selectedIds.size === 0 ? 'disabled' : ''}>削除</button>
+          <button type="button" class="btn btn-xs file-act-rename" data-needs="member" ${selectedIds.size !== 1 ? 'disabled' : ''}>名前を変更</button>
+          <button type="button" class="btn btn-xs file-act-delete" data-needs="member" ${selectedIds.size === 0 ? 'disabled' : ''}>削除</button>
           <button type="button" class="btn btn-xs file-act-download" ${selectedIds.size === 0 ? 'disabled' : ''}>ダウンロード</button>
           ${canShare ? `<button type="button" class="btn btn-xs file-act-share" ${selectedIds.size === 0 ? 'disabled' : ''}>${ICONS.link} 共有リンクを作成</button>` : ''}
         </div>
@@ -200,8 +200,8 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
             <div style="font-size:15px;font-weight:700;">${crumbHtml}</div>
             <div class="flex gap-2">
               ${canShare ? `<button type="button" class="btn-pill" id="file-share-links">${ICONS.link} 共有リンク</button>` : ''}
-              <button type="button" class="btn-pill" id="file-new-folder">${ICONS.folderPlus} 新しいフォルダ</button>
-              <label class="btn-pill" style="cursor:pointer;">
+              <button type="button" class="btn-pill" id="file-new-folder" data-needs="member">${ICONS.folderPlus} 新しいフォルダ</button>
+              <label class="btn-pill" data-needs="member" style="cursor:pointer;">
                 ${ICONS.filePlus} 新しいファイル
                 <input type="file" id="file-upload-input" style="display:none;" />
               </label>
@@ -297,7 +297,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
                       <option value=""></option>
                       ${optionsHtml(meta?.members || [], uploaderId)}
                     </select>
-                    <button type="button" class="btn-circle ${String(uploaderId) === String(state.user?.id) ? 'active' : ''}" id="files-uploader-me" title="自分が更新">${ICONS.me}</button>
+                    <button type="button" class="btn-circle ${String(uploaderId) === String(state.user?.id) ? 'active' : ''}" id="files-uploader-me" data-needs="member" title="自分が更新">${ICONS.me}</button>
                   </div>
                 </div>
                 <div class="form-group mb-2">

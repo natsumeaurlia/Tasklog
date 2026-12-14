@@ -59,7 +59,7 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare('SELECT * FROM issue_templates WHERE project_id = ? ORDER BY id DESC').bind(project.id),
   ]);
 
-  const memberList = members.results as ProjectMemberItem[];
+  const memberList = user.link ? [] : (members.results as ProjectMemberItem[]);
   const myPinned = memberList.find((m) => m.id === user.id)?.pinned || 0;
 
   return json({
@@ -73,8 +73,8 @@ export const GET = defineHandler(async (c) => {
       ...cf,
       options: safeJsonParse(cf.options_json, []),
     })),
-    githubRepos: githubRepos.results as GithubRepoItem[],
-    templates: templates.results as IssueTemplateRow[],
+    githubRepos: user.link ? [] : (githubRepos.results as GithubRepoItem[]),
+    templates: user.link ? [] : (templates.results as IssueTemplateRow[]),
   });
 });
 

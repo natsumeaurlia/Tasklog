@@ -450,7 +450,10 @@ describe('password policy and sessions', () => {
     const secure = await overHttps.request('/api/auth/login', { method: 'POST', body });
     assert.match(secure.headers.getSetCookie()[0], /^tasklog_session=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=\d+; Secure$/);
     const loggedOut = await overHttps.request('/api/auth/logout', { method: 'POST', headers: { Cookie: sessionCookie(secure) } });
-    assert.deepEqual(loggedOut.headers.getSetCookie(), ['tasklog_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure']);
+    assert.deepEqual(loggedOut.headers.getSetCookie(), [
+      'tasklog_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure',
+      'tasklog_pshare=; Path=/api; Max-Age=0; Secure',
+    ]);
     const plain = await h.login(SATO);
     assert.match(plain.headers.getSetCookie()[0], /; Max-Age=\d+$/);
   });

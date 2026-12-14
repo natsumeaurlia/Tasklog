@@ -5,10 +5,10 @@ import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts'
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN } from '#server/checklists.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody, csvEscape, safeJsonParse } from '#server/http.ts';
-import { IssueValidationError, PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields } from '#server/issues.ts';
+import { IssueValidationError, PRIORITY_MAP, checkIssueInput, createIssue, mergeCustomFields, visibleCommentsSql } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { isGuestRole, requireProject } from '#server/projects.ts';
+import { requireProject } from '#server/projects.ts';
 import { customFields as customFieldsTable } from '#server/schema.ts';
 import { dueTimeOrderSql, resolveTimes } from '#server/time-of-day.ts';
 import type { IssueRow } from '#server/types.ts';
@@ -40,7 +40,6 @@ export const GET = defineHandler(async (c) => {
   const { env, url } = apiContext(c);
   const { denied, user, project, role } = await requireProject(c);
   if (denied) return denied;
-  const commentFilter = isGuestRole(user, role) ? 'AND is_internal = 0' : '';
 
   const sp = url.searchParams;
   const where = ['i.project_id = ?'];
@@ -140,7 +139,8 @@ export const GET = defineHandler(async (c) => {
   const keyword = (sp.get('keyword') || sp.get('q') || '').trim();
   if (keyword) {
     const ftsQuery = buildFtsQuery(keyword, { prefix: true, prefixPhrase: false });
-    if (ftsQuery !== null) {
+    // The index holds every comment, so a link searches only what the fallback below reads.
+    if (ftsQuery !== null && !user.link) {
       await ensureSearchIndexBackfilled(env.DB);
       where.push(
         `i.id IN (
@@ -152,7 +152,9 @@ export const GET = defineHandler(async (c) => {
       );
       params.push(ftsQuery, project.id);
     } else {
-      where.push("(i.issue_key LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' OR i.description LIKE ? ESCAPE '\\')");
+      // A link is not shown the address inbound mail put in a description, so it finds no issue by that description either.
+      const unmailed = user.link ? "AND i.description NOT LIKE '%送信元: %'" : '';
+      where.push(`(i.issue_key LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' OR (i.description LIKE ? ESCAPE '\\' ${unmailed}))`);
       const like = containsLikePattern(keyword);
       params.push(like, like, like);
     }
@@ -177,6 +179,7 @@ export const GET = defineHandler(async (c) => {
   const timeSort = { start_date: `, i.start_time ${orderDir}`, due_date: `, ${dueTimeOrderSql(orderDir)}` }[sortKey] ?? '';
 
   const isCsv = sp.get('format') === 'csv';
+  if (isCsv && user.link) return error('共有リンクからは出力できません', 403, 'FORBIDDEN');
   // A CSV export holds every matching issue; a page of the list holds at most 500.
   const limit = isCsv ? -1 : Math.min(Math.max(Number(sp.get('limit')) || 100, 1), 500);
   const offset = Math.max(Number(sp.get('offset')) || 0, 0);
@@ -302,7 +305,7 @@ export const GET = defineHandler(async (c) => {
               COALESCE(chc.child_count, 0) as child_count,
               COALESCE(chc.child_closed_count, 0) as child_closed_count,
               COALESCE(cmc.comment_count, 0) as comment_count,
-              COALESCE(atc.attachment_count, 0) as attachment_count,
+              ${user.link ? 0 : 'COALESCE(atc.attachment_count, 0)'} as attachment_count,
               COALESCE(src.star_count, 0) as star_count,
               ${CHECKLIST_COUNT_COLUMNS}
          FROM page
@@ -325,8 +328,8 @@ export const GET = defineHandler(async (c) => {
          ) chc ON chc.parent_issue_id = i.id
          LEFT JOIN (
            SELECT issue_id, COUNT(*) as comment_count
-             FROM issue_comments
-             WHERE issue_id IN (SELECT id FROM page) ${commentFilter}
+             FROM issue_comments cm
+             WHERE issue_id IN (SELECT id FROM page) ${visibleCommentsSql(user, role)}
              GROUP BY issue_id
          ) cmc ON cmc.issue_id = i.id
          LEFT JOIN (
