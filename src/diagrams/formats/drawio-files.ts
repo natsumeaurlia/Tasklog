@@ -3,6 +3,7 @@ import { renderPreview } from '../editor-paint.ts';
 import {
   publishDiagramRevision,
   uploadDiagramBlob,
+  uploadDiagramPreviews,
   type DiagramDetail,
   type DiagramInfo,
   type DiagramRevision,
@@ -149,7 +150,7 @@ export function drawioReview(host: HTMLElement, imported: DiagramImport, signal:
       previews.push({
         page_id: page.id,
         name: page.name,
-        preview_blob: await uploadDiagramBlob(diagram.id, 'preview', data.blob),
+        ...(await uploadDiagramPreviews(diagram.id, data)),
         world_bounds: data.bounds,
         pixel_width: data.width,
         pixel_height: data.height,

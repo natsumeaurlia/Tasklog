@@ -1,6 +1,6 @@
 import type { DiagramImport } from './formats/types.ts';
 import { renderMermaidPreview } from './formats/mermaid.ts';
-import { publishDiagramRevision, type PreviewPage, uploadDiagramBlob } from './client.ts';
+import { publishDiagramRevision, type PreviewPage, uploadDiagramPreviews } from './client.ts';
 
 export interface MermaidSnapshot {
   imported: DiagramImport;
@@ -49,9 +49,9 @@ export function publishMermaidSnapshot(
   const pageId = 'p_mermaid';
   const scene = { ...imported.scene, pages: imported.scene.pages.map((page) => ({ ...page, id: pageId })) };
   const manifest = { ...imported.manifest, pages: imported.manifest.pages.map((page) => ({ ...page, pageId })) };
-  return uploadDiagramBlob(diagramId, 'preview', png).then((preview_blob) => {
+  return uploadDiagramPreviews(diagramId, { blob: png, width, height }).then((previews) => {
     const pages: PreviewPage[] = [
-      { page_id: pageId, name: 'Mermaid', preview_blob, world_bounds: [0, 0, width, height], pixel_width: width, pixel_height: height },
+      { page_id: pageId, name: 'Mermaid', ...previews, world_bounds: [0, 0, width, height], pixel_width: width, pixel_height: height },
     ];
     return publishDiagramRevision(diagramId, scene, baseRev, epoch, title, key, pages, 'import', original, manifest);
   });

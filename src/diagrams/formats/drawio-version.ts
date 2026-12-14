@@ -3,7 +3,7 @@ import {
   blobPath,
   commitDiagramRevision,
   prepareDiagramBlobs,
-  uploadDiagramBlob,
+  uploadDiagramPreviews,
   type DiagramBlobs,
   type DiagramInfo,
   type DiagramRevision,
@@ -102,13 +102,13 @@ export function drawioVersion(
     signal.throwIfAborted();
     const page = manifest.pages.at(index);
     if (!page || index !== pages.length || blobs) throw new Error('プレビューの順序が正しくありません。');
-    const preview = await uploadDiagramBlob(id, 'preview', image.blob);
+    const previews = await uploadDiagramPreviews(id, image);
     // XML coordinates and the exported raster have no reliable element-level correspondence.
     // Only page and pixel-region anchors are advertised for an original-format diagram.
     pages.push({
       page_id: page.pageId,
       name: page.name,
-      preview_blob: preview,
+      ...previews,
       world_bounds: [0, 0, image.width, image.height],
       pixel_width: image.width,
       pixel_height: image.height,

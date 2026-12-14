@@ -1,6 +1,6 @@
 import { parseScene } from '../../spec/diagrams/scene.ts';
 import { api } from '../api.ts';
-import { blobPath, diagramsPath, loadOriginal, readDiagram, uploadDiagramBlob } from './client.ts';
+import { blobPath, diagramsPath, loadOriginal, readDiagram, uploadDiagramBlob, uploadDiagramPreviews } from './client.ts';
 import { PageIndex } from './editor-geometry.ts';
 import { renderPreview } from './editor-paint.ts';
 
@@ -26,13 +26,15 @@ export async function finishRoomPreview(id: string, rev: number, seq: number, si
     signal.throwIfAborted();
     const { blob, width, height, bounds, elements } = await renderPreview(new PageIndex(page), load);
     signal.throwIfAborted();
+    const { preview_blob, thumbnail_blob } = await uploadDiagramPreviews(id, { blob, width, height });
     pages.push({
       pageId: page.id,
       name: page.name,
       worldBounds: bounds,
       pixelWidth: width,
       pixelHeight: height,
-      previewId: await uploadDiagramBlob(id, 'preview', blob),
+      previewId: preview_blob,
+      thumbnailId: thumbnail_blob,
       elements: Object.entries(elements).map(([elementId, bounds]) => ({ id: elementId, bounds })),
     });
   }
