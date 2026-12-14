@@ -1,0 +1,410 @@
+{
+  "source": "bdf6ba35d6d2c83af71ecb6c8e910945d1d9b1c6",
+  "sourceDirty": false,
+  "node": "v24.24.0",
+  "bun": "1.4.4",
+  "playwright": "1.62.1",
+  "chromium": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "dpr": 1,
+  "mode": "single",
+  "full": true,
+  "completed": true,
+  "issue": {
+    "baseline": {
+      "files": [
+        "/assets/assignee-ui-BAr4Qbol.js",
+        "/assets/custom-fields-CRVsm4yu.js",
+        "/assets/drafts-C3Xx7Emo.js",
+        "/assets/index-CxixaTJz.js",
+        "/assets/issue-detail-Be5lRYeE.js",
+        "/assets/markdown-D6abRW9j.js"
+      ],
+      "gzip6": 81727,
+      "diagramEntries": [],
+      "diagramCalls": 0
+    },
+    "current": {
+      "files": [
+        "/assets/assignee-ui-CJLE1mVS.js",
+        "/assets/custom-fields-BCWXK0od.js",
+        "/assets/drafts-C-Ytv2jX.js",
+        "/assets/index-BnBb5JEP.js",
+        "/assets/issue-detail-7RJHQlqm.js",
+        "/assets/markdown-D_R6KMBD.js"
+      ],
+      "gzip6": 83220,
+      "diagramEntries": [],
+      "diagramCalls": 0
+    },
+    "delta": 1493
+  },
+  "blank": {
+    "cold": {
+      "count": 1,
+      "p50": 66.6,
+      "p95": 66.6,
+      "max": 66.6
+    },
+    "warm": {
+      "count": 5,
+      "p50": 40.4,
+      "p95": 45.9,
+      "max": 45.9
+    },
+    "extra": {
+      "files": ["/assets/editor-B9wtlmRj.js"],
+      "gzip6": 23337,
+      "diagramEntries": ["src/diagrams/editor.ts"]
+    },
+    "total": {
+      "files": ["/assets/client-D6kwA-Ts.js", "/assets/diagrams-8XbTghUE.js", "/assets/editor-B9wtlmRj.js", "/assets/index-BnBb5JEP.js"],
+      "gzip6": 67067,
+      "diagramEntries": ["src/diagrams/editor.ts", "src/views/diagrams.ts"]
+    },
+    "inserted": true
+  },
+  "smallEmbeds": {
+    "initial": {
+      "batches": [2],
+      "previews": 2,
+      "loaded": 2
+    },
+    "batches": [2, 8],
+    "previews": 10,
+    "sourceManifestAssetCalls": 0,
+    "widths": [1120],
+    "previewBytes": {
+      "count": 10,
+      "p50": 13822,
+      "p95": 13822,
+      "max": 13822
+    },
+    "extra": {
+      "files": ["/assets/embeds-DUBvjhqY.js"],
+      "gzip6": 1248,
+      "diagramEntries": ["src/diagrams/embeds.ts"]
+    }
+  },
+  "saves": [
+    {
+      "elements": 2500,
+      "sourceBytes": 321824,
+      "saveMs": 544,
+      "sourceMatched": true
+    },
+    {
+      "elements": 12500,
+      "sourceBytes": 1632863,
+      "saveMs": 1457,
+      "sourceMatched": true
+    },
+    {
+      "elements": 20000,
+      "sourceBytes": 2623395,
+      "saveMs": 2185,
+      "sourceMatched": true
+    }
+  ],
+  "normalEmbeds": {
+    "initial": {
+      "batches": [2],
+      "previews": 2,
+      "loaded": 2
+    },
+    "batches": [2, 8],
+    "previews": 10,
+    "sourceManifestAssetCalls": 0,
+    "widths": [4096],
+    "previewBytes": {
+      "count": 10,
+      "p50": 1712740,
+      "p95": 1712740,
+      "max": 1712740
+    },
+    "extra": {
+      "files": ["/assets/embeds-DUBvjhqY.js"],
+      "gzip6": 1248,
+      "diagramEntries": ["src/diagrams/embeds.ts"]
+    }
+  },
+  "retention": [
+    {
+      "round": 0,
+      "heapBytes": 1858248,
+      "jsEventListeners": 47,
+      "nodes": 251,
+      "frames": 0,
+      "bitmaps": 0,
+      "closed": 0,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 1,
+      "heapBytes": 3075736,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 200,
+      "closed": 200,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 2,
+      "heapBytes": 3133300,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 400,
+      "closed": 400,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 3,
+      "heapBytes": 3176288,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 600,
+      "closed": 600,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 4,
+      "heapBytes": 3238656,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 800,
+      "closed": 800,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 5,
+      "heapBytes": 3279260,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 1000,
+      "closed": 1000,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 6,
+      "heapBytes": 3308248,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 1200,
+      "closed": 1200,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 7,
+      "heapBytes": 3308836,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 1400,
+      "closed": 1400,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 8,
+      "heapBytes": 3312664,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 1600,
+      "closed": 1600,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 9,
+      "heapBytes": 3402840,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 1800,
+      "closed": 1800,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 10,
+      "heapBytes": 3407508,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 2000,
+      "closed": 2000,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 11,
+      "heapBytes": 3415908,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 2200,
+      "closed": 2200,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 12,
+      "heapBytes": 3416900,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 2400,
+      "closed": 2400,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 13,
+      "heapBytes": 3416916,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 2600,
+      "closed": 2600,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 14,
+      "heapBytes": 3419388,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 2800,
+      "closed": 2800,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 15,
+      "heapBytes": 3424244,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 3000,
+      "closed": 3000,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 16,
+      "heapBytes": 3426320,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 3200,
+      "closed": 3200,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 17,
+      "heapBytes": 3427100,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 3400,
+      "closed": 3400,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 18,
+      "heapBytes": 3436924,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 3600,
+      "closed": 3600,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 19,
+      "heapBytes": 3437012,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 3800,
+      "closed": 3800,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    },
+    {
+      "round": 20,
+      "heapBytes": 3437020,
+      "jsEventListeners": 60,
+      "nodes": 254,
+      "frames": 0,
+      "bitmaps": 4000,
+      "closed": 4000,
+      "sockets": 0,
+      "opened": 0,
+      "workers": 0,
+      "canvases": 0
+    }
+  ],
+  "listenersAfterWarm": 0
+}

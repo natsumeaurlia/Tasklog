@@ -1,0 +1,1383 @@
+{
+  "source": "45233574f299b5295c160629bc33776e7d0e2b3d",
+  "sourceDirty": false,
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "arch": "x64",
+  "os": "linux",
+  "release": "6.18.64",
+  "node": "v24.24.0",
+  "bun": "1.4.4",
+  "playwright": "1.62.1",
+  "chromium": "158.0.8127.0",
+  "dpr": 1,
+  "headless": true,
+  "physicalRefreshHz": null,
+  "power": null,
+  "seed": 42,
+  "ms": 10000,
+  "repeat": 5,
+  "completed": true,
+  "cells": [
+    {
+      "name": "normal",
+      "count": 1000,
+      "width": 1280,
+      "height": 720,
+      "visible": 1000,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 321824,
+      "afterMountMs": 254.3,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 3317064,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2831,
+            "p50": 16.7,
+            "p95": 24.3,
+            "max": 199.5
+          },
+          "vsync": {
+            "count": 2831,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 183.3
+          },
+          "display": {
+            "count": 2780,
+            "p50": 39.15,
+            "p95": 73.04,
+            "max": 250.16
+          },
+          "sent": 2785,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 30.5,
+              "displayP95": 100.51
+            },
+            {
+              "framesP95": 28.4,
+              "displayP95": 74.84
+            },
+            {
+              "framesP95": 17.9,
+              "displayP95": 55.21
+            },
+            {
+              "framesP95": 17.6,
+              "displayP95": 41.12
+            },
+            {
+              "framesP95": 27.7,
+              "displayP95": 69.81
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2867,
+            "p50": 16.7,
+            "p95": 23.1,
+            "max": 411.9
+          },
+          "vsync": {
+            "count": 2867,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 416.7
+          },
+          "display": {
+            "count": 968,
+            "p50": 70.69,
+            "p95": 104.29,
+            "max": 507.09
+          },
+          "sent": 974,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 20.6,
+              "displayP95": 88.36
+            },
+            {
+              "framesP95": 21.1,
+              "displayP95": 98.9
+            },
+            {
+              "framesP95": 24.3,
+              "displayP95": 108.55
+            },
+            {
+              "framesP95": 19.5,
+              "displayP95": 81.92
+            },
+            {
+              "framesP95": 28.9,
+              "displayP95": 112.35
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2945,
+            "p50": 16.7,
+            "p95": 20.3,
+            "max": 80.8
+          },
+          "vsync": {
+            "count": 2945,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 66.6
+          },
+          "display": {
+            "count": 2679,
+            "p50": 31.06,
+            "p95": 39.24,
+            "max": 97.57
+          },
+          "sent": 2679,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 96.75,
+            "p95": 131.3,
+            "max": 131.3
+          },
+          "runs": [
+            {
+              "framesP95": 22.9,
+              "displayP95": 45.88
+            },
+            {
+              "framesP95": 19.3,
+              "displayP95": 34.98
+            },
+            {
+              "framesP95": 21.6,
+              "displayP95": 40.7
+            },
+            {
+              "framesP95": 18.8,
+              "displayP95": 35.12
+            },
+            {
+              "framesP95": 20.7,
+              "displayP95": 40.84
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 4730228,
+        "listeners": 270
+      },
+      "closed": {
+        "heapBytes": 2410804,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "visible500",
+      "count": 4000,
+      "limited": true,
+      "width": 1280,
+      "height": 720,
+      "visible": 500,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 1303044,
+      "afterMountMs": 273.3,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 7502064,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2870,
+            "p50": 16.7,
+            "p95": 22.4,
+            "max": 160.8
+          },
+          "vsync": {
+            "count": 2870,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 150.1
+          },
+          "display": {
+            "count": 2847,
+            "p50": 37.6,
+            "p95": 61.9,
+            "max": 209.95
+          },
+          "sent": 2850,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 24.2,
+              "displayP95": 67.99
+            },
+            {
+              "framesP95": 20.3,
+              "displayP95": 49.54
+            },
+            {
+              "framesP95": 18.5,
+              "displayP95": 60.87
+            },
+            {
+              "framesP95": 21.8,
+              "displayP95": 62.2
+            },
+            {
+              "framesP95": 24.8,
+              "displayP95": 67.33
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2870,
+            "p50": 16.7,
+            "p95": 21.8,
+            "max": 133.8
+          },
+          "vsync": {
+            "count": 2870,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 166.7
+          },
+          "display": {
+            "count": 958,
+            "p50": 70.74,
+            "p95": 98.8,
+            "max": 231.74
+          },
+          "sent": 964,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 19,
+              "displayP95": 89.39
+            },
+            {
+              "framesP95": 19.7,
+              "displayP95": 89.06
+            },
+            {
+              "framesP95": 19.3,
+              "displayP95": 87.37
+            },
+            {
+              "framesP95": 28.1,
+              "displayP95": 132.95
+            },
+            {
+              "framesP95": 26.7,
+              "displayP95": 119.9
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2921,
+            "p50": 16.7,
+            "p95": 19.4,
+            "max": 112.9
+          },
+          "vsync": {
+            "count": 2921,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 116.6
+          },
+          "display": {
+            "count": 2709,
+            "p50": 31.45,
+            "p95": 36.82,
+            "max": 139.77
+          },
+          "sent": 2709,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 180.1,
+            "p95": 226.66,
+            "max": 226.66
+          },
+          "runs": [
+            {
+              "framesP95": 17.6,
+              "displayP95": 33.58
+            },
+            {
+              "framesP95": 17.7,
+              "displayP95": 34.66
+            },
+            {
+              "framesP95": 22.2,
+              "displayP95": 40.26
+            },
+            {
+              "framesP95": 18.7,
+              "displayP95": 35.54
+            },
+            {
+              "framesP95": 22.3,
+              "displayP95": 43.16
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 11004076,
+        "listeners": 270
+      },
+      "closed": {
+        "heapBytes": 2420936,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "whole5000",
+      "count": 5000,
+      "width": 1680,
+      "height": 945,
+      "visible": 5000,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 1632863,
+      "afterMountMs": 213.4,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 8798236,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2781,
+            "p50": 16.7,
+            "p95": 22.4,
+            "max": 406.8
+          },
+          "vsync": {
+            "count": 2781,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 416.6
+          },
+          "display": {
+            "count": 2767,
+            "p50": 40.57,
+            "p95": 65.52,
+            "max": 471.14
+          },
+          "sent": 2773,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.3,
+              "displayP95": 42.39
+            },
+            {
+              "framesP95": 32.9,
+              "displayP95": 88.9
+            },
+            {
+              "framesP95": 20.2,
+              "displayP95": 50.58
+            },
+            {
+              "framesP95": 20.7,
+              "displayP95": 56.06
+            },
+            {
+              "framesP95": 19.3,
+              "displayP95": 62.6
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2637,
+            "p50": 16.6,
+            "p95": 27.6,
+            "max": 260.2
+          },
+          "vsync": {
+            "count": 2637,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 249.9
+          },
+          "display": {
+            "count": 886,
+            "p50": 73.79,
+            "p95": 136.63,
+            "max": 415.61
+          },
+          "sent": 912,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.2,
+              "displayP95": 80.22
+            },
+            {
+              "framesP95": 21.6,
+              "displayP95": 100.89
+            },
+            {
+              "framesP95": 40.7,
+              "displayP95": 190.11
+            },
+            {
+              "framesP95": 29.5,
+              "displayP95": 153.45
+            },
+            {
+              "framesP95": 69.1,
+              "displayP95": 201.86
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2871,
+            "p50": 16.7,
+            "p95": 21,
+            "max": 179.1
+          },
+          "vsync": {
+            "count": 2871,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 166.7
+          },
+          "display": {
+            "count": 2579,
+            "p50": 31.17,
+            "p95": 44.99,
+            "max": 204.35
+          },
+          "sent": 2579,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 317.46,
+            "p95": 796.1,
+            "max": 796.1
+          },
+          "runs": [
+            {
+              "framesP95": 19.7,
+              "displayP95": 35.46
+            },
+            {
+              "framesP95": 23.8,
+              "displayP95": 43.64
+            },
+            {
+              "framesP95": 21.3,
+              "displayP95": 51.17
+            },
+            {
+              "framesP95": 20.2,
+              "displayP95": 38.27
+            },
+            {
+              "framesP95": 21.9,
+              "displayP95": 46.31
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 13026852,
+        "listeners": 270
+      },
+      "closed": {
+        "heapBytes": 2415660,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "stress500",
+      "count": 10000,
+      "limited": true,
+      "rendererOnly": true,
+      "width": 1280,
+      "height": 720,
+      "visible": 500,
+      "modelAccepted": false,
+      "canvasCount": 3,
+      "sourceBytes": 3285083,
+      "afterMountMs": 311.5,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 11890308,
+        "listeners": 21
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2901,
+            "p50": 16.7,
+            "p95": 20.1,
+            "max": 155.1
+          },
+          "vsync": {
+            "count": 2901,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 166.8
+          },
+          "display": {
+            "count": 2885,
+            "p50": 38.63,
+            "p95": 57.88,
+            "max": 193.62
+          },
+          "sent": 2886,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.2,
+              "displayP95": 55.89
+            },
+            {
+              "framesP95": 18.7,
+              "displayP95": 54.98
+            },
+            {
+              "framesP95": 20.9,
+              "displayP95": 61.99
+            },
+            {
+              "framesP95": 28.9,
+              "displayP95": 66.19
+            },
+            {
+              "framesP95": 19.8,
+              "displayP95": 49.86
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2834,
+            "p50": 16.7,
+            "p95": 24,
+            "max": 261.8
+          },
+          "vsync": {
+            "count": 2834,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 249.9
+          },
+          "display": {
+            "count": 966,
+            "p50": 70.95,
+            "p95": 103.47,
+            "max": 365.67
+          },
+          "sent": 971,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 19.3,
+              "displayP95": 76.34
+            },
+            {
+              "framesP95": 22.5,
+              "displayP95": 110.04
+            },
+            {
+              "framesP95": 32.2,
+              "displayP95": 115.06
+            },
+            {
+              "framesP95": 23.6,
+              "displayP95": 101.02
+            },
+            {
+              "framesP95": 23.8,
+              "displayP95": 106.26
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2920,
+            "p50": 16.7,
+            "p95": 20,
+            "max": 152.8
+          },
+          "vsync": {
+            "count": 2920,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 150.1
+          },
+          "display": {
+            "count": 2687,
+            "p50": 30.84,
+            "p95": 36.29,
+            "max": 172.24
+          },
+          "sent": 2687,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 144.17,
+            "p95": 191.44,
+            "max": 191.44
+          },
+          "runs": [
+            {
+              "framesP95": 19.1,
+              "displayP95": 35.99
+            },
+            {
+              "framesP95": 19,
+              "displayP95": 35.47
+            },
+            {
+              "framesP95": 21.2,
+              "displayP95": 37.38
+            },
+            {
+              "framesP95": 20.4,
+              "displayP95": 35.73
+            },
+            {
+              "framesP95": 19.9,
+              "displayP95": 37.23
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 12728712,
+        "listeners": 21
+      },
+      "closed": {
+        "heapBytes": 2176052,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "stressAll",
+      "count": 10000,
+      "rendererOnly": true,
+      "width": 1680,
+      "height": 945,
+      "visible": 10000,
+      "modelAccepted": false,
+      "canvasCount": 3,
+      "sourceBytes": 3285083,
+      "afterMountMs": 155.2,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 11898432,
+        "listeners": 21
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2779,
+            "p50": 16.7,
+            "p95": 24.3,
+            "max": 260.4
+          },
+          "vsync": {
+            "count": 2779,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 283.3
+          },
+          "display": {
+            "count": 2746,
+            "p50": 41.28,
+            "p95": 71.84,
+            "max": 255.13
+          },
+          "sent": 2751,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 22.3,
+              "displayP95": 62.42
+            },
+            {
+              "framesP95": 33.9,
+              "displayP95": 93.78
+            },
+            {
+              "framesP95": 20.3,
+              "displayP95": 61.03
+            },
+            {
+              "framesP95": 24.8,
+              "displayP95": 73.49
+            },
+            {
+              "framesP95": 20.4,
+              "displayP95": 63.96
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2679,
+            "p50": 16.7,
+            "p95": 22.1,
+            "max": 238.5
+          },
+          "vsync": {
+            "count": 2679,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 266.7
+          },
+          "display": {
+            "count": 910,
+            "p50": 73.94,
+            "p95": 147.4,
+            "max": 421.88
+          },
+          "sent": 916,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 27.6,
+              "displayP95": 170.05
+            },
+            {
+              "framesP95": 28.6,
+              "displayP95": 196.02
+            },
+            {
+              "framesP95": 20.1,
+              "displayP95": 103.7
+            },
+            {
+              "framesP95": 20.9,
+              "displayP95": 133.47
+            },
+            {
+              "framesP95": 19.4,
+              "displayP95": 134.97
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2821,
+            "p50": 16.7,
+            "p95": 21.5,
+            "max": 254.4
+          },
+          "vsync": {
+            "count": 2821,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 250.1
+          },
+          "display": {
+            "count": 2515,
+            "p50": 31.18,
+            "p95": 43.33,
+            "max": 268.2
+          },
+          "sent": 2516,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 263.51,
+            "p95": 528.53,
+            "max": 528.53
+          },
+          "runs": [
+            {
+              "framesP95": 28.7,
+              "displayP95": 54.34
+            },
+            {
+              "framesP95": 21.2,
+              "displayP95": 50.69
+            },
+            {
+              "framesP95": 20.4,
+              "displayP95": 37.4
+            },
+            {
+              "framesP95": 19.1,
+              "displayP95": 36.73
+            },
+            {
+              "framesP95": 17.7,
+              "displayP95": 36.06
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 12786284,
+        "listeners": 21
+      },
+      "closed": {
+        "heapBytes": 2182220,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "orthogonal",
+      "count": 1000,
+      "complex": true,
+      "width": 1280,
+      "height": 720,
+      "visible": 1000,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 324824,
+      "afterMountMs": 131.4,
+      "transitions": null,
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 3555168,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2921,
+            "p50": 16.7,
+            "p95": 20.2,
+            "max": 125.1
+          },
+          "vsync": {
+            "count": 2921,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 116.7
+          },
+          "display": {
+            "count": 2885,
+            "p50": 37.51,
+            "p95": 55.03,
+            "max": 173.75
+          },
+          "sent": 2886,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 22.9,
+              "displayP95": 60.59
+            },
+            {
+              "framesP95": 20.2,
+              "displayP95": 49.48
+            },
+            {
+              "framesP95": 18.6,
+              "displayP95": 44.1
+            },
+            {
+              "framesP95": 20.6,
+              "displayP95": 56.88
+            },
+            {
+              "framesP95": 17.9,
+              "displayP95": 44.68
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2926,
+            "p50": 16.7,
+            "p95": 18.7,
+            "max": 90.4
+          },
+          "vsync": {
+            "count": 2926,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 83.4
+          },
+          "display": {
+            "count": 1008,
+            "p50": 70.54,
+            "p95": 88.01,
+            "max": 205.16
+          },
+          "sent": 1014,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.2,
+              "displayP95": 78.33
+            },
+            {
+              "framesP95": 20.7,
+              "displayP95": 103.03
+            },
+            {
+              "framesP95": 18.1,
+              "displayP95": 84.44
+            },
+            {
+              "framesP95": 20.8,
+              "displayP95": 89.07
+            },
+            {
+              "framesP95": 17.3,
+              "displayP95": 87.02
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2907,
+            "p50": 16.7,
+            "p95": 18.9,
+            "max": 129
+          },
+          "vsync": {
+            "count": 2907,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 116.6
+          },
+          "display": {
+            "count": 2706,
+            "p50": 31.36,
+            "p95": 38.2,
+            "max": 220.57
+          },
+          "sent": 2706,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 146.28,
+            "p95": 190.89,
+            "max": 190.89
+          },
+          "runs": [
+            {
+              "framesP95": 18.8,
+              "displayP95": 41.08
+            },
+            {
+              "framesP95": 18.8,
+              "displayP95": 34.98
+            },
+            {
+              "framesP95": 18,
+              "displayP95": 35.7
+            },
+            {
+              "framesP95": 19.3,
+              "displayP95": 35.59
+            },
+            {
+              "framesP95": 22.8,
+              "displayP95": 49.58
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 4946080,
+        "listeners": 270
+      },
+      "closed": {
+        "heapBytes": 2514264,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "images",
+      "count": 100,
+      "images": 100,
+      "width": 1280,
+      "height": 720,
+      "visible": 100,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 29437,
+      "afterMountMs": 65.9,
+      "transitions": null,
+      "imagesLoaded": 100,
+      "before": {
+        "heapBytes": 2068704,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2953,
+            "p50": 16.7,
+            "p95": 18.3,
+            "max": 130.5
+          },
+          "vsync": {
+            "count": 2953,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 116.7
+          },
+          "display": {
+            "count": 2929,
+            "p50": 37.72,
+            "p95": 54.58,
+            "max": 162.15
+          },
+          "sent": 2930,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 19.7,
+              "displayP95": 55.34
+            },
+            {
+              "framesP95": 17.7,
+              "displayP95": 44.97
+            },
+            {
+              "framesP95": 17.5,
+              "displayP95": 42.77
+            },
+            {
+              "framesP95": 18.8,
+              "displayP95": 55.82
+            },
+            {
+              "framesP95": 18.4,
+              "displayP95": 56.26
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2953,
+            "p50": 16.7,
+            "p95": 18.6,
+            "max": 93.1
+          },
+          "vsync": {
+            "count": 2953,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 99.9
+          },
+          "display": {
+            "count": 1002,
+            "p50": 70.74,
+            "p95": 85.08,
+            "max": 155.69
+          },
+          "sent": 1004,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.2,
+              "displayP95": 75.64
+            },
+            {
+              "framesP95": 18.9,
+              "displayP95": 88.66
+            },
+            {
+              "framesP95": 17.6,
+              "displayP95": 77.55
+            },
+            {
+              "framesP95": 18.6,
+              "displayP95": 86.47
+            },
+            {
+              "framesP95": 22.5,
+              "displayP95": 92.59
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2972,
+            "p50": 16.7,
+            "p95": 17.8,
+            "max": 109.8
+          },
+          "vsync": {
+            "count": 2972,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 100
+          },
+          "display": {
+            "count": 2865,
+            "p50": 31.43,
+            "p95": 34.11,
+            "max": 125.95
+          },
+          "sent": 2865,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 52.86,
+            "p95": 91.37,
+            "max": 91.37
+          },
+          "runs": [
+            {
+              "framesP95": 18,
+              "displayP95": 35.54
+            },
+            {
+              "framesP95": 17.3,
+              "displayP95": 34.11
+            },
+            {
+              "framesP95": 17.5,
+              "displayP95": 33.06
+            },
+            {
+              "framesP95": 17.3,
+              "displayP95": 33.39
+            },
+            {
+              "framesP95": 18.6,
+              "displayP95": 34.62
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 2824896,
+        "listeners": 264
+      },
+      "closed": {
+        "heapBytes": 2432868,
+        "listeners": 13
+      }
+    },
+    {
+      "name": "pages",
+      "count": 1000,
+      "pages": 10,
+      "width": 1280,
+      "height": 720,
+      "visible": 1000,
+      "modelAccepted": true,
+      "canvasCount": 3,
+      "sourceBytes": 3218068,
+      "afterMountMs": 208.5,
+      "transitions": {
+        "count": 10,
+        "p50": 44.2,
+        "p95": 80.3,
+        "max": 80.3
+      },
+      "imagesLoaded": 0,
+      "before": {
+        "heapBytes": 9836448,
+        "listeners": 260
+      },
+      "stats": {
+        "pan": {
+          "frames": {
+            "count": 2922,
+            "p50": 16.7,
+            "p95": 19.9,
+            "max": 112
+          },
+          "vsync": {
+            "count": 2922,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 100
+          },
+          "display": {
+            "count": 2894,
+            "p50": 37.67,
+            "p95": 56.21,
+            "max": 138.63
+          },
+          "sent": 2894,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.1,
+              "displayP95": 54.04
+            },
+            {
+              "framesP95": 19.8,
+              "displayP95": 63.5
+            },
+            {
+              "framesP95": 20.5,
+              "displayP95": 48.19
+            },
+            {
+              "framesP95": 21.6,
+              "displayP95": 58.77
+            },
+            {
+              "framesP95": 20.8,
+              "displayP95": 54.04
+            }
+          ]
+        },
+        "zoom": {
+          "frames": {
+            "count": 2926,
+            "p50": 16.7,
+            "p95": 19,
+            "max": 109.7
+          },
+          "vsync": {
+            "count": 2926,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 116.7
+          },
+          "display": {
+            "count": 1011,
+            "p50": 70.58,
+            "p95": 83.59,
+            "max": 171.7
+          },
+          "sent": 1021,
+          "unmatched": 0,
+          "releaseToSecondFrame": null,
+          "runs": [
+            {
+              "framesP95": 18.1,
+              "displayP95": 76.53
+            },
+            {
+              "framesP95": 18,
+              "displayP95": 74.26
+            },
+            {
+              "framesP95": 17.6,
+              "displayP95": 77.89
+            },
+            {
+              "framesP95": 19.4,
+              "displayP95": 89.88
+            },
+            {
+              "framesP95": 23.2,
+              "displayP95": 90.6
+            }
+          ]
+        },
+        "drag": {
+          "frames": {
+            "count": 2911,
+            "p50": 16.7,
+            "p95": 19,
+            "max": 116
+          },
+          "vsync": {
+            "count": 2911,
+            "p50": 16.7,
+            "p95": 16.8,
+            "max": 133.4
+          },
+          "display": {
+            "count": 2712,
+            "p50": 31.6,
+            "p95": 37.52,
+            "max": 152.75
+          },
+          "sent": 2712,
+          "unmatched": 0,
+          "releaseToSecondFrame": {
+            "count": 5,
+            "p50": 275.69,
+            "p95": 371.1,
+            "max": 371.1
+          },
+          "runs": [
+            {
+              "framesP95": 17.4,
+              "displayP95": 34.2
+            },
+            {
+              "framesP95": 18.3,
+              "displayP95": 37.92
+            },
+            {
+              "framesP95": 27.2,
+              "displayP95": 52.46
+            },
+            {
+              "framesP95": 17.6,
+              "displayP95": 34.56
+            },
+            {
+              "framesP95": 20.6,
+              "displayP95": 38.98
+            }
+          ]
+        }
+      },
+      "completed": true,
+      "after": {
+        "heapBytes": 11855528,
+        "listeners": 270
+      },
+      "closed": {
+        "heapBytes": 2446732,
+        "listeners": 13
+      }
+    }
+  ],
+  "gpu": {
+    "canvas": "unavailable_software",
+    "compositing": "disabled_software",
+    "rasterization": "disabled_software"
+  }
+}
