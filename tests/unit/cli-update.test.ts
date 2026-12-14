@@ -20,6 +20,12 @@ import { MAX_RELEASE_BYTES, type UpdaterEnv, type Installer, type Target } from 
 import { tick } from '../../updater/worker.ts';
 import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
+
+function parseJsonText(value: unknown) {
+  assert.ok(typeof value === 'string');
+  return JSON.parse(value);
+}
+
 const originalFetch = globalThis.fetch;
 const originalBuild = { ...BUILD };
 afterEach(() => {
@@ -142,7 +148,7 @@ async function fixture(failure?: Failure) {
       assert.ok(url.startsWith('https://api.cloudflare.com/client/v4/accounts/account/workers/scripts/tasklog/'));
       if (url.endsWith('/deployments')) {
         if (options?.method === 'POST') {
-          const { versions } = JSON.parse(String(options.body));
+          const { versions } = parseJsonText(options.body);
           assert.equal(versions[0].percentage, 100);
           current = versions[0].version_id;
           switches.push(current);
@@ -160,7 +166,7 @@ async function fixture(failure?: Failure) {
       if (url.endsWith('/versions?bindings_inherit=strict')) {
         uploads++;
         const form = options?.body as FormData;
-        const metadata = JSON.parse(String(form.get('metadata')));
+        const metadata = parseJsonText(form.get('metadata'));
         assert.equal(metadata.assets.jwt, 'complete');
         assert.ok(metadata.keep_bindings.includes('secret_text'));
         assert.equal(await (form.get('index.js') as Blob).text(), after.buildId);
@@ -488,7 +494,7 @@ describe('updater installation', () => {
       if (url.endsWith('/workers/workers/tasklog')) return answer({ id: worker, name: 'tasklog' });
       if (init.method === 'DELETE' && url.endsWith('/tokens/created')) return answer({ id: 'created' });
       assert.equal(url, 'https://api.cloudflare.com/client/v4/accounts/' + account + '/tokens');
-      const { policies } = JSON.parse(String(init.body));
+      const { policies } = parseJsonText(init.body);
       assert.deepEqual(policies, [
         {
           effect: 'allow',
@@ -612,7 +618,7 @@ describe('updater installation', () => {
               { id: 'editor', name: 'Individual Workers Editor', scopes: ['com.cloudflare.edge.worker'], is_selectable: true },
             ]);
           if (url.endsWith('/workers/workers/tasklog')) return answer({ id: 'b'.repeat(32), name: 'tasklog' });
-          return answer({ id: 'issued', value: 'worker-only', policies: JSON.parse(String(opts?.body)).policies });
+          return answer({ id: 'issued', value: 'worker-only', policies: parseJsonText(opts?.body).policies });
         }
         assert.equal(new Headers(opts?.headers).get('Authorization'), 'Bearer worker-only');
         if (url.endsWith('/deployments')) return answer({ deployments: [{ versions: [{ version_id: 'original', percentage: 100 }] }] });
