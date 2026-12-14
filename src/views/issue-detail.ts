@@ -1351,5 +1351,15 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     bindStarButtons(container);
   }
 
+  const comment = new URLSearchParams(window.location.search).get('comment');
   await load();
+  // Only focus a comment the normal issue response rendered for this viewer.
+  if (container.isConnected && comment && /^[1-9]\d*$/.test(comment)) {
+    const entry = container.querySelector<HTMLElement>(`.comment-item[data-comment-id="${comment}"]`);
+    if (entry) {
+      entry.tabIndex = -1;
+      entry.focus({ preventScroll: true });
+      entry.scrollIntoView({ block: 'center' });
+    }
+  }
 }

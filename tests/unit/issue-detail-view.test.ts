@@ -22,14 +22,23 @@ type Main = JSDOM['window']['document']['body'];
  * Draws TASK-1's page over a `fetch` that answers with `issue`, which a test may change before the next load.
  * What a test replaced in the draft store is put back afterwards.
  */
-async function onDetailPage(prepare: (sqlite: Sqlite) => void, run: (main: Main, issue: { summary: string }) => Promise<void>) {
+async function onDetailPage(
+  prepare: (sqlite: Sqlite) => void,
+  run: (main: Main, issue: { summary: string }) => Promise<void>,
+  search = ''
+) {
   const { DB, sqlite } = createMemoryDb();
   await seedDemoDataIfEmpty({ DB });
   prepare(sqlite);
   const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, { '/api/issues/:key': issueRoute });
   const { data } = await app.request('/api/issues/TASK-1', { headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') } });
 
-  const { window } = new JSDOM('<main></main>');
+  const { window } = new JSDOM('<main></main>', { url: 'https://tasklog.example/view/TASK-1' + search });
+  Object.assign(window.HTMLElement.prototype, {
+    scrollIntoView(this: Main, options: { block: string }) {
+      this.setAttribute('data-scroll-block', options.block);
+    },
+  });
   const fetch = globalThis.fetch;
   const drafts = { ...draftStore };
   const formData = Object.getOwnPropertyDescriptor(globalThis, 'FormData')!;
@@ -73,6 +82,27 @@ function holdNextDraftRead(): () => void {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 describe('the issue detail view', () => {
+  it('focuses only a visible comment requested by a diagram backlink', async () => {
+    const addComment = (sqlite: Sqlite) => {
+      sqlite.prepare("INSERT INTO issue_comments(id,issue_id,content) SELECT 999,id,'確認' FROM issues WHERE issue_key='TASK-1'").run();
+    };
+    await onDetailPage(
+      addComment,
+      async (main) => {
+        assert.equal(main.ownerDocument.activeElement?.getAttribute('data-comment-id'), '999');
+        assert.equal(main.ownerDocument.activeElement?.getAttribute('data-scroll-block'), 'center');
+      },
+      '?comment=999'
+    );
+    await onDetailPage(
+      addComment,
+      async (main) => {
+        assert.ok(!main.ownerDocument.activeElement?.hasAttribute('data-comment-id'));
+      },
+      '?comment=998'
+    );
+  });
+
   it('shows hours stored as text as text', async () => {
     await onDetailPage(
       (sqlite) =>

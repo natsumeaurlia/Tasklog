@@ -210,6 +210,32 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('includes secondary assignees in mine, independent of the names toggle', async () => {
+    await withViewer(
+      () => ({
+        items: [
+          {
+            ...issue(1, 'whole', 0, 9),
+            assignees: [
+              { id: 9, name: '主担当' },
+              { id: 7, name: '副担当' },
+            ],
+          },
+          issue(2, 'whole', 0, 9),
+        ],
+      }),
+      async ({ window, show, click, get }) => {
+        await show('?mode=progress');
+        await until(() => window.document.querySelector('.diagram-issue-list li'));
+        assert.match(get('.diagram-issue-list').textContent ?? '', /主担当、副担当/);
+        click('[name=assignee]');
+        click('[name=mine]');
+        assert.match(get('.diagram-issue-list').textContent ?? '', /DEMO-1/);
+        assert.doesNotMatch(get('.diagram-issue-list').textContent ?? '', /DEMO-2|副担当/);
+      }
+    );
+  });
+
   it('keeps backlinks independent, targets the clicked pin and restores a detached anchor at the last visible revision', async () => {
     await withViewer(
       ({ path, body }) => {
@@ -238,6 +264,7 @@ describe('diagram view modes through renderDiagrams', () => {
         Object.assign(input, { value: 'DEMO-9' });
         click('[data-backlinks]');
         await until(() => get('[data-inspector]').textContent?.includes('コメント'));
+        assert.equal(get('[data-inspector] section a').getAttribute('data-nav'), '/view/DEMO-1?comment=8');
         click('[data-backlinks]');
         assert.ok(!get('[data-inspector]').textContent?.includes('コメント'));
         assert.ok(input.isConnected);

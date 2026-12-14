@@ -102,7 +102,10 @@ function optionBar(host: HTMLElement, ctx: InspectorContext, fields: [DisplayOpt
 }
 
 function sourcePath(item: Source) {
-  if (item.source_type === 'issue' || item.source_type === 'comment') return '/view/' + encodeURIComponent(item.label);
+  if (item.source_type === 'issue' || item.source_type === 'comment') {
+    const url = '/view/' + encodeURIComponent(item.label);
+    return item.source_type === 'comment' ? url + '?comment=' + encodeURIComponent(item.source_id) : url;
+  }
   const key: unknown = state.projects.find((project) => project.id === item.project_id)?.project_key;
   if (typeof key !== 'string' || !key) return '';
   const base = '/projects/' + encodeURIComponent(key);

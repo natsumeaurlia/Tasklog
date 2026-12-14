@@ -16,20 +16,28 @@ export async function diagramLinks(
   const status = params.get('status_id');
   const assignee = params.get('assignee_id');
   const start = params.get('cursor') ?? '';
+  const filters = `(? IS NULL OR l.anchor_id=?) AND (? IS NULL OR i.status_id=?)
+       AND (? IS NULL OR i.assignee_id=? OR EXISTS (
+         SELECT 1 FROM issue_assignees ia WHERE ia.issue_id=i.id AND ia.user_id=? AND ia.role='assignee'
+       ))`;
+  const args = [anchor, anchor, status, status, assignee, assignee, assignee];
   const rs = await db
     .prepare(
       `SELECT l.id,l.anchor_id,l.role, i.id AS issue_id,i.issue_key,i.summary,i.status_id,i.due_date,
-       s.name AS status_name,s.is_closed, i.assignee_id,u.name AS assignee_name
+       s.name AS status_name,s.is_closed, i.assignee_id,u.name AS assignee_name,
+       (SELECT json_group_array(json_object('id',au.id,'name',au.name))
+        FROM issue_assignees ia JOIN users au ON au.id=ia.user_id
+        WHERE ia.issue_id=i.id AND ia.role='assignee' AND ia.user_id IS NOT i.assignee_id) AS secondary_json
      FROM diagram_issue_links l JOIN issues i ON l.issue_id=i.id
        JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
        LEFT JOIN users u ON u.id=i.assignee_id
      WHERE l.diagram_id=? AND i.project_id=? AND l.id>?
-       AND (? IS NULL OR l.anchor_id=?) AND (? IS NULL OR i.status_id=?) AND (? IS NULL OR i.assignee_id=?)
+       AND ${filters}
      ORDER BY l.id LIMIT 101`
     )
-    .bind(diagramId, projectId, start, anchor, anchor, status, status, assignee, assignee)
-    .all<{ id: string }>();
+    .bind(diagramId, projectId, start, ...args)
+    .all<{ id: string; assignee_id: number | null; assignee_name: string | null; secondary_json: string }>();
   const count = await db
     .prepare(
       `SELECT COUNT(DISTINCT i.id) AS total,
@@ -40,11 +48,16 @@ export async function diagramLinks(
        JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
      WHERE l.diagram_id=? AND i.project_id=?
-       AND (? IS NULL OR l.anchor_id=?) AND (? IS NULL OR i.status_id=?) AND (? IS NULL OR i.assignee_id=?)`
+       AND ${filters}`
     )
-    .bind(diagramId, projectId, anchor, anchor, status, status, assignee, assignee)
+    .bind(diagramId, projectId, ...args)
     .first();
-  return { items: rs.results.slice(0, 100), next_cursor: rs.results.length > 100 ? rs.results[99].id : null, counts: count };
+  const items = rs.results.slice(0, 100).map(({ secondary_json, ...row }) => {
+    const assignees: { id: number; name: string }[] = JSON.parse(secondary_json);
+    if (row.assignee_id !== null && row.assignee_name !== null) assignees.unshift({ id: row.assignee_id, name: row.assignee_name });
+    return { ...row, assignees };
+  });
+  return { items, next_cursor: rs.results.length > 100 ? rs.results[99].id : null, counts: count };
 }
 
 export async function linkDiagramIssue(
