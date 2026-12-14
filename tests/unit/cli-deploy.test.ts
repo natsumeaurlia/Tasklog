@@ -92,6 +92,7 @@ interface Options {
   /** By command, in place of REPORTS. A list is written entry by entry. */
   reports?: Record<string, unknown>;
   interactive?: boolean;
+  ci?: string;
   answer?: string;
   setup?: string;
   server?: string;
@@ -109,7 +110,7 @@ async function deploy(argv: string[], options: Options = {}): Promise<Deploy> {
     throw new Error('A deploy talks to no Tasklog server');
   };
   const io: Io = {
-    env: { TASKLOG_SERVER_DIR: options.server ?? server, XDG_CONFIG_HOME: scratch, SETUP_TOKEN: options.setup },
+    env: { TASKLOG_SERVER_DIR: options.server ?? server, XDG_CONFIG_HOME: scratch, SETUP_TOKEN: options.setup, CI: options.ci },
     out: (text) => void out.push(text),
     err: (text) => void err.push(text),
     interactive: options.interactive ?? false,
@@ -232,21 +233,23 @@ describe('tasklog deploy', () => {
       ai: { binding: 'AI' },
       no_bundle: true,
     });
-    assert.equal(
-      run.out.split('\n').at(-1),
-      `Tasklog ${VERSION} をデプロイしました。最初に登録した人が管理者になります。すぐに https://tasklog.example.workers.dev を開いて、管理者を登録してください。`
-    );
+    assert.equal(run.out.split('\n').at(-2), 'url : https://tasklog.example.workers.dev');
+    assert.match(run.out.split('\n').at(-1)!, /^token file : .+\.txt$/);
   });
 
   it('sets the first admin secret on the very first upload and reveals it only at an interactive terminal', async () => {
     const wrangler = { [STATUS_COMMAND]: NO_WORKER };
     const tty = await deploy([], { wrangler, interactive: true, answer: 'yes' });
     assert.match(tty.setup!, /^[A-Za-z0-9_-]{43}$/);
-    assert.equal(tty.out.split(tty.setup!).length, 2);
+    assert.deepEqual(tty.out.split('\n').slice(-2), ['url : https://tasklog.example.workers.dev', 'token : ' + tty.setup]);
+    assert.equal((tty.out + tty.err).split(tty.setup!).length, 2);
+    const ci = await deploy([], { wrangler, interactive: true, answer: 'yes', ci: 'true' });
+    assert.ok(ci.setup && !(ci.out + ci.err).includes(ci.setup));
+    assert.match(ci.out, /token file : .+\.txt$/);
     const batch = await deploy(['--yes'], { wrangler, interactive: true });
     assert.ok(batch.setup && batch.setup !== tty.setup);
     assert.ok(!(batch.out + batch.err).includes(batch.setup));
-    const file = batch.out.split('\n')[0].split('。 ').at(-1)!;
+    const file = batch.out.split('\n').at(-1)!.slice('token file : '.length);
     const descriptor = fs.openSync(file, 'r');
     try {
       if (process.platform !== 'win32') assert.equal(fs.fstatSync(descriptor).mode & 0o777, 0o600);
@@ -256,7 +259,8 @@ describe('tasklog deploy', () => {
     }
     const supplied = await deploy([], { wrangler, interactive: true, answer: 'yes', setup: 'already-known' });
     assert.equal(supplied.setup, 'already-known');
-    assert.doesNotMatch(supplied.out + supplied.err, /already-known/);
+    assert.doesNotMatch(supplied.out + supplied.err, /already-known|token :/);
+    assert.equal(supplied.out.split('\n').at(-1), 'url : https://tasklog.example.workers.dev');
     for (const state of [existing(), stopped()])
       assert.equal((await deploy(['--yes'], { wrangler: state, setup: 'never-rotate' })).setup, undefined);
   });
@@ -327,7 +331,8 @@ describe('tasklog deploy', () => {
         ]);
         assert.deepEqual(call.config.r2_buckets, [{ binding: 'STORAGE', bucket_name: 'bucket-in-use' }]);
       }
-      assert.match(run.out, /をデプロイしました。最初に登録した人が管理者になります。.*https:\/\/tasklog\.example\.workers\.dev/);
+      assert.equal(run.out.split('\n').at(-1), 'url : https://tasklog.example.workers.dev');
+      assert.doesNotMatch(run.out, /token :/);
     }
   });
 
@@ -371,7 +376,7 @@ describe('tasklog deploy', () => {
       const run = await deploy(['--yes'], { wrangler: { [STATUS_COMMAND]: NO_WORKER }, reports: report });
 
       assert.equal(run.code, 0);
-      assert.match(run.out, /すぐに上の URL を開いて/);
+      assert.match(run.out, /上の URL を開いて/);
     }
   });
 
@@ -753,6 +758,14 @@ describe('tasklog deploy', () => {
     assert.equal(again.err, 'エラー: デプロイを中止しました。上の wrangler のエラーを確認して、もう一度実行してください');
 
     // After the upload the Worker is public. The rerun may be an update, which does not mention the administrator.
+    const interrupted = await deploy([], {
+      interactive: true,
+      answer: 'yes',
+      wrangler: { [STATUS_COMMAND]: NO_WORKER, [MIGRATE]: FAILED },
+    });
+    assert.equal(interrupted.code, 1);
+    assert.equal(interrupted.out, 'token : ' + interrupted.setup);
+    assert.ok(interrupted.setup && !interrupted.err.includes(interrupted.setup));
     const unfinished =
       'エラー: デプロイを中止しました。Worker の公開は済みましたが、マイグレーションが終わっていません。上の wrangler のエラーを確認してもう一度実行してください。最初に登録した人が管理者になります。完了したらすぐに https://tasklog.example.workers.dev を開いて、管理者を登録してください';
     for (const wrangler of [{ [STATUS_COMMAND]: NO_WORKER }, stopped()]) {

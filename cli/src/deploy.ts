@@ -29,7 +29,7 @@ const HELP = [
   '実行したフォルダーの .env は読みません。上の 2 つの値はシェルの環境変数で設定してください。',
   '',
   '- Worker がなければ、Worker と D1・R2 を新しく作ります。',
-  '  初回は管理者用 SETUP_TOKEN を自動発行します。対話時は一度だけ表示し、--yes では保存先を表示します。',
+  '  初回は URL と管理者登録用の SETUP_TOKEN を並べて表示します。--yes や CI ではトークンの保存先を表示します。',
   '  環境変数 SETUP_TOKEN があればその値を初回だけ使用し、表示・保存しません。',
   '- Worker があれば、いま使っている D1 と R2 のまま、マイグレーションを適用してから更新します。',
   '  workers.dev・カスタムドメイン・ルートと cron の設定は変えません。',
@@ -334,12 +334,12 @@ function prepareSetup(job: Job, interactive: boolean) {
   const token = supplied || randomBytes(32).toString('base64url');
   const secrets = { SETUP_TOKEN: token };
   if (supplied) return { secrets };
-  if (interactive && !io.env.CI) return { secrets, message: '初回の管理者登録用トークン（再表示できません） ' + token };
+  if (interactive && !io.env.CI) return { secrets, message: 'token : ' + token };
   const folder = path.join(path.dirname(configPath(io.env)), 'setup');
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const saved = path.join(folder, name + '-' + crypto.randomUUID() + '.txt');
   writeFileSync(saved, token + '\n', { mode: 0o600, flag: 'wx' });
-  return { secrets, message: '初回の管理者登録用トークンを保存しました。登録後に削除してください。 ' + saved };
+  return { secrets, message: 'token file : ' + saved };
 }
 
 function install(job: Job, plan: Plan, interactive: boolean): string {
@@ -356,10 +356,14 @@ function install(job: Job, plan: Plan, interactive: boolean): string {
     // A rerun that finds the tables is an update, which says nothing of the administrator.
     const unfinished = `Worker の公開は済みましたが、マイグレーションが終わっていません。上の wrangler のエラーを確認してもう一度実行してください。最初に登録した人が管理者になります。完了したら${register}`;
     step(job, MIGRATE, unfinished);
-    return `Tasklog ${VERSION} をデプロイしました。最初に登録した人が管理者になります。${register}。`;
-  } finally {
+    const address = url ? 'url : ' + url : '上の URL を開いてください。';
+    return [`Tasklog ${VERSION} をデプロイしました。初回の管理者を登録してください。`, '', address, setup?.message]
+      .filter((line) => line !== undefined)
+      .join('\n');
+  } catch (err) {
     // An interrupted deploy may have already made the Worker public.
     if (setup?.message) job.io.out(setup.message);
+    throw err;
   }
 }
 
