@@ -1,4 +1,5 @@
-import { defineConfig } from 'vite';
+import { resolve } from 'node:path';
+import { build as viteBuild, defineConfig } from 'vite';
 import { voidPlugin } from 'void';
 
 const persistTo = process.env.TASKLOG_PERSIST_TO;
@@ -16,10 +17,33 @@ export default defineConfig({
     {
       name: 'tasklog-drawio-editor',
       apply: 'build',
-      buildStart() {
-        // A separate client entry for the session-guarded HTML. Do not import it into the SPA.
-        if (this.environment.name === 'client')
-          this.emitFile({ type: 'chunk', id: '/src/diagrams/formats/editor-page.ts', fileName: 'drawio-editor.js' });
+      async generateBundle() {
+        if (this.environment.name !== 'client') return;
+        // Compile the optional iframe host as its own graph. A second entry in
+        // the SPA graph changes the common chunks an ordinary issue downloads.
+        const built = await viteBuild({
+          configFile: false,
+          publicDir: false,
+          logLevel: 'warn',
+          build: {
+            write: false,
+            target: 'es2022',
+            rolldownOptions: {
+              input: resolve('src/diagrams/formats/editor-page.ts'),
+              output: {
+                entryFileNames: 'drawio-editor.js',
+                chunkFileNames: 'assets/drawio-entry-[name]-[hash].js',
+                assetFileNames: 'assets/drawio-entry-[name]-[hash][extname]',
+              },
+            },
+          },
+        });
+        for (const bundle of Array.isArray(built) ? built : [built]) {
+          if (!('output' in bundle)) throw new Error('draw.io editor did not produce assets');
+          for (const item of bundle.output) {
+            this.emitFile({ type: 'asset', fileName: item.fileName, source: item.type === 'asset' ? item.source : item.code });
+          }
+        }
       },
     },
     {
