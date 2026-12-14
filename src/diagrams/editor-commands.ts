@@ -1,9 +1,9 @@
 import { containsBounds } from '../../spec/diagrams/anchor.ts';
-import { copySelection, moveSelection, removeSelection } from '../../spec/diagrams/commands.ts';
+import { copySelection, moveShape, removeSelection } from '../../spec/diagrams/commands.ts';
 import { resolveEnd } from '../../spec/diagrams/geometry.ts';
 import { createId } from '../../spec/diagrams/scene.ts';
 import type { Box, End, Page, Point, Scene, Shape } from '../../spec/diagrams/scene.ts';
-import { add, center, rotate, subtract } from './editor-geometry.ts';
+import { add, center, rotate, subtract, union } from './editor-geometry.ts';
 import type { BoxShape, CreationTool, PageIndex } from './editor-geometry.ts';
 
 export const labels = {
@@ -140,16 +140,56 @@ export function reorder(index: PageIndex, ids: string[], front: boolean) {
   return { ...index.page, elements: front ? others.concat(moved) : moved.concat(others) };
 }
 
-export function align(index: PageIndex, ids: string[], axis: 0 | 1, factor: 0 | 0.5 | 1) {
-  const bounds = index.bounds(ids);
-  const changes: Shape[] = [];
-  for (const id of ids) {
-    const box = index.boxes.get(id)!;
-    const delta: Point = [0, 0];
-    delta[axis] = bounds[axis] - box[axis] + (bounds[axis + 2] - box[axis + 2]) * factor;
-    if (delta[axis]) changes.push(...moveSelection(index.page, [id], delta));
+export type LayoutItem = { box: Box; delta: Point };
+export type LayoutPlan = (items: LayoutItem[], owner: ReadonlyMap<string, LayoutItem>, index: PageIndex) => void;
+
+// Treat a selected container as a single rigid object, even if a marquee also
+// selected its descendants. Don't split a group around a locked or hidden child.
+export function arrangeSelection(index: PageIndex, ids: string[], plan: LayoutPlan): Page {
+  const selected = new Set(ids);
+  const owner = new Map<string, LayoutItem>();
+  const roots: LayoutItem[] = [];
+  const fixed = new Set<LayoutItem>();
+  const queue = index.page.elements.filter((s) => !s.parentId);
+  for (const shape of queue) {
+    for (const child of index.children.get(shape.id) ?? []) queue.push(child);
+    let item = shape.parentId ? owner.get(shape.parentId) : undefined;
+    if (!item) {
+      if (!selected.has(shape.id) || shape.kind === 'connector') continue;
+      item = { box: index.boxes.get(shape.id)!, delta: [0, 0] };
+      roots.push(item);
+    } else if (shape.kind !== 'connector') {
+      item.box = union([item.box, index.boxes.get(shape.id)!]);
+    }
+    if (index.locked.has(shape.id) || index.hidden.has(shape.id)) fixed.add(item);
+    owner.set(shape.id, item);
   }
-  return editPage(index.page, changes);
+  if (fixed.size) for (const [id, item] of owner) if (fixed.has(item)) owner.delete(id);
+  const items = roots.filter((item) => !fixed.has(item));
+  if (items.length < 2) return index.page;
+  plan(items, owner, index);
+
+  const changes: Shape[] = [];
+  for (const shape of index.page.elements) {
+    let item = owner.get(shape.id);
+    // An unparented internal connector travels with its group. Across groups
+    // only the ports follow the shapes; explicit world-space via points stay.
+    if (!item && !shape.parentId && shape.kind === 'connector' && 'id' in shape.from && 'id' in shape.to) {
+      const from = owner.get(shape.from.id);
+      if (from === owner.get(shape.to.id) && !index.locked.has(shape.id) && !index.hidden.has(shape.id)) item = from;
+    }
+    if (item && item.delta.some((n) => Math.abs(n) > 1e-8)) changes.push(moveShape(shape, item.delta));
+  }
+  return changes.length ? editPage(index.page, changes) : index.page;
+}
+
+export function align(index: PageIndex, ids: string[], axis: 0 | 1, factor: 0 | 0.5 | 1) {
+  return arrangeSelection(index, ids, (items) => {
+    const bounds = union(items.map((item) => item.box));
+    for (const { box, delta } of items) {
+      delta[axis] = bounds[axis] - box[axis] + (bounds[axis + 2] - box[axis + 2]) * factor;
+    }
+  });
 }
 
 // Vertices, waypoints and child boxes all use world coordinates. Resolve a

@@ -23,7 +23,7 @@ function selection(page: Page, ids: Iterable<string>) {
   return selected;
 }
 
-function move(shape: Shape, [dx, dy]: Point): Shape {
+export function moveShape(shape: Shape, [dx, dy]: Point): Shape {
   const point = ([x, y]: Point): Point => [x + dx, y + dy];
   const end = (e: End): End => ('point' in e ? { point: point(e.point) } : e);
   if (shape.kind === 'connector') return { ...shape, via: shape.via.map(point), from: end(shape.from), to: end(shape.to) };
@@ -35,7 +35,7 @@ function move(shape: Shape, [dx, dy]: Point): Shape {
 /** Only changed shapes, in their original stacking order. Children already use world coordinates. */
 export function moveSelection(page: Page, ids: Iterable<string>, delta: Point): Shape[] {
   const selected = selection(page, ids);
-  return page.elements.filter((shape) => selected.has(shape.id)).map((shape) => move(shape, delta));
+  return page.elements.filter((shape) => selected.has(shape.id)).map((shape) => moveShape(shape, delta));
 }
 
 function cloneShapes(page: Page, selected: ReadonlySet<string>, delta: Point, ids: Map<string, string>): Shape[] {
@@ -59,7 +59,7 @@ function cloneShapes(page: Page, selected: ReadonlySet<string>, delta: Point, id
       copy.from = endpoint(copy.from);
       copy.to = endpoint(copy.to);
     }
-    return move(copy, delta);
+    return moveShape(copy, delta);
   });
 }
 

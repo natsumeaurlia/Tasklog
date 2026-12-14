@@ -6,7 +6,8 @@ export type BoxShape = Extract<Shape, { box: Box }>;
 export type CreationTool = 'rect' | 'ellipse' | 'diamond' | 'note' | 'text' | 'frame';
 export type Tool = CreationTool | 'select' | 'hand' | 'connector' | 'pen' | 'region';
 export type View = { zoom: number; pan: Point };
-export type Snap = { x?: number; y?: number };
+type Guide = { offset: number; line: number } | { offset: number; gaps: [Point, Point]; cross: number };
+export type Snap = { x?: Guide; y?: Guide };
 export const ports = ['top', 'right', 'bottom', 'left'] as const;
 export const clampZoom = (z: number) => Math.max(0.05, Math.min(32, z));
 export const add = (a: Point, b: Point): Point => [a[0] + b[0], a[1] + b[1]];
@@ -218,47 +219,114 @@ export class PageIndex {
   }
 }
 
-// Snap in screen pixels, not diagram units. An acquired guide persists until
-// leaving the wider release radius to avoid flicker near adjacent edges.
+// Align centers before edges. Only then consider the two intervals in a row
+// or column. A repeated gap can be extended from either end, not just bisected.
+function guideFor(box: Box, delta: Point, peers: Box[], axis: 0 | 1, zoom: number): Guide | undefined {
+  const cross = axis === 0 ? 1 : 0;
+  const start = box[axis] + delta[axis],
+    size = box[axis + 2];
+  const near = box[cross] + delta[cross],
+    far = near + box[cross + 2];
+  let best = Infinity,
+    guide: Guide | undefined;
+  let before: Box | undefined, after: Box | undefined;
+  let low = -Infinity,
+    high = Infinity;
+  function align(offset: number, line: number, priority: number) {
+    const distance = Math.abs(offset - start) * zoom;
+    if (distance <= 6 && distance + priority < best) {
+      best = distance + priority;
+      guide = { offset, line };
+    }
+  }
+  for (const peer of peers) {
+    const left = peer[axis],
+      right = left + peer[axis + 2],
+      middle = (left + right) / 2;
+    align(middle - size / 2, middle, 0);
+    align(left, left, 10);
+    align(right, right, 10);
+    align(left - size, left, 10);
+    align(right - size, right, 10);
+    if (peer[cross] >= far || peer[cross] + peer[cross + 2] <= near) continue;
+    if (right <= start && right > low) {
+      low = right;
+      before = peer;
+    }
+    if (left >= start + size && left < high) {
+      high = left;
+      after = peer;
+    }
+  }
+  if (guide || (!before && !after)) return guide;
+  function spacing(offset: number, a: Box, b: Box, gaps: [Point, Point]) {
+    const distance = Math.abs(offset - start) * zoom;
+    if (distance > 6 || distance >= best || offset < low || offset + size > high) return;
+    const min = Math.max(near, a[cross], b[cross]);
+    const max = Math.min(far, a[cross] + a[cross + 2], b[cross] + b[cross + 2]);
+    if (min >= max) return;
+    best = distance;
+    guide = { offset, gaps, cross: (min + max) / 2 };
+  }
+  if (before && after) {
+    const x = (low + high - size) / 2;
+    spacing(x, before, after, [
+      [low, x],
+      [x + size, high],
+    ]);
+  }
+  let prev: Box | undefined, next: Box | undefined;
+  let prevEnd = -Infinity,
+    nextStart = Infinity;
+  for (const peer of peers) {
+    if (peer[cross] >= far || peer[cross] + peer[cross + 2] <= near) continue;
+    const left = peer[axis],
+      right = left + peer[axis + 2];
+    if (before && right <= before[axis] && right > prevEnd) {
+      prevEnd = right;
+      prev = peer;
+    }
+    if (after && left >= high + after[axis + 2] && left < nextStart) {
+      nextStart = left;
+      next = peer;
+    }
+  }
+  if (before && prev) {
+    const x = low + (before[axis] - prevEnd);
+    spacing(x, prev, before, [
+      [prevEnd, before[axis]],
+      [low, x],
+    ]);
+  }
+  if (after && next) {
+    const end = high + after[axis + 2];
+    const x = high - (nextStart - end) - size;
+    spacing(x, after, next, [
+      [x + size, high],
+      [end, nextStart],
+    ]);
+  }
+  return guide;
+}
+
+// Hold the leading-edge offset, but draw the actual matched center or edge.
 export function snapMove(box: Box, delta: Point, peers: Box[], zoom: number, held: Snap = {}) {
   const snap: Snap = {};
   const result: Point = [...delta];
   for (const axis of [0, 1] as const) {
     const key = axis === 0 ? 'x' : 'y';
-    const size = box[axis + 2];
-    const left = box[axis] + delta[axis];
-    const offset = held[key];
-    if (offset !== undefined && Math.abs(offset - left) * zoom <= 9) {
-      snap[key] = offset;
-      result[axis] = offset - box[axis];
-      continue;
-    }
-    let before = -Infinity,
-      after = Infinity;
-    let best = Infinity,
-      found = 0;
-    for (const peer of peers) {
-      const start = peer[axis],
-        end = start + peer[axis + 2];
-      if (end <= left) before = Math.max(before, end);
-      if (start >= left + size) after = Math.min(after, start);
-      for (const [level, candidate] of [start + (end - start - size) / 2, start, end, start - size, end - size].entries()) {
-        const gap = Math.abs(candidate - left) * zoom;
-        const cost = gap + (level ? 10 : 0);
-        if (gap <= 6 && cost < best) {
-          best = cost;
-          found = candidate;
-        }
-      }
-    }
-    if (best === Infinity && Number.isFinite(before) && Number.isFinite(after)) {
-      found = (before + after - size) / 2;
-      best = Math.abs(found - left) * zoom;
-      if (best > 6) continue;
-    }
-    if (best !== Infinity) {
-      snap[key] = found;
-      result[axis] = found - box[axis];
+    const previous = held[key];
+    const cross = axis === 0 ? 1 : 0;
+    const near = box[cross] + delta[cross];
+    const guide =
+      previous &&
+      Math.abs(previous.offset - box[axis] - delta[axis]) * zoom <= 9 &&
+      ('line' in previous || (previous.cross >= near && previous.cross <= near + box[cross + 2]))
+        ? previous
+        : guideFor(box, delta, peers, axis, zoom);
+    if (guide) {
+      snap[key] = guide;
+      result[axis] = guide.offset - box[axis];
     }
   }
   return { delta: result, snap };

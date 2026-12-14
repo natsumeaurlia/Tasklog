@@ -6,6 +6,7 @@ import { mountCanvas } from './canvas.ts';
 import type { Cursor, Overlay } from './canvas.ts';
 import {
   align,
+  arrangeSelection,
   createShape,
   duplicatePage,
   editPage,
@@ -28,7 +29,7 @@ import type { InlineEdit } from './editor-input.ts';
 import { readImage } from './editor-paint.ts';
 import type { ImageLoader, Preview } from './editor-paint.ts';
 import { mountPanel, shortcuts } from './editor-panel.ts';
-import type { PanelEvents } from './editor-panel.ts';
+import type { LayoutAction, PanelEvents } from './editor-panel.ts';
 import { editorHistory } from './history.ts';
 import type { EditorState } from './history.ts';
 import './editor.css';
@@ -122,7 +123,9 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
         }
       },
       align(axis, factor) {
-        commitPage(align(canvas.index, selected, axis, factor));
+        const next = align(canvas.index, selected, axis, factor);
+        if (next !== canvas.index.page) commitPage(next);
+        stage.focus({ preventScroll: true });
       },
     },
     !!opts.saveImage && !!opts.loadImage
@@ -340,7 +343,40 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     commitPage(editPage(canvas.index.page, copies), topLevel(copies));
   }
 
+  let command = 0;
+  async function arrange(name: LayoutAction) {
+    const request = command,
+      generation = epoch,
+      ids = selected,
+      { index } = canvas;
+    const plan = name === 'mindMap' ? (await import('./layout-mindmap.ts')).mindMap : (await import('./layout.ts'))[name];
+    // A lazy chunk can arrive after a page switch, a remote edit, a new
+    // selection or a permission change. Never apply a command to a new target.
+    if (
+      signal.aborted ||
+      request !== command ||
+      generation !== epoch ||
+      index !== canvas.index ||
+      ids !== selected ||
+      readOnly ||
+      gestures.active() ||
+      inline ||
+      panel.isComposing()
+    )
+      return;
+    const next = arrangeSelection(index, ids, plan);
+    if (next === index.page) {
+      panel.notify('配置の変更はありません。グループ内のロック・非表示も確認してください。');
+      return;
+    }
+    if (commitPage(next)) {
+      if (name !== 'distributeX' && name !== 'distributeY') canvas.focus(canvas.index.bounds(ids));
+      panel.setSheet(false);
+    }
+  }
+
   function action(name: Parameters<PanelEvents['action']>[0]) {
+    command++;
     if (name === 'png' || name === 'json') {
       if (!flush()) return panel.notify('文字の変換を確定してから書き出してください。');
     } else if (inline && !inline.finish(true)) return;
@@ -408,6 +444,14 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
           scope = index.byId.get(id)?.parentId;
           select([id]);
         }
+        break;
+      case 'distributeX':
+      case 'distributeY':
+      case 'layoutGrid':
+      case 'flowRight':
+      case 'flowDown':
+      case 'mindMap':
+        void arrange(name).catch(report);
         break;
       case 'group':
       case 'ungroup': {

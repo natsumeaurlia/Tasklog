@@ -61,21 +61,3 @@ export function diagramFromTemplate(name: TemplateName): Scene {
   }
   return scene;
 }
-
-/** A stable, non-mutating alignment command for visible box-shaped elements. */
-export function alignPageSelection(page: Page, ids: ReadonlySet<string>, edge: 'left' | 'top'): Page {
-  const selected = page.elements.filter((element) => ids.has(element.id) && !element.locked && !element.hidden && 'box' in element);
-  if (selected.length < 2) return page;
-  const axis = edge === 'left' ? 0 : 1;
-  const limit = Math.min(...selected.map((element) => ('box' in element ? element.box[axis] : Infinity)));
-  const eligible = new Set(selected.map((element) => element.id));
-  return {
-    ...page,
-    elements: page.elements.map((element) => {
-      if (!eligible.has(element.id) || !('box' in element)) return element;
-      const box = [...element.box] as typeof element.box;
-      box[axis] = limit;
-      return { ...element, box };
-    }),
-  };
-}

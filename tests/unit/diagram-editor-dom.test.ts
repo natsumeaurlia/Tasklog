@@ -17,8 +17,9 @@ async function withDom(
       applyRemote(scene: Scene): void;
       getTarget(): AnchorTarget;
       focus(target: AnchorTarget): void;
+      setReadOnly(value: boolean): void;
     }
-  ) => void,
+  ) => void | Promise<void>,
   readOnly = false
 ) {
   const { window } = new JSDOM('<main></main>');
@@ -58,7 +59,7 @@ async function withDom(
     try {
       assert.equal(host.querySelectorAll('canvas').length, 3);
       editor.focus({ kind: 'element', pageId: 'p_1', elementId: 'e_1' });
-      test(window, changes, editor);
+      await test(window, changes, editor);
     } finally {
       editor.dispose();
       editor.dispose();
@@ -240,6 +241,81 @@ describe('diagram editor input', () => {
       pointer('pointerup', 510, 410);
       assert.equal(changes.length, 2);
       assert.deepEqual(editor.getScene().pages[0].elements, edited);
+    });
+  });
+
+  it('extends equal spacing in a real drag and bypasses guides while Alt is held', async () => {
+    await withDom(({ document, PointerEvent }, _changes, editor) => {
+      const initial = editor.getScene();
+      initial.pages[0].elements.push(
+        { kind: 'rect', id: 'e_2', box: [200, 0, 160, 80] },
+        { kind: 'rect', id: 'e_3', box: [400, 0, 160, 80] }
+      );
+      editor.applyRemote(initial);
+      const stage = document.querySelector('.tld-stage')!;
+      function drag(altKey: boolean) {
+        for (const [type, clientX] of [
+          ['pointerdown', 400],
+          ['pointerup', 404],
+        ] as const) {
+          stage.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX, clientY: 300, bubbles: true, altKey }));
+        }
+        const shape = editor.getScene().pages[0].elements[0];
+        assert.equal(shape.kind, 'rect');
+        return shape.box[0];
+      }
+      assert.equal(drag(false), 0);
+      assert.equal(drag(true), 4);
+    });
+  });
+
+  it('loads a layout on demand and commits exactly one undoable edit through the inspector', async () => {
+    await withDom(async ({ document }, changes, editor) => {
+      const initial = editor.getScene();
+      initial.pages[0].elements.push(
+        { kind: 'note', id: 'e_2', box: [100, 100, 100, 80] },
+        { kind: 'ellipse', id: 'e_3', box: [500, 50, 100, 60] },
+        { kind: 'connector', id: 'e_4', route: 'orthogonal', via: [], from: { id: 'e_1', port: 'right' }, to: { id: 'e_2', port: 'left' } }
+      );
+      editor.applyRemote(initial);
+      const command = (name: string) => document.querySelector('[data-command="' + name + '"]')!;
+      command('selectAll').click();
+      command('distributeX').click();
+      await import('../../src/diagrams/layout.ts');
+      await Bun.sleep(0);
+      assert.equal(changes.length, 1);
+      const distributed = changes[0].pages[0].elements;
+      assert.equal(distributed[1].kind, 'note');
+      assert.deepEqual(distributed[1].box, [280, 100, 100, 80]);
+      assert.deepEqual(distributed[3], initial.pages[0].elements[3]);
+      command('distributeX').click();
+      await Bun.sleep(0);
+      assert.equal(changes.length, 1);
+      command('undo').click();
+      assert.deepEqual(changes[1], initial);
+      command('redo').click();
+      assert.deepEqual(changes[2], changes[0]);
+
+      command('mindMap').click();
+      editor.setReadOnly(true);
+      editor.setReadOnly(false);
+      await import('../../src/diagrams/layout-mindmap.ts');
+      await Bun.sleep(0);
+      assert.equal(changes.length, 3);
+      command('flowRight').click();
+      const remote = editor.getScene();
+      remote.pages[0].name = '共同編集';
+      editor.applyRemote(remote);
+      await Bun.sleep(0);
+      assert.deepEqual(editor.getScene(), remote);
+      assert.equal(changes.length, 3);
+      command('flowDown').click();
+      command('addPage').click();
+      await Bun.sleep(0);
+      assert.equal(changes.length, 4);
+      assert.deepEqual(editor.getScene().pages[0], remote.pages[0]);
+      editor.setReadOnly(true);
+      assert.equal(document.querySelector('[data-command="layoutGrid"]'), null);
     });
   });
 

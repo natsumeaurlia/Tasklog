@@ -42,7 +42,9 @@ import type { Box, Page, Scene, Shape, Style } from '../../spec/diagrams/scene.t
 import { labels, shapeName } from './editor-commands.ts';
 import type { PageIndex, Tool } from './editor-geometry.ts';
 
+export type LayoutAction = 'distributeX' | 'distributeY' | 'layoutGrid' | 'flowRight' | 'flowDown' | 'mindMap';
 type Action =
+  | LayoutAction
   | 'undo'
   | 'redo'
   | 'copy'
@@ -280,7 +282,20 @@ function propertyFields(ui: UIState, events: PanelEvents, action: (command: Acti
       ['下揃え', AlignEndHorizontal, 1, 1],
     ];
     for (const [label, icon, axis, factor] of list) alignment.append(button(label, icon, () => events.align(axis, factor)));
-    body.append(alignment);
+    const count = selected.filter((id) => index.byId.get(id)?.kind !== 'connector').length;
+    if (count >= 2) {
+      const layout = node('div', 'tld-fields');
+      layout.setAttribute('role', 'group');
+      layout.setAttribute('aria-label', '選択した図形の配置');
+      if (count >= 3) layout.append(action('distributeX', '横に等間隔'), action('distributeY', '縦に等間隔'));
+      layout.append(
+        action('flowRight', '横フロー'),
+        action('flowDown', '縦フロー'),
+        action('layoutGrid', 'グリッド'),
+        action('mindMap', 'マインドマップ')
+      );
+      body.append(alignment, layout);
+    }
     commands.append(action('group', 'グループ化', Group));
   } else if (shape.kind === 'group' || shape.kind === 'frame')
     commands.append(action('ungroup', shape.kind === 'frame' ? 'フレームを解除' : 'グループ解除', Ungroup));

@@ -1,5 +1,6 @@
 import { beforeAll, describe, it, setDefaultTimeout } from 'bun:test';
 import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
 import { OPERATIONS } from '../../spec/operations.ts';
 import { VERSION } from '../../spec/version.ts';
 import { SERVER_HOOK_TIMEOUT_MS, previewServer } from '../helpers/server.ts';
@@ -49,6 +50,30 @@ describe('production build', () => {
     assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/diagrams/embeds.ts'));
     assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/diagrams/picker.ts'));
     assert.ok(manifest['src/views/diagrams.ts'].dynamicImports?.includes('src/diagrams/editor.ts'));
+  });
+
+  it('loads optional layouts only on demand, within the combined 4 KiB gzip budget', async () => {
+    type Chunk = { file: string; imports?: string[]; dynamicImports?: string[] };
+    const manifest = await (await fetch(`${baseUrl}/.vite/manifest.json`)).json<Record<string, Chunk>>();
+    const editor = 'src/diagrams/editor.ts';
+    const loaded = new Set([editor]);
+    for (const key of loaded) for (const dep of manifest[key].imports ?? []) loaded.add(dep);
+    const basic = 'src/diagrams/layout.ts',
+      mind = 'src/diagrams/layout-mindmap.ts';
+    const extensions = new Set([basic, mind]);
+    for (const key of extensions) {
+      assert.ok(!loaded.has(key));
+      assert.ok(manifest[editor].dynamicImports?.includes(key));
+    }
+    assert.ok(!manifest[basic].imports?.includes(mind));
+    let bytes = 0;
+    for (const key of extensions) {
+      const response = await fetch(`${baseUrl}/${manifest[key].file}`);
+      assert.equal(response.status, 200);
+      bytes += gzipSync(new Uint8Array(await response.arrayBuffer())).length;
+      for (const dep of manifest[key].imports ?? []) if (!loaded.has(dep)) extensions.add(dep);
+    }
+    assert.ok(bytes <= 4096, `Optional layout chunks: ${bytes} bytes gzipped`);
   });
 
   it('falls back to the SPA shell for page URLs and runs the API worker', async () => {

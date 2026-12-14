@@ -286,21 +286,28 @@ export function mountCanvas(
         ui.fill();
       }
     if (state.guides) {
-      const { x, y } = state.guides;
       ui.strokeStyle = '#b453a7';
       ui.lineWidth = 1;
-      ui.setLineDash([4, 3]);
-      if (x !== undefined)
-        trace(ui, [
-          [x * zoom + pan[0], 0],
-          [x * zoom + pan[0], height],
-        ]);
-      if (y !== undefined)
-        trace(ui, [
-          [0, y * zoom + pan[1]],
-          [width, y * zoom + pan[1]],
-        ]);
-      ui.setLineDash([]);
+      for (const axis of [0, 1] as const) {
+        const guide = axis === 0 ? state.guides.x : state.guides.y;
+        if (!guide) continue;
+        const cross = axis === 0 ? 1 : 0;
+        const point = (value: number, across: number): Point => (axis === 0 ? [value, across] : [across, value]);
+        if ('line' in guide) {
+          const line = guide.line * zoom + pan[axis];
+          ui.setLineDash([4, 3]);
+          trace(ui, [point(line, 0), point(line, size[cross])]);
+          ui.setLineDash([]);
+        } else {
+          const across = guide.cross * zoom + pan[cross];
+          for (const [a, b] of guide.gaps) {
+            const start = a * zoom + pan[axis],
+              end = b * zoom + pan[axis];
+            trace(ui, [point(start, across), point(end, across)]);
+            for (const x of [start, end]) trace(ui, [point(x, across - 4), point(x, across + 4)]);
+          }
+        }
+      }
     }
     for (const peer of state.peers) {
       if (peer.pageId !== index.page.id) continue;
