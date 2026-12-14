@@ -1,0 +1,147 @@
+.tasklog-dialog.diagram-batch {
+  max-width: 76rem;
+}
+
+.diagram-batch .diagram-batch-context {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0.85rem 1rem;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary, #505768);
+}
+
+.diagram-batch-scroll {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.diagram-batch table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  font-size: 0.875rem;
+}
+
+.diagram-batch th,
+.diagram-batch td {
+  padding: 0.55rem 0.4rem;
+  border-bottom: 1px solid var(--border-light, #e1e4eb);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.diagram-batch thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-subtle, #f2f5f9);
+  white-space: nowrap;
+}
+
+.diagram-batch .form-control {
+  width: 100%;
+  min-width: 7rem;
+}
+
+.diagram-batch input[name='summary'] {
+  min-width: 12rem;
+}
+
+.diagram-batch-check {
+  display: inline-grid;
+  width: 2.25rem;
+  height: 2.25rem;
+  place-items: center;
+  cursor: pointer;
+}
+
+.diagram-batch [name='embed'] {
+  accent-color: var(--brand-primary);
+  width: 1.15rem;
+  height: 1.15rem;
+}
+
+.diagram-batch [data-result] {
+  min-width: 7rem;
+  max-width: 14rem;
+  overflow-wrap: anywhere;
+}
+
+.diagram-batch [data-state='created'] {
+  background-color: #eefaf5;
+}
+
+.diagram-batch [data-state='failed'] [data-result] {
+  color: #ac2727;
+}
+
+.diagram-batch [data-label='必須項目'] {
+  min-width: 15rem;
+}
+
+.diagram-batch .modal-footer {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.diagram-batch [role='status'] {
+  margin-right: auto;
+}
+
+@media (max-width: 768px) {
+  .diagram-batch .diagram-batch-context {
+    max-height: 5rem;
+    overflow: auto;
+  }
+
+  .diagram-batch-check {
+    width: 44px;
+    height: 44px;
+  }
+
+  .diagram-batch table,
+  .diagram-batch tbody,
+  .diagram-batch tr,
+  .diagram-batch th {
+    display: block;
+  }
+
+  .diagram-batch thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+
+  .diagram-batch tr {
+    padding: 0 0.6rem 0.6rem;
+  }
+
+  .diagram-batch tbody th {
+    background: #f1f5f9;
+  }
+
+  .diagram-batch td[data-label] {
+    display: grid;
+    grid-template-columns: minmax(4rem, 30%) 1fr;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    max-width: none;
+  }
+
+  .diagram-batch td::before {
+    content: attr(data-label);
+    font-size: 0.8rem;
+    color: #455268;
+  }
+
+  .diagram-batch td .form-control,
+  .diagram-batch td input[name='summary'] {
+    min-width: 0;
+    min-height: 44px;
+  }
+}

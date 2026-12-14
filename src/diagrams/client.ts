@@ -12,6 +12,7 @@ export interface DiagramInfo {
   write_mode: 'single' | 'room';
   space_id: string;
   kind?: 'personal' | 'team' | 'project';
+  project_id?: number | null;
   updated_at: string;
   archived_at?: string | null;
 }

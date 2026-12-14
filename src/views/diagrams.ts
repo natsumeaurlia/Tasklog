@@ -711,9 +711,77 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       });
       queue();
     }
+    const projectId = info ? (info.kind === 'project' ? info.project_id : null) : options.project?.id;
+    const batchButton = document.createElement('button');
+    let openingBatch = false;
+    function selectionCount(count: number) {
+      batchButton.disabled = openingBatch || locked || !count;
+      batchButton.textContent = count ? '一括課題化（' + count + '件）' : '一括課題化';
+    }
+    if (projectId && !state.user?.link && state.user?.role !== 'guest') {
+      batchButton.type = 'button';
+      batchButton.className = 'btn';
+      batchButton.dataset.batchIssues = '';
+      batchButton.title = '図形を選択し、図の保存後に課題の内容を確認します';
+      saveButton.after(batchButton);
+      batchButton.onclick = async () => {
+        if (openingBatch || locked || !prepareExplicitSnapshot()) return;
+        const { pageId, ids } = editor.getSelection();
+        const snapshot = local;
+        const page = snapshot.pages.find((p) => p.id === pageId);
+        if (!page || !ids.length) return;
+        openingBatch = true;
+        batchButton.disabled = true;
+        const live = () => activeEditor && stillHere() && !locked && state.user?.id === userId;
+        try {
+          if (roomMode) {
+            if (!room) throw new Error('共同編集の同期後に再試行してください');
+            const checkpoint = await room.checkpoint();
+            base = checkpoint.rev;
+            status('版' + base + 'を保存しました');
+          } else {
+            // A previous write can be saving an older scene. Do not attach to
+            // that revision while this selection is still a local draft.
+            if (writing) await writing;
+            if (dirty && !failed && live()) await save(false);
+          }
+          if (!live()) return;
+          if (!info || !base || dirty || pending || failed) throw new Error('図の保存を確認できません。保存後に再試行してください');
+          const rev = base;
+          const { openBatchIssues } = await import('../diagrams/batch-issues-dialog.ts');
+          await openBatchIssues(stage, {
+            actor: userId,
+            diagramId: info.id,
+            projectId,
+            rev,
+            epoch: info.epoch,
+            page,
+            ids,
+            live,
+            current() {
+              const current = editor.getSelection();
+              return (
+                snapshot === local &&
+                rev === base &&
+                current.pageId === pageId &&
+                current.ids.length === ids.length &&
+                ids.every((id, i) => id === current.ids[i])
+              );
+            },
+          });
+        } catch (e) {
+          if (live()) status(message(e));
+        } finally {
+          openingBatch = false;
+          if (activeEditor) selectionCount(editor.getSelection().ids.length);
+        }
+      };
+    }
+
     const editor = mountDiagramEditor(stage, local, {
       readOnly: locked || roomMode,
       onChange: update,
+      onSelectionCount: selectionCount,
       onPresence: (pageId, point, selectedIds) => {
         room?.presence({ pageId, point, selectedIds });
       },

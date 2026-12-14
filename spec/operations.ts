@@ -312,7 +312,13 @@ const SECTIONS = [
     }),
     post('diagram.issueCreate', DIAGRAM + '/issues', '図の対象から関連する課題を作成する', {
       params: DIAGRAM_PARAMS,
-      body: { anchor_id: reqStr('図の対象ID'), role: reqStr('関連の種類'), embed: bool('詳細に図を挿入する'), issue: obj('課題の内容') },
+      body: {
+        anchor_id: reqStr('図の対象ID'),
+        rev: int('図形を確認した確定版。指定時は最新版の図形のみ起票可能'),
+        role: reqStr('関連の種類'),
+        embed: bool('詳細に図を挿入する'),
+        issue: obj('課題の内容。親課題は同じプロジェクトの parent_issue_key または parent_issue_id で指定'),
+      },
     }),
     get('diagram.list', '/api/diagrams', '自分に見える図を一覧する', {
       cli: 'diagram list',

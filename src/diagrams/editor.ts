@@ -40,6 +40,7 @@ export interface EditorOptions {
   loadImage?: ImageLoader;
   saveImage?: (file: File) => Promise<string>;
   onTargetChange?: (target: AnchorTarget) => void;
+  onSelectionCount?: (count: number) => void;
   onExit?: () => void;
   onPresence?: (pageId: string, point: Point, selectedIds: string[]) => void;
   history?: { undo(): void; redo(): void };
@@ -48,6 +49,7 @@ export interface EditorOptions {
 export interface DiagramEditor {
   getScene(): Scene;
   getTarget(): AnchorTarget;
+  getSelection(): { pageId: string; ids: string[] };
   getPreview(pageId: string, source?: Scene): Promise<Preview>;
   focus(target: AnchorTarget): void;
   setReadOnly(value: boolean): void;
@@ -192,6 +194,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     canvas.overlay({ ...feedback, selected, readOnly, region, editing: inline?.id, peers });
   }
   function render() {
+    opts.onSelectionCount?.(readOnly ? 0 : selected.length);
     panel.render({
       index: canvas.index,
       scene,
@@ -638,6 +641,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
   return {
     getScene: () => structuredClone(scene),
     getTarget: target,
+    getSelection: () => ({ pageId: canvas.index.page.id, ids: readOnly ? [] : selected.slice() }),
     getPreview(pageId, source = scene) {
       const page = source.pages.find((p) => p.id === pageId);
       if (!page) return Promise.reject(new Error('ページが見つかりません。'));

@@ -1,5 +1,6 @@
 import { defineHandler } from 'void';
 import * as v from 'valibot';
+import { anchorTargetSchema } from '../../spec/diagrams/anchor.ts';
 import { diagramRefs } from '../../spec/diagrams/markdown.ts';
 import { hydrateIssuesWithPeople } from '../assignees.ts';
 import { requireAuth } from '../auth.ts';
@@ -14,15 +15,18 @@ import { diagramRoute, inputBody, visibleDiagram, type DiagramContext } from './
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { issueEffectWrites, runDiagramIssueEffects } from './issue-effects.ts';
 import { priorResult, receipt, type Receipt } from './requests.ts';
-import { sha256 } from './storage.ts';
+import { requireRevision } from './revisions.ts';
+import { readManifest, sha256 } from './storage.ts';
 
 const inputSchema = v.strictObject({
   anchor_id: v.pipe(v.string(), v.minLength(1)),
+  rev: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))),
   role: v.optional(v.picklist(['work', 'bug', 'review', 'test']), 'work'),
   embed: v.optional(v.boolean(), true),
   issue: v.looseObject({
     summary: v.pipe(v.string(), v.trim(), v.minLength(1)),
     description: v.optional(v.string(), ''),
+    parent_issue_key: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(96))),
   }),
 });
 type Input = v.InferOutput<typeof inputSchema>;
@@ -132,25 +136,48 @@ async function createLinkedIssue(
   token: Receipt,
   eventId: string,
   { projectId, head }: Awaited<ReturnType<typeof projectDiagram>>,
-  { anchor_id: anchorId, role, issue, embed }: Input
+  { anchor_id: anchorId, role, issue, embed, rev }: Input
 ): Promise<Result> {
   const { env, user, id, url } = ctx;
+  // Check the reviewed revision only for new work. A duplicate may need its
+  // receipt after another edit; the link INSERT also guards head at commit.
+  if (rev !== undefined && rev !== head) throw new DiagramError('図が更新されています。再読み込みしてください', 409, 'CONFLICT');
   const project = await env.DB.prepare(
-    `SELECT p.id,p.project_key,a.target_json FROM projects p
+    `SELECT p.id,p.project_key,a.target_json,a.created_rev,parent.id AS parent_id FROM projects p
      JOIN diagram_anchors a ON a.diagram_id=? AND a.id=? AND a.created_rev<=?
+     LEFT JOIN issues parent ON parent.project_id=p.id AND parent.issue_key=UPPER(?)
      WHERE p.id=? AND p.importing=0 AND p.archived=0`
   )
-    .bind(id, anchorId, head, projectId)
-    .first<Pick<ProjectRow, 'id' | 'project_key'> & { target_json: string }>();
+    .bind(id, anchorId, head, issue.parent_issue_key ?? null, projectId)
+    .first<Pick<ProjectRow, 'id' | 'project_key'> & { target_json: string; created_rev: number; parent_id: number | null }>();
   if (!project) return invalid('保存済みの図の参照先を選択してください');
   if (
     (issue.project_id !== undefined && issue.project_id !== projectId) ||
     (issue.project_key !== undefined && issue.project_key !== project.project_key)
   )
     return invalid('同じプロジェクトに課題を作成してください');
+  if (rev !== undefined) {
+    const parsed = v.safeParse(anchorTargetSchema, JSON.parse(project.target_json));
+    if (!parsed.success || parsed.output.kind !== 'element') return invalid('対象の図形を選択してください');
+    // A reused anchor may have outlived its shape. New anchors have already
+    // been checked against this immutable revision by the anchors route.
+    if (project.created_rev !== rev) {
+      const target = parsed.output;
+      const manifest = await readManifest(env.STORAGE, await requireRevision(env.DB, id, rev));
+      const page = manifest.pages.find((p) => p.pageId === target.pageId);
+      if (!page?.elements.some((e) => e.id === target.elementId)) return invalid('対象の図形が現在の版にありません');
+    }
+  }
+  // Resolve only the key in this project; loading an entire parent issue
+  // would also load comments and record a visit to it.
+  if (
+    issue.parent_issue_key &&
+    (!project.parent_id || (issue.parent_issue_id !== undefined && issue.parent_issue_id !== project.parent_id))
+  )
+    return invalid('同じプロジェクトの親課題キーを指定してください');
   const embedded = `[図の該当箇所](/diagrams/${encodeURIComponent(id)}?view=embed&anchor=${encodeURIComponent(anchorId)})`;
   const description = embed ? embedded + (issue.description ? '\n\n' + issue.description : '') : issue.description;
-  const body = { ...issue, description };
+  const body = { ...issue, description, ...(project.parent_id ? { parent_issue_id: project.parent_id } : {}) };
   const times = resolveTimes({}, body);
   if (times.error !== null) throw new DiagramError(times.error.message, 422, times.error.code);
   const checked = await checkIssueInput(env.DB, projectId, body);
