@@ -70,7 +70,7 @@ class Socket {
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const initial = (name = '原本'): Scene => ({ schema: 1, pages: [{ id: 'p_1', name, elements: [] }] });
-async function client(outbox = new Box()) {
+async function client(outbox = new Box(), actor = 7) {
   const sockets: Socket[] = [];
   let resolveReconnect!: (ws: Socket) => void;
   const reconnect = new Promise<Socket>((resolve) => {
@@ -83,7 +83,7 @@ async function client(outbox = new Box()) {
     {
       diagramId: 'd_a',
       epoch: 1,
-      userId: 7,
+      userId: actor,
       onScene: (scene: Scene) => scenes.push(scene),
       onStatus: (next: string) => status.push(next),
       onRecovery: (scene: Scene) => recovery.push(scene),
@@ -106,7 +106,7 @@ async function client(outbox = new Box()) {
   assert.equal(hello.type, 'hello');
   assert.equal(hello.lastSeq, 0);
   async function sync(server: Y.Doc, seq = 0, ws = sockets[0]) {
-    ws.receive({ type: 'ready', epoch: 1, actor: 7, permissions: { edit: true } });
+    ws.receive({ type: 'ready', epoch: 1, actor, permissions: { edit: true } });
     await tick();
     const vector = ws.takeFrame();
     assert.equal(vector.kind, SYNC);
@@ -205,6 +205,60 @@ describe('diagram room browser protocol', () => {
     assert.deepEqual(readRoomScene(server), concurrent);
     assert.deepEqual(first.scenes.at(-1), concurrent);
     first.room.dispose();
+  });
+  it('A11: two disconnected editors converge on separate shapes, and Undo preserves the peer edit', async () => {
+    const original = initial();
+    original.pages[0].elements = [
+      { id: 'e_left', kind: 'rect', box: [0, 0, 100, 40], text: '受付' },
+      { id: 'e_right', kind: 'rect', box: [160, 0, 100, 40], text: '確認' },
+    ];
+    const server = newRoomDocument(original);
+    const [a, b] = await Promise.all([client(), client(new Box(), 8)]);
+    try {
+      await Promise.all([a.sync(server), b.sync(server)]);
+      a.ws.close(1006);
+      b.ws.close(1006);
+      const left = structuredClone(original);
+      const right = structuredClone(original);
+      const first = left.pages[0].elements[0];
+      const second = right.pages[0].elements[1];
+      assert.equal(first.kind, 'rect');
+      assert.equal(second.kind, 'rect');
+      first.text = '受付済み';
+      second.text = '確認済み';
+      assert.equal(a.room.edit(left), true);
+      assert.equal(b.room.edit(right), true);
+      await tick();
+      assert.deepEqual([a.outbox.pending.length, b.outbox.pending.length], [1, 1]);
+      const [one, two] = await Promise.all([a.reconnect, b.reconnect]);
+      for (const ws of [one, two]) {
+        ws.onopen();
+        assert.equal(ws.takeControl().lastSeq, 0);
+      }
+      await Promise.all([a.sync(server, 0, one), b.sync(server, 0, two)]);
+      async function deliver(sender: Socket, peer: Socket, seq: number) {
+        const frame = sender.takeFrame();
+        assert.equal(frame.kind, UPDATE);
+        Y.applyUpdate(server, frame.bytes);
+        peer.receive(packFrame(UPDATE, { ...frame.header, seq }, frame.bytes));
+        sender.receive({ type: 'ack', seq, opId: frame.header.opId });
+        await tick();
+      }
+      await deliver(one, two, 1);
+      await deliver(two, one, 2);
+      const merged = structuredClone(left);
+      merged.pages[0].elements[1] = second;
+      for (const scene of [readRoomScene(server), a.scenes.at(-1), b.scenes.at(-1)]) assert.deepEqual(scene, merged);
+      a.room.undo();
+      await tick();
+      await deliver(one, two, 3);
+      for (const scene of [readRoomScene(server), a.scenes.at(-1), b.scenes.at(-1)]) assert.deepEqual(scene, right);
+      assert.deepEqual([a.outbox.pending, b.outbox.pending], [[], []]);
+    } finally {
+      a.room.dispose();
+      b.room.dispose();
+      server.destroy();
+    }
   });
   it('keeps offline work in FIFO order and offers a separate draft on reset or expiry', async () => {
     const server = newRoomDocument(initial());

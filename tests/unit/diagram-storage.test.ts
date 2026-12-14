@@ -449,7 +449,15 @@ describe('migration and read-only retention', () => {
       const counts = () => sqlite.prepare('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM issues) AS issues').get();
       const before = counts();
       expect(Number(before?.issues)).toBeGreaterThan(0);
-      for (const statement of fs.readFileSync(path.join(dir, file), 'utf8').split('--> statement-breakpoint')) sqlite.exec(statement);
+      for (const migration of fs
+        .readdirSync(dir)
+        .filter((name) => name.endsWith('.sql') && name >= file)
+        .sort()) {
+        for (const statement of fs.readFileSync(path.join(dir, migration), 'utf8').split('--> statement-breakpoint'))
+          sqlite.exec(statement);
+      }
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM diagram_public_crops').get()?.n).toBe(0);
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM diagram_votes').get()?.n).toBe(0);
       expect(counts()).toEqual(before);
       expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
       expect(sqlite.prepare('SELECT COUNT(*) AS n FROM diagram_spaces').get()?.n).toBe(0);

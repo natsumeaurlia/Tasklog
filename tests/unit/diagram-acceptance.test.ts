@@ -1,8 +1,10 @@
-import { beforeAll, expect, test } from 'bun:test';
+import { beforeAll, expect, spyOn, test } from 'bun:test';
 import assert from 'node:assert/strict';
+import { deflateRawSync } from 'node:zlib';
 import createDOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
-import { objectKey } from '../../server/diagrams/storage.ts';
+import { orphanCandidates } from '../../server/diagrams/maintenance.ts';
+import { blobUrl, objectKey, parseManifest } from '../../server/diagrams/storage.ts';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
@@ -14,11 +16,12 @@ import { loadApiRoutes, METHODS } from '../helpers/route-app.ts';
 // Exercise the same JSON and binary client requests as the page, with only local
 // sessions, migrated SQLite and R2 in memory. The client has its own DOM tsconfig.
 const client = '../../src/';
-const { renderMarkdown } = await import(client + 'markdown.ts');
+const { diagramGitFile } = await import(client + 'diagrams/git-export.ts');
+const { importDiagram } = await import(client + 'diagrams/formats/index.ts');
+const { drawDiagram, renderMarkdown } = await import(client + 'markdown.ts');
 const { api, state } = await import(client + 'api.ts');
-const { reserveDiagram, readDiagram, prepareDiagramBlobs, uploadDiagramBlob, commitDiagramRevision } = await import(
-  client + 'diagrams/client.ts'
-);
+const { loadOriginal, publishDiagramRevision, reserveDiagram, readDiagram, prepareDiagramBlobs, uploadDiagramBlob, commitDiagramRevision } =
+  await import(client + 'diagrams/client.ts');
 const app = new Hono();
 const root = '/api/diagrams';
 const issue1 = '/api/issues/TASK-1';
@@ -144,6 +147,91 @@ function scenario(name: string, run: (fixture: Awaited<ReturnType<typeof setup>>
   });
 }
 
+async function inMarkdown(raw: string, enabled: boolean, run: (dom: JSDOM['window']) => Promise<void>) {
+  const { window } = new JSDOM('<body></body>', { url: origin });
+  const dom = { document: window.document, purify: createDOMPurify(window) };
+  const { document, location, MutationObserver, CSSStyleSheet, XMLSerializer, Image, DOMParser, SVGElement } = window;
+  const globals = { window, document, location, MutationObserver, CSSStyleSheet, XMLSerializer, Image, DOMParser, SVGElement };
+  const purifyKeys = Object.keys(dom.purify).map((key) => [key, Object.getOwnPropertyDescriptor(createDOMPurify, key)] as const);
+  const old = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  const diagramsEnabled = state.diagramsEnabled;
+  try {
+    Object.assign(globalThis, globals);
+    Object.assign(createDOMPurify, dom.purify);
+    state.diagramsEnabled = enabled;
+    dom.document.body.innerHTML = renderMarkdown(raw, { dom, diagrams: true });
+    const { observeDiagramEmbeds } = await import(client + 'diagrams/embeds.ts');
+    observeDiagramEmbeds(dom.document);
+    await run(window);
+  } finally {
+    state.diagramsEnabled = diagramsEnabled;
+    for (const [key, descriptor] of old) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    for (const [key, descriptor] of purifyKeys) {
+      if (descriptor) Object.defineProperty(createDOMPurify, key, descriptor);
+      else Reflect.deleteProperty(createDOMPurify, key);
+    }
+    window.close();
+  }
+}
+
+function displayed(window: JSDOM['window'], selector: string): Promise<void> {
+  const { document, MutationObserver } = window;
+  if (document.querySelector(selector)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(selector)) return;
+      clearTimeout(deadline);
+      observer.disconnect();
+      resolve();
+    });
+    const deadline = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error('Missing diagram element: ' + selector));
+    }, 2000);
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+}
+
+scenario('A01: a blank personal diagram gains two pages and a copied asset survives archive and reload', async (f) => {
+  const { id } = await reserveDiagram('白紙', 'scene');
+  const scene: Scene = { schema: 1, pages: [{ id: 'p_a', name: '白紙', elements: [] }] };
+  await publish(id, scene);
+  const assetId: string = await uploadDiagramBlob(id, 'asset', new Blob([png]));
+  scene.pages.push(...model().pages, {
+    id: 'p_z',
+    name: '補足',
+    elements: [{ id: 'e_4', kind: 'image', box: [5, 7, 32, 32], assetId, alt: '資料' }],
+  });
+  await publish(id, scene, 1);
+  const path = pathOf(id);
+  const copy = (await write(path + '/copy', { rev: 2, destination_space_id: 'personal', title: '複製' })).diagram;
+  expect(copy.id).not.toBe(id);
+  const before = await readDiagram(id);
+  await patch(path, { archived: true });
+  expect((await f.local(before.revision.source_url)).status).toBe(404);
+  expect((await f.local(before.pages[2].preview_url)).status).toBe(404);
+  const archived = await readDiagram(id, undefined, true);
+  expect(archived.capabilities.can_edit).toBe(false);
+  expect(archived.revision.source_url).toBeUndefined();
+  const after = await readDiagram(copy.id);
+  expect(after.pages.map((p: { name: string }) => p.name)).toEqual(['白紙', '申込み', '補足']);
+  expect(await (await loadOriginal(copy.id, after.revision)).json()).toEqual(scene);
+  expect(new Uint8Array(await (await f.local(blobUrl(copy.id, 1, assetId))).arrayBuffer())).toEqual(png);
+  await patch(path, { archived: false });
+  const restored = await readDiagram(id, 2);
+  const git = await diagramGitFile(id, 'scene', await (await loadOriginal(id, restored.revision)).blob());
+  expect(git.filename).toBe(id + '.json');
+  expect(JSON.parse(await git.file.text())).toEqual(scene);
+  const first = await readDiagram(id, 1);
+  const old = await diagramGitFile(id, 'scene', await (await loadOriginal(id, first.revision)).blob());
+  expect(old.filename).toBe(git.filename);
+  expect(JSON.parse(await old.file.text()).pages).toHaveLength(1);
+  expect((await readDiagram(id)).diagram.head).toBe(2);
+});
+
 scenario('A04: removing one issue embed preserves the other backlink and both explicit links', async (f) => {
   const id = await f.create();
   const [left, right] = [await anchor(id, 'e_1'), await anchor(id, 'e_2')];
@@ -162,62 +250,6 @@ scenario('A04: removing one issue embed preserves the other backlink and both ex
   expect((await api(path + '/issues')).counts.total).toBe(2);
   await write(path + '/links/' + a.id, {}, 'DELETE');
   expect((await api(path + '/issues')).items).toMatchObject([{ id: b.id }]);
-});
-
-scenario('A06: three anchors count once and a custom closed status changes progress without saving', async (f) => {
-  const id = await f.create();
-  const issue = (await api(issue1)).issue;
-  const status = f.sqlite.prepare('INSERT INTO statuses (project_id,name,is_closed) VALUES (?,?,?) RETURNING id');
-  const open = status.get(f.project, '受入待ち', 0)?.id;
-  const closed = status.get(f.project, '検収済み', 1)?.id;
-  await patch(issue1, { status_id: open });
-  for (const element of ['e_1', 'e_2', 'e_3']) await link(id, await anchor(id, element), issue.id);
-  const path = pathOf(id) + '/issues';
-  expect((await api(path)).counts).toEqual({ total: 1, open: 1, closed: 0, unknown: 0 });
-  await patch(issue1, { status_id: closed });
-  const result = await api(path);
-  expect(result.items).toHaveLength(3);
-  for (const row of result.items) expect(row).toMatchObject({ status_name: '検収済み', is_closed: 1 });
-  expect(result.counts).toEqual({ total: 1, open: 0, closed: 1, unknown: 0 });
-  expect((await api(path + '?status_id=' + String(open))).counts.total).toBe(0);
-  expect((await readDiagram(id)).diagram.head).toBe(1);
-});
-
-scenario('A07: guest references, search and previews respect both comment visibility and diagram membership', async (f) => {
-  const id = await f.create();
-  const secret = 'privateReviewMarker';
-  const hidden = (await write(root, { personal: true, title: secret })).diagram;
-  await publish(hidden.id);
-  await patch(pathOf(hidden.id), { title: secret });
-  const privateDetail = await readDiagram(hidden.id);
-  const projectSource = (await readDiagram(id)).revision.source_url;
-  const comment = await write(issue1 + '/comments', { content: ref(id) });
-  f.as(f.guest);
-  expect((await api(pathOf(id) + '/backlinks')).items).toMatchObject([{ source_id: comment.commentId }]);
-  f.as(f.owner);
-  // The comment editor changes content only. Simulate an existing visibility
-  // change independently, then exercise the actual edit and indexing paths.
-  f.sqlite.prepare('UPDATE issue_comments SET is_internal=1 WHERE id=?').run(comment.commentId);
-  const content = [secret, ref(id), ref(hidden.id)].join('\n\n');
-  await patch(issue1 + '/comments/' + comment.commentId, { content });
-  expect((await api(issue1 + '/diagrams')).mentions).toHaveLength(2);
-  expect((await api(pathOf(id) + '/backlinks')).items).toHaveLength(1);
-  f.as(f.guest);
-  expect(await api(issue1 + '/diagrams')).toEqual({ mentions: [], explicit: [] });
-  expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
-  expect((await api(root + '?q=' + secret)).items).toEqual([]);
-  expect((await api('/api/search/quick?q=' + secret)).issues).toEqual([]);
-  expect(JSON.stringify(await api(issue1))).not.toContain(secret);
-  const resolved = await write(root + '/resolve', { items: [{ id }, { id: hidden.id }] });
-  expect(resolved.items[0].state).toBe('ok');
-  expect(resolved.items[1]).toEqual({ state: 'unavailable' });
-  expect((await f.local(privateDetail.pages[0].preview_url)).status).toBe(404);
-  expect((await f.local(privateDetail.revision.source_url)).status).toBe(404);
-  expect((await readDiagram(id)).revision.source_url).toBeUndefined();
-  expect((await f.local(projectSource)).status).toBe(403);
-  f.as(f.owner);
-  await write(issue1 + '/comments/' + comment.commentId, {}, 'DELETE');
-  expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
 });
 
 scenario('A04/A07: archived source projects and unshared projects contribute no backlinks, issue titles or counts', async (f) => {
@@ -249,73 +281,6 @@ scenario('A04/A07: archived source projects and unshared projects contribute no 
   expect((await f.local(path + '/issues')).status).toBe(404);
 });
 
-scenario('Wiki and document edits replace only their own mentions; stale writes and deletes preserve unrelated links', async (f) => {
-  const id = await f.create();
-  const left = await anchor(id, 'e_1');
-  const right = await anchor(id, 'e_2');
-  const project = '/api/projects/TASK';
-  const wiki = (await write(project + '/wikis', { name: '受付手順', content: ref(id, left) })).wiki;
-  const doc = (await write(project + '/documents', { title: '顧客向け', content: ref(id, right) })).document;
-  const wikiPath = project + '/wikis/' + wiki.id;
-  const docPath = project + '/documents/' + doc.id;
-  const sources = async () => (await api(pathOf(id) + '/backlinks')).items;
-  expect(await sources()).toMatchObject([
-    { source_type: 'wiki', anchor_id: left },
-    { source_type: 'document', anchor_id: right },
-  ]);
-  await patch(wikiPath, { content: ref(id, right), expected_version: wiki.version, is_internal: true });
-  await assert.rejects(patch(wikiPath, { content: '', expected_version: wiki.version }), { status: 409 });
-  await patch(docPath, { content: ref(id, left), expected_updated_at: doc.updated_at });
-  await assert.rejects(patch(docPath, { content: '', expected_updated_at: doc.updated_at }), { status: 409 });
-  f.as(f.guest);
-  expect(await sources()).toMatchObject([{ source_type: 'document', anchor_id: left }]);
-  f.as(f.owner);
-  await write(docPath, {}, 'DELETE');
-  expect(await sources()).toMatchObject([{ source_type: 'wiki', anchor_id: right }]);
-  await write(wikiPath, {}, 'DELETE');
-  expect(await sources()).toEqual([]);
-});
-
-async function inMarkdown(raw: string, enabled: boolean, run: (dom: JSDOM['window']) => Promise<void>) {
-  const { window } = new JSDOM('<body></body>', { url: origin });
-  const dom = { document: window.document, purify: createDOMPurify(window) };
-  const globals = { document: window.document, location: window.location, MutationObserver: window.MutationObserver };
-  const old = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
-  const diagramsEnabled = state.diagramsEnabled;
-  try {
-    Object.assign(globalThis, globals);
-    state.diagramsEnabled = enabled;
-    dom.document.body.innerHTML = renderMarkdown(raw, { dom, diagrams: true });
-    const { observeDiagramEmbeds } = await import(client + 'diagrams/embeds.ts');
-    observeDiagramEmbeds(dom.document);
-    await run(window);
-  } finally {
-    state.diagramsEnabled = diagramsEnabled;
-    for (const [key, descriptor] of old) {
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
-    }
-    window.close();
-  }
-}
-
-function displayed(window: JSDOM['window'], selector: string): Promise<void> {
-  const { document, MutationObserver } = window;
-  if (document.querySelector(selector)) return Promise.resolve();
-  return new Promise((resolve, reject) => {
-    const observer = new MutationObserver(() => {
-      if (!document.querySelector(selector)) return;
-      clearTimeout(deadline);
-      observer.disconnect();
-      resolve();
-    });
-    const deadline = setTimeout(() => {
-      observer.disconnect();
-      reject(new Error('Missing diagram element: ' + selector));
-    }, 2000);
-    observer.observe(document.body, { childList: true, subtree: true });
-  });
-}
 scenario('A05: a comment pins rev 7 while the present-day anchor reports its last visible revision', async (f) => {
   const id = await f.create();
   const path = pathOf(id);
@@ -382,3 +347,334 @@ scenario('A05: older appearances are paged; loss of access during a history read
   const response = await write(root + '/resolve', { items: [{ id, anchor_id, rev: 2 }] });
   expect(response.items).toEqual([{ state: 'unavailable' }]);
 });
+
+scenario('A06: three anchors count once and a custom closed status changes progress without saving', async (f) => {
+  const id = await f.create();
+  const issue = (await api(issue1)).issue;
+  const status = f.sqlite.prepare('INSERT INTO statuses (project_id,name,is_closed) VALUES (?,?,?) RETURNING id');
+  const open = status.get(f.project, '受入待ち', 0)?.id;
+  const closed = status.get(f.project, '検収済み', 1)?.id;
+  await patch(issue1, { status_id: open });
+  for (const element of ['e_1', 'e_2', 'e_3']) await link(id, await anchor(id, element), issue.id);
+  const path = pathOf(id) + '/issues';
+  expect((await api(path)).counts).toEqual({ total: 1, open: 1, closed: 0, unknown: 0 });
+  await patch(issue1, { status_id: closed });
+  const result = await api(path);
+  expect(result.items).toHaveLength(3);
+  for (const row of result.items) expect(row).toMatchObject({ status_name: '検収済み', is_closed: 1 });
+  expect(result.counts).toEqual({ total: 1, open: 0, closed: 1, unknown: 0 });
+  expect((await api(path + '?status_id=' + String(open))).counts.total).toBe(0);
+  expect((await readDiagram(id)).diagram.head).toBe(1);
+});
+
+scenario('A07: guest references, search and previews respect both comment visibility and diagram membership', async (f) => {
+  const id = await f.create();
+  const secret = 'privateReviewMarker';
+  const hidden = (await write(root, { personal: true, title: secret })).diagram;
+  await publish(hidden.id);
+  await patch(pathOf(hidden.id), { title: secret });
+  const privateDetail = await readDiagram(hidden.id);
+  const projectSource = (await readDiagram(id)).revision.source_url;
+  const comment = await write(issue1 + '/comments', { content: ref(id) });
+  f.as(f.guest);
+  expect((await api(pathOf(id) + '/backlinks')).items).toMatchObject([{ source_id: comment.commentId }]);
+  f.as(f.owner);
+  // The comment editor changes content only. Simulate an existing visibility
+  // change independently, then exercise the actual edit and indexing paths.
+  f.sqlite.prepare('UPDATE issue_comments SET is_internal=1 WHERE id=?').run(comment.commentId);
+  const content = [secret, ref(id), ref(hidden.id)].join('\n\n');
+  await patch(issue1 + '/comments/' + comment.commentId, { content });
+  expect((await api(issue1 + '/diagrams')).mentions).toHaveLength(2);
+  expect((await api(pathOf(id) + '/backlinks')).items).toHaveLength(1);
+  f.as(f.guest);
+  expect(await api(issue1 + '/diagrams')).toEqual({ mentions: [], explicit: [] });
+  expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
+  expect((await api(root + '?q=' + secret)).items).toEqual([]);
+  expect((await api('/api/search/quick?q=' + secret)).issues).toEqual([]);
+  expect(JSON.stringify(await api(issue1))).not.toContain(secret);
+  const resolved = await write(root + '/resolve', { items: [{ id }, { id: hidden.id }] });
+  expect(resolved.items[0].state).toBe('ok');
+  expect(resolved.items[1]).toEqual({ state: 'unavailable' });
+  expect((await f.local(privateDetail.pages[0].preview_url)).status).toBe(404);
+  expect((await f.local(privateDetail.revision.source_url)).status).toBe(404);
+  expect((await readDiagram(id)).revision.source_url).toBeUndefined();
+  expect((await f.local(projectSource)).status).toBe(403);
+  f.as(f.owner);
+  await write(issue1 + '/comments/' + comment.commentId, {}, 'DELETE');
+  expect((await api(pathOf(id) + '/backlinks')).items).toEqual([]);
+});
+
+scenario('Wiki and document edits replace only their own mentions; stale writes and deletes preserve unrelated links', async (f) => {
+  const id = await f.create();
+  const left = await anchor(id, 'e_1');
+  const right = await anchor(id, 'e_2');
+  const project = '/api/projects/TASK';
+  const wiki = (await write(project + '/wikis', { name: '受付手順', content: ref(id, left) })).wiki;
+  const doc = (await write(project + '/documents', { title: '顧客向け', content: ref(id, right) })).document;
+  const wikiPath = project + '/wikis/' + wiki.id;
+  const docPath = project + '/documents/' + doc.id;
+  const sources = async () => (await api(pathOf(id) + '/backlinks')).items;
+  expect(await sources()).toMatchObject([
+    { source_type: 'wiki', anchor_id: left },
+    { source_type: 'document', anchor_id: right },
+  ]);
+  await patch(wikiPath, { content: ref(id, right), expected_version: wiki.version, is_internal: true });
+  await assert.rejects(patch(wikiPath, { content: '', expected_version: wiki.version }), { status: 409 });
+  await patch(docPath, { content: ref(id, left), expected_updated_at: doc.updated_at });
+  await assert.rejects(patch(docPath, { content: '', expected_updated_at: doc.updated_at }), { status: 409 });
+  f.as(f.guest);
+  expect(await sources()).toMatchObject([{ source_type: 'document', anchor_id: left }]);
+  f.as(f.owner);
+  await write(docPath, {}, 'DELETE');
+  expect(await sources()).toMatchObject([{ source_type: 'wiki', anchor_id: right }]);
+  await write(wikiPath, {}, 'DELETE');
+  expect(await sources()).toEqual([]);
+});
+
+scenario('A08: dropping the HTTP response after creation preserves assignee, category and link on retry', async (f) => {
+  const id = await f.create();
+  const anchor_id = await anchor(id, 'e_2');
+  const path = pathOf(id) + '/issues';
+  const key = crypto.randomUUID();
+  const category = Number(
+    f.sqlite.prepare('INSERT INTO categories(project_id,name) VALUES (?,?) RETURNING id').get(f.project, '検収分類')?.id
+  );
+  const issue = { summary: '確認工程を検収', assignee_ids: [f.member], category_ids: [category] };
+  const submit = () => write(path, { anchor_id, role: 'review', issue }, 'POST', key);
+  let first: unknown;
+  Object.assign(globalThis, {
+    fetch: async (path: string, init: RequestInit) => {
+      const response = await f.local(path, init);
+      expect(response.status).toBe(201);
+      first = await response.json();
+      throw new TypeError('lost response');
+    },
+  });
+  await assert.rejects(submit(), /lost response/);
+  Object.assign(globalThis, { fetch: f.local });
+  const result = await submit();
+  expect(result).toEqual(first);
+  expect(result.issue).toMatchObject({ assignee_ids: [f.member], category_ids: [category] });
+  expect(await api(path)).toMatchObject({
+    counts: { total: 1 },
+    items: [{ id: result.link.id, issue_id: result.issue.id, anchor_id, role: 'review' }],
+  });
+  await assert.rejects(write(path, { anchor_id, role: 'review', issue: { ...issue, summary: '別の依頼' } }, 'POST', key), { status: 409 });
+  expect((await api(path)).counts.total).toBe(1);
+});
+
+scenario('A10: R2 writes and an aborted D1 batch leave the previous head readable and only the new upload collectible', async (f) => {
+  const id = await f.create();
+  const before = await readDiagram(id);
+  const changed = model();
+  changed.pages[0].name = '未確定';
+  const blobs = await stage(id, changed);
+  const key = crypto.randomUUID();
+  const save = () => commitDiagramRevision(id, 1, 1, '再試行', key, 'manual', blobs);
+  f.sqlite.exec(
+    "CREATE TRIGGER reject_second BEFORE INSERT ON diagram_revision_blobs WHEN NEW.rev=2 BEGIN SELECT RAISE(ABORT,'synthetic D1 failure'); END"
+  );
+  const logged = spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await assert.rejects(save(), { status: 500 });
+    expect(logged.mock.calls.flat().some((value) => value instanceof Error && value.message.includes('synthetic D1 failure'))).toBe(true);
+  } finally {
+    logged.mockRestore();
+  }
+  const verify = async () => {
+    expect((await readDiagram(id)).diagram.head).toBe(1);
+    expect((await api(pathOf(id) + '/revisions')).items).toMatchObject([{ rev: 1 }]);
+    expect(await (await loadOriginal(id, before.revision)).json()).toEqual(model());
+    expect((await f.local(before.pages[0].preview_url)).status).toBe(200);
+    expect((await f.local(blobUrl(id, 2, blobs.source_blob))).status).toBe(404);
+  };
+  await verify();
+  const put = f.bucket.put.bind(f.bucket);
+  let interrupted = false;
+  f.bucket.put = async () => {
+    interrupted = true;
+    throw new Error('synthetic R2 failure');
+  };
+  changed.pages[0].name = '書き込み中断';
+  await assert.rejects(stage(id, changed), /図のデータを保存できません/);
+  expect(interrupted).toBe(true);
+  f.bucket.put = put;
+  await verify();
+  const stale = objectKey(id, blobs.source_blob);
+  const durable = objectKey(id, before.revision.source_blob);
+  const inventory = [stale, durable].map((key) => ({ key, uploaded: new Date() }));
+  const later = new Date(Date.now() + 2 * 86400000);
+  expect(await orphanCandidates(f.env.DB, inventory)).toEqual([]);
+  expect(await orphanCandidates(f.env.DB, inventory, later)).toEqual([stale]);
+  f.sqlite.exec('DROP TRIGGER reject_second');
+  expect(await save()).toBe(2);
+  expect(await save()).toBe(2);
+  expect(await orphanCandidates(f.env.DB, inventory, later)).toEqual([]);
+  expect((await readDiagram(id)).diagram.head).toBe(2);
+});
+
+scenario(
+  'A14: three compressed draw.io pages retain the original, warnings and ordering independently of the converted scene',
+  async (f) => {
+    const original = await reserveDiagram('受付', 'drawio');
+    const names = ['受付', '審査', '振込'];
+    const pages = names.map((name, i) => {
+      const style = i === 1 ? 'shape=mxgraph.custom.example;shadow=1' : 'rounded=1';
+      const xml =
+        '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>' +
+        '<mxCell id="a" parent="1" vertex="1" style="' +
+        style +
+        '"><mxGeometry width="48" height="24"/></mxCell></root></mxGraphModel>';
+      return '<diagram id="pg' + i + '" name="' + name + '">' + deflateRawSync(encodeURIComponent(xml)).toString('base64') + '</diagram>';
+    });
+    const bytes = new TextEncoder().encode('\uFEFF<?xml version="1.0" encoding="utf-8"?>\r\n<mxfile>' + pages.join('\r\n') + '</mxfile>');
+    const imported = await importDiagram(new File([bytes], '受付.drawio'));
+    const source = new Blob([imported.source], { type: 'application/xml' });
+    await publishDiagramRevision(
+      original.id,
+      imported.scene,
+      0,
+      original.epoch,
+      '受付',
+      crypto.randomUUID(),
+      [],
+      'import',
+      source,
+      imported.manifest
+    );
+    const converted = await reserveDiagram('受付（変換）', 'scene');
+    expect(converted.id).not.toBe(original.id);
+    await publish(converted.id, imported.scene);
+    const edited = await readDiagram(converted.id);
+    expect(edited.pages.map((p: { name: string }) => p.name)).toEqual(names);
+    expect(await (await loadOriginal(converted.id, edited.revision)).json()).toEqual(imported.scene);
+    const detail = await readDiagram(original.id);
+    expect(detail.diagram).toMatchObject({ format: 'drawio', head: 1 });
+    const manifest = parseManifest(await (await f.local(detail.revision.manifest_url)).json());
+    assert.ok(manifest.import);
+    expect(manifest.import.pages.map((p) => p.name)).toEqual(names);
+    expect(manifest.import.warnings).toEqual(imported.warnings);
+    expect(manifest.import.warnings).toContainEqual(
+      expect.objectContaining({ pageId: 'pg1', cellId: 'a', reason: expect.stringContaining('未対応の図形') })
+    );
+    const saved = await (await loadOriginal(original.id, detail.revision)).blob();
+    const git = await diagramGitFile(original.id, 'drawio', saved);
+    expect(git.filename).toBe(original.id + '.drawio');
+    expect(new Uint8Array(await git.file.arrayBuffer())).toEqual(bytes);
+  }
+);
+
+scenario('A15: valid and invalid Mermaid coexist with one folded live embed and an inert code sample', async (f) => {
+  const id = await f.create();
+  const valid = 'flowchart LR\n  A[受付] --> B[審査]';
+  const invalid = 'flowchart LR\n  A -->\n  ??? broken (((';
+  const fence = '~~~';
+  const block = (kind: string, content: string) => fence + kind + '\n' + content + '\n' + fence;
+  const raw = [
+    block('mermaid', valid),
+    block('mermaid', invalid),
+    block('md', ref(id, 'whole', 1)),
+    ':::details 参照\n' + ref(id) + '\n:::',
+  ].join('\n\n');
+  await patch(issue1, { description: raw });
+  expect((await api(pathOf(id) + '/backlinks')).items).toMatchObject([{ source_type: 'issue', pinned_rev: null, embedded: 1 }]);
+  f.requests.length = 0;
+  await inMarkdown(raw, true, async (window) => {
+    const { document } = window;
+    await displayed(window, 'details img');
+    expect(document.querySelectorAll('[data-tasklog-diagram-src]')).toHaveLength(1);
+    expect(document.querySelector('code.language-md')?.textContent).toContain(ref(id, 'whole', 1));
+    const blocks = document.querySelectorAll('code.language-mermaid');
+    expect(blocks).toHaveLength(2);
+    Object.assign(window.SVGElement.prototype, { getBBox: () => ({ x: 0, y: 0, width: 40, height: 20 }), getComputedTextLength: () => 40 });
+    for (const code of blocks) {
+      code.classList.remove('language-mermaid');
+      await drawDiagram(code);
+    }
+    expect(document.querySelector('img.mermaid-diagram')?.getAttribute('alt')?.trimEnd()).toBe(valid);
+    expect(document.body.textContent).toContain(invalid);
+    expect(document.body.textContent).toContain('Mermaid の図を表示できません');
+    expect(document.querySelector('details img')?.getAttribute('src')).toContain(pathOf(id) + '/revisions/1/');
+  });
+  expect(f.requests).toEqual([root + '/resolve']);
+});
+
+scenario(
+  'A17: off overrides legacy enablement, ordinary issues need no diagram requests and single mode recovers without Rooms',
+  async (f) => {
+    const id = await f.create();
+    const before = await readDiagram(id);
+    Object.assign(f.env, { DIAGRAMS_MODE: 'off', DIAGRAMS_ENABLED: '1' });
+    expect((await api('/api/auth/me')).diagramsEnabled).toBe(false);
+    await assert.rejects(readDiagram(id), { status: 404 });
+    expect((await f.local(before.revision.source_url)).status).toBe(404);
+    expect((await patch(issue1, { description: '既存の課題' })).issue.description).toBe('既存の課題');
+    f.requests.length = 0;
+    await inMarkdown(ref(id), false, async (window) => {
+      expect(window.document.querySelector('[data-tasklog-diagram-src]')).toBeNull();
+      expect(window.document.querySelector('a')?.textContent).toBe('図');
+    });
+    expect(f.requests).toEqual([]);
+    Object.assign(f.env, { DIAGRAMS_MODE: 'single' });
+    expect((await api('/api/auth/me')).diagramsEnabled).toBe(true);
+    expect((await api(root)).rooms_enabled).toBe(false);
+    await assert.rejects(reserveDiagram('Room', 'scene', undefined, true), { status: 422 });
+    expect((await readDiagram(id)).revision.source_blob).toBe(before.revision.source_blob);
+    expect(await (await loadOriginal(id, before.revision)).json()).toEqual(model());
+    await publish(id, model(), 1);
+    expect((await readDiagram(id)).diagram.head).toBe(2);
+    const description = (await api(issue1)).issue.description;
+    f.requests.length = 0;
+    await inMarkdown(description, true, async (window) => {
+      expect(window.document.body.textContent).toContain('既存の課題');
+    });
+    expect(f.requests).toEqual([]);
+  }
+);
+
+scenario(
+  'A19: copying to a different team transfers one snapshot without grants, previous references or internal review messages',
+  async (f) => {
+    const spaces = '/api/diagram-spaces';
+    const source = (await write(spaces, { name: '開発' })).space;
+    const target = (await write(spaces, { name: '共有先' })).space;
+    await write(spaces + '/' + source.id + '/members/' + f.member, { role: 'editor' }, 'PUT');
+    await write(spaces + '/' + target.id + '/members/' + f.guest, { role: 'viewer' }, 'PUT');
+    const { id } = (await write(root, { space_id: source.id, title: '設計' })).diagram;
+    await publish(id);
+    const anchor_id = await anchor(id, 'e_1');
+    const path = pathOf(id);
+    const secret = '内部指摘';
+    await write(path + '/threads', { rev: 1, anchor_id, body: secret });
+    const issue = (await patch(issue1, { description: ref(id, anchor_id) })).issue;
+    expect((await api(path + '/backlinks')).items).toHaveLength(1);
+    expect((await api(path + '/threads')).messages).toMatchObject([{ body: secret }]);
+    await publish(id, model(), 1);
+    const copy = (await write(path + '/copy', { title: '共有用', rev: 2, destination_space_id: target.id })).diagram;
+    expect(copy).toMatchObject({ head: 1, space_id: target.id });
+    const destination = pathOf(copy.id);
+    expect(f.sqlite.prepare('SELECT id FROM diagram_anchors WHERE diagram_id=?').all(copy.id)).toEqual([{ id: 'whole' }]);
+    f.as(f.member);
+    expect((await readDiagram(id)).capabilities.can_edit).toBe(true);
+    await assert.rejects(readDiagram(copy.id), { status: 404 });
+    f.as(f.guest);
+    await assert.rejects(readDiagram(id), { status: 404 });
+    await assert.rejects(api(path + '/threads'), { status: 404 });
+    const view = await readDiagram(copy.id);
+    expect(view.capabilities).toMatchObject({ can_edit: false, can_comment: false, can_read_source: false });
+    expect((await f.local(view.pages[0].preview_url)).status).toBe(200);
+    expect((await api(destination + '/backlinks')).items).toEqual([]);
+    expect(await api(destination + '/threads')).toEqual({ items: [], messages: [] });
+    expect((await api(issue1 + '/diagrams')).mentions).toEqual([]);
+    // Only project diagrams support explicit issue links. Check them against
+    // a second project-scoped copy where the viewer can read both sets of links.
+    f.as(f.owner);
+    const projectDiagramId = await f.create();
+    await link(projectDiagramId, 'whole', issue.id);
+    const projectCopy = (
+      await write(pathOf(projectDiagramId) + '/copy', { title: '同じ公開範囲', rev: 1, destination_project_id: f.project })
+    ).diagram;
+    expect((await api(pathOf(projectCopy.id) + '/issues')).items).toEqual([]);
+    expect((await api(pathOf(projectDiagramId) + '/issues')).items).toHaveLength(1);
+  }
+);
