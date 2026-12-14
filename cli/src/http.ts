@@ -9,7 +9,8 @@ export class ConnectionError extends Error {
   constructor(urlOrMessage: string, ...rest: unknown[]) {
     if (rest.length > 0) {
       const cause = rest[0];
-      const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
+      const error = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause;
+      const reason = error instanceof Error ? error.message : String(error);
       super(`サーバーに接続できません: ${urlOrMessage}（${reason}）`);
     } else {
       super(urlOrMessage);
@@ -58,7 +59,8 @@ export async function fetchFrom(
   }
   const maxRedirects = options?.sameOriginOnly ? 3 : MAX_REDIRECTS;
   let target = start;
-  let headers = { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) };
+  const headers = new Headers(headersFor(connection));
+  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
   let request: RequestInit = { ...init, redirect: 'manual', headers };
 
   for (let redirects = 0; ; redirects++) {
@@ -88,7 +90,7 @@ export async function fetchFrom(
         ? method !== 'GET' && method !== 'HEAD'
         : (response.status === 301 || response.status === 302) && method === 'POST';
     if (toGet) {
-      headers = Object.fromEntries(Object.entries(headers).filter(([k]) => !k.toLowerCase().startsWith('content-')));
+      for (const key of Array.from(headers.keys())) if (key.startsWith('content-')) headers.delete(key);
       request = { ...request, method: 'GET', body: undefined, headers };
     }
     target = next;

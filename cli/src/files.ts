@@ -1,10 +1,12 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { ApiError, UsageError, callOperation } from '../../spec/client.ts';
+import * as v from 'valibot';
+import { ApiError, IssueRef, UsageError, callOperation } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { requireConnection, resolveSettings } from './config.ts';
 import { BUILT_IN } from './help.ts';
+import { ConnectionError } from './http.ts';
 import type { Io } from './io.ts';
 
 const MEDIA_TYPES: Readonly<Record<string, string>> = {
@@ -48,9 +50,7 @@ const DOWNLOAD_HELP = [
   '  -o, --output <保存先>  保存先のパス。省略時は元のファイル名でカレントディレクトリに保存する（同じ名前のファイルがあれば保存しない）。- で標準出力',
 ].join('\n');
 
-interface Uploaded {
-  attachment?: { id: number; filename: string; size_bytes: number };
-}
+const Uploaded = v.object({ attachment: v.object({ id: v.number(), filename: v.string() }) });
 
 export async function upload(argv: readonly string[], io: Io): Promise<number> {
   const parsed = parseArgs(argv, [
@@ -72,7 +72,9 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
   let issueId: number | undefined;
   if (issueKey !== undefined) {
     const viewIssue = OPERATIONS.find((op) => op.id === 'issues.get')!;
-    const { issue } = (await callOperation(viewIssue, { issue: issueKey }, transport)) as { issue: { id: number; project_key: string } };
+    const result = await callOperation(viewIssue, { issue: issueKey }, transport);
+    if (!v.is(IssueRef, result)) throw new ConnectionError('課題の応答形式が正しくありません');
+    const { issue } = result;
     issueId = issue.id;
     project ??= issue.project_key;
   }
@@ -80,15 +82,15 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
   if (!project) throw new UsageError('プロジェクトを -p で指定してください（例: -p TASK）');
 
   const uploadFile = OPERATIONS.find((op) => op.id === 'files.upload')!;
-  const results: unknown[] = [];
+  const results: v.InferOutput<typeof Uploaded>[] = [];
   for (const file of parsed.positionals) {
     let content: Buffer;
     try {
       content = readFileSync(file);
     } catch (err) {
-      throw new UsageError(`ファイルを読み込めません: ${file}（${(err as Error).message}）`);
+      throw new UsageError(`ファイルを読み込めません: ${file}（${err instanceof Error ? err.message : String(err)}）`);
     }
-    const result = (await callOperation(
+    const result = await callOperation(
       uploadFile,
       {
         project,
@@ -99,10 +101,10 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
         issue_id: issueId,
       },
       transport
-    )) as Uploaded;
+    );
+    if (!v.is(Uploaded, result)) throw new ConnectionError('アップロード結果を確認できません。再送する前にファイル一覧を確認してください');
     results.push(result);
-    if (!flagOn(parsed, 'json'))
-      io.out(`アップロードしました: ${result.attachment?.filename ?? path.basename(file)}（ID ${result.attachment?.id ?? '?'}）`);
+    if (!flagOn(parsed, 'json')) io.out(`アップロードしました: ${result.attachment.filename}（ID ${result.attachment.id}）`);
   }
   if (flagOn(parsed, 'json')) io.out(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
   return 0;
@@ -134,10 +136,9 @@ export async function download(argv: readonly string[], io: Io): Promise<number>
 
   const response = await io.fetch(requireConnection(io.env), `/api/attachments/${id}/download`);
   if (!response.ok) {
-    const failure = ((await response.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null)?.error;
-    throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`);
+    throw ApiError.fromResponse({ status: response.status, data: await response.json().catch(() => null) });
   }
-  const content = Buffer.from(await response.arrayBuffer());
+  const content = new Uint8Array(await response.arrayBuffer());
   const output = flagValue(parsed, 'output');
   if (output === '-') {
     process.stdout.write(content);
@@ -147,7 +148,7 @@ export async function download(argv: readonly string[], io: Io): Promise<number>
   try {
     writeFileSync(target, content, { flag: output === undefined ? 'wx' : 'w' });
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    if (!(err instanceof Error && 'code' in err && err.code === 'EEXIST')) throw err;
     throw new UsageError(`同じ名前のファイルがあるため保存しませんでした: ${target}。-o で保存先を指定してください`);
   }
   io.out(`保存しました: ${target}（${content.length} バイト）`);

@@ -1,13 +1,27 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import * as v from 'valibot';
 import { UsageError } from '../../spec/client.ts';
 import { DEPLOYMENT_HEADER, deploymentHash } from '../../spec/deployment.ts';
 import { VERSION } from '../../spec/version.ts';
 import { cloudflare } from '../../updater/cloudflare.ts';
-import type { Installer, Target } from '../../updater/types.ts';
+import type { Target } from '../../updater/types.ts';
 import { administrator, lock, pendingJob, register, registration, unlock } from './update-queries.ts';
 import { issueUpdateToken } from './update-token.ts';
 import type { Io } from './io.ts';
+
+const Installer = v.pipe(
+  v.string(),
+  v.parseJson(),
+  v.object({
+    version: v.literal(VERSION),
+    buildId: v.pipe(v.string(), v.nonEmpty()),
+    publicKey: v.pipe(v.string(), v.nonEmpty()),
+    migrations: v.string(),
+    names: v.array(v.string()),
+    model: v.string(),
+  })
+);
 
 export const UPDATER_TAG = 'tasklog-updater';
 export const UPDATE_HELP = [
@@ -78,8 +92,9 @@ export async function setupUpdates(install: Installation) {
   const { server, name, dir, io, versionId, databaseId, bucketName, jurisdiction, sql } = install;
   if (!updaterAvailable(server)) throw new UsageError('署名付き更新に対応した公式 npm 配布版が必要です');
   if (name.length > 55) throw new UsageError('更新専用 Worker を作るには本体の名前を55文字以内にしてください');
-  const installer: Installer = JSON.parse(readFileSync(path.join(server, '../updater.json'), 'utf8'));
-  if (installer.version !== VERSION || !installer.publicKey || !installer.buildId) throw new UsageError('更新用の配布情報を確認できません');
+  const parsed = v.safeParse(Installer, readFileSync(path.join(server, '../updater.json'), 'utf8'));
+  if (!parsed.success) throw new UsageError('更新用の配布情報を確認できません');
+  const installer = parsed.output;
   async function input(key: string, label: string, hidden = false) {
     const value = io.env[key] || (install.interactive ? (await io.ask(label + ' ', hidden)).trim() : '');
     if (!value) throw new UsageError(key + ' を設定してください');
@@ -99,9 +114,10 @@ export async function setupUpdates(install: Installation) {
   if (!health.ok) throw new UsageError('稼働状態を確認できません');
   if (health.headers.get(DEPLOYMENT_HEADER) !== (await deploymentHash(versionId)))
     throw new UsageError('公開 URL と Worker の配信先が一致しません');
-  const { build } = await health.json<{ build?: { distribution: string; buildId: string; version: string } }>();
-  if (build?.distribution !== 'official' || build.version !== VERSION || build.buildId !== installer.buildId)
-    throw new UsageError('本体と同じビルドの公式 CLI を使ってください');
+  const expected = v.object({
+    build: v.object({ distribution: v.literal('official'), version: v.literal(VERSION), buildId: v.literal(installer.buildId) }),
+  });
+  if (!v.is(expected, await health.json())) throw new UsageError('本体と同じビルドの公式 CLI を使ってください');
   const issued = io.env.TASKLOG_UPDATE_TOKEN ? null : await issueUpdateToken(io, account, name);
   if (!issued && install.interactive && !io.env.TASKLOG_UPDATE_TOKEN)
     io.out('Cloudflare で更新専用トークンを作成してください。手順 https://developers.cloudflare.com/workers/authorization/workers/');
@@ -148,7 +164,7 @@ export async function setupUpdates(install: Installation) {
       state.started = true;
       deploy(token);
       if (issued) io.out('更新専用トークン「' + issued.label + '」を作成し、更新専用 Worker に設定しました。');
-      if (sql(register(target.runnerId, versionId, build.buildId, actor)).length !== 1)
+      if (sql(register(target.runnerId, versionId, installer.buildId, actor)).length !== 1)
         throw new UsageError('更新担当者の登録を確認できませんでした。管理者の権限と実行中の更新を確認してください');
       io.out(`更新専用 Worker「${updater}」を設定しました。次の定期実行で更新を確認します。`);
     });

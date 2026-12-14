@@ -5,6 +5,7 @@ import path from 'node:path';
 import * as v from 'valibot';
 import { ApiError, UsageError, callOperation, send } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
+import { isRecord } from '../../spec/values.ts';
 import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import type { FlagSpec } from './args.ts';
@@ -108,7 +109,6 @@ const defaultDeps: BacklogImportDeps = {
 type BacklogGet = (apiPath: string) => Promise<unknown>;
 type ProjectBundle = NonNullable<Awaited<ReturnType<typeof exportProject>>>;
 
-const isRecord = (val: unknown): val is Record<string, unknown> => typeof val === 'object' && val !== null && !Array.isArray(val);
 const asArray = (val: unknown): unknown[] => (Array.isArray(val) ? val : []);
 const asNumber = (val: unknown): number | null => (typeof val === 'number' && Number.isFinite(val) ? val : null);
 const asString = (val: unknown): string =>
@@ -213,7 +213,7 @@ function createBacklogClient(origin: string, apiKey: string, io: Io, deps: Backl
       if (!res.ok) {
         let msg = '';
         try {
-          const parsed = JSON.parse(text) as unknown;
+          const parsed: unknown = JSON.parse(text);
           const first = isRecord(parsed) ? asArray(parsed.errors).at(0) : undefined;
           if (isRecord(first)) msg = asString(first.message).trim();
         } catch {
@@ -226,7 +226,7 @@ function createBacklogClient(origin: string, apiKey: string, io: Io, deps: Backl
         );
       }
       try {
-        return JSON.parse(text) as unknown;
+        return JSON.parse(text);
       } catch {
         throw new ApiError(res.status, 'BACKLOG_API_ERROR', `Backlog API (${apiPath}): JSON 以外の応答が返りました`);
       }

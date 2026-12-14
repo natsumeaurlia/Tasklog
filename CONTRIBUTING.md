@@ -45,4 +45,6 @@ bun run build     # 本番ビルド確認
 
 - TypeScript は `strict`・`noUnusedLocals`・`noUnusedParameters`・`verbatimModuleSyntax`・`erasableSyntaxOnly` を有効にしています。
 - `oxlint` は `typeAware: true`・`denyWarnings: true`・`reportUnusedDisableDirectives: "error"` で実行されます。`no-floating-promises`・`no-base-to-string`・`no-silent-catch` や、API ルート・CLI・仕様定義に対する `no-explicit-any` が有効です。
+- API 応答や設定ファイルの値は `unknown` で受け、使う項目を Valibot で検証します。検証後の型はスキーマから推論し、内部の関数に渡します。単純な値の判定と文字列化には `spec/values.ts` を使います。
+- `cli/` と `spec/` では、検証を省く型アサーションと、`any` からの安全でない代入・引数渡し・戻り値を `bun lint` でエラーにします。
 - 型エラーや Lint 警告を `oxlint-disable` や `@ts-ignore` で隠さず、原因を修正してください。
