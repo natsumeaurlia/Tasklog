@@ -1,6 +1,8 @@
 import { api, esc, openModal, toast } from '../api.ts';
 import { listDiagrams, readDiagram, reserveDiagram, type DiagramInfo } from './client.ts';
 
+export { selectedTopLevelMermaid } from '../../spec/diagrams/mermaid-fence.ts';
+
 interface MermaidSelection {
   source: string;
   apply(markdown: string, replace: boolean): boolean;

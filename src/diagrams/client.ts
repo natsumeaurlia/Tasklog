@@ -1,4 +1,4 @@
-import { api } from '../api.ts';
+import { api } from '../api-request.ts';
 import type { Box, Scene } from '../../spec/diagrams/scene.ts';
 import { thumbnailPng, type PreviewPng } from './thumbnail.ts';
 

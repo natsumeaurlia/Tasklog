@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { diagramRefs, parseDiagramLink, selectedMermaidSource, selectedTopLevelMermaid } from '../../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink } from '../../spec/diagrams/markdown.ts';
+import { selectedMermaidSource, selectedTopLevelMermaid } from '../../spec/diagrams/mermaid-fence.ts';
 
 const origin = 'https://tasklog.example';
 describe('diagram references', () => {

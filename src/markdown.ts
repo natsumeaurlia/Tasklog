@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { diagramRefs, parseDiagramLink, selectedTopLevelMermaid } from '../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink } from '../spec/diagrams/markdown.ts';
 import DOMPurify from 'dompurify';
 import { api, asText, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
 import { isImeComposing } from './ime.ts';
@@ -527,10 +527,10 @@ export function bindMarkdownToolbar(
       else if (act === 'mention') mentionCtrl.openPicker();
       else if (act === 'diagram' && state.diagramsEnabled) {
         const { value, selectionStart: start, selectionEnd: end } = ta;
-        const source = selectedTopLevelMermaid(value, start, end);
         void import('./diagrams/picker.ts')
-          .then(({ openDiagramPicker }) => {
+          .then(({ openDiagramPicker, selectedTopLevelMermaid }) => {
             if (!ta.isConnected) return;
+            const source = selectedTopLevelMermaid(value, start, end);
             openDiagramPicker(
               projectKey,
               prefix === 'cm',
