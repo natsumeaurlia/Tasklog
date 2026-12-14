@@ -61,8 +61,8 @@ export function bindVersionMenu(menu: HTMLElement) {
   };
   void api('/api/health')
     .then(({ build }) => {
-      state.serverBuild = build ?? null;
       if (!build) return;
+      state.serverBuild = build;
       if (build.buildId !== BUILD.buildId && menu.isConnected) {
         const hint = document.createElement('div');
         hint.className = 'version-hint';
@@ -71,7 +71,7 @@ export function bindVersionMenu(menu: HTMLElement) {
       }
     })
     .catch(() => {
-      state.serverBuild = null;
+      menu.querySelector('.version-copy')?.setAttribute('title', '最新のサーバー版を確認できませんでした。前回の確認結果をコピーします');
     });
 }
 
@@ -92,6 +92,7 @@ function details({ history, candidate, checkedAt, reason, build }: Snapshot) {
 }
 
 export function showUpdates(root: HTMLElement, full = false) {
+  const viewer = state.user?.id;
   let watching: string | undefined;
   let polls = 0;
   function paintVersion() {
@@ -103,39 +104,47 @@ export function showUpdates(root: HTMLElement, full = false) {
   if (!full) paintVersion();
   if (!state.canUpdate) return;
 
-  const schedule = () => {
-    if (polls++ < 120) setTimeout(refresh, 5000);
-  };
+  function schedule(row: HTMLElement, unknown = false) {
+    // Keep checking past the 20-minute Worker timeout and the following Cron tick.
+    if (!unknown && ++polls <= 64) {
+      setTimeout(refresh, Math.min(polls * 5000, 30000));
+      return;
+    }
+    row.innerHTML = (unknown ? labels.unknown + ' ' : '') + '<button type="button" class="update-patch">再取得</button>';
+    row.querySelector('button')!.onclick = () => {
+      polls = 0;
+      void refresh();
+    };
+  }
   async function offer(row: HTMLElement, candidate: NonNullable<Snapshot['candidate']>) {
     if (!full) {
-      const key = JSON.stringify([state.user?.id, candidate.id]);
+      const key = JSON.stringify([viewer, candidate.id]);
       if (candidate.seen && pendingNotice?.key !== key) return;
-      if (root.closest('.collapsed')) {
-        addExpandButton(row);
-        return;
-      }
-      if (
-        document.hidden ||
-        !root.getClientRects().length ||
-        root.getBoundingClientRect().top >= window.innerHeight ||
-        root.getBoundingClientRect().bottom <= 0
-      ) {
+      const defer = () => {
+        if (root.closest('.collapsed')) {
+          addExpandButton(row);
+          return true;
+        }
+        const rect = root.getBoundingClientRect();
+        if (!document.hidden && rect.top < window.innerHeight && rect.bottom > 0) return false;
         setTimeout(() => {
-          if (row.isConnected) void offer(row, candidate).catch(() => row.remove());
+          if (row.isConnected && state.user?.id === viewer) void offer(row, candidate).catch(() => row.remove());
         }, 1000);
-        return;
-      }
+        return true;
+      };
+      if (defer()) return;
       if (pendingNotice?.key !== key)
         pendingNotice = { key, claim: api(endpoint + '/notice', { method: 'POST', body: { candidateId: candidate.id } }) };
       const notice = pendingNotice;
       try {
         const claim = await notice.claim;
-        if (!claim || !row.isConnected || pendingNotice !== notice) return;
+        if (pendingNotice !== notice) return;
+        if (claim && (!row.isConnected || state.user?.id !== viewer || defer())) return;
+        pendingNotice = undefined;
+        if (!claim) return;
       } catch (err) {
         if (pendingNotice === notice) pendingNotice = undefined;
         throw err;
-      } finally {
-        if (row.isConnected && pendingNotice === notice) pendingNotice = undefined;
       }
     }
     const target = esc(candidate.version);
@@ -154,7 +163,7 @@ export function showUpdates(root: HTMLElement, full = false) {
         await refresh();
       } catch (err) {
         row.textContent = err instanceof Error && 'status' in err ? err.message : '設定で状況を確認してください';
-        schedule();
+        schedule(row);
       }
     };
   }
@@ -162,7 +171,7 @@ export function showUpdates(root: HTMLElement, full = false) {
     if (!document.contains(root)) return;
     try {
       const data: Snapshot = await api(endpoint);
-      if (!root.isConnected) return;
+      if (!root.isConnected || state.user?.id !== viewer) return;
       state.serverBuild = data.build;
       if (full) root.innerHTML = details(data);
       else paintVersion();
@@ -172,13 +181,13 @@ export function showUpdates(root: HTMLElement, full = false) {
       if (job && !['done', 'failed', 'restored'].includes(job.status)) {
         watching = job.id;
         row.textContent = labels[job.status];
-        schedule();
+        schedule(row, job.status === 'unknown');
       } else if (job && watching === job.id) row.textContent = labels[job.status];
       else if (data.candidate) await offer(row, data.candidate);
       else if (full && !data.reason) row.textContent = '適用できる更新はありません';
     } catch (err) {
       if (full || watching) root.textContent = err instanceof Error && 'status' in err ? err.message : '更新状況を確認できませんでした';
-      if (watching) schedule();
+      if (watching) schedule(root);
     }
   }
   void refresh();

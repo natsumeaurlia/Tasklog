@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom';
 
 const viewPath = '../../src/updates.ts';
 const apiPath = '../../src/api.ts';
-const { showUpdates } = await import(viewPath);
+const { bindVersionMenu, showUpdates, versionMenu } = await import(viewPath);
 const { state } = await import(apiPath);
 
 it('only claims an expanded operator notice, dismisses it and applies once from settings', async () => {
@@ -27,6 +27,7 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
   });
   globalThis.fetch = (async (url: string) => {
     calls.push(url);
+    if (url === '/api/health') throw new Error('offline');
     if (url.endsWith('/notice')) {
       seen = true;
       await pending;
@@ -49,6 +50,10 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
     await tick();
     assert.equal(root.textContent, 'v3.1.0');
     assert.equal(calls.length, 0);
+    settings.innerHTML = versionMenu();
+    bindVersionMenu(settings);
+    await tick();
+    assert.equal(state.serverBuild, build);
     state.canUpdate = true;
     showUpdates(root);
     await tick();
@@ -61,7 +66,13 @@ it('only claims an expanded operator notice, dismisses it and applies once from 
     assert.equal(seen, true);
     showUpdates(root);
     await tick();
+    root.parentElement!.classList.add('collapsed');
     releaseNotice();
+    await tick();
+    assert.equal(root.querySelector('.update-patch'), null);
+    assert.ok(root.querySelector('.update-expand'));
+    root.parentElement!.classList.remove('collapsed');
+    showUpdates(root);
     await tick();
     assert.equal(root.querySelector('.update-patch')?.getAttribute('aria-label'), 'Tasklog 全体を v3.1.1 に更新');
     assert.ok(root.querySelector('.update-expand'));

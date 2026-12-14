@@ -34,7 +34,7 @@ interface Installation {
   url?: string;
   interactive: boolean;
   sql: (statement: string) => Record<string, unknown>[];
-  install: (name: string, config: string, token: string) => void;
+  prepare: (name: string, config: string) => (token: string) => void;
 }
 export function withMaintenance<T>(sql: Installation['sql'], work: () => T): T {
   const owner = crypto.randomUUID();
@@ -92,13 +92,13 @@ export async function setupUpdates(install: Installation) {
     runnerId: crypto.randomUUID(),
     installer,
   };
-  const state = { deployed: false };
+  const state = { started: false };
   try {
     await cloudflare(target, token).check(versionId);
     withMaintenance(sql, () => {
       // Keep the currently enrolled identity valid even if D1 fails after Wrangler has replaced the Worker.
       const previous = sql('SELECT runner_id FROM update_install WHERE id=1').at(0)?.runner_id;
-      if (typeof previous === 'string') target.runnerId = previous;
+      if (typeof previous === 'string') target.previousRunnerId = previous;
       const updater = name + '-updates';
       const config = path.join(dir, 'updater.json');
       writeFileSync(
@@ -116,8 +116,10 @@ export async function setupUpdates(install: Installation) {
           d1_databases: [{ binding: 'DB', database_id: databaseId }],
         })
       );
-      install.install(updater, config, token);
-      state.deployed = true;
+      const deploy = install.prepare(updater, config);
+      // Wrangler can publish the Worker before failing to register its Cron trigger.
+      state.started = true;
+      deploy(token);
       if (issued) io.out('更新専用トークン「' + issued.label + '」を作成し、更新専用 Worker に設定しました。');
       const quote = (value: string) => "'" + value.replaceAll("'", "''") + "'";
       const enrolled = sql(`INSERT INTO update_install(id,runner_id,worker_version,build_id)
@@ -131,7 +133,12 @@ export async function setupUpdates(install: Installation) {
         throw new UsageError('更新担当者の登録を確認できませんでした');
       io.out(`更新専用 Worker「${updater}」を設定しました。次の定期実行で更新を確認します。`);
     });
-  } finally {
-    if (!state.deployed) await issued?.revoke();
+  } catch (err) {
+    if (!state.started) await issued?.revoke();
+    else if (issued)
+      io.err(
+        `配備状況と Cron を確認し、tasklog update --name ${name} で再設定してください。専用トークン「${issued.label}」は未使用と確認できた場合だけ失効させてください。`
+      );
+    throw err;
   }
 }

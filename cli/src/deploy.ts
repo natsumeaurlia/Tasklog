@@ -436,7 +436,7 @@ async function configureUpdater(job: Job, interactive: boolean) {
     interactive,
     url,
     sql: (statement) => executeSql(job, statement),
-    install(name, config, token) {
+    prepare(name, config) {
       const updater = { ...job, name, config, report: path.join(job.dir, 'updater-report.ndjson') };
       const live = fetchLive(updater, true);
       if (
@@ -447,9 +447,10 @@ async function configureUpdater(job: Job, interactive: boolean) {
         throw new Stop('同名の別の Worker があるため更新設定を中止しました');
       }
       if (!isDeepStrictEqual(survey(job, true), { resources, versionId, plan })) throw new Stop('設定中に配備先が変わりました');
-      const deployed = wrangler(updater, true, ['deploy', '--tag', UPDATER_TAG], { UPDATE_TOKEN: token });
-      if (deployed.status !== 0)
-        throw new Stop('更新専用 Worker の配備に失敗しました。アカウント権限と Cron Trigger の上限を確認してください');
+      return (token) => {
+        if (wrangler(updater, true, ['deploy', '--tag', UPDATER_TAG], { UPDATE_TOKEN: token }).status !== 0)
+          throw new Stop('更新専用 Worker の設定を完了できませんでした。配備状況と Cron Trigger を確認してください');
+      };
     },
   });
 }

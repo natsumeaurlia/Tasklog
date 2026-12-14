@@ -36,7 +36,7 @@ npx tasklog-cli@latest deploy
 - 再デプロイや途中からの再開では再発行しません。登録前に紛失したら `npx wrangler secret put SETUP_TOKEN --name tasklog`（`--name` は実際の Worker 名）で新しい値に変更してください。
 - 署名付きの公式版では初回配備時に [ワンクリック更新](./docs/updates.md) を選べます。更新専用 Worker が動くので、利用者の GitHub アカウントや CI の設定は不要です。
 - 手動更新も同じコマンドです。いまの D1・R2 のままマイグレーションを適用し、`workers.dev`・カスタムドメイン・ルート・cron は変えません。
-- 版固定は `npx tasklog-cli@<版> deploy`、名前変更は `--name`、確認省略は `--yes` を使います。
+- 版固定は `npx tasklog-cli@<版> deploy`、名前変更は `--name`、確認省略は `--yes` を使います。旧版の CLI がバインディングを認識できない場合は、[手動で戻す手順](./docs/updates.md#手動で配備し直したとき)を確認してください。
 - 失敗したら原因を直して再実行します。
 
 ---

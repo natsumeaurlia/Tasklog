@@ -71,8 +71,8 @@ export function cloudflare(target: Target, token: string) {
       throw new Error('Worker bindings differ from the registered installation');
   }
   async function check(id: string) {
-    if ((await current()) !== id) throw new Error('Unexpected deployment');
     await checkBindings(id);
+    if ((await current()) !== id) throw new Error('Unexpected deployment');
   }
   async function assets(files: Bundle['assets']) {
     const manifest = Object.fromEntries(Object.entries(files).map(([name, { hash, size }]) => [name, { hash, size }]));
@@ -128,8 +128,7 @@ export function cloudflare(target: Target, token: string) {
     await checkBindings(result.id);
     return result.id;
   }
-  async function switchTo(id: string, expected: string) {
-    if ((await current()) !== expected) throw new Error('Deployment changed before cutover');
+  async function switchTo(id: string) {
     await request(script + '/deployments', JSON.stringify({ strategy: 'percentage', versions: [{ version_id: id, percentage: 100 }] }));
   }
   return { current, check, upload, switchTo };

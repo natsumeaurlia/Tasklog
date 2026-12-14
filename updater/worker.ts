@@ -1,8 +1,8 @@
-import { isPatch, type BUILD } from '../spec/build.ts';
+import type { BUILD } from '../spec/build.ts';
 import { AVAILABLE_SQL, FRESH_SQL, OPERATOR_SQL, RUNNING_SQL, type Installation, type UpdateJob } from '../spec/updates.ts';
 import { cloudflare } from './cloudflare.ts';
 import { DEPLOYMENT_HEADER, deploymentHash, digest } from '../spec/deployment.ts';
-import { downloadBundle, manifest, newestPatch } from './releases.ts';
+import { downloadBundle, findPatch, manifest } from './releases.ts';
 import type { UpdaterEnv, Release } from './types.ts';
 
 interface Job extends UpdateJob {
@@ -124,21 +124,24 @@ export async function tick(
   { DB, TARGET, UPDATE_TOKEN }: UpdaterEnv,
   sleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 ) {
-  const { origin, installer, runnerId } = TARGET;
+  const { origin, installer } = TARGET;
   const runId = crypto.randomUUID();
   async function query<T>(sql: string, ...params: (string | number)[]) {
     const statement = DB.prepare(sql);
     const rows = await (params.length ? statement.bind(...params) : statement).all<T>();
     return rows.results;
   }
-  const target: Run = { query, runId, runnerId };
   const source = (
     await query<Installation>(
-      `UPDATE update_install SET last_seen=unixepoch() WHERE id=1 AND runner_id=? AND ${AVAILABLE_SQL} RETURNING *`,
-      runnerId
+      `UPDATE update_install SET last_seen=unixepoch() WHERE id=1 AND runner_id IN (?,?) AND ${AVAILABLE_SQL} RETURNING *`,
+      TARGET.runnerId,
+      TARGET.previousRunnerId ?? TARGET.runnerId
     )
   ).at(0);
   if (!source) return;
+  // Pin this run to the registration it observed, even if setup finishes while a release is downloading.
+  const runnerId = source.runner_id;
+  const target: Run = { query, runId, runnerId };
   const pending = (await query<Job>(`SELECT * FROM update_jobs WHERE ${RUNNING_SQL} LIMIT 1`)).at(0);
   if (pending && pending.status !== 'queued') {
     if (pending.status !== 'unknown')
@@ -172,17 +175,10 @@ export async function tick(
     const before = live.version === installer.version ? installer : await manifest(installer, live.version);
     if (before.buildId !== live.buildId || before.migrations !== installer.migrations || before.model !== installer.model)
       throw new Error('公式ビルドと一致しません');
-    const version = await newestPatch(live.version);
-    if (job && job.target_version !== version) throw new Error('更新候補が変わりました');
-    if (!version) {
-      await record(target, source, null);
-      return;
-    }
-    if (!isPatch(live.version, version)) throw new Error('更新先の版が正しくありません');
-    const release = await manifest(installer, version);
-    if (release.from !== live.version || before.migrations !== release.migrations || release.model !== installer.model) {
+    const release = await findPatch(installer, live.version, job?.target_version);
+    if (!release || release === 'manual') {
       if (job) throw new Error('手動更新が必要です');
-      await record(target, source, 'manual');
+      await record(target, source, release);
       return;
     }
     if (
@@ -203,8 +199,9 @@ export async function tick(
       return;
     }
     const uploaded = await worker.upload(bundle);
-    await worker.check(source.worker_version);
     await checkMigrations(target, names);
+    await worker.check(source.worker_version);
+    // Claim the switch after the last Cloudflare read, immediately before the deployment POST.
     reason = 'permission';
     const ready = await query(
       `UPDATE update_jobs SET status='switching',target_worker=?,updated_at=unixepoch()
@@ -219,7 +216,7 @@ export async function tick(
     if (!ready.length) throw new Error('切り替えできません');
     switching = true;
     reason = 'verify';
-    await worker.switchTo(uploaded, source.worker_version);
+    await worker.switchTo(uploaded);
     await finish('verifying');
     if (await verify(sleep, worker, origin, uploaded, release)) {
       await checkMigrations(target, names);
@@ -228,7 +225,7 @@ export async function tick(
     }
     await checkMigrations(target, names);
     await worker.check(uploaded);
-    await worker.switchTo(source.worker_version, uploaded);
+    await worker.switchTo(source.worker_version);
     if (!(await verify(sleep, worker, origin, source.worker_version, before))) throw new Error('復旧を確認できません');
     await finish('restored', reason);
     return;

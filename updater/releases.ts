@@ -32,7 +32,7 @@ async function download(version: string, file: string) {
   }
   return bytes;
 }
-export async function newestPatch(current: string) {
+export async function findPatch(installer: Installer, current: string, approved?: string): Promise<Release | 'manual' | null> {
   const response = await fetch('https://registry.npmjs.org/tasklog-cli', {
     headers: { Accept: 'application/vnd.npm.install-v1+json' },
     redirect: 'manual',
@@ -40,9 +40,20 @@ export async function newestPatch(current: string) {
   });
   if (!response.ok) throw new Error('Registry unavailable');
   const { versions } = await response.json<{ versions: Record<string, unknown> }>();
-  let best = current;
-  for (const version of Object.keys(versions)) if (isPatch(best, version)) best = version;
-  return best === current ? null : best;
+  const patches = Object.keys(versions).filter((v) => isPatch(current, v));
+  if (approved !== undefined && !patches.includes(approved)) throw new Error('承認した版が公開されていません');
+  // All patches share a prefix and have no leading zeros. A newer patch can require an intermediate one.
+  let unavailable: unknown;
+  for (const version of approved ? [approved] : patches.sort((a, b) => b.length - a.length || b.localeCompare(a))) {
+    try {
+      const release = await manifest(installer, version);
+      if (release.from === current && release.migrations === installer.migrations && release.model === installer.model) return release;
+    } catch (err) {
+      unavailable ??= err;
+    }
+  }
+  if (unavailable) throw unavailable;
+  return patches.length ? 'manual' : null;
 }
 export async function manifest(installer: Installer, version: string): Promise<Release> {
   const response = await download(version, 'update.json');

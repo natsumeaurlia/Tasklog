@@ -33,6 +33,7 @@ export interface Target {
   jurisdiction?: string;
   origin: string;
   runnerId: string;
+  previousRunnerId?: string;
   installer: Installer;
 }
 export interface UpdaterEnv {

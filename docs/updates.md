@@ -14,16 +14,29 @@
 
 CLI は本体のビルド ID、稼働中の版、D1・R2、管理者を照合してから、同じアカウントに `<本体名>-updates` を配備します。更新専用 Worker は公開 URL を持たず、本体と同じ D1 を使います。専用トークンはこの Worker のシークレットに保存します。CLI は専用トークンを標準入力で Wrangler に渡し、ローカルファイルには保存しません。トークンを変更するときも `update` を使います。新しいトークンへの切り替えを確認してから、使わなくなったトークンを Cloudflare で失効させてください。
 
-- 非対話実行は `deploy --updates --yes` または `update --yes` に `CLOUDFLARE_ACCOUNT_ID`、`TASKLOG_ORIGIN`、`TASKLOG_UPDATE_OPERATOR` を環境変数で渡します。自動発行を使わない場合は `TASKLOG_UPDATE_TOKEN` も指定します。指定した値が優先されます。`deploy --yes` だけでは有効にしません。
+- 非対話で新規配備するときは、まず `deploy --yes` で本体を配備し、CLI が示す保存先の `SETUP_TOKEN` で管理者を登録します。自分で `SETUP_TOKEN` を指定した場合はその値を使います。その後、配備した版と同じ CLI で `update --yes` を実行します。管理者を登録済みの環境では `deploy --updates --yes` で本体の更新と設定をまとめて実行できます。
+- 非対話の更新設定には `CLOUDFLARE_ACCOUNT_ID`、`TASKLOG_ORIGIN`、`TASKLOG_UPDATE_OPERATOR` を環境変数で渡します。自動発行を使わない場合は `TASKLOG_UPDATE_TOKEN` も指定します。指定した値が優先されます。
 - 本体の Worker 名は 55 文字以内です。追加の Worker と毎分の Cron Trigger が 1 つ必要です。配布物の検証と送信には CPU 時間を使います。[Workers の実行上限](https://developers.cloudflare.com/workers/platform/limits/) を確認し、事前に検証環境で試してください。特に Free プランの Cron は CPU 時間が短いため、上限に収まらない場合は手動で更新してください。
 - 複数の管理者を許可するときは対象 D1 の `users.id` を確認し、`INSERT OR IGNORE INTO update_operators(user_id) VALUES (<内部ID>)` を実行します。権限の取り消しは `DELETE FROM update_operators WHERE user_id = <内部ID>` です。管理者ロールだけでは更新できません。
-- 無効にするときは処理中の更新がないことを確認し、更新専用 Worker の Cron を停止して専用トークンを失効させ、対象 D1 の `update_install` と `update_operators` の登録を解除します。履歴は `update_jobs` に残ります。
+
+### 無効にする
+
+対象 D1 で次の文を実行します。更新申請や手動配備と重ならない場合だけ、登録を解除して新しい申請を止めます。
+
+```sql
+DELETE FROM update_install WHERE id = 1
+  AND NOT EXISTS (SELECT 1 FROM update_maintenance)
+  AND NOT EXISTS (SELECT 1 FROM update_jobs WHERE status IN ('queued','checking','switching','verifying','unknown'))
+RETURNING id;
+```
+
+`1` が返ったら、更新専用 Worker の Cron を停止し、専用トークンを失効させ、`update_operators` の登録を解除します。履歴は `update_jobs` に残ります。登録があるのに 0 行なら Cron は止めず、実行中の処理が終わるのを待ちます。「確認中」は下記の復旧手順で解消してから再実行してください。
 
 ## 更新する
 
 更新専用 Worker は毎分、D1 の実行申請を確認します。初回と以後 24 時間ごとに npm の公開版一覧と公式 GitHub Releases の署名付き配布物を確認します。配布元に送るリクエストにアカウント ID、公開 URL、ユーザー情報、課題の内容は含めません。
 
-対象は互換性を確認した同じメジャー・マイナーの安定版パッチです。署名や移行 SQL が一致しない版、独自ビルド、fork、分割配信、追加バインディングのある構成などは、[手動更新](../README.md#新しい版への更新) を使ってください。CLI、MCP、更新専用 Worker 自身は自動更新しません。
+同じメジャー・マイナーの安定版パッチを新しい順に調べ、稼働版から直接更新できる署名付きの版を案内します。申請後に新しい版が出ても、承認した版だけを適用します。署名や移行 SQL が一致しない版、独自ビルド、fork、分割配信、追加バインディングのある構成などは、[手動更新](../README.md#新しい版への更新) を使ってください。CLI、MCP、更新専用 Worker 自身は自動更新しません。
 
 サイドバーの「↑ v… に更新」を押すと全プロジェクトが対象になります。確認ダイアログはありません。折りたたみ中の矢印は展開専用です。各管理者への案内は版ごとに一度で、×で閉じても版番号かユーザーメニューの **組織設定 → バージョンと更新** から実行できます。
 
@@ -35,7 +48,11 @@ CLI は本体のビルド ID、稼働中の版、D1・R2、管理者を照合し
 
 `tasklog deploy` と `tasklog update` は更新申請と同時には実行できません。CLI が強制終了した場合は、D1 の `update_maintenance` の開始時刻、配備履歴、実行中の CLI とジョブがないことを確認し、該当する `owner` の行だけを削除して再開してください。ダッシュボードや `bun run deploy` から直接配備するときは、先に更新申請を止めて処理の終了を確認してください。
 
+旧版の CLI は、本体の `TASKLOG_VERSION_METADATA` を認識できず、ワンクリック更新が無効でも配備を中止することがあります。旧版へ戻すときは、先に上の手順で更新を無効にし、D1 のバックアップと旧版のスキーマ互換性を確認してください。対象タグの作業コピーで `void.config.ts` に現在の Worker 名、D1 の ID、R2 のバケット、ルート、`workers_dev`、`preview_urls` とその他のバインディングを引き継ぎます。`bun run deploy:dry-run` で確認してから `bun run deploy` します。コードを戻してもデータは元に戻りません。
+
 ## 失敗したとき
+
+設定時に Cron の登録に失敗しても、新しい更新専用 Worker がすでに稼働していることがあります。配備開始後は自動発行したトークンを残します。Cloudflare で配備履歴と Cron を確認し、必要に応じて同じ版の `update` で再設定してください。CLI が表示した名前のトークンは、使われていないことを確認してから失効させてください。
 
 新しい版をアップロードし、配備先が変わっていないことを確認してから配信を切り替えます。公開 URL のヘルスチェックに含まれる [Worker バージョン ID](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) のハッシュを Cloudflare の配信履歴と照合します。別の環境が同じ版を返しても成功や復旧の根拠にしません。DB は更新専用 Worker の D1 バインディングから読み、組織の IP 制限を変更せずに HTML と JS も確認します。3 回とも異常を確認でき、移行履歴が一致し、自分が切り替えた版だけが稼働している場合に限り、元の Worker に一度戻して再確認します。DB や R2 は復元しません。
 

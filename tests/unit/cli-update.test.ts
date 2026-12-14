@@ -68,6 +68,11 @@ const archive = JSON.stringify({
 const answer = (result: unknown) => Response.json({ success: true, result });
 const noop = async () => {};
 type Failure =
+  | 'patches'
+  | 'single'
+  | 'lateLogout'
+  | 'lateChange'
+  | 'postTimeout'
   | 'revoked'
   | 'db'
   | 'download'
@@ -103,6 +108,9 @@ async function fixture(failure?: Failure) {
   });
   const signature = sign(null, Buffer.from(payload), privateKey).toString('base64');
   let current = 'original';
+  let checkedUpload = false;
+  let approved = false;
+  const single = 'header.' + btoa(JSON.stringify({ wrangler_single_asset_uploads: true })) + '.signature';
   const switches: string[] = [];
   let uploads = 0;
   let requests = 0;
@@ -112,6 +120,12 @@ async function fixture(failure?: Failure) {
     assert.notEqual(options?.redirect, 'error', 'workerd only supports manual and follow');
     const auth = new Headers(options?.headers).get('Authorization');
     if (url.startsWith('https://api.cloudflare.com/')) {
+      if (url.endsWith('/assets/upload/hash')) {
+        assert.equal(auth, 'Bearer ' + single);
+        assert.equal(new Headers(options?.headers).get('Content-Type'), 'text/html');
+        assert.deepEqual(options?.body, new TextEncoder().encode(file));
+        return answer({ jwt: 'complete' });
+      }
       if (url.endsWith('/assets/upload?base64=true')) {
         assert.equal(auth, 'Bearer session');
         const form = options?.body as FormData;
@@ -126,13 +140,17 @@ async function fixture(failure?: Failure) {
           assert.equal(versions[0].percentage, 100);
           current = versions[0].version_id;
           switches.push(current);
+          if (failure === 'postTimeout') throw new Error('timeout');
           return answer({ id: 'deployment' });
         }
+        if (checkedUpload && failure === 'lateLogout') sqlite.exec('DELETE FROM sessions');
+        if (checkedUpload && failure === 'lateChange') current = 'other';
         return answer({ deployments: [{ versions: [{ version_id: current, percentage: failure === 'split' ? 90 : 100 }] }] });
       }
+      if (uploads && url.endsWith('/versions/original')) checkedUpload = true;
       if (url.includes('/versions/'))
         return answer({ resources: { bindings: failure === 'drift' ? [...bindings, { name: 'OTHER', type: 'kv_namespace' }] : bindings } });
-      if (url.endsWith('/assets-upload-session')) return answer({ jwt: 'session', buckets: [['hash']] });
+      if (url.endsWith('/assets-upload-session')) return answer({ jwt: failure === 'single' ? single : 'session', buckets: [['hash']] });
       if (url.endsWith('/versions?bindings_inherit=strict')) {
         uploads++;
         const form = options?.body as FormData;
@@ -148,7 +166,24 @@ async function fixture(failure?: Failure) {
     }
     assert.equal(auth, null);
     if (url.startsWith('https://registry.npmjs.org/'))
-      return Response.json({ versions: { '4.0.0': {}, '3.1.2': {}, '3.1.10': {}, '3.1.11-rc.1': {} } });
+      return Response.json({
+        versions: {
+          '4.0.0': {},
+          '3.1.10': {},
+          '3.1.11-rc.1': {},
+          ...(failure === 'patches' && { '3.1.11': {}, '3.1.12': {}, '3.1.2': {} }),
+        },
+      });
+    if (url.endsWith('/v3.1.12/update.json')) return new Response(null, { status: 404 });
+    if (url.endsWith('/v3.1.11/update.json') || url.endsWith('/v3.1.2/update.json')) {
+      const version = url.endsWith('/v3.1.2/update.json') ? '3.1.2' : '3.1.11';
+      const next = JSON.stringify({
+        ...JSON.parse(payload),
+        version,
+        from: approved || version === '3.1.2' ? before.version : after.version,
+      });
+      return Response.json({ payload: next, signature: sign(null, Buffer.from(next), privateKey).toString('base64') });
+    }
     if (url.endsWith('/v3.1.10/update.json')) return Response.json({ payload: failure === 'proof' ? payload + ' ' : payload, signature });
     if (url.endsWith('/v3.1.10/tasklog-worker.json')) return new Response(failure === 'download' ? 'bad' : archive);
     assert.ok(url.startsWith(origin + '/'));
@@ -169,6 +204,7 @@ async function fixture(failure?: Failure) {
     assert.equal(candidate.version, after.version);
     const result = await app.request('/api/org/updates/apply', { method: 'POST', headers, body: { candidateId: candidate.id } });
     assert.equal(result.status, 202);
+    approved = true;
     if (failure === 'revoked') sqlite.exec('DELETE FROM update_operators');
   }
   return {
@@ -199,6 +235,21 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.installed().candidate_id, null);
     assert.deepEqual(f.switches, ['uploaded']);
   });
+  it('skips unsigned and incompatible newer patches, then keeps the approved release pinned', async () => {
+    const f = await fixture('patches');
+    await f.run();
+    await f.approve();
+    await f.run();
+    assert.equal(f.job().status, 'done');
+    assert.deepEqual(f.switches, ['uploaded']);
+  });
+  it('uploads raw bytes for single-file sessions and passes the completion token to the version', async () => {
+    const f = await fixture('single');
+    await f.run();
+    await f.approve();
+    await f.run();
+    assert.equal(f.job().status, 'done');
+  });
   it('rejects a bad signature, changed content, incompatible resources, split traffic or migrations', async () => {
     for (const failure of ['proof', 'download', 'db', 'drift', 'split', 'manual'] as const) {
       const f = await fixture(failure);
@@ -210,7 +261,7 @@ describe('Cloudflare update Worker', () => {
     }
   });
   it('rechecks approvals and current Worker before taking traffic', async () => {
-    for (const failure of ['revoked', 'cutover', 'changed', 'missingAssets'] as const) {
+    for (const failure of ['revoked', 'cutover', 'changed', 'missingAssets', 'lateLogout', 'lateChange'] as const) {
       const f = await fixture(failure);
       await f.run();
       await f.approve();
@@ -222,7 +273,7 @@ describe('Cloudflare update Worker', () => {
     }
   });
   it('only restores after confirmed failure and holds on timeout or failed recovery', async () => {
-    for (const failure of ['health', 'timeout', 'restore', 'wrongOrigin'] as const) {
+    for (const failure of ['health', 'timeout', 'restore', 'wrongOrigin', 'postTimeout'] as const) {
       const f = await fixture(failure);
       await f.run();
       await f.approve();
@@ -230,9 +281,28 @@ describe('Cloudflare update Worker', () => {
       else await assert.rejects(f.run());
       assert.equal(f.job().status, failure === 'health' ? 'restored' : 'unknown');
       await f.run();
-      assert.deepEqual(f.switches, failure === 'timeout' || failure === 'wrongOrigin' ? ['uploaded'] : ['uploaded', 'original']);
+      assert.deepEqual(
+        f.switches,
+        failure === 'timeout' || failure === 'wrongOrigin' || failure === 'postTimeout' ? ['uploaded'] : ['uploaded', 'original']
+      );
       assert.equal(f.installed().worker_version, 'original');
     }
+  });
+  it('keeps the previous registration usable on a partial install but rejects stale results after reconfiguration', async () => {
+    const f = await fixture();
+    const next = { ...f.runner, TARGET: { ...target, runnerId: 'new', previousRunnerId: target.runnerId } };
+    await tick(next, noop);
+    assert.ok(f.installed().candidate_id);
+    f.sqlite.exec('UPDATE update_install SET checked_at=NULL');
+    const fetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/tasklog-worker.json'))
+        f.sqlite.exec("UPDATE update_install SET runner_id='new', candidate_id=NULL, checked_at=NULL");
+      return fetch(url, init);
+    }) as typeof fetch;
+    await f.run();
+    assert.equal(f.installed().runner_id, 'new');
+    assert.equal(f.installed().candidate_id, null);
   });
   it('does not let a replaced runner claim a job and marks interrupted work unknown', async () => {
     const f = await fixture();
@@ -347,6 +417,8 @@ describe('updater installation', () => {
       if (setupOnly)
         sqlite.exec("INSERT INTO update_install(id,runner_id,worker_version,build_id) VALUES (1,'previous','previous','previous')");
       let exists = setupOnly;
+      let failAt = '';
+      let revoked = 0;
       let config: Target | undefined;
       const outputs: string[] = [];
       const answerJson = (data: unknown) => ({ status: 0, stdout: JSON.stringify(data), stderr: '' });
@@ -381,6 +453,7 @@ describe('updater installation', () => {
               config = parsed.vars.TARGET;
               assert.equal(command[command.indexOf('--secrets-file') + 1], '/dev/stdin');
               assert.deepEqual(JSON.parse(input!), { UPDATE_TOKEN: 'worker-only' });
+              if (failAt === 'cron') return { status: 1, stdout: '', stderr: 'Cron failed' };
             } else {
               assert.equal(exists, false);
               exists = true;
@@ -388,6 +461,7 @@ describe('updater installation', () => {
             return answerJson({});
           }
           if (command[0] === 'deployments') {
+            if (isUpdater && failAt === 'preflight') return { status: 1, stdout: '', stderr: 'status failed' };
             if (isUpdater || !exists) return { status: 1, stdout: '', stderr: '[code: 10007]' };
             return answerJson({ versions: [{ version_id: 'original', percentage: 100 }] });
           }
@@ -411,6 +485,7 @@ describe('updater installation', () => {
           );
         if (url.includes('/tokens') || url.endsWith('/workers/workers/tasklog')) {
           assert.ok(!setupOnly);
+          if (opts?.method === 'DELETE') return answer({ id: ++revoked });
           assert.equal(new Headers(opts?.headers).get('Authorization'), 'Bearer deploy-only');
           if (url.includes('/permission_groups?'))
             return answer([
@@ -427,10 +502,21 @@ describe('updater installation', () => {
         assert.equal(await main(setupOnly ? ['update', '--yes'] : ['deploy', '--updates', '--yes'], io), 0, outputs.join());
         assert.ok(config);
         assert.equal(config.database, 'database');
-        if (setupOnly) assert.equal(config.runnerId, 'previous');
+        if (setupOnly) {
+          assert.notEqual(config.runnerId, 'previous');
+          assert.equal(config.previousRunnerId, 'previous');
+        }
         assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
         assert.equal(sqlite.prepare('SELECT runner_id FROM update_install').get()?.runner_id, config.runnerId);
         assert.equal(sqlite.prepare('SELECT user_id FROM update_operators').get()?.user_id, userIdOf(sqlite, 'admin'));
+        if (!setupOnly) {
+          for (failAt of ['preflight', 'cron']) {
+            assert.equal(await main(['update', '--yes'], io), 1);
+            assert.equal(revoked, 1);
+            assert.equal(sqlite.prepare('SELECT * FROM update_maintenance').get(), undefined);
+          }
+          assert.match(outputs.join(), /tasklog-updates-[0-9a-f]{8}.*失効/);
+        }
         assert.doesNotMatch(outputs.join(), /worker-only|deploy-only/);
       } finally {
         rmSync(dir, { recursive: true, force: true });
