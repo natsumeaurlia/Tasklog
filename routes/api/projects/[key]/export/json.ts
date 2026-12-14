@@ -1,3 +1,4 @@
+import { projectChecklistsFromResult, projectChecklistsStatement } from '#server/checklists.ts';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { safeJsonParse } from '#server/http.ts';
@@ -75,6 +76,7 @@ export const GET = defineHandler(async (c) => {
     ballHolders,
     watchers,
     issueCategories,
+    clRes,
   ] = await env.DB.batch([
     env.DB.prepare('SELECT name, color, display_order FROM issue_types WHERE project_id = ? ORDER BY display_order').bind(project.id),
     env.DB.prepare('SELECT name, color, display_order, is_closed FROM statuses WHERE project_id = ? ORDER BY display_order').bind(
@@ -137,24 +139,35 @@ export const GET = defineHandler(async (c) => {
          WHERE i.project_id = ?
          ORDER BY i.key_id ASC, c.id = i.category_id DESC, c.name ASC, c.id ASC`
     ).bind(project.id),
+    projectChecklistsStatement(env.DB, project.id),
   ]);
 
   // The members and their roles come from the one read: a member added or removed after it is not in this export.
   const projectRoles = new Map((memberIds.results as { user_id: number; role: UserRole }[]).map((row) => [row.user_id, row.role]));
   const candidateUserIds = new Set<number>(projectRoles.keys());
-  const authorUserIds = new Set<number>();
+  const referenceOnlyIds = new Set<number>();
   for (const iss of issues.results as ExportedIssue[]) {
     if (iss.assignee_id !== null) candidateUserIds.add(iss.assignee_id);
     if (iss.created_by !== null) {
       candidateUserIds.add(iss.created_by);
-      authorUserIds.add(iss.created_by);
+      referenceOnlyIds.add(iss.created_by);
     }
   }
   for (const cm of comments.results as ExportedComment[]) {
     if (cm.created_by !== null) {
       candidateUserIds.add(cm.created_by);
-      authorUserIds.add(cm.created_by);
+      referenceOnlyIds.add(cm.created_by);
     }
+  }
+  // A checklist can still name someone who left the project. Keep the reference without adding them as a member.
+  const checklistsByIssue = projectChecklistsFromResult(clRes);
+  for (const lists of checklistsByIssue.values()) {
+    for (const cl of lists)
+      for (const it of cl.items)
+        if (it.assignee_id !== null) {
+          candidateUserIds.add(it.assignee_id);
+          referenceOnlyIds.add(it.assignee_id);
+        }
   }
   for (const row of issueAssignees.results as ExportedAssignee[]) candidateUserIds.add(row.user_id);
   for (const row of ballHolders.results as ExportedPerson[]) candidateUserIds.add(row.user_id);
@@ -225,7 +238,7 @@ export const GET = defineHandler(async (c) => {
       role: 'member',
     }));
   const bundleAuthors: Omit<BundleUser, 'project_role' | 'space_admin'>[] = users.results
-    .filter((u) => !eligibleParticipantIds.has(u.id) && authorUserIds.has(u.id))
+    .filter((u) => !eligibleParticipantIds.has(u.id) && referenceOnlyIds.has(u.id))
     .map((u) => ({
       ref: String(u.id),
       name: u.name,
@@ -301,6 +314,20 @@ export const GET = defineHandler(async (c) => {
         assignee_ref: ref(assigneeIds[0] ?? null),
         created_by_ref: ref(created_by),
         comments: commentsByIssue[i.issue_key] || [],
+        checklists: (checklistsByIssue.get(i.issue_key) || []).map((cl) => ({
+          title: cl.title,
+          position: cl.position,
+          items: cl.items.map((it) => ({
+            content: it.content,
+            checked: it.checked,
+            assignee_ref: ref(it.assignee_id),
+            start_date: it.start_date,
+            due_date: it.due_date,
+            start_time: it.start_time,
+            due_time: it.due_time,
+            position: it.position,
+          })),
+        })),
         assignee_refs: assigneeIds.map(String),
         reviewer_refs: reviewerRefsByIssue.get(i.issue_key) ?? [],
         ball_ref: ballRefByIssue.get(i.issue_key) ?? null,

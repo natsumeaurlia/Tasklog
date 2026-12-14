@@ -1,3 +1,4 @@
+import { parseImportedChecklists } from './checklists.ts';
 import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
 import { parseBoolFlag } from './projects.ts';
@@ -127,7 +128,7 @@ export function parseBundleUsers(raw: unknown, rawAuthors?: unknown, rawSpaceAdm
     const projectRole =
       source === 'users' && ['admin', 'member', 'guest', 'none'].includes(u.project_role)
         ? (u.project_role as BundleUser['project_role'])
-        : source === 'users'
+        : source === 'users' && u.project_role !== null
           ? undefined
           : 'none';
     const entry: BundleUser = {
@@ -748,6 +749,26 @@ function queueProjectStatements(
 
   issueItems.forEach((item, idx) => {
     const issueKey = issueKeys[idx].issueKey;
+    for (const cl of parseImportedChecklists(item.checklists)) {
+      stmts.push(
+        db
+          .prepare(`INSERT INTO issue_checklists (issue_id, title, position) VALUES (${issueIdSql}, ?, ?)`)
+          .bind(issueKey, cl.title, cl.position)
+      );
+      // Statements run in order. The newest list belongs to this newly inserted issue even when positions repeat.
+      for (const ci of cl.items) {
+        const assignee = linked(ci.assignee_ref);
+        const expr = assignee ? userSqlExpr(assignee) : { sql: '?', params: [null] };
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO issue_checklist_items (checklist_id, content, checked, assignee_id, start_date, due_date, start_time, due_time, position)
+             VALUES ((SELECT MAX(id) FROM issue_checklists WHERE issue_id = ${issueIdSql}), ?, ?, ${expr.sql}, ?, ?, ?, ?, ?)`
+            )
+            .bind(issueKey, ci.content, ci.checked, ...expr.params, ci.start_date, ci.due_date, ci.start_time, ci.due_time, ci.position)
+        );
+      }
+    }
     pushRoleRows(issueKey, issueAssignees[idx], 'assignee');
     pushRoleRows(issueKey, uniqueParticipants(list(item.reviewer_refs)), 'reviewer');
 
