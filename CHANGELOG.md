@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.2.1](https://github.com/natsumeaurlia/Tasklog/compare/v3.2.0...v3.2.1) (2026-12-14)
+
+
+### Updates
+
+* **cli:** 公式 CLI に署名検証用の公開鍵を同梱しました。3.2.0 からは一度手動で更新すると、以降の対応パッチをワンクリックで適用できるよう設定できます。
+
 ## [3.2.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.1.0...v3.2.0) (2026-12-14)
 
 
