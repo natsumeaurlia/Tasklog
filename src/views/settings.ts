@@ -5,6 +5,7 @@ import {
   esc,
   safeColor,
   toast,
+  refreshView,
   openModal,
   navigate,
   copyText,
@@ -494,7 +495,7 @@ export async function renderProjectSettings(
     container.querySelectorAll<HTMLElement>('[data-stab]').forEach((b) => {
       b.onclick = () => {
         tab = b.dataset.stab!;
-        load();
+        void load();
       };
     });
 
@@ -504,6 +505,11 @@ export async function renderProjectSettings(
       else await renderProjectSharesPanel(pane, projectKey);
       return;
     }
+
+    const reloadWithMeta = async () => {
+      if (reloadMeta) await reloadMeta();
+      await load();
+    };
 
     // General form
     const genForm = container.querySelector<HTMLFormElement>('#proj-general-form');
@@ -517,8 +523,7 @@ export async function renderProjectSettings(
         }
         await api(`/api/projects/${encodeURIComponent(projectKey)}`, { method: 'PATCH', body });
         toast('プロジェクト設定を保存しました');
-        if (reloadMeta) await reloadMeta();
-        load();
+        await refreshView(reloadWithMeta);
       };
       container.querySelector<HTMLElement>('#del-project-btn')!.onclick = async () => {
         if (!confirm(`プロジェクト ${projectKey} と全データを完全に削除しますか？`)) return;
@@ -536,8 +541,7 @@ export async function renderProjectSettings(
         const shell = document.querySelector('.app-shell');
         if (shell) shell.setAttribute('data-project-theme', theme);
         toast(`テーマを「${state.themes.find((t) => t.id === theme)?.name || theme}」に変更しました`);
-        if (reloadMeta) await reloadMeta();
-        load();
+        await refreshView(reloadWithMeta);
       };
     });
 
@@ -549,12 +553,13 @@ export async function renderProjectSettings(
         const body: Record<string, unknown> = Object.fromEntries(new FormData(f).entries());
         try {
           await api(path, { method: 'POST', body });
-          toast('追加しました');
-          if (reloadMeta) await reloadMeta();
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('追加しました');
+        f.reset();
+        await refreshView(reloadWithMeta);
       };
     };
 
@@ -563,17 +568,18 @@ export async function renderProjectSettings(
     if (addTeamForm) {
       addTeamForm.onsubmit = async (e: SubmitEvent) => {
         e.preventDefault();
+        let res: ApiData;
         try {
-          const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/members`, {
+          res = await api(`/api/projects/${encodeURIComponent(projectKey)}/members`, {
             method: 'POST',
             body: { team_id: Number(addTeamForm.team_id.value) },
           });
-          toast(res.added ? `${res.team} の ${res.added} 名を追加しました` : `${res.team} のメンバーは全員参加済みです`);
-          if (reloadMeta) await reloadMeta();
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast(res.added ? `${res.team} の ${res.added} 名を追加しました` : `${res.team} のメンバーは全員参加済みです`);
+        await refreshView(reloadWithMeta);
       };
     }
     bindPost('#add-type-form', `/api/projects/${encodeURIComponent(projectKey)}/issue-types`);
@@ -582,11 +588,14 @@ export async function renderProjectSettings(
     const cfTypeSel = container.querySelector<HTMLSelectElement>('#cf-type-sel');
     const cfOptionsIn = container.querySelector<HTMLTextAreaElement>('#cf-options-in');
     if (cfTypeSel && cfOptionsIn) {
-      cfTypeSel.onchange = () => {
+      const showOptions = () => {
         const isSelect = cfTypeSel.value === 'select';
         cfOptionsIn.style.display = isSelect ? '' : 'none';
         cfOptionsIn.required = isSelect;
       };
+      cfTypeSel.onchange = showOptions;
+      // A reset changes the type without a change event, and only after its own event.
+      cfTypeSel.form?.addEventListener('reset', () => setTimeout(showOptions));
     }
     bindPost('#add-template-form', `/api/projects/${encodeURIComponent(projectKey)}/templates`);
 
@@ -601,27 +610,31 @@ export async function renderProjectSettings(
         body.events = events;
         try {
           await api(`/api/projects/${encodeURIComponent(projectKey)}/webhooks`, { method: 'POST', body });
-          toast('Webhookを追加しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('Webhookを追加しました');
+        whForm.reset();
+        await refreshView(load);
       };
     }
     container.querySelectorAll<HTMLElement>('[data-test-wh]').forEach((b) => {
       b.onclick = async () => {
         toast('テスト送信を実行中...');
+        let res: ApiData;
         try {
-          const res = await api(`/api/projects/${encodeURIComponent(projectKey)}/webhooks/${b.dataset.testWh}/test`, { method: 'POST' });
-          const d = res.delivery;
-          toast(
-            d.ok ? `送信成功: HTTP ${d.status_code} (${d.duration_ms}ms)` : `送信失敗: HTTP ${d.status_code} ${d.response_excerpt || ''}`,
-            d.ok ? 'success' : 'error'
-          );
-          load();
+          res = await api(`/api/projects/${encodeURIComponent(projectKey)}/webhooks/${b.dataset.testWh}/test`, { method: 'POST' });
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        const d = res.delivery;
+        toast(
+          d.ok ? `送信成功: HTTP ${d.status_code} (${d.duration_ms}ms)` : `送信失敗: HTTP ${d.status_code} ${d.response_excerpt || ''}`,
+          d.ok ? 'success' : 'error'
+        );
+        await refreshView(load);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-toggle-wh]').forEach((b) => {
@@ -632,7 +645,7 @@ export async function renderProjectSettings(
           body: { active: nextActive },
         });
         toast(nextActive ? 'Webhookを有効化しました' : 'Webhookを停止しました');
-        load();
+        await refreshView(load);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-log-wh]').forEach((b) => {
@@ -659,8 +672,7 @@ export async function renderProjectSettings(
           if (!confirm('削除しますか？')) return;
           await api(`${pathPrefix}/${btn.getAttribute(`data-${attr}`)}`, { method: 'DELETE' });
           toast('削除しました');
-          if (reloadMeta) await reloadMeta();
-          load();
+          await refreshView(reloadWithMeta);
         };
       });
     };
@@ -1287,7 +1299,7 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
     container.querySelectorAll<HTMLElement>('[data-sp-tab]').forEach((b) => {
       b.onclick = () => {
         tab = b.dataset.spTab!;
-        load();
+        void load();
       };
     });
 
@@ -1307,15 +1319,17 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         body.allow_signup = spaceForm.allow_signup.checked;
         body.clear_github_default_token = !!spaceForm.querySelector<HTMLInputElement>('[name="clear_github_default_token"]')?.checked;
         if (!body.github_default_token) delete body.github_default_token;
+        let res: ApiData;
         try {
-          const res = await api('/api/space', { method: 'PATCH', body });
-          state.space = { ...state.space, ...res.space };
-          document.querySelector('.app-shell')?.setAttribute('data-project-theme', res.space.theme);
-          toast('スペース設定を保存しました');
-          load();
+          res = await api('/api/space', { method: 'PATCH', body });
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        state.space = { ...state.space, ...res.space };
+        document.querySelector('.app-shell')?.setAttribute('data-project-theme', res.space.theme);
+        toast('スペース設定を保存しました');
+        await refreshView(load);
       };
     }
 
@@ -1326,11 +1340,13 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         const body: Record<string, unknown> = Object.fromEntries(new FormData(userForm).entries());
         try {
           await api('/api/users', { method: 'POST', body });
-          toast('ユーザーを追加しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('ユーザーを追加しました');
+        userForm.reset();
+        await refreshView(load);
       };
     }
 
@@ -1341,11 +1357,13 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         const body: Record<string, unknown> = Object.fromEntries(new FormData(teamForm).entries());
         try {
           await api('/api/teams', { method: 'POST', body });
-          toast('チームを作成しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('チームを作成しました');
+        teamForm.reset();
+        await refreshView(load);
       };
     }
     container.querySelectorAll<HTMLSelectElement>('[data-add-member]').forEach((sel) => {
@@ -1357,14 +1375,14 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         } catch (err) {
           toast((err as Error).message, 'error');
         }
-        load();
+        await refreshView(load);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-remove-member]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/teams/${b.dataset.removeMember}/members/${b.dataset.memberId}`, { method: 'DELETE' });
         toast('チームから外しました');
-        load();
+        await refreshView(load);
       };
     });
     container.querySelectorAll<HTMLElement>('[data-del-team]').forEach((b) => {
@@ -1372,7 +1390,7 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         if (!confirm('チームを削除しますか？')) return;
         await api(`/api/teams/${b.dataset.delTeam}`, { method: 'DELETE' });
         toast('削除しました');
-        load();
+        await refreshView(load);
       };
     });
 
@@ -1402,11 +1420,12 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
         if (!confirm(`APIキー${label}を削除しますか？このキーを使っているクライアントやスクリプトは使えなくなります。`)) return;
         try {
           await api(`/api/users/me/api-keys/${b.dataset.delApiKey}`, { method: 'DELETE' });
-          toast('APIキーを削除しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('APIキーを削除しました');
+        await refreshView(load);
       };
     });
     const apiKeyForm = container.querySelector<HTMLFormElement>('#api-key-form');
@@ -1443,11 +1462,14 @@ export async function renderSpaceSettings(container: HTMLElement, initialTab = '
             method: 'POST',
             body: { memo: apiKeyForm.memo.value, expires_at: expiresAt ? expiresAt.toISOString() : null },
           });
-          toast('APIキーを登録しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('APIキーを登録しました');
+        apiKeyForm.reset();
+        dateGroup.hidden = true;
+        await refreshView(load);
       };
     }
     const emailNotifChk = container.querySelector<HTMLInputElement>('#my-email-notif-chk');

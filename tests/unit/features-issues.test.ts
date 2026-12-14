@@ -193,6 +193,46 @@ describe('bulk edit and batch create', () => {
     const deleteActivity = sqlite.prepare('SELECT content_json FROM activities WHERE type = 4').get() as { content_json: string };
     assert.equal(JSON.parse(deleteActivity.content_json).issue_key, 'TASK-1');
   });
+
+  it('drops non-string summaries while preserving the string "0" in batch create', async () => {
+    const { app, sqlite, as } = await workspace();
+    const admin = as('admin');
+
+    const rejected = await app.request('/api/projects/TASK/issues/batch', {
+      method: 'POST',
+      headers: admin,
+      body: { issues: [null, { summary: 0 }, { summary: false }, { summary: {} }] },
+    });
+    assert.equal(rejected.status, 400);
+
+    const saved = await app.request('/api/projects/TASK/issues/batch', {
+      method: 'POST',
+      headers: admin,
+      body: { issues: [{ summary: 0 }, { summary: '0' }, { summary: false }] },
+    });
+    assert.equal(saved.status, 201);
+    assert.equal(saved.data.created, 1);
+    const created = sqlite.prepare('SELECT summary FROM issues WHERE issue_key = ?').get(saved.data.issueKeys[0]) as { summary: string };
+    assert.equal(created.summary, '0');
+  });
+
+  it('rejects non-string text fields on issue PATCH instead of storing [object Object] or logging a spurious change', async () => {
+    const { app, sqlite, as } = await workspace();
+    const admin = as('admin');
+    const before = sqlite.prepare("SELECT id, summary FROM issues WHERE issue_key = 'TASK-1'").get() as { id: number; summary: string };
+    const commentsBefore = (sqlite.prepare('SELECT COUNT(*) AS c FROM issue_comments WHERE issue_id = ?').get(before.id) as { c: number })
+      .c;
+
+    for (const bad of [{ summary: [before.summary] }, { summary: { bad: 1 } }, { description: { bad: 1 } }, { category_id: 'abc' }]) {
+      const res = await app.request('/api/issues/TASK-1', { method: 'PATCH', headers: admin, body: bad });
+      assert.equal(res.status, 400, JSON.stringify(bad));
+    }
+
+    const after = sqlite.prepare("SELECT summary FROM issues WHERE issue_key = 'TASK-1'").get() as { summary: string };
+    const commentsAfter = (sqlite.prepare('SELECT COUNT(*) AS c FROM issue_comments WHERE issue_id = ?').get(before.id) as { c: number }).c;
+    assert.equal(after.summary, before.summary);
+    assert.equal(commentsAfter, commentsBefore);
+  });
 });
 
 describe('comments and related issues', () => {

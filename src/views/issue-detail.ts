@@ -2,12 +2,14 @@ import '../css/share.css';
 import '../css/drafts-conflict.css';
 import {
   api,
+  asText,
   state,
   isShareLink,
   esc,
   safeColor,
   safeHttpUrl,
   toast,
+  refreshView,
   openModal,
   navigate,
   copyText,
@@ -755,13 +757,13 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     const readCommentDraft = (): CommentDraftData => {
       const raw = Object.fromEntries(new FormData(cmForm).entries());
       return {
-        content: String(raw.content || ''),
-        status_id: String(raw.status_id || ''),
-        ball_holder_id: String(raw.ball_holder_id || ''),
-        resolution_id: String(raw.resolution_id || ''),
-        milestone_id: String(raw.milestone_id || ''),
-        due_date: String(raw.due_date || ''),
-        actual_hours: String(raw.actual_hours || ''),
+        content: asText(raw.content),
+        status_id: asText(raw.status_id),
+        ball_holder_id: asText(raw.ball_holder_id),
+        resolution_id: asText(raw.resolution_id),
+        milestone_id: asText(raw.milestone_id),
+        due_date: asText(raw.due_date),
+        actual_hours: asText(raw.actual_hours),
         notify_user_ids: [...cmNotifyIds],
       };
     };
@@ -1013,11 +1015,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
             method: 'POST',
             body: { related_issue_key: key.trim() },
           });
-          toast('関連課題を追加しました');
-          load();
         } catch (err) {
           toast((err as Error).message, 'error');
+          return;
         }
+        toast('関連課題を追加しました');
+        await refreshView(load);
       };
       menu.querySelector<HTMLElement>('#im-print')!.onclick = () => {
         menu.remove();
@@ -1061,14 +1064,14 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (!confirm('このコメントを削除しますか？')) return;
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/comments/${b.dataset.cmDel}`, { method: 'DELETE' });
         toast('コメントを削除しました');
-        load();
+        await load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-del-rel]').forEach((b) => {
       b.onclick = async () => {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/relations/${b.dataset.delRel}`, { method: 'DELETE' });
         toast('関連付けを解除しました');
-        load();
+        await load();
       };
     });
     checklistSection = mountIssueChecklists(
@@ -1281,17 +1284,18 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
 
     container.querySelector<HTMLElement>('#watch-issue-btn')!.onclick = async () => {
       await api(`/api/issues/${encodeURIComponent(i.issue_key)}/watch`, { method: 'POST' });
-      load();
+      await load();
     };
 
     container.querySelector<HTMLElement>('#mute-issue-btn')!.onclick = async () => {
       try {
         await api(`/api/issues/${encodeURIComponent(i.issue_key)}/mute`, { method: i.is_muted ? 'DELETE' : 'POST' });
-        toast(i.is_muted ? 'この課題の通知ミュートを解除しました' : 'この課題の通知をミュートしました（@メンションのみ届きます）');
-        load();
       } catch (err) {
         toast((err as Error).message, 'error');
+        return;
       }
+      toast(i.is_muted ? 'この課題の通知ミュートを解除しました' : 'この課題の通知をミュートしました（@メンションのみ届きます）');
+      await refreshView(load);
     };
 
     const handleUpload = async (e: Event) => {
@@ -1302,11 +1306,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
       fd.append('issue_id', String(i.id));
       try {
         await api(`/api/projects/${encodeURIComponent(i.project_key)}/files/upload`, { method: 'POST', body: fd });
-        toast('ファイルを添付しました');
-        load();
       } catch (err) {
         toast((err as Error).message, 'error');
+        return;
       }
+      toast('ファイルを添付しました');
+      await refreshView(load);
     };
     container.querySelector<HTMLElement>('#detail-upload-input')!.onchange = handleUpload;
     container.querySelector<HTMLElement>('#dock-upload-input')!.onchange = handleUpload;
@@ -1316,7 +1321,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         if (!confirm('添付ファイルを削除しますか？')) return;
         await api(`/api/attachments/${btn.dataset.delAtt}`, { method: 'DELETE' });
         toast('添付ファイルを削除しました');
-        load();
+        await load();
       };
     });
 

@@ -1,6 +1,18 @@
 import '../css/share.css';
 import '../css/drafts-conflict.css';
-import { api, bindStarButtons, copyText, esc, formatDateTime, ICONS, isShareLink, state, toast, toggleAnchoredMenu } from '../api.ts';
+import {
+  api,
+  asText,
+  bindStarButtons,
+  copyText,
+  esc,
+  formatDateTime,
+  ICONS,
+  isShareLink,
+  state,
+  toast,
+  toggleAnchoredMenu,
+} from '../api.ts';
 import type { ApiData } from '../api.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
@@ -304,23 +316,23 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
     // Bind sidebar events
     container.querySelector<HTMLElement>('#wiki-toggle-tags')!.onclick = () => {
       tagsOpen = !tagsOpen;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#wiki-toggle-pages')!.onclick = () => {
       pagesOpen = !pagesOpen;
-      load();
+      void load();
     };
     container.querySelector<HTMLFormElement>('#wiki-search-form')!.onsubmit = (e) => {
       e.preventDefault();
       searchQ = container.querySelector<HTMLInputElement>('#wiki-search-input')!.value.trim();
       mode = 'view';
-      load();
+      void load();
     };
     container.querySelectorAll<HTMLElement>('[data-wiki-tag]').forEach((btn) => {
       btn.onclick = () => {
         activeTag = btn.dataset.wikiTag!;
         mode = 'view';
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-wiki-page]').forEach((a) => {
@@ -328,13 +340,13 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
         e.preventDefault();
         activePageName = a.dataset.wikiPage!;
         mode = 'view';
-        load();
+        void load();
       };
     });
     container.querySelector<HTMLElement>('#wiki-new-btn')!.onclick = () => {
       mode = 'new';
       newPageName = '';
-      load();
+      void load();
     };
 
     // View mode actions
@@ -351,13 +363,13 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
     if (editBtn)
       editBtn.onclick = () => {
         mode = 'edit';
-        load();
+        void load();
       };
     const backBtn = container.querySelector<HTMLElement>('#wiki-back-view');
     if (backBtn)
       backBtn.onclick = () => {
         mode = 'view';
-        load();
+        void load();
       };
 
     const moreBtn = container.querySelector<HTMLElement>('#wiki-more-btn');
@@ -373,7 +385,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
         menu.querySelector<HTMLElement>('#wm-hist')!.onclick = () => {
           menu.remove();
           mode = 'history';
-          load();
+          void load();
         };
         const delEl = menu.querySelector<HTMLElement>('#wm-del');
         if (delEl) {
@@ -383,7 +395,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
             await api(`/api/projects/${encodeURIComponent(projectKey)}/wikis/${currentWiki.id}`, { method: 'DELETE' });
             toast('Wikiページを削除しました');
             activePageName = 'Home';
-            load();
+            await load();
           };
         }
       };
@@ -399,7 +411,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
         fd.append('wiki_id', String(currentWiki.id));
         await api(`/api/projects/${encodeURIComponent(projectKey)}/files/upload`, { method: 'POST', body: fd });
         toast('Wikiにファイルを添付しました');
-        load();
+        await load();
       };
     }
 
@@ -417,9 +429,9 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
       const readWikiDraft = (): WikiDraftData => {
         const raw = Object.fromEntries(new FormData(form).entries());
         return {
-          name: String(raw.name || ''),
-          tags: String(raw.tags || ''),
-          content: String(raw.content || ''),
+          name: asText(raw.name),
+          tags: asText(raw.tags),
+          content: asText(raw.content),
         };
       };
 
@@ -482,12 +494,12 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
             openConflictModal({
               entityLabel: `Wiki「${currentWiki.name}」`,
               titleLabel: 'ページ名',
-              localTitle: String(body.name || ''),
+              localTitle: asText(body.name),
               serverTitle: String(err.current.name || ''),
               bodyLabel: '本文',
-              localBody: String(body.content || ''),
+              localBody: asText(body.content),
               serverBody: String(err.current.content || ''),
-              extraFields: [{ label: 'タグ', localValue: String(body.tags || ''), serverValue: serverTags }],
+              extraFields: [{ label: 'タグ', localValue: asText(body.tags), serverValue: serverTags }],
               serverUpdatedAt: err.current.updated_at,
               serverUpdatedBy: err.current.updated_by_name,
               serverVersion: err.current.version,

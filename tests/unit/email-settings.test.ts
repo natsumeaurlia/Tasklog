@@ -193,7 +193,8 @@ describe('email providers and sending status', () => {
       assert.equal(sent.data.provider, 'resend');
       assert.equal(requests[0].url, 'https://api.resend.com/emails');
       assert.equal(new Headers(requests[0].init.headers).get('Authorization'), 'Bearer re_test_key');
-      const payload = JSON.parse(String(requests[0].init.body));
+      const bodyText = typeof requests[0].init.body === 'string' ? requests[0].init.body : '';
+      const payload = JSON.parse(bodyText);
       assert.equal(payload.from, 'Tasklog <noreply@mail.example.test>');
       assert.deepEqual(payload.to, ['sato@tasklog.example']);
       assert.equal(payload.subject, '[Tasklog] テストメール');

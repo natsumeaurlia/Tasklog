@@ -351,20 +351,3 @@ export async function notifyUsersAndEmail(
   }
   return sendJob;
 }
-
-export async function trackRecent(
-  db: D1Database,
-  userId: number | null | undefined,
-  targetType: 'issue' | 'wiki' | 'project',
-  targetId: number | null | undefined
-): Promise<void> {
-  if (!userId || !targetId) return;
-  await db
-    .prepare(
-      `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
-    )
-    .bind(userId, targetType, targetId, nowSql())
-    .run();
-}

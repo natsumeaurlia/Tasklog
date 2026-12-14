@@ -13,11 +13,9 @@ import {
 } from './schema.ts';
 import type { NotificationMode, RequestBody } from './types.ts';
 
-export const NOTIFICATION_MODES = ['all', 'mentions_only'] as const;
 export const NOTIFICATION_TABS = ['active', 'snoozed', 'mentions'] as const;
 export type NotificationTab = (typeof NOTIFICATION_TABS)[number];
 export const SNOOZE_PRESETS = ['1h', '3h', 'tomorrow', 'clear'] as const;
-export type SnoozePreset = (typeof SNOOZE_PRESETS)[number];
 
 /** Default timezone offset in minutes matching Date.prototype.getTimezoneOffset() for Asia/Tokyo (UTC+9). */
 const DEFAULT_TZ_OFFSET_MIN = -540;

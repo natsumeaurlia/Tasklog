@@ -1,5 +1,5 @@
 import { and, desc, eq, lt, sql } from 'drizzle-orm';
-import { nowSql, safeJsonParse } from './http.ts';
+import { asText, nowSql, safeJsonParse } from './http.ts';
 import { orm } from './orm.ts';
 import { DEFAULT_EVENTS, isValidHttpUrl } from './project-webhooks.ts';
 import { projects, projectWebhooks, webhookDeliveries } from './schema.ts';
@@ -12,7 +12,7 @@ export type WebhookProject = Pick<ProjectRow, 'id' | 'project_key' | 'name'> | n
 export type WebhookActor = { id?: number; user_id?: string; name?: string | null } | null | undefined;
 
 /** Event payloads are free-form per event type and forwarded to the receiver as-is. */
-export type WebhookEventPayload = Record<string, any>;
+export type WebhookEventPayload = Record<string, unknown>;
 
 export interface WebhookEvent {
   event: string;
@@ -49,10 +49,7 @@ const EVENT_LABELS: Record<string, string> = {
 
 /** Escapes user-controlled text for Slack mrkdwn so `<...>` links/mentions and `&` are not interpreted. */
 function escapeSlackMrkdwn(text: unknown): string {
-  return String(text ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+  return asText(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 function buildPayload(
@@ -62,13 +59,16 @@ function buildPayload(
   const baseUrl = String(appUrl || '').replace(/\/$/, '');
   const label = EVENT_LABELS[event] || event;
   const actorName = actor?.name || 'Tasklog';
-  const issueKey = payload?.issue_key || '';
-  const summary = payload?.summary || payload?.title || payload?.wiki_name || payload?.filename || '';
-  const comment = payload?.comment || '';
+  const issueKey = asText(payload?.issue_key);
+  const wikiName = asText(payload?.wiki_name);
+  const summary = asText(payload?.summary) || asText(payload?.title) || wikiName || asText(payload?.filename);
+  const comment = asText(payload?.comment);
+  const statusName = asText(payload?.status_name);
+  const description = asText(payload?.description);
   const targetUrl = issueKey
     ? `${baseUrl}/view/${issueKey}`
-    : payload?.wiki_name
-      ? `${baseUrl}/projects/${project?.project_key || ''}/wiki?page=${encodeURIComponent(payload.wiki_name)}`
+    : wikiName
+      ? `${baseUrl}/projects/${project?.project_key || ''}/wiki?page=${encodeURIComponent(wikiName)}`
       : `${baseUrl}/projects/${project?.project_key || ''}`;
 
   if (format === 'slack') {
@@ -80,8 +80,8 @@ function buildPayload(
       ? `[${safeProjKey}] ${safeActor} が${label}: <${targetUrl}|${safeIssueKey} ${safeSummary}>`
       : `[${safeProjKey}] ${safeActor} が${label}: ${safeSummary}`;
     const lines = [titleLine];
-    if (payload?.status_name) lines.push(`状態: *${escapeSlackMrkdwn(payload.status_name)}*`);
-    if (comment) lines.push(`> ${escapeSlackMrkdwn(String(comment).slice(0, 300))}`);
+    if (statusName) lines.push(`状態: *${escapeSlackMrkdwn(statusName)}*`);
+    if (comment) lines.push(`> ${escapeSlackMrkdwn(comment.slice(0, 300))}`);
     return {
       text: lines.join('\n'),
       blocks: [
@@ -111,11 +111,7 @@ function buildPayload(
         {
           title: issueKey ? `${issueKey} ${summary}` : summary || label,
           url: targetUrl.startsWith('http') ? targetUrl : undefined,
-          description: comment
-            ? String(comment).slice(0, 500)
-            : payload?.description
-              ? String(payload.description).slice(0, 300)
-              : undefined,
+          description: comment ? comment.slice(0, 500) : description ? description.slice(0, 300) : undefined,
           color: colorMap[event] || 0x4655c4,
           footer: { text: `Tasklog • ${project?.name || ''}` },
           timestamp: new Date().toISOString(),
@@ -236,7 +232,7 @@ export function dispatchProjectWebhooks(
     actor = null,
     payload = {},
   }: { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload }
-): Promise<WebhookDeliveryResult[]> {
+): void {
   const work = (async () => {
     try {
       const [project, hooksRes] = await Promise.all([
@@ -248,23 +244,21 @@ export function dispatchProjectWebhooks(
         env.DB.prepare('SELECT * FROM project_webhooks WHERE project_id = ? AND active = 1').bind(projectId).all<ProjectWebhookRow>(),
       ]);
       const hooks = hooksRes.results;
-      if (hooks.length === 0) return [];
+      if (hooks.length === 0) return;
       const matched = hooks.filter((h) => {
         const events = safeJsonParse(h.events_json, []);
         return events.includes('*') || events.includes(event);
       });
-      if (matched.length === 0) return [];
-      return Promise.all(matched.map((hook) => deliverSingleWebhook(env, hook, { event, project, actor, payload })));
+      if (matched.length === 0) return;
+      await Promise.all(matched.map((hook) => deliverSingleWebhook(env, hook, { event, project, actor, payload })));
     } catch (err) {
       console.error('dispatchProjectWebhooks error:', err);
-      return [];
     }
   })();
 
   if (ctx && typeof ctx.waitUntil === 'function') {
     ctx.waitUntil(work);
   }
-  return work;
 }
 
 /** The events a webhook subscribes to, from a request: one or more of `DEFAULT_EVENTS`, or an error message. */

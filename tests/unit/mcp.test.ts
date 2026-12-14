@@ -22,6 +22,7 @@ const PROJECT = {
 const USERS = [
   { id: 1, user_id: 'admin', name: '管理者 太郎', email: 'admin@tasklog.example' },
   { id: 2, user_id: 'sato', name: '佐藤 花子', email: 'sato@tasklog.example' },
+  { id: 3, user_id: 'blank', name: '', email: 'blank@tasklog.example' },
 ];
 
 /** A stand-in for the server that records what it is sent. */
@@ -233,6 +234,10 @@ describe('MCP server', () => {
 
     const stranger = await call('create_issue', { project: 'TASK', summary: 'x', assignee: 'nobody' });
     assert.ok(stranger.isError && stranger.text.includes('ユーザー「nobody」が見つかりません'));
+
+    // An object is no name: it is not the user whose name is empty.
+    const shaped = await call('create_issue', { project: 'TASK', summary: 'x', assignee: {} });
+    assert.deepEqual(shaped, { text: '引数エラー: assignee には名前か ID を指定してください', isError: true });
   });
 });
 

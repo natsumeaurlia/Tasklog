@@ -2,7 +2,7 @@ import * as v from 'valibot';
 import { buildPeopleSyncStatements } from './assignees.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
-import { extractMentions } from './http.ts';
+import { asText, extractMentions } from './http.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { orm } from './orm.ts';
 import { issues } from './schema.ts';
@@ -297,8 +297,8 @@ const RuleBasics = v.object({
     v.maxLength(255, '件名テンプレートは255文字以内で入力してください')
   ),
   description_template: v.pipe(
-    v.unknown(),
-    v.transform((raw) => String(raw ?? '')),
+    v.union([v.string(), v.number(), v.boolean(), v.null(), v.undefined()], '詳細テンプレートは文字列で指定してください'),
+    v.transform((raw) => asText(raw)),
     v.maxLength(20000, '詳細テンプレートは20000文字以内で入力してください')
   ),
   frequency: v.pipe(trimmed, v.picklist(RECURRING_FREQUENCIES, '繰り返し頻度は daily / weekly / monthly のいずれかを指定してください')),
@@ -310,7 +310,9 @@ const RuleDetails = v.object({
   run_hour: v.pipe(numberOr(NaN), intBetween(0, 23, '実行時刻は0から23の整数で指定してください')),
   timezone: v.pipe(
     v.unknown(),
-    v.transform((raw) => String(raw || DEFAULT_RECURRING_TIMEZONE).trim()),
+    v.transform((raw) =>
+      raw === undefined || raw === null || raw === '' ? DEFAULT_RECURRING_TIMEZONE : typeof raw === 'string' ? raw.trim() : ''
+    ),
     v.check(isValidTimeZone, '有効なタイムゾーン（例: Asia/Tokyo）を指定してください')
   ),
   due_offset_days: v.pipe(numberOr(null), v.nullable(intBetween(0, 365, '期限日オフセットは0から365の整数で指定してください'))),

@@ -165,6 +165,15 @@ async function emailConflict(db: D1Database, email: string, exceptId = 0): Promi
   return retry;
 }
 
+// Another request can reserve the same address (and login ID) after the initial check.
+async function recheckEmailConflict(error: unknown, db: D1Database, email: string, exceptId = 0): Promise<Response> {
+  if (error instanceof Error && /UNIQUE constraint failed: users\.(email|user_id)\b/i.test(error.message)) {
+    const conflict = await emailConflict(db, email, exceptId);
+    if (conflict) return conflict;
+  }
+  throw error;
+}
+
 /** A free login ID from the email's local part, made unique with a suffix when it is taken. */
 async function freeUserId(db: D1Database, email: string): Promise<string> {
   const base =
@@ -207,7 +216,9 @@ export async function createUser(db: D1Database, changes: UserChanges, request: 
       status,
       avatar_color: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
     })
-    .run();
+    .run()
+    .catch((err: unknown) => recheckEmailConflict(err, db, email));
+  if (res instanceof Response) return res;
   await recordAuditLog(db, { action: 'SCIMでユーザーを作成', category: 'user', target: email, request });
   return (await findUser(db, String(res.meta.last_row_id)))!;
 }
@@ -231,7 +242,7 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
   }
   const status: UserStatus = changes.active === undefined ? user.status : changes.active ? 'active' : 'suspended';
   const name = changedName(changes) || user.name;
-  await orm(db)
+  const res = await orm(db)
     .update(users)
     .set({
       email: email || user.email,
@@ -240,7 +251,10 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
       updated_at: nowSql(),
       ...(status === 'active' && { invite_token_hash: null, invite_expires_at: null }),
     })
-    .where(eq(users.id, user.id));
+    .where(eq(users.id, user.id))
+    .run()
+    .catch((err: unknown) => recheckEmailConflict(err, db, email || user.email, user.id));
+  if (res instanceof Response) return res;
   if (deactivate) await orm(db).delete(sessions).where(eq(sessions.user_id, user.id));
   if (status !== user.status) {
     const action = status === 'active' ? 'SCIMでユーザーを有効化' : 'SCIMでユーザーを無効化';

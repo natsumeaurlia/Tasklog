@@ -2,6 +2,7 @@ import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import * as gitRepoRoute from '../../routes/api/projects/[key]/git/repos/[id]/index.ts';
 import * as gitReposRoute from '../../routes/api/projects/[key]/git/repos/index.ts';
 import * as githubHookRoute from '../../routes/api/webhooks/github.ts';
 import type { Env } from '../../server/types.ts';
@@ -23,6 +24,7 @@ async function workspace(env: { GITHUB_WEBHOOK_SECRET?: string } = {}) {
   await seedDemoDataIfEmpty({ DB });
   const app = createRouteApp({ DB, ...env } as unknown as Env, {
     '/api/projects/:key/git/repos': gitReposRoute,
+    '/api/projects/:key/git/repos/:id': gitRepoRoute,
     '/api/webhooks/github': githubHookRoute,
   });
   const as = (handle: string) => ({ 'X-API-Key': seededApiKey(sqlite, handle) });
@@ -186,6 +188,40 @@ describe('a merged pull request', () => {
     const intoMain = await deliver(app, 'pull_request', mergedPullRequest(902, 'main'), 'task-secret');
     assert.deepEqual([intoMain.status, intoMain.data], [200, { ok: true, processed: 1 }]);
     assert.equal(statusOf('TASK-3'), '完了');
+  });
+
+  it('ignores non-object JSON payloads such as null without throwing', async () => {
+    const { app } = await workspace();
+    const res = await app.request('/api/webhooks/github', {
+      method: 'POST',
+      headers: { 'X-GitHub-Event': 'push' },
+      body: null,
+    });
+    assert.deepEqual([res.status, res.data], [200, { ok: true, ignored: true }]);
+  });
+
+  it('rejects non-string token fields on linked repo PATCH without clearing stored credentials', async () => {
+    const { app, sqlite, link } = await workspace();
+    const created = await link('TASK', 'admin', {
+      owner: 'acme',
+      repo: 'app',
+      access_token: 'ghp_keep_me',
+      webhook_secret: 'secret_keep_me',
+    });
+    assert.equal(created.status, 201);
+    const id = created.data.repo.id as number;
+    const asAdmin = { 'X-API-Key': seededApiKey(sqlite, 'admin') };
+
+    for (const body of [{ access_token: { bad: 1 } }, { webhook_secret: { bad: 1 } }]) {
+      const res = await app.request(`/api/projects/TASK/git/repos/${id}`, { method: 'PATCH', headers: asAdmin, body });
+      assert.equal(res.status, 400, JSON.stringify(body));
+    }
+
+    const row = sqlite.prepare('SELECT access_token, webhook_secret FROM github_repos WHERE id = ?').get(id) as {
+      access_token: string;
+      webhook_secret: string;
+    };
+    assert.deepEqual({ ...row }, { access_token: 'ghp_keep_me', webhook_secret: 'secret_keep_me' });
   });
 });
 

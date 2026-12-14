@@ -1,5 +1,6 @@
 import {
   api,
+  asText,
   state,
   esc,
   safeColor,
@@ -545,7 +546,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
   function setList(key: ListKey, values: string[]) {
     form.lists[key] = [...new Set(values)];
     refreshBox(key);
-    if (key === 'projectId') refreshProjectChoices();
+    if (key === 'projectId') void refreshProjectChoices();
   }
 
   function showTab(tab: 'basic' | 'date') {
@@ -666,7 +667,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
     root.querySelectorAll<HTMLInputElement>('[data-keyword]').forEach((input) => {
       input.value = '';
     });
-    refreshProjectChoices();
+    void refreshProjectChoices();
   }
 
   await Promise.all([
@@ -1041,7 +1042,7 @@ function openSaveDialog(applied: Applied): void {
       form.querySelector<HTMLInputElement>('input')!.focus();
       form.onsubmit = async (e) => {
         e.preventDefault();
-        const name = String(new FormData(form).get('name') || '').trim();
+        const name = asText(new FormData(form).get('name')).trim();
         if (!name) return;
         const query = conditionParams(applied);
         query.set('sort', applied.sort);
@@ -1117,7 +1118,7 @@ function openDisplayDialog(count: number, columns: ColumnSetting[], applied: App
           visible: li.querySelector<HTMLInputElement>('[data-visible]')!.checked,
         }));
         localStorage.setItem(COLUMNS_STORAGE, JSON.stringify(settings));
-        localStorage.setItem(COUNT_STORAGE, String(new FormData(form).get('count') || COUNT_CHOICES[0]));
+        localStorage.setItem(COUNT_STORAGE, asText(new FormData(form).get('count')) || String(COUNT_CHOICES[0]));
         close();
         navigate(searchHref(applied, applied.sort, applied.order, 0));
       };

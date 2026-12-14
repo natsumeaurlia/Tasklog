@@ -15,6 +15,7 @@
     "cli": "node cli/tasklog.ts",
     "check": "void prepare && bun check --no-script && bun check --no-script -p src",
     "lint": "oxlint",
+    "quality": "bun fmt --check && bun lint && bun check",
     "db:migrate:local": "void db migrate",
     "db:migrate:remote": "void db migrate --remote",
     "deploy": "void deploy --platform cloudflare",

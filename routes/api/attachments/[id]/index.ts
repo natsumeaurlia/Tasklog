@@ -20,7 +20,13 @@ export const PATCH = defineHandler(async (c) => {
   if (denied) return denied;
   const db = orm(env.DB);
   const body = await parseBody(request);
-  const nextName = body.filename !== undefined ? String(body.filename).trim().replace(/[\\/]/g, '') || att.filename : att.filename;
+  if (body.filename !== undefined && typeof body.filename !== 'string') {
+    return error('ファイル名は文字列で指定してください', 400);
+  }
+  if (body.folder_path !== undefined && body.folder_path !== null && typeof body.folder_path !== 'string') {
+    return error('フォルダパスは文字列で指定してください', 400);
+  }
+  const nextName = body.filename !== undefined ? body.filename.trim().replace(/[\\/]/g, '') || att.filename : att.filename;
   const nextFolder = body.folder_path !== undefined ? normalizeFolder(body.folder_path) : normalizeFolder(att.folder_path);
 
   if (att.is_folder) {

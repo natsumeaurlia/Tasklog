@@ -275,13 +275,13 @@ export async function renderDashboard(container: HTMLElement) {
     if (moreBtn)
       moreBtn.onclick = () => {
         showAllProjects = !showAllProjects;
-        load();
+        void load();
       };
 
     container.querySelectorAll<HTMLElement>('[data-pin-key]').forEach((btn) => {
       btn.onclick = async () => {
         await api(`/api/projects/${btn.dataset.pinKey}/pin`, { method: 'POST' });
-        load();
+        await load();
       };
     });
   }
@@ -446,15 +446,15 @@ export async function renderDashboard(container: HTMLElement) {
     // Section toggles
     container.querySelector<HTMLElement>('#toggle-proj-sec')!.onclick = () => {
       projOpen = !projOpen;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#toggle-my-sec')!.onclick = () => {
       myIssuesOpen = !myIssuesOpen;
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#toggle-act-sec')!.onclick = () => {
       actOpen = !actOpen;
-      load();
+      void load();
     };
 
     // Guests get no add-project button, so there may be nothing to bind.
@@ -493,19 +493,19 @@ export async function renderDashboard(container: HTMLElement) {
 
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#dash-act-filter-btn')!, activityFilter, (next) => {
       activityFilter = next;
-      load();
+      void load();
     });
 
     container.querySelectorAll<HTMLElement>('[data-my]').forEach((btn) => {
       btn.onclick = () => {
         myFilter = btn.dataset.my!;
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-due]').forEach((btn) => {
       btn.onclick = () => {
         dueFilter = btn.dataset.due!;
-        load();
+        void load();
       };
     });
     bindStarButtons(container);

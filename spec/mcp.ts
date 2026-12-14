@@ -148,7 +148,7 @@ export function createMcpServer(options: McpOptions): (message: unknown) => Prom
 
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === 'initialize') {
-      const requested = String(params.protocolVersion ?? '');
+      const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
       return {
         protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },

@@ -29,7 +29,13 @@ export function displayWidth(text: string): number {
 
 const MAX_CELL_WIDTH = 60;
 
-const isScalar = (value: unknown): boolean => typeof value !== 'object' || value === null;
+const isScalar = (value: unknown): value is string | number | boolean | bigint | null | undefined =>
+  value === null ||
+  value === undefined ||
+  typeof value === 'string' ||
+  typeof value === 'number' ||
+  typeof value === 'boolean' ||
+  typeof value === 'bigint';
 
 function truncate(text: string, max: number): string {
   if (displayWidth(text) <= max) return text;
@@ -46,7 +52,8 @@ function truncate(text: string, max: number): string {
 function cellText(value: unknown): string {
   if (value === null || value === undefined) return '';
   const isList = Array.isArray(value) && value.every(isScalar);
-  const text = isList ? value.join(', ') : typeof value === 'object' ? JSON.stringify(value) : String(value);
+  // A column can name an inherited function, which has no JSON text.
+  const text = isList ? value.join(', ') : isScalar(value) ? String(value) : typeof value === 'object' ? JSON.stringify(value) : '';
   return truncate(text.replace(/\s+/g, ' ').trim(), MAX_CELL_WIDTH);
 }
 

@@ -140,6 +140,17 @@ export function toast(message: string, type = 'success'): void {
   setTimeout(() => el.remove(), 3200);
 }
 
+/** Re-renders a view after a mutation without confusing a refresh failure with the mutation itself. */
+export async function refreshView(reload: () => Promise<unknown>): Promise<void> {
+  try {
+    await reload();
+  } catch (err) {
+    if ((err as Partial<ApiError>).code === 'MFA_SETUP_REQUIRED') throw err;
+    const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
+    toast(`画面の再読み込みに失敗しました。ページを更新してください${detail}`, 'error');
+  }
+}
+
 /**
  * Native <dialog> modal (showModal, closedby="any" + Safari fallback).
  */
@@ -226,13 +237,15 @@ export function openImageLightbox(src: string | null | undefined, title = ''): v
   dlg.showModal();
 }
 
+/** Converts a primitive value to text; nullish values and non-primitives (such as `File` or plain objects) become `''`. */
+export function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return '';
+}
+
 export function esc(str: unknown): string {
-  return String(str == null ? '' : str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+  return asText(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /** Returns `url` only when it uses http(s), preventing `javascript:` / `data:` links from API data. */
@@ -251,7 +264,9 @@ const JA_DAYS = ['日', '月', '火', '水', '木', '金', '土'];
 
 function parseDateValue(str: unknown, dateOnly = false): Date | null {
   if (!str) return null;
-  const raw = String(str);
+  if (str instanceof Date) return Number.isNaN(str.getTime()) ? null : str;
+  const raw = asText(str);
+  if (!raw) return null;
   const s = dateOnly ? raw.slice(0, 10) : raw;
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
     const [y, m, d] = s.split('-').map(Number);
@@ -265,23 +280,19 @@ function parseDateValue(str: unknown, dateOnly = false): Date | null {
 
 export function formatDateTime(str: unknown): string {
   const d = parseDateValue(str);
-  if (!d)
-    return String(str || '')
-      .replace('T', ' ')
-      .replace(/-/g, '/')
-      .slice(0, 19);
+  if (!d) return asText(str).replace('T', ' ').replace(/-/g, '/').slice(0, 19);
   return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function formatDateShort(str: unknown): string {
   if (!str) return '';
   const d = parseDateValue(str, true);
-  return d ? `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}` : String(str).slice(0, 10).replace(/-/g, '/');
+  return d ? `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}` : asText(str).slice(0, 10).replace(/-/g, '/');
 }
 
 export function formatDateWithTime(date: unknown, time: unknown): string {
   const day = formatDateShort(date);
-  return day && time ? `${day} ${String(time)}` : day;
+  return day && time ? `${day} ${asText(time)}` : day;
 }
 
 export function formatMonthDayJa(str: string | null | undefined): string {
@@ -319,9 +330,11 @@ export function formatRelativeTimeJa(str: unknown): string {
 
 export function isOverdue(dueDate: unknown, isClosed: unknown): boolean {
   if (!dueDate || isClosed) return false;
+  const raw = asText(dueDate);
+  if (!raw) return false;
   const now = new Date();
   const today = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-  return String(dueDate).slice(0, 10) < today;
+  return raw.slice(0, 10) < today;
 }
 
 export function flameIconHtml(): string {
@@ -395,10 +408,10 @@ export function optionsHtml(
   getValue: (item: ApiData) => unknown = (item) => item.id,
   getLabel: (item: ApiData) => unknown = (item) => item.name
 ): string {
-  const sel = selected == null ? '' : String(selected);
+  const sel = asText(selected);
   return items
     .map((item) => {
-      const val = String(getValue(item) ?? '');
+      const val = asText(getValue(item));
       return `<option value="${esc(val)}" ${val === sel ? 'selected' : ''}>${esc(getLabel(item) ?? '')}</option>`;
     })
     .join('');

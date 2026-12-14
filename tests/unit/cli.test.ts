@@ -920,6 +920,11 @@ describe('tasklog CLI: output', () => {
     assert.equal(lines[0], `KEY     TITLE${' '.repeat(57)}TAGS  NESTED.N`);
     assert.equal(lines[1], `TASK-1  複数行の 件名${' '.repeat(49)}a, b  1`);
     assert.equal(lines[2], `P-2     ${'x'.repeat(57)}...`);
+    // A column may name an inherited function: it has no text, where an object is written as JSON.
+    assert.equal(
+      renderTable([{ key: 'A', nested: { n: 1 } }], ['key', 'toString', 'nested']),
+      `KEY  TOSTRING  NESTED\nA${' '.repeat(14)}{"n":1}`
+    );
   });
 
   it('describes an answer as indented text and leaves empty values out', () => {

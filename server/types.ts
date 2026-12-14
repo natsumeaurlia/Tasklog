@@ -22,7 +22,7 @@ export type Env = CloudBindings;
 
 export interface AiSearchBinding {
   // The AI Search response shape differs between API versions, so callers probe it at runtime.
-  search(input: Record<string, unknown>): Promise<any>;
+  search(input: Record<string, unknown>): Promise<unknown>;
 }
 
 /** JSON request bodies are untyped external input; handlers validate each field they read. */

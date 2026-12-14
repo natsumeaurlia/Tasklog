@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import DOMPurify from 'dompurify';
 import { JSDOM } from 'jsdom';
 import { findMediaBlocks, findTopLevelRuleBodies } from '../helpers/css-rules.ts';
+import { requestUrl } from '../helpers/fetch.ts';
 
 // Computed path keeps the root type check out of client modules, which have their own tsconfig with DOM types.
 const ganttModulePath = '../../src/views/gantt.ts';
@@ -350,7 +351,7 @@ describe('Gantt view markup and row click behavior', () => {
     let holdNextIssueRequest = false;
 
     const fakeFetch = async (input: RequestInfo | URL): Promise<Response> => {
-      const url = String(input);
+      const url = requestUrl(input);
       if (url.startsWith('/api/gantt')) {
         return jsonResponse({ issues: ganttIssues, undatedIssues: [], undatedCount: 0, milestones: [], truncated: false });
       }

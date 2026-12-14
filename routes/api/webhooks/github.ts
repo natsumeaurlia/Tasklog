@@ -9,8 +9,33 @@ import { issueComments } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
-/** GitHub webhook payloads; only the fields read below are relied on. */
-type GithubJson = any;
+interface GithubCommitPayload {
+  id?: string;
+  message?: string;
+  url?: string;
+  author?: { name?: string };
+}
+
+interface GithubPullRequestPayload {
+  number?: number;
+  title?: string;
+  body?: string | null;
+  state?: string;
+  merged?: boolean;
+  html_url?: string;
+  user?: { login?: string };
+  head?: { ref?: string; sha?: string };
+  base?: { ref?: string };
+}
+
+interface GithubWebhookPayload {
+  repository?: { full_name?: string };
+  ref?: string;
+  action?: string;
+  pusher?: { name?: string };
+  commits?: GithubCommitPayload[];
+  pull_request?: GithubPullRequestPayload;
+}
 
 function safeGithubUrl(raw: unknown): string {
   if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -24,7 +49,7 @@ function safeGithubUrl(raw: unknown): string {
 
 function normalizePrState(rawState: unknown, merged: unknown): 'open' | 'closed' | 'merged' {
   if (merged) return 'merged';
-  return String(rawState || 'open').toLowerCase() === 'closed' ? 'closed' : 'open';
+  return typeof rawState === 'string' && rawState.toLowerCase() === 'closed' ? 'closed' : 'open';
 }
 
 // GitHub Webhook receiver (public endpoint verified by HMAC-SHA256)
@@ -33,14 +58,16 @@ export const POST = defineHandler(async (c) => {
   const rawBody = await request.text();
   const eventName = request.headers.get('X-GitHub-Event') || '';
   const sig = request.headers.get('X-Hub-Signature-256') || '';
-  let payload: GithubJson;
+  let parsed: unknown;
   try {
-    payload = JSON.parse(rawBody);
+    parsed = JSON.parse(rawBody);
   } catch {
     return error('Invalid JSON payload', 400);
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return json({ ok: true, ignored: true });
+  const payload = parsed as GithubWebhookPayload;
 
-  const fullName = payload?.repository?.full_name || '';
+  const fullName = typeof payload.repository?.full_name === 'string' ? payload.repository.full_name : '';
   const [owner, repo] = fullName.split('/');
   if (!owner || !repo) return json({ ok: true, ignored: true });
 

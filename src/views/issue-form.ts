@@ -1,5 +1,5 @@
 import '../css/drafts-conflict.css';
-import { api, state, esc, safeColor, toast, openModal, navigate, optionsHtml, ICONS, priorityLabel } from '../api.ts';
+import { api, asText, state, esc, safeColor, toast, openModal, navigate, optionsHtml, ICONS, priorityLabel } from '../api.ts';
 import type { ApiData } from '../api.ts';
 import { isConflictError, openConflictModal, type ConflictFieldDiff } from '../conflict-modal.ts';
 import {
@@ -44,7 +44,8 @@ function normalizeCustomFields(raw: Record<string, unknown> | null | undefined):
   const out: Record<string, string> = {};
   if (!raw) return out;
   for (const [k, v] of Object.entries(raw)) {
-    if (v !== undefined && v !== null && String(v) !== '') out[k] = String(v);
+    const s = asText(v);
+    if (s !== '') out[k] = s;
   }
   return out;
 }
@@ -208,8 +209,9 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
 
   function buildConflictFields(payload: Record<string, unknown>, current: ApiData): ConflictFieldDiff[] {
     const findName = (list: ApiData[], idVal: unknown) => {
-      if (idVal === '' || idVal === null || idVal === undefined) return '未設定';
-      return list.find((item: ApiData) => String(item.id) === String(idVal))?.name || String(idVal);
+      const idText = asText(idVal);
+      if (idText === '') return '未設定';
+      return list.find((item: ApiData) => String(item.id) === idText)?.name || idText;
     };
     const findNames = (list: ApiData[], ids: unknown, fallbackId?: unknown) => {
       const arr = Array.isArray(ids) ? ids : fallbackId != null && fallbackId !== '' ? [fallbackId] : [];
@@ -243,12 +245,12 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
         localValue: findName(meta.milestones, payload.milestone_id),
         serverValue: findName(meta.milestones, current.milestone_id),
       },
-      { label: '開始日', localValue: String(payload.start_date || ''), serverValue: String(current.start_date || '') },
-      { label: '開始時刻', localValue: String(payload.start_time || ''), serverValue: String(current.start_time || '') },
-      { label: '期限日', localValue: String(payload.due_date || ''), serverValue: String(current.due_date || '') },
-      { label: '期限時刻', localValue: String(payload.due_time || ''), serverValue: String(current.due_time || '') },
-      { label: '予定時間 (h)', localValue: String(payload.estimated_hours ?? ''), serverValue: String(current.estimated_hours ?? '') },
-      { label: '実績時間 (h)', localValue: String(payload.actual_hours ?? ''), serverValue: String(current.actual_hours ?? '') },
+      { label: '開始日', localValue: asText(payload.start_date), serverValue: String(current.start_date || '') },
+      { label: '開始時刻', localValue: asText(payload.start_time), serverValue: String(current.start_time || '') },
+      { label: '期限日', localValue: asText(payload.due_date), serverValue: String(current.due_date || '') },
+      { label: '期限時刻', localValue: asText(payload.due_time), serverValue: String(current.due_time || '') },
+      { label: '予定時間 (h)', localValue: asText(payload.estimated_hours), serverValue: String(current.estimated_hours ?? '') },
+      { label: '実績時間 (h)', localValue: asText(payload.actual_hours), serverValue: String(current.actual_hours ?? '') },
     ];
   }
 
@@ -524,23 +526,23 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       const raw: Record<string, unknown> = Object.fromEntries(new FormData(form).entries());
       const customFields = normalizeCustomFields(takeCustomFieldValues(raw));
       return {
-        summary: String(raw.summary || ''),
-        description: String(raw.description || ''),
-        issue_type_id: String(raw.issue_type_id || ''),
-        status_id: String(raw.status_id || ''),
-        priority_id: String(raw.priority_id || '3'),
+        summary: asText(raw.summary),
+        description: asText(raw.description),
+        issue_type_id: asText(raw.issue_type_id),
+        status_id: asText(raw.status_id),
+        priority_id: asText(raw.priority_id) || '3',
         assignee_id: selectedAssigneeIds.length > 0 ? String(selectedAssigneeIds[0]) : '',
         assignee_ids: [...selectedAssigneeIds],
         reviewer_ids: [...selectedReviewerIds],
-        ball_holder_id: String(raw.ball_holder_id || ''),
+        ball_holder_id: asText(raw.ball_holder_id),
         category_ids: withPrimary(Number(raw.category_id) || 0),
-        milestone_id: String(raw.milestone_id || ''),
-        start_date: String(raw.start_date || ''),
-        due_date: String(raw.due_date || ''),
-        start_time: String(raw.start_time || ''),
-        due_time: String(raw.due_time || ''),
-        estimated_hours: String(raw.estimated_hours || ''),
-        actual_hours: String(raw.actual_hours || ''),
+        milestone_id: asText(raw.milestone_id),
+        start_date: asText(raw.start_date),
+        due_date: asText(raw.due_date),
+        start_time: asText(raw.start_time),
+        due_time: asText(raw.due_time),
+        estimated_hours: asText(raw.estimated_hours),
+        actual_hours: asText(raw.actual_hours),
         parent_issue_id: selectedParentId,
         parent_label: selectedParentLabel,
         related_issue_keys: [...relatedIssueKeys],
@@ -747,7 +749,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
               timer = setTimeout(() => search(keyword), 250);
             };
             bindRows();
-            search('');
+            void search('');
           }
         );
       };
@@ -877,10 +879,10 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
             openConflictModal({
               entityLabel: `課題 ${existing.issue_key}`,
               titleLabel: '件名',
-              localTitle: String(payload.summary || ''),
+              localTitle: asText(payload.summary),
               serverTitle: String(err.current.summary || ''),
               bodyLabel: '詳細',
-              localBody: String(payload.description || ''),
+              localBody: asText(payload.description),
               serverBody: String(err.current.description || ''),
               extraFields: buildConflictFields(payload, err.current),
               serverUpdatedAt: err.current.updated_at,

@@ -1,4 +1,4 @@
-import { esc } from '../api.ts';
+import { asText, esc } from '../api.ts';
 import type { ApiData } from '../api.ts';
 
 export const CUSTOM_FIELD_TYPE_LABELS: Record<string, string> = {
@@ -14,7 +14,7 @@ const INPUT_PREFIX = 'cf_';
 function inputHtml(field: ApiData, value: unknown): string {
   const name = `${INPUT_PREFIX}${field.id}`;
   const required = field.required ? 'required' : '';
-  const current = value == null ? '' : String(value);
+  const current = asText(value);
   if (field.field_type === 'textarea') {
     return `<textarea class="form-control" name="${name}" ${required} style="min-height:64px;">${esc(current)}</textarea>`;
   }
@@ -47,7 +47,7 @@ export function takeCustomFieldValues(payload: Record<string, unknown>): Record<
   const values: Record<string, string> = {};
   for (const key of Object.keys(payload)) {
     if (!key.startsWith(INPUT_PREFIX)) continue;
-    values[key.slice(INPUT_PREFIX.length)] = String(payload[key] ?? '');
+    values[key.slice(INPUT_PREFIX.length)] = asText(payload[key]);
     delete payload[key];
   }
   return values;

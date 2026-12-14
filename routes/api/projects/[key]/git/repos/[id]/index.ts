@@ -38,7 +38,15 @@ export const PATCH = defineHandler(async (c) => {
   if (!existing) return error('リポジトリが見つかりません', 404, 'NOT_FOUND');
 
   const body = await parseBody(apiContext(c).request);
-  const text = (value: unknown, current: string | null): string => (value === undefined ? (current ?? '') : String(value ?? '').trim());
+  const textFields = ['display_name', 'default_branch', 'access_token', 'webhook_secret'] as const;
+  for (const field of textFields) {
+    const value = body[field];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      return error(`${field} は文字列で指定してください`, 400);
+    }
+  }
+  const text = (value: unknown, current: string | null): string =>
+    value === undefined ? (current ?? '') : typeof value === 'string' ? value.trim() : '';
   const nextWebhookSecret = text(body.webhook_secret, existing.webhook_secret);
   if (!nextWebhookSecret && !(user.role === 'admin' && env.GITHUB_WEBHOOK_SECRET && existing.space_credentials)) {
     return error('Webhook Secret を空にすることはできません（省略できるのはスペース管理者のスペース共通設定リンクだけです）', 400);

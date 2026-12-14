@@ -83,7 +83,21 @@ export async function send(transport: Transport, request: ApiRequest): Promise<u
   throw new ApiError(response.status, failure?.code ?? 'ERROR', failure?.message ?? `HTTP ${response.status}`, response.retryAfter);
 }
 
-const get = (transport: Transport, path: string): Promise<any> => send(transport, { method: 'GET', path, query: {} });
+interface ProjectSettingsResponse {
+  statuses?: { id: number; name: string }[];
+  issueTypes?: { id: number; name: string }[];
+  categories?: { id: number; name: string }[];
+  milestones?: { id: number; name: string }[];
+}
+
+interface ResolvedUser {
+  id: number;
+  user_id: string;
+  name: string;
+  email: string;
+}
+
+const get = <T>(transport: Transport, path: string): Promise<T> => send(transport, { method: 'GET', path, query: {} }) as Promise<T>;
 
 const PRIORITY_IDS: Record<string, number | undefined> = { 高: 2, high: 2, 中: 3, normal: 3, medium: 3, 低: 4, low: 4 };
 const RESOLUTION_IDS: Record<string, number | undefined> = {
@@ -107,45 +121,53 @@ const PROJECT_SETTINGS = {
   milestone: { key: 'milestones', label: 'マイルストーン' },
 } as const;
 
-const isId = (value: unknown): boolean => typeof value === 'number' || /^\d+$/.test(String(value).trim());
-const normalize = (value: unknown): string => String(value).trim().toLowerCase();
+const scalarText = (value: unknown): string =>
+  typeof value === 'string'
+    ? value
+    : typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint'
+      ? String(value)
+      : '';
+
+const isId = (value: unknown): boolean => typeof value === 'number' || /^\d+$/.test(scalarText(value).trim());
+const normalize = (value: unknown): string => scalarText(value).trim().toLowerCase();
 
 type Resolver = (lookup: Lookup, value: unknown) => Promise<number>;
 
 /** Looks names up on the server. What it fetches is kept for the one call it serves. */
 function createResolver(transport: Transport, values: ReadonlyMap<string, unknown>): Resolver {
   let projectKey: Promise<string> | undefined;
-  let settings: Promise<any> | undefined;
-  let users: Promise<any[]> | undefined;
-  let me: Promise<any> | undefined;
+  let settings: Promise<ProjectSettingsResponse> | undefined;
+  let users: Promise<ResolvedUser[]> | undefined;
+  let me: Promise<{ user: { id: number } | null }> | undefined;
 
   async function findProjectKey(): Promise<string> {
     const project = values.get('project');
-    if (project !== undefined) return String(project);
+    if (project !== undefined) return scalarText(project);
     const issue = values.get('issue');
     if (issue === undefined) throw new UsageError('プロジェクトを特定できないため、名前では指定できません。ID を指定してください');
-    const prefix = /^(.+)-\d+$/.exec(String(issue).trim());
+    const issueRef = scalarText(issue).trim();
+    const prefix = issueRef.match(/^(.+)-\d+$/);
     if (prefix) return prefix[1];
-    return (await get(transport, `/api/issues/${encodeURIComponent(String(issue))}`)).issue.project_key;
+    return (await get<{ issue: { project_key: string } }>(transport, `/api/issues/${encodeURIComponent(issueRef)}`)).issue.project_key;
   }
 
   function fromStaticNames(names: Record<string, number | undefined>, label: string, value: unknown): number {
     const found = names[normalize(value).replace(/[\s']/g, '')];
     if (found === undefined)
-      throw new UsageError(`${label}「${String(value)}」は指定できません。指定できる値: ${Object.keys(names).join(', ')}`);
+      throw new UsageError(`${label}「${scalarText(value)}」は指定できません。指定できる値: ${Object.keys(names).join(', ')}`);
     return found;
   }
 
   async function fromProject(lookup: keyof typeof PROJECT_SETTINGS, value: unknown): Promise<number> {
     projectKey ??= findProjectKey();
     const key = await projectKey;
-    settings ??= get(transport, `/api/projects/${encodeURIComponent(key)}`);
+    settings ??= get<ProjectSettingsResponse>(transport, `/api/projects/${encodeURIComponent(key)}`);
     const { key: property, label } = PROJECT_SETTINGS[lookup];
     const candidates: { id: number; name: string }[] = (await settings)[property] ?? [];
     const found = candidates.find((candidate) => normalize(candidate.name) === normalize(value));
     if (!found) {
       const names = candidates.map((candidate) => candidate.name).join(', ') || '（未登録）';
-      throw new UsageError(`${label}「${String(value)}」はプロジェクト ${key} にありません。指定できる値: ${names}`);
+      throw new UsageError(`${label}「${scalarText(value)}」はプロジェクト ${key} にありません。指定できる値: ${names}`);
     }
     return found.id;
   }
@@ -158,11 +180,11 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
       if (!user) throw new UsageError('me を解決できません。認証情報を確認してください');
       return user.id;
     }
-    users ??= get(transport, '/api/users').then((data) => data.users);
+    users ??= get<{ users: ResolvedUser[] }>(transport, '/api/users').then((data) => data.users);
     const found = (await users).find((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
     if (!found)
       throw new UsageError(
-        `ユーザー「${String(value)}」が見つかりません。ユーザーID・氏名・メールアドレス・me のいずれかで指定してください`
+        `ユーザー「${scalarText(value)}」が見つかりません。ユーザーID・氏名・メールアドレス・me のいずれかで指定してください`
       );
     return found.id;
   }
@@ -172,7 +194,8 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
     if (lookup === 'priority') return fromStaticNames(PRIORITY_IDS, '優先度', value);
     if (lookup === 'resolution') return fromStaticNames(RESOLUTION_IDS, '完了理由', value);
     if (lookup === 'user') return findUser(value);
-    if (lookup === 'issue') return (await get(transport, `/api/issues/${encodeURIComponent(String(value).trim())}`)).issue.id;
+    if (lookup === 'issue')
+      return (await get<{ issue: { id: number } }>(transport, `/api/issues/${encodeURIComponent(scalarText(value).trim())}`)).issue.id;
     return fromProject(lookup, value);
   };
 }
@@ -209,7 +232,8 @@ function parseJson(value: unknown, name: string): unknown {
 function coerce(value: unknown, field: Field, name: string): unknown {
   switch (field.type) {
     case 'string':
-      if (typeof value === 'object') throw new UsageError(`${name} には文字列を指定してください`);
+      if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean' && typeof value !== 'bigint')
+        throw new UsageError(`${name} には文字列を指定してください`);
       return String(value);
     case 'integer':
     case 'number':
@@ -239,8 +263,12 @@ function coerce(value: unknown, field: Field, name: string): unknown {
 
 /** Resolves names to ids. The result keeps the shape of the field: a list, comma-separated text, or one id. */
 async function lookUp(value: unknown, name: string, field: Field, lookup: Lookup, resolver: Resolver): Promise<unknown> {
-  const one = async (item: unknown): Promise<string | number> =>
-    field.keep?.includes(String(item).trim()) ? String(item).trim() : resolver(lookup, item);
+  const one = async (item: unknown): Promise<string | number> => {
+    // An object would be looked up as an empty name, which a user can have.
+    if (typeof item === 'object') throw new UsageError(`${name} には名前か ID を指定してください`);
+    const text = scalarText(item).trim();
+    return field.keep?.includes(text) ? text : resolver(lookup, item);
+  };
   if (field.type === 'integer[]') return Promise.all(splitList(value, name, field.whole ? Infinity : undefined).map(one));
   if (field.type === 'string') return (await Promise.all(splitList(value, name).map(one))).join(',');
   return one(value);

@@ -154,6 +154,65 @@ describe('inline editor uploads', () => {
     });
     assert.equal(res.status, 400);
   });
+
+  it('rejects non-string folder or filename fields instead of moving shared files to root', async () => {
+    const { app, sqlite, as } = await workspace();
+    const admin = as('admin');
+
+    const createdFolder = await app.request('/api/projects/TASK/files/folder', {
+      method: 'POST',
+      headers: admin,
+      body: { name: 'docs', folder: '/' },
+    });
+    assert.equal(createdFolder.status, 201);
+
+    const uploaded = await app.request('/api/projects/TASK/files/upload', {
+      method: 'POST',
+      headers: admin,
+      body: file('spec.png', { folder: '/docs' }),
+    });
+    assert.equal(uploaded.status, 201);
+    const attId = uploaded.data.attachment.id as number;
+    assert.equal(uploaded.data.attachment.folder_path, '/docs');
+
+    for (const badFolder of [['sub'], { nested: true }, 123, true]) {
+      const badPatch = await app.request(`/api/attachments/${attId}`, {
+        method: 'PATCH',
+        headers: admin,
+        body: { folder_path: badFolder },
+      });
+      assert.equal(badPatch.status, 400);
+
+      const badCreate = await app.request('/api/projects/TASK/files/folder', {
+        method: 'POST',
+        headers: admin,
+        body: { name: 'bad', folder: badFolder },
+      });
+      assert.equal(badCreate.status, 400);
+
+      const badUpload = await app.request('/api/projects/TASK/files/upload', {
+        method: 'POST',
+        headers: admin,
+        body: file('bad.png', { folder: badFolder }),
+      });
+      assert.equal(badUpload.status, 400);
+    }
+
+    for (const badName of [['spec.png'], { name: 'x' }, null, 42]) {
+      const badRename = await app.request(`/api/attachments/${attId}`, {
+        method: 'PATCH',
+        headers: admin,
+        body: { filename: badName },
+      });
+      assert.equal(badRename.status, 400);
+    }
+
+    const row = sqlite.prepare('SELECT filename, folder_path FROM attachments WHERE id = ?').get(attId) as {
+      filename: string;
+      folder_path: string;
+    };
+    assert.deepEqual({ ...row }, { filename: 'spec.png', folder_path: '/docs' });
+  });
 });
 
 describe('burndown chart', () => {

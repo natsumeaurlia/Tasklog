@@ -1,9 +1,26 @@
-import { error } from './http.ts';
+import { asText, error } from './http.ts';
 import { consumeRateLimit, isRateLimited, rateLimitError } from './rate-limit.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
-/** Workers AI, AI Search and Chat Completions payloads; only the fields read below are relied on. */
-type AiJson = any;
+interface AiSearchChunk {
+  metadata?: { project_key?: unknown; projectKey?: unknown };
+  filename?: unknown;
+  file?: unknown;
+  key?: unknown;
+  source?: unknown;
+  text?: unknown;
+  content?: unknown;
+}
+
+interface AiSearchResponse {
+  chunks?: (AiSearchChunk | null | undefined)[];
+  data?: (AiSearchChunk | null | undefined)[];
+}
+
+interface AiTextResponse {
+  response?: unknown;
+  choices?: { message?: { content?: unknown } }[];
+}
 
 /** What one LLM call produced: a reply, an upstream error, or AI switched off for the organization. */
 export interface LlmOutcome {
@@ -42,12 +59,12 @@ export interface AiRagContext {
   hiddenStorageKeys: string[];
 }
 
-function chunkPath(chunk: AiJson): string {
-  return String(chunk?.filename || chunk?.file || chunk?.key || chunk?.source || '').trim();
+function chunkPath(chunk: AiSearchChunk): string {
+  return (asText(chunk.filename) || asText(chunk.file) || asText(chunk.key) || asText(chunk.source)).trim();
 }
 
-function chunkProjectKey(chunk: AiJson): string {
-  const metaKey = chunk?.metadata?.project_key ?? chunk?.metadata?.projectKey;
+function chunkProjectKey(chunk: AiSearchChunk): string {
+  const metaKey = chunk.metadata?.project_key ?? chunk.metadata?.projectKey;
   if (typeof metaKey === 'string' && metaKey.trim()) return metaKey.trim().toUpperCase();
   const path = chunkPath(chunk);
   const slash = path.indexOf('/');
@@ -63,18 +80,18 @@ async function callWorkersAi(ai: Env['AI'], env: AiEnv, systemPrompt: string, us
   const hidden = new Set(rag?.hiddenStorageKeys);
   if (env.AI_SEARCH && query && allowed.size > 0) {
     try {
-      const searchRes = await env.AI_SEARCH.search({
+      const searchRes = (await env.AI_SEARCH.search({
         messages: [{ role: 'user', content: query.slice(0, 500) }],
-      });
-      const chunks: AiJson[] = (searchRes?.chunks || searchRes?.data || []).filter(
-        (chunk: AiJson) => allowed.has(chunkProjectKey(chunk)) && !hidden.has(chunkPath(chunk))
+      })) as AiSearchResponse | null | undefined;
+      const chunks = (searchRes?.chunks || searchRes?.data || []).filter((chunk): chunk is AiSearchChunk =>
+        Boolean(chunk && typeof chunk === 'object' && allowed.has(chunkProjectKey(chunk)) && !hidden.has(chunkPath(chunk)))
       );
       if (chunks.length > 0) {
         ragSnippets =
           '\n\n[Cloudflare AI Search 関連ナレッジ]\n' +
           chunks
             .slice(0, 3)
-            .map((c: AiJson) => c.text || c.content || '')
+            .map((c) => asText(c.text) || asText(c.content))
             .join('\n---\n');
       }
     } catch (err) {
@@ -82,17 +99,14 @@ async function callWorkersAi(ai: Env['AI'], env: AiEnv, systemPrompt: string, us
     }
   }
 
-  const aiRes: AiJson = await ai.run(
-    model as keyof AiModels,
-    {
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt + ragSnippets },
-      ],
-    } as AiJson
-  );
-  const text = aiRes?.response || aiRes?.choices?.[0]?.message?.content;
-  if (text) return { text: String(text).trim(), provider: 'cloudflare-workers-ai' };
+  const aiRes = (await (ai.run as (m: string, input: Record<string, unknown>) => Promise<unknown>)(model, {
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt + ragSnippets },
+    ],
+  })) as AiTextResponse | null | undefined;
+  const text = asText(aiRes?.response) || asText(aiRes?.choices?.[0]?.message?.content);
+  if (text) return { text: text.trim(), provider: 'cloudflare-workers-ai' };
   return { error: 'Cloudflare Workers AI から有効な応答を取得できませんでした。' };
 }
 
@@ -119,10 +133,10 @@ async function callChatCompletions(org: OrgSettingsRow, systemPrompt: string, us
     return { error: `外部AI APIエラー (${res.status}): ${errText.slice(0, 200)}` };
   }
 
-  const data: AiJson = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
+  const data = await res.json<AiTextResponse | null | undefined>();
+  const content = asText(data?.choices?.[0]?.message?.content);
   if (!content) return { error: '外部AI APIから空の応答が返されました。' };
-  return { text: String(content).trim(), provider: 'openai' };
+  return { text: content.trim(), provider: 'openai' };
 }
 
 /** Asks the organization's AI backend. Returns null when that backend is not set up. */

@@ -31,7 +31,7 @@ export function toggleAiDrawer(presetMessage: string | null | undefined = null) 
     drawer.className = 'ai-drawer';
     document.body.appendChild(drawer);
   }
-  renderAiDrawerContent(drawer, presetMessage);
+  void renderAiDrawerContent(drawer, presetMessage);
 }
 
 async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string | null = null, refreshPrompts = false) {
@@ -132,7 +132,7 @@ async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string 
     if (!trimmed) return;
     const history = chatMessages.map(({ role, content }) => ({ role, content }));
     chatMessages.push({ role: 'user', content: trimmed });
-    renderAiDrawerContent(drawer);
+    await renderAiDrawerContent(drawer);
     try {
       const res = await api('/api/ai/chat', {
         method: 'POST',
@@ -142,7 +142,7 @@ async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string 
     } catch (err) {
       chatMessages.push({ role: 'assistant', content: `エラーが発生しました: ${(err as ApiError).message}` });
     }
-    renderAiDrawerContent(drawer);
+    await renderAiDrawerContent(drawer);
   }
 
   drawer.querySelectorAll<HTMLElement>('[data-ai-preset]').forEach((b) => {
@@ -159,7 +159,7 @@ async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string 
   drawer.querySelectorAll<HTMLElement>('[data-del-prompt]').forEach((b) => {
     b.onclick = async () => {
       await api(`/api/ai/prompts/${b.dataset.delPrompt}`, { method: 'DELETE' });
-      renderAiDrawerContent(drawer, null, true);
+      await renderAiDrawerContent(drawer, null, true);
     };
   });
 
@@ -171,7 +171,7 @@ async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string 
     if (!body) return;
     await api('/api/ai/prompts', { method: 'POST', body: { title, prompt: body } });
     toast('よく使うプロンプトを保存しました');
-    renderAiDrawerContent(drawer, null, true);
+    await renderAiDrawerContent(drawer, null, true);
   };
 
   drawer.querySelectorAll<HTMLElement>('[data-ai-copy]').forEach((b) => {
@@ -200,13 +200,13 @@ async function renderAiDrawerContent(drawer: HTMLElement, presetMessage: string 
   const form = drawer.querySelector<HTMLFormElement>('#ai-chat-form')!;
   form.onsubmit = (e: SubmitEvent) => {
     e.preventDefault();
-    sendMessage(drawer.querySelector<HTMLTextAreaElement>('#ai-chat-input')!.value);
+    void sendMessage(drawer.querySelector<HTMLTextAreaElement>('#ai-chat-input')!.value);
   };
   drawer.querySelector<HTMLElement>('#ai-chat-input')!.onkeydown = (e: KeyboardEvent) => {
     if (isImeComposing(e)) return;
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
-      sendMessage((e.target as HTMLTextAreaElement).value);
+      void sendMessage((e.target as HTMLTextAreaElement).value);
     }
   };
 }

@@ -85,13 +85,20 @@ export function extractMentions(text: string | null | undefined): string[] {
   return [...new Set(matches)];
 }
 
+/** Converts a primitive value to text; nullish values and objects become `''` instead of `[object Object]`. */
+export function asText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return '';
+}
+
 // A spreadsheet runs a text cell that starts with one of these as a formula, but reads a plain number as a number.
 // Text already behind quotes gets one more, so the import taking one off gives back what was written.
 const FORMULA_START = /^'*[=+\-@\t\r]/;
 const PLAIN_NUMBER = /^[+-]?\d+(\.\d+)?$/;
 
 export function csvEscape(val: unknown): string {
-  let s = val == null ? '' : String(val);
+  let s = asText(val);
   if (typeof val !== 'number' && FORMULA_START.test(s) && !PLAIN_NUMBER.test(s)) s = `'${s}`;
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
@@ -104,7 +111,7 @@ export function csvUnguard(cell: string): string {
 }
 
 export function sanitizeProjectKey(raw: unknown): string {
-  return String(raw || '')
+  return asText(raw)
     .toUpperCase()
     .replace(/[^A-Z0-9_]/g, '')
     .slice(0, 20);

@@ -13,6 +13,7 @@ import * as templatesRoute from '../../routes/api/projects/[key]/templates/index
 import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
+import { requestHeaders, requestUrl } from '../helpers/fetch.ts';
 import { createMemoryDb, issueApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -25,7 +26,7 @@ afterEach(() => {
 function githubStub(): { path: string; authorization: string | null }[] {
   const sent: { path: string; authorization: string | null }[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    sent.push({ path: new URL(String(input)).pathname, authorization: new Headers(init?.headers).get('Authorization') });
+    sent.push({ path: new URL(requestUrl(input)).pathname, authorization: requestHeaders(input, init).get('Authorization') });
     return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
   }) as typeof fetch;
   return sent;
@@ -157,7 +158,7 @@ describe('a redirect from the GitHub API', () => {
   function redirectingGithub(answers: Response[]): { url: string; authorization: string | null }[] {
     const sent: { url: string; authorization: string | null }[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      sent.push({ url: String(input), authorization: new Headers(init?.headers).get('Authorization') });
+      sent.push({ url: requestUrl(input), authorization: requestHeaders(input, init).get('Authorization') });
       return answers.shift()!;
     }) as typeof fetch;
     return sent;

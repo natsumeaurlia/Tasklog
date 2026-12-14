@@ -1,5 +1,5 @@
 import '../css/share.css';
-import { api, state, esc, toast, formatDateTime, optionsHtml, ICONS, openModal, copyText } from '../api.ts';
+import { api, state, esc, refreshView, toast, formatDateTime, optionsHtml, ICONS, openModal, copyText } from '../api.ts';
 import type { ApiData } from '../api.ts';
 
 const sharesPath = (projectKey: string) => `/api/projects/${encodeURIComponent(projectKey)}/files/shares`;
@@ -322,7 +322,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         currentFolder = a.dataset.folder!;
         searchQ = '';
         selectedIds.clear();
-        load();
+        void load();
       };
     });
     const up = container.querySelector<HTMLElement>('#file-go-up');
@@ -333,7 +333,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         parts.pop();
         currentFolder = parts.length ? '/' + parts.join('/') : '/';
         selectedIds.clear();
-        load();
+        void load();
       };
     }
 
@@ -342,7 +342,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
       cb.onchange = () => {
         if (cb.checked) items.forEach((it: ApiData) => selectedIds.add(it.id));
         else selectedIds.clear();
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLInputElement>('.file-chk').forEach((cb) => {
@@ -350,7 +350,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         const id = Number(cb.dataset.fid);
         if (cb.checked) selectedIds.add(id);
         else selectedIds.delete(id);
-        load();
+        void load();
       };
     });
 
@@ -364,7 +364,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         await api(`/api/attachments/${id}`, { method: 'PATCH', body: { filename: nextName } });
         toast('名前を変更しました');
         selectedIds.clear();
-        load();
+        await load();
       };
     });
     container.querySelectorAll<HTMLElement>('.file-act-delete').forEach((btn) => {
@@ -376,7 +376,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         const deleted = results.reduce((sum, r) => sum + Number(r.deleted || 0), 0);
         toast(`${deleted} 件を削除しました`);
         selectedIds.clear();
-        load();
+        await load();
       };
     });
     container.querySelectorAll<HTMLElement>('.file-act-download').forEach((btn) => {
@@ -419,7 +419,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
         body: { name, folder: currentFolder },
       });
       toast(`フォルダ「${name}」を作成しました`);
-      load();
+      await load();
     };
     container.querySelector<HTMLInputElement>('#file-upload-input')!.onchange = async (e: Event) => {
       const file = (e.target as HTMLInputElement).files?.[0];
@@ -429,11 +429,12 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
       fd.append('folder', currentFolder);
       try {
         await api(`/api/projects/${encodeURIComponent(projectKey)}/files/upload`, { method: 'POST', body: fd });
-        toast(`${file.name} をアップロードしました`);
-        load();
       } catch (err) {
         toast((err as Error).message, 'error');
+        return;
       }
+      toast(`${file.name} をアップロードしました`);
+      await refreshView(load);
     };
 
     // Search sidebar
@@ -442,19 +443,19 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
       searchQ = container.querySelector<HTMLInputElement>('#files-kw-input')!.value.trim();
       uploaderId = container.querySelector<HTMLSelectElement>('#files-uploader-sel')!.value;
       selectedIds.clear();
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#files-uploader-me')!.onclick = () => {
       const myId = String(state.user?.id || '');
       uploaderId = String(uploaderId) === myId ? '' : myId;
       selectedIds.clear();
-      load();
+      void load();
     };
     container.querySelector<HTMLElement>('#files-search-clear')!.onclick = () => {
       searchQ = '';
       uploaderId = '';
       selectedIds.clear();
-      load();
+      void load();
     };
   }
 

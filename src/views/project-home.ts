@@ -184,7 +184,7 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
 
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#ph-act-filter-btn')!, activityFilter, (next) => {
       activityFilter = next;
-      load();
+      void load();
     });
 
     // AI quick prompts

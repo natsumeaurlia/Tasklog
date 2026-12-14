@@ -19,6 +19,7 @@ import * as publicShareRoute from '../../routes/api/share/[token]/index.ts';
 import * as starsRoute from '../../routes/api/stars.ts';
 import { createSession, sha256Hex } from '../../server/auth.ts';
 import type { Env } from '../../server/types.ts';
+import { requestUrl } from '../helpers/fetch.ts';
 import { createMemoryDb, issueApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -199,7 +200,7 @@ describe('internal notes vs public comments', () => {
     const webhookCalls: string[] = [];
     const origFetch = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
-      webhookCalls.push(String(input));
+      webhookCalls.push(requestUrl(input));
       return new Response('ok', { status: 200 });
     }) as typeof fetch;
 
@@ -392,6 +393,22 @@ describe('login-less client share portal', () => {
       body: { author_name: '   ', content: '本文あり' },
     });
     assert.equal(emptyAuthor.status, 400);
+
+    for (const badAuthor of [false, 0, {}, ['クライアント']]) {
+      const badCm = await w.app.request(`/api/share/${token}/comments`, {
+        method: 'POST',
+        body: { author_name: badAuthor, content: '本文あり' },
+      });
+      assert.equal(badCm.status, 400);
+      assert.equal(badCm.data.error.code, 'INVALID_INPUT');
+
+      const badApprove = await w.app.request(`/api/share/${token}/approve`, {
+        method: 'POST',
+        body: { status: 'approved', author_name: badAuthor },
+      });
+      assert.equal(badApprove.status, 400);
+      assert.equal(badApprove.data.error.code, 'INVALID_INPUT');
+    }
 
     const longAuthor = await w.app.request(`/api/share/${token}/comments`, {
       method: 'POST',

@@ -1,5 +1,5 @@
 import '../css/drafts-conflict.css';
-import { api, esc, toast, formatDateTime, ICONS, icon, state } from '../api.ts';
+import { api, asText, esc, toast, formatDateTime, ICONS, icon, state } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
@@ -348,7 +348,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       });
       activeId = res.document.id;
       editMode = true;
-      load();
+      await load();
     };
 
     container.querySelector<HTMLElement>('#doc-new-root')!.onclick = () => createDoc(null);
@@ -359,13 +359,13 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       el.onclick = () => {
         activeId = Number(el.dataset.docId);
         editMode = false;
-        load();
+        void load();
       };
     });
     container.querySelectorAll<HTMLElement>('[data-add-child]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation();
-        createDoc(Number(btn.dataset.addChild));
+        void createDoc(Number(btn.dataset.addChild));
       };
     });
 
@@ -373,7 +373,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
     if (editBtn)
       editBtn.onclick = () => {
         editMode = true;
-        load();
+        void load();
       };
     const subBtn = container.querySelector<HTMLElement>('#doc-add-sub-btn');
     if (subBtn && current) subBtn.onclick = () => createDoc(current.id);
@@ -393,7 +393,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
         toast('ドキュメントを削除しました');
         activeId = null;
         editMode = false;
-        load();
+        await load();
       };
     }
 
@@ -436,9 +436,9 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       const readDocDraft = (): DocDraftData => {
         const raw = Object.fromEntries(new FormData(form).entries());
         return {
-          icon: String(raw.icon || 'file'),
-          title: String(raw.title || ''),
-          content: String(raw.content || ''),
+          icon: asText(raw.icon) || 'file',
+          title: asText(raw.title),
+          content: asText(raw.content),
         };
       };
 
@@ -484,12 +484,12 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             openConflictModal({
               entityLabel: `ドキュメント「${current.title}」`,
               titleLabel: 'タイトル',
-              localTitle: String(body.title || ''),
+              localTitle: asText(body.title),
               serverTitle: String(err.current.title || ''),
               bodyLabel: '本文',
-              localBody: String(body.content || ''),
+              localBody: asText(body.content),
               serverBody: String(err.current.content || ''),
-              extraFields: [{ label: 'アイコン', localValue: String(body.icon || ''), serverValue: String(err.current.icon || '') }],
+              extraFields: [{ label: 'アイコン', localValue: asText(body.icon), serverValue: String(err.current.icon || '') }],
               serverUpdatedAt: err.current.updated_at,
               serverUpdatedBy: err.current.updated_by_name,
               onReloadLatest: async () => {

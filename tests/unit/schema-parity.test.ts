@@ -36,7 +36,8 @@ function declaredDefault(c: SQLiteColumn): string | null {
   if (c.defaultFn || c.onUpdateFn) return 'a value written from JS';
   if (c.default === undefined) return null;
   if (is(c.default, SQL)) return unwrap(dialect.sqlToQuery(c.default).sql);
-  return typeof c.default === 'string' ? `'${c.default.replaceAll("'", "''")}'` : String(c.default);
+  if (typeof c.default === 'string') return `'${c.default.replaceAll("'", "''")}'`;
+  return typeof c.default === 'number' || typeof c.default === 'boolean' ? String(c.default) : JSON.stringify(c.default);
 }
 
 test('every Drizzle table matches the migrated database column for column', () => {
