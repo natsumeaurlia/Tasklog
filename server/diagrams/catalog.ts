@@ -15,6 +15,7 @@ import { forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
 import { applyOnce, priorResult, receipt } from './requests.ts';
 import { headConflict, requireRevision } from './revisions.ts';
+import { previousRoomPreview } from './preview-fallback.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, blobUrl, manifestId, readManifest } from './storage.ts';
 
@@ -134,6 +135,7 @@ export async function getDiagram(ctx: DiagramContext) {
         }
       : {}),
   };
+  const fallback = !url.searchParams.has('rev') ? await previousRoomPreview(env.DB, env.STORAGE, r) : undefined;
   const pages = data.pages.map((page) => ({
     page_id: page.pageId,
     name: page.name,
@@ -141,6 +143,7 @@ export async function getDiagram(ctx: DiagramContext) {
     pixel_width: page.pixelWidth,
     pixel_height: page.pixelHeight,
     preview_url: page.previewId ? blobUrl(id, rev, page.previewId) : null,
+    previous_preview: fallback?.urls.has(page.pageId) ? { url: fallback.urls.get(page.pageId), rev: fallback.rev } : undefined,
   }));
   return json({
     ...info(d),

@@ -114,7 +114,7 @@ export function mountDiagramModes(
   let mode = explicit.length === 1 && validMode(explicit[0]) ? explicit[0] : pinned && data.mode === 'progress' ? 'diagram' : data.mode;
   const sidebar = host.querySelector<HTMLElement>('[data-inspector]')!;
   const button = host.querySelector<HTMLButtonElement>('[data-backlinks]')!;
-  const img = host.querySelector<HTMLImageElement>('.diagram-preview img');
+  const img = host.querySelector<HTMLImageElement>('.diagram-preview-surface img');
   const layer = host.querySelector<HTMLElement>('[data-diagram-overlay]');
   const cache = new Map<string, ViewerTarget>();
   let selected = target?.state === 'ok' ? (params.get('anchor') ?? 'whole') : 'whole';

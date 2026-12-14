@@ -20,6 +20,7 @@ export interface PreviewPage {
   page_id: string;
   name: string;
   preview_url?: string;
+  previous_preview?: { url: string; rev: number };
   preview_blob?: string;
   world_bounds: Box;
   pixel_width: number;

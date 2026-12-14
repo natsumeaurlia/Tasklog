@@ -264,6 +264,37 @@ async function checkRoomBrowser() {
     const source = await (await peer.request.get(base + detail.revision.source_url)).json();
     assert.equal(source.pages[0].elements[0].text, '確定した版');
     assert.deepEqual(writes, [0]);
+    let unpause;
+    const gate = new Promise((resolve) => {
+      unpause = resolve;
+    });
+    await editor.route('**/api/diagrams/d_local/preview', async (route) => {
+      if (route.request().method() === 'POST') await gate;
+      return route.continue();
+    });
+    try {
+      await stage.focus();
+      await stage.press('ControlOrMeta+a');
+      await stage.press('Enter');
+      await label.fill('次の確定版');
+      await label.press('Enter');
+      const nextImage = editor.waitForResponse((item) => new URL(item.url()).pathname === '/api/diagrams/d_local/preview' && item.ok());
+      await editor.getByRole('button', { name: '保存', exact: true }).click();
+      await editor.getByText('版2を保存しました', { exact: true }).waitFor();
+      const pending = await (await peer.request.get(base + '/api/diagrams/d_local')).json();
+      assert.equal(pending.revision.rev, 2);
+      assert.equal(pending.revision.preview_pending, true);
+      assert.equal(pending.pages[0].preview_url, null);
+      assert.deepEqual(pending.pages[0].previous_preview, { rev: 1, url: detail.pages[0].preview_url });
+      const pinned = await (await peer.request.get(base + '/api/diagrams/d_local?rev=2')).json();
+      assert.equal(pinned.pages[0].previous_preview, undefined);
+      await peer.goto(base + '/diagrams/d_local');
+      await peer.getByText('最新の版の画像を準備中。表示は版1です。', { exact: true }).waitFor();
+      unpause();
+      await nextImage;
+    } finally {
+      unpause();
+    }
     console.log('PASS: two local browsers edited a room, one editor rendered the committed snapshot, and the peer read fixed JSON and PNG');
   } finally {
     await browser.close();

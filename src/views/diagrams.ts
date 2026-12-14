@@ -288,6 +288,15 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const page = detail.pages.find((item) => item.page_id === requested) ?? detail.pages.at(0);
     const preview = page?.preview_url;
     const safePreview = !diagram.archived_at && preview && preview.startsWith(diagramsPath(diagram.id) + '/revisions/') ? preview : '';
+    const fallback = page?.previous_preview;
+    const previousPreview =
+      !diagram.archived_at &&
+      revision?.preview_pending &&
+      fallback &&
+      fallback.rev < revision.rev &&
+      fallback.url.startsWith(diagramsPath(diagram.id) + '/revisions/' + fallback.rev + '/blobs/')
+        ? fallback
+        : undefined;
     const voteRevision = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at ? revision?.rev : undefined;
     host.innerHTML = `<section class="diagrams-page">
       <header class="diagrams-header"><div><a href="${esc(listHref)}" data-nav="${esc(listHref)}">図の一覧</a>
@@ -320,9 +329,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <div class="diagram-preview">${
         safePreview
           ? `<div class="diagram-preview-surface"><img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" /><div data-diagram-overlay></div></div>`
-          : revision?.preview_pending
-            ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
-            : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
+          : previousPreview
+            ? `<figure><img src="${esc(previousPreview.url)}" alt="ひとつ前の表示可能な版" decoding="async"><figcaption role="status">最新の版の画像を準備中。表示は版${previousPreview.rev}です。</figcaption></figure>`
+            : revision?.preview_pending
+              ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
+              : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
       }</div>
       <aside data-inspector hidden aria-label="図の情報"></aside></div>
       <div data-vote-panel></div>
