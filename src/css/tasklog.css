@@ -1464,6 +1464,18 @@ textarea:focus-visible {
   color: #d9383a;
 }
 
+.checklist-row-person {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.checklist-row-item svg {
+  vertical-align: -2px;
+}
+.checklist-row-item.is-done {
+  color: var(--text-muted);
+}
+
 .subtask-badge {
   display: inline-flex;
   align-items: center;

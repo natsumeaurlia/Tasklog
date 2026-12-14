@@ -2,7 +2,13 @@ import { defineHandler } from 'void';
 import { requireNonGuest } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json, error, parseBody } from '#server/http.ts';
-import { importTasklogBundle, linkBundleUsers, parseBundleUsers, validateBundleCategories } from '#server/import-export.ts';
+import {
+  importTasklogBundle,
+  linkBundleUsers,
+  parseBundleUsers,
+  validateBundleCategories,
+  validateBundleChecklists,
+} from '#server/import-export.ts';
 import type { ImportedProject } from '#server/import-export.ts';
 import type { RequestBody } from '#server/types.ts';
 
@@ -19,15 +25,18 @@ export const POST = defineHandler(async (c) => {
   const choices = body.user_links && typeof body.user_links === 'object' ? body.user_links : {};
   try {
     for (const bundle of bundles) validateBundleCategories(bundle);
+    const bundleChecklists = bundles.map((b) => validateBundleChecklists(b));
     const links = await linkBundleUsers(
       env.DB,
       user,
-      bundles.flatMap((b) => parseBundleUsers(b.users)),
+      bundles.map((b) => parseBundleUsers(b.users)),
       choices
     );
     const results: ImportedProject[] = [];
-    for (const bundle of bundles) results.push(await importTasklogBundle(env.DB, user, bundle, links));
-    const users = { linked: links.byRef.size, invited: links.invited };
+    for (let i = 0; i < bundles.length; i++) {
+      results.push(await importTasklogBundle(env.DB, user, bundles[i], links.byBundle[i], bundleChecklists[i]));
+    }
+    const users = { linked: links.linkedCount, invited: links.invited };
     if (multiProject) return json({ ok: true, multiProject: true, projects: results, users }, 201);
     return json({ ok: true, ...results[0], users }, 201);
   } catch (e) {

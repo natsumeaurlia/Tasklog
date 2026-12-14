@@ -35,13 +35,16 @@ async function run(argv: readonly string[], io: Io): Promise<number> {
   const command = findCommand(argv);
   if (command) return runCommand(command.op, command.rest, io);
   if (commandsOf(first).length === 0) throw new UsageError(`不明なコマンドです: ${first}。tasklog --help でコマンドの一覧を表示できます`);
-  if (second !== undefined && !isHelp(second)) {
-    const known = commandsOf(first)
-      .map(({ cli }) => cli.slice(first.length + 1))
+  // `issue checklist` leads commands of three words, so it has its own help and its own unknown subcommands.
+  const noun = second !== undefined && commandsOf(`${first} ${second}`).length > 0 ? `${first} ${second}` : first;
+  const word = argv.at(noun === first ? 1 : 2);
+  if (word !== undefined && !isHelp(word)) {
+    const known = commandsOf(noun)
+      .map(({ cli }) => cli.slice(noun.length + 1))
       .join(' / ');
-    throw new UsageError(`不明なサブコマンドです: ${first} ${second}。${NOUNS[first] ?? first}のサブコマンド: ${known}`);
+    throw new UsageError(`不明なサブコマンドです: ${noun} ${word}。${NOUNS[noun] ?? noun}のサブコマンド: ${known}`);
   }
-  io.out(nounHelp(first));
+  io.out(nounHelp(noun));
   return 0;
 }
 
