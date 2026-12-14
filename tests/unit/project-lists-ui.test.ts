@@ -291,6 +291,47 @@ describe('settings list interactions', () => {
     });
   });
 
+  it('moves across several rows only on a grip drop and leaves cancelled drags unsaved', async () => {
+    await withLists([row(1, 'A'), row(2, 'B'), row(3, 'C')], async (lists) => {
+      const { host, win, calls } = lists;
+      await lists.render();
+      const body = host.querySelector('[data-list]');
+      // jsdom has no layout or pointer capture. Hit testing points to the last row.
+      body.setPointerCapture = () => {};
+      body.hasPointerCapture = () => false;
+      const last = body.lastElementChild;
+      win.document.elementFromPoint = () => last.firstElementChild;
+      const pointer = (type: string, target = body) =>
+        target.dispatchEvent(new win.PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true }));
+      const grip = body.querySelector('[data-grip] svg');
+      pointer('pointerdown', body.querySelector('[data-edit]'));
+      pointer('pointerup');
+      for (const end of ['Escape', 'pointercancel', 'pointerup']) {
+        pointer('pointerdown', grip);
+        pointer('pointermove');
+        assert.equal(last.dataset.insert, 'after');
+        assert.equal(calls.length, 1);
+        if (end === 'Escape') win.dispatchEvent(new win.KeyboardEvent('keydown', { key: end }));
+        else pointer(end);
+        assert.equal(last.dataset.insert, undefined);
+        await settle();
+      }
+      assert.deepEqual(calls.slice(1), [{ url: '/api/projects/TASK/statuses/order', method: 'PUT', body: { ids: [2, 3, 1] } }]);
+      assert.deepEqual(names(host), ['B', 'C', 'A']);
+    });
+  });
+
+  it('keeps keyboard focus on the moved item, switching arrows at the end of the list', async () => {
+    await withLists([row(1, 'A'), row(2, 'B')], async ({ render, host, win }) => {
+      await render();
+      const down = host.querySelector('[data-row="status:1"] [data-move="1"]');
+      down.focus();
+      down.click();
+      await settle();
+      assert.equal(win.document.activeElement, host.querySelector('[data-row="status:1"] [data-move="-1"]'));
+    });
+  });
+
   it('reads another project while a save of this one is on its way, and carries out the moves that waited behind it', async () => {
     await withLists([row(1, 'A'), row(2, 'B'), row(3, 'C')], async (lists) => {
       await lists.render();

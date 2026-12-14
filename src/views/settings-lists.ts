@@ -1,4 +1,4 @@
-import { api, esc, safeColor, toast, type ApiData, type ApiError } from '../api.ts';
+import { api, esc, ICONS, safeColor, toast, type ApiData, type ApiError } from '../api.ts';
 
 const COLOR_STYLE = 'width:46px;height:34px;border:1px solid #ccc;border-radius:4px;';
 const NO_CATEGORIES = '<tr><td colspan="4" class="text-muted">未登録</td></tr>';
@@ -34,17 +34,20 @@ function uncheckNoColorOnPick(form: HTMLFormElement) {
 }
 
 function rowHtml(kind: ListKind, item: ApiData, i: number, n: number): string {
+  const grip = n > 1 ? `<span data-grip aria-hidden="true" title="ドラッグして並べ替え">${ICONS.menu}</span>` : '';
   const cells =
     kind === 'status'
-      ? `<td><span class="pill pill-status" style="--pill:${safeColor(item.color, '#3E63DD')}">${esc(item.name)}</span></td>
+      ? `<td>${grip}<span class="pill pill-status" style="--pill:${safeColor(item.color, '#3E63DD')}">${esc(item.name)}</span></td>
         <td>${item.is_closed ? 'はい' : '-'}</td>
         <td><input type="checkbox" data-status-hidden ${item.hidden_on_board ? 'checked' : ''} aria-label="${esc(item.name)}をボードに表示しない" /></td>`
-      : `<td>${item.color ? `<span class="pill pill-status" style="min-width:0;--pill:${safeColor(item.color)}">${esc(item.name)}</span>` : esc(item.name)}</td>
+      : `<td>${grip}${item.color ? `<span class="pill pill-status" style="min-width:0;--pill:${safeColor(item.color)}">${esc(item.name)}</span>` : esc(item.name)}</td>
         <td class="text-xs text-muted">${item.color ? `<code>${esc(item.color)}</code>` : '-'}</td>`;
   return `<tr data-row="${kind}:${item.id}">
         ${cells}
-        <td><button type="button" class="btn btn-xs" data-move="-1" ${i === 0 ? 'disabled' : ''}>上へ</button>
-          <button type="button" class="btn btn-xs" data-move="1" ${i === n - 1 ? 'disabled' : ''}>下へ</button></td>
+        <td style="white-space:nowrap;">
+          <button type="button" class="icon-btn" data-move="-1" title="上へ" aria-label="${esc(item.name)}を上へ移動" ${i === 0 ? 'disabled' : ''}>${ICONS.arrowUp}</button>
+          <button type="button" class="icon-btn" data-move="1" title="下へ" aria-label="${esc(item.name)}を下へ移動" ${i === n - 1 ? 'disabled' : ''}>${ICONS.arrowDown}</button>
+        </td>
         <td><button type="button" class="btn btn-xs" data-edit>編集</button> <button type="button" class="btn btn-xs" data-del>削除</button></td>
       </tr>`;
 }
@@ -54,7 +57,7 @@ const rowsHtml = (kind: ListKind, list: ApiData[]) =>
 
 export function statusTableHtml(statuses: ApiData[]): string {
   return `<table class="data-table" style="max-width:820px;border:1px solid #e5e5e5;">
-      <thead><tr><th>状態</th><th>完了扱い</th><th>ボードに表示しない</th><th style="width:120px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
+      <thead><tr><th>状態</th><th>完了扱い</th><th>ボードに表示しない</th><th style="width:88px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
       <tbody data-list="status">${rowsHtml('status', statuses)}</tbody>
     </table>`;
 }
@@ -66,7 +69,7 @@ export function categorySettingsHtml(categories: ApiData[]): string {
       <button type="submit" class="btn btn-primary">追加</button>
     </form>
     <table class="data-table" style="max-width:720px;border:1px solid #e5e5e5;">
-      <thead><tr><th>カテゴリー名</th><th>カラー</th><th style="width:120px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
+      <thead><tr><th>カテゴリー名</th><th>カラー</th><th style="width:88px;">並び順</th><th style="width:130px;">操作</th></tr></thead>
       <tbody data-list="cat">${rowsHtml('cat', categories)}</tbody>
     </table>`;
 }
@@ -119,6 +122,8 @@ function draw(list: List) {
   const shown = document.querySelectorAll<HTMLElement>(`[data-list="${list.kind}"]`);
   const body = [...shown].find((el) => el.dataset.project === String(list.projectId));
   if (!body) return;
+  const arrow = body.querySelector<HTMLButtonElement>('[data-move]:focus');
+  const arrowRow = arrow?.closest<HTMLElement>('[data-row]')?.dataset.row;
   const kept = new Map<string | undefined, HTMLElement>();
   for (const row of [...body.children] as HTMLElement[]) {
     const held = waiting.has(`${list.projectId}:${row.dataset.row}`);
@@ -142,6 +147,13 @@ function draw(list: List) {
   }
   for (const gone of kept.values()) gone.remove();
   focused?.focus();
+  if (arrow && arrowRow) {
+    const row = body.querySelector(`[data-row="${arrowRow}"]`);
+    const next =
+      row?.querySelector<HTMLButtonElement>(`[data-move="${arrow.dataset.move}"]:enabled`) ??
+      row?.querySelector<HTMLButtonElement>('[data-move]:enabled');
+    next?.focus();
+  }
 }
 
 /**
@@ -190,17 +202,56 @@ function patch(list: List, row: HTMLElement, fields: Record<string, unknown>) {
   });
 }
 
-function move(list: List, id: number, step: number) {
+function move(list: List, id: number, destination: { step: number } | { target: number }) {
   save(list, null, async () => {
     // Worked out when its turn comes: a press made before an earlier move is drawn starts from where that move left the row.
     const ids = itemsOf(list).map((item) => item.id);
     const from = ids.indexOf(id);
-    const to = from + step;
-    if (from < 0 || to < 0 || to >= ids.length) return undefined;
-    [ids[from], ids[to]] = [ids[to], ids[from]];
+    const to = 'step' in destination ? from + destination.step : ids.indexOf(destination.target);
+    if (from < 0 || to < 0 || to >= ids.length || from === to) return undefined;
+    ids.splice(from, 1);
+    ids.splice(to, 0, id);
     await send(list, '/order', 'PUT', { ids });
     return '並び順を変更しました';
   });
+}
+
+function startDrag(list: List, body: HTMLElement, e: PointerEvent) {
+  const source = (e.target as Element).closest('[data-grip]')?.closest<HTMLTableRowElement>('[data-row]');
+  if (!source || !e.isPrimary || e.button !== 0 || waiting.has(`${list.projectId}:${source.dataset.row}`)) return;
+  e.preventDefault();
+  body.setPointerCapture(e.pointerId);
+  source.classList.add('list-dragging');
+  const drag = new window.AbortController();
+  const { signal } = drag;
+  let target: HTMLTableRowElement | null = null;
+  const cancel = () => {
+    drag.abort();
+    source.classList.remove('list-dragging');
+    target?.removeAttribute('data-insert');
+    if (body.hasPointerCapture(e.pointerId)) body.releasePointerCapture(e.pointerId);
+  };
+  const track = (event: PointerEvent) => {
+    if (event.pointerId !== e.pointerId) return;
+    if (event.type === 'pointercancel' || event.type === 'lostpointercapture') return cancel();
+    const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLTableRowElement>('[data-row]');
+    target?.removeAttribute('data-insert');
+    target = row && row !== source && row.parentElement === body && source.parentElement === body ? row : null;
+    if (event.type === 'pointerup') {
+      cancel();
+      if (target) move(list, idOf(source), { target: idOf(target) });
+    } else if (target) {
+      target.dataset.insert = target.sectionRowIndex < source.sectionRowIndex ? 'before' : 'after';
+    }
+  };
+  for (const type of ['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+    window.addEventListener(type, track, { signal });
+  }
+  const escape = (event: KeyboardEvent) => {
+    if (event.key === 'Escape') cancel();
+  };
+  window.addEventListener('keydown', escape, { signal });
+  window.addEventListener('blur', cancel, { signal });
 }
 
 function remove(list: List, row: HTMLElement) {
@@ -275,6 +326,7 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, pr
     if (!body || !addForm) continue;
     body.dataset.project = String(projectId);
     // Rows are made again after every save, so the list listens for them.
+    body.onpointerdown = (e) => startDrag(list, body, e);
     body.onchange = (e) => {
       const box = e.target as HTMLInputElement;
       const row = box.closest<HTMLElement>('[data-row]');
@@ -285,7 +337,7 @@ export function bindSettingsLists(container: HTMLElement, projectKey: string, pr
       const row = btn?.closest<HTMLElement>('[data-row]');
       const item = row && itemsOf(list).find((entry) => entry.id === idOf(row));
       if (!btn || !row || !item) return;
-      if (btn.dataset.move) move(list, item.id, Number(btn.dataset.move));
+      if (btn.dataset.move) move(list, item.id, { step: Number(btn.dataset.move) });
       else if ('edit' in btn.dataset) edit(list, row, item);
       else if ('del' in btn.dataset && confirm('削除しますか？')) remove(list, row);
     };
