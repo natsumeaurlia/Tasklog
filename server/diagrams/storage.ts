@@ -19,13 +19,15 @@ const coordinate = v.pipe(v.number(), v.finite(), v.minValue(-50_000_000), v.max
 const extent = v.pipe(coordinate, v.gtValue(0));
 const boundsSchema = v.strictTuple([coordinate, coordinate, extent, extent]);
 const handle = v.pipe(v.string(), v.minLength(1), v.maxLength(256));
+const preview = v.pipe(v.string(), v.regex(/^b_p_[0-9a-f]{64}$/));
 const pageSchema = v.strictObject({
   pageId: handle,
   name: v.pipe(v.string(), v.nonEmpty()),
   worldBounds: boundsSchema,
   pixelWidth: dimension,
   pixelHeight: dimension,
-  previewId: v.nullable(v.pipe(v.string(), v.regex(/^b_p_[0-9a-f]{64}$/))),
+  previewId: v.nullable(preview),
+  thumbnailId: v.optional(preview),
   elements: v.pipe(v.array(v.strictObject({ id: handle, bounds: boundsSchema })), v.maxLength(MAX_PAGE_ELEMENTS)),
 });
 const count = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
@@ -60,7 +62,12 @@ export function parseManifest(input: unknown, allowPending = false): DiagramMani
   if (!parsed.success) return invalid('図の表示データが正しくありません');
   const pages = new Set<string>();
   for (const page of parsed.output.pages) {
-    if (pages.has(page.pageId) || (!page.previewId && !allowPending) || page.pixelWidth * page.pixelHeight > MAX_PIXELS) return invalid();
+    if (
+      pages.has(page.pageId) ||
+      (!page.previewId && (!allowPending || page.thumbnailId)) ||
+      page.pixelWidth * page.pixelHeight > MAX_PIXELS
+    )
+      return invalid();
     pages.add(page.pageId);
     if (new Set(page.elements.map((e) => e.id)).size !== page.elements.length) return invalid('表示データの図形IDが重複しています');
   }

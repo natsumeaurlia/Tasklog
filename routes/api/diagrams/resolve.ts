@@ -81,10 +81,18 @@ export const POST = defineHandler(async (c) => {
   ) {
     return error('図は最大50件まで指定できます', 422);
   }
-  const out = [];
+  // Preserve occurrences for API callers but load exact duplicates only once.
+  const indices = new Map<string, number>();
+  const positions: number[] = [];
+  const out: unknown[] = [];
   const budget = { remaining: 16 };
   // Avoid an unbounded burst of D1/R2 subrequests on a dense issue.
   for (const item of body.items) {
+    const key = JSON.stringify([item.id, item.rev, item.anchor_id]);
+    const index = indices.get(key);
+    positions.push(index ?? out.length);
+    if (index !== undefined) continue;
+    indices.set(key, out.length);
     const access = await diagramAccess(env.DB, item.id, user.id);
     if (!access || access.archived_at) {
       out.push(unavailable);
@@ -129,6 +137,7 @@ export const POST = defineHandler(async (c) => {
       head: access.head,
       page_id: page.pageId,
       preview_url: page.previewId ? blobUrl(item.id, rev, page.previewId) : null,
+      thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : null,
       world_bounds: page.worldBounds,
       pixel_width: page.pixelWidth,
       pixel_height: page.pixelHeight,
@@ -136,5 +145,5 @@ export const POST = defineHandler(async (c) => {
       can_edit: access.canEdit,
     });
   }
-  return json({ items: out }, 200, { 'Cache-Control': 'private, no-store' });
+  return json({ items: positions.map((index) => out[index]) }, 200, { 'Cache-Control': 'private, no-store' });
 });

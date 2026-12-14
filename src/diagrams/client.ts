@@ -1,5 +1,6 @@
 import { api } from '../api.ts';
 import type { Box, Scene } from '../../spec/diagrams/scene.ts';
+import { thumbnailPng, type PreviewPng } from './thumbnail.ts';
 
 export type DiagramFormat = 'scene' | 'drawio' | 'mermaid';
 
@@ -23,6 +24,7 @@ export interface PreviewPage {
   preview_url?: string;
   previous_preview?: { url: string; rev: number };
   preview_blob?: string;
+  thumbnail_blob?: string;
   world_bounds: Box;
   pixel_width: number;
   pixel_height: number;
@@ -124,6 +126,21 @@ export async function uploadDiagramBlob(id: string, purpose: 'source' | 'preview
   return data.blob_id;
 }
 
+/** Only the full preview is required to save. A small preview needs one upload. */
+export async function uploadDiagramPreviews(id: string, data: PreviewPng): Promise<{ preview_blob: string; thumbnail_blob?: string }> {
+  const preview_blob = await uploadDiagramBlob(id, 'preview', data.blob);
+  try {
+    const small = await thumbnailPng(data);
+    if (small) {
+      const thumbnail_blob = small === data.blob ? preview_blob : await uploadDiagramBlob(id, 'preview', small);
+      return { preview_blob, thumbnail_blob };
+    }
+  } catch (err) {
+    console.warn('図の縮小画像を準備できないため通常のプレビューを使用します', err);
+  }
+  return { preview_blob };
+}
+
 export interface DiagramBlobs {
   source_blob: string;
   manifest_blob: string;
@@ -153,6 +170,7 @@ export async function prepareDiagramBlobs(
             pixelWidth: page.pixel_width,
             pixelHeight: page.pixel_height,
             previewId: page.preview_blob,
+            thumbnailId: page.thumbnail_blob,
             elements: Object.entries(page.elements ?? {}).map(([id, bounds]) => ({ id, bounds })),
           })),
         }),

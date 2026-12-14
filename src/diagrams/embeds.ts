@@ -4,40 +4,13 @@ interface ResolveResponse {
   items: Array<{
     state: 'ok' | 'unavailable' | 'detached';
     title?: string;
-    preview_url?: string;
+    preview_url?: string | null;
+    thumbnail_url?: string | null;
     rev?: number;
     head?: number;
     last_seen_rev?: number;
     more_history_rev?: number;
   }>;
-}
-
-const pending = new Set<HTMLElement>();
-let ticking = false;
-const visited = new WeakSet<HTMLElement>();
-const near =
-  typeof IntersectionObserver === 'undefined'
-    ? null
-    : new IntersectionObserver(
-        (events) => {
-          for (const event of events) {
-            const element = event.target;
-            if (!(element instanceof HTMLElement)) continue;
-            if (!element.isConnected || event.isIntersecting) near?.unobserve(element);
-            if (event.isIntersecting && element.isConnected) queue(element);
-          }
-        },
-        { rootMargin: '240px' }
-      );
-
-function queue(element: HTMLElement): void {
-  pending.add(element);
-  if (!ticking) {
-    ticking = true;
-    queueMicrotask(() => {
-      void flush();
-    });
-  }
 }
 
 async function resolve(items: Array<{ id: string; rev?: number; anchor_id?: string }>, signal?: AbortSignal) {
@@ -91,65 +64,148 @@ function detached(note: HTMLElement, link: DiagramReference, item: ResolveRespon
   note.append(' ・ ', button);
 }
 
-async function flush(): Promise<void> {
-  ticking = false;
-  const batch = [...pending].slice(0, 50);
-  for (const element of batch) pending.delete(element);
-  if (pending.size) queue([...pending][0]);
-  const items = batch.flatMap((element) => {
-    if (!element.isConnected) return [];
-    const link = parseDiagramLink(element.dataset.tasklogDiagramSrc ?? '', location.origin);
-    return link?.view === 'embed' ? [{ element, link }] : [];
-  });
-  if (!items.length) return;
-  const requests = items.map(({ link }) => ({ id: link.id, rev: link.rev, anchor_id: link.anchor_id }));
-  const controller = new AbortController();
-  const cleanup = new MutationObserver(() => {
-    if (items.every(({ element }) => !element.isConnected)) controller.abort();
-  });
-  cleanup.observe(document.documentElement, { childList: true, subtree: true });
-  try {
-    const result = await resolve(requests, controller.signal);
-    if (!result) return;
-    items.forEach(({ element, link }, index) => {
-      if (!element.isConnected) return;
-      const item = result.at(index);
-      if (!item) return;
-      if (item.state === 'detached') {
-        const note = document.createElement('small');
-        detached(note, link, item);
-        element.append(note);
-        return;
-      }
-      const src = item.preview_url;
-      if (item.state !== 'ok' || !src?.startsWith('/api/diagrams/' + encodeURIComponent(link.id) + '/revisions/')) return;
-      const img = document.createElement('img');
-      img.alt = item.title ?? '図';
-      img.src = src;
-      img.decoding = 'async';
-      img.loading = 'lazy';
-      img.style.maxWidth = '100%';
-      const a = element.querySelector('a');
-      if (a) a.append(img);
-      if (item.rev !== undefined && item.head !== undefined && item.rev < item.head) {
-        const note = document.createElement('small');
-        note.textContent = '版' + item.rev + '・最新版あり';
-        element.append(note);
-      }
-    });
-  } catch (e) {
-    if (!controller.signal.aborted) console.error('図を読み込めません', e);
-  } finally {
-    cleanup.disconnect();
+type Group = { key: string; link: DiagramReference; elements: Set<HTMLElement> };
+
+function paint(element: HTMLElement, link: DiagramReference, item: ResolveResponse['items'][number]) {
+  if (item.state === 'detached') {
+    const note = document.createElement('small');
+    detached(note, link, item);
+    element.append(note);
+    return;
+  }
+  const a = element.querySelector('a');
+  const src = item.thumbnail_url ?? item.preview_url;
+  if (!a || item.state !== 'ok' || !item.rev || (link.rev && item.rev !== link.rev)) return;
+  const prefix = '/api/diagrams/' + encodeURIComponent(link.id) + '/revisions/' + item.rev + '/blobs/';
+  if (!src?.startsWith(prefix) || !/^b_p_[0-9a-f]{64}$/.test(src.slice(prefix.length))) return;
+  // Identical private URLs let the browser share an image request across anchors.
+  // The original link opens the larger preview; do not prefetch it via srcset.
+  const img = document.createElement('img');
+  img.alt = item.title ?? '図';
+  img.decoding = 'async';
+  img.loading = 'lazy';
+  img.style.maxWidth = '100%';
+  img.onerror = () => img.remove();
+  img.src = src;
+  a.append(img);
+  if (item.head !== undefined && item.rev < item.head) {
+    const note = document.createElement('small');
+    note.textContent = '版' + item.rev + '・最新版あり';
+    element.append(note);
   }
 }
+
+function watcher(doc: Document) {
+  const waiting = new Set<HTMLElement>();
+  const queued = new Set<HTMLElement>();
+  const groups = new Map<string, Group>();
+  const batches = new Map<AbortController, Group[]>();
+  const Observer = doc.defaultView?.IntersectionObserver;
+  const near = Observer
+    ? new Observer(
+        (entries) => {
+          for (const entry of entries) {
+            const element = entry.target as HTMLElement;
+            if (!entry.isIntersecting || !waiting.delete(element)) continue;
+            near?.unobserve(element);
+            if (element.isConnected) queue(element);
+          }
+        },
+        { rootMargin: '240px' }
+      )
+    : null;
+
+  function idle() {
+    if (!waiting.size && !queued.size && !batches.size) {
+      near?.disconnect();
+      cleanup.disconnect();
+    }
+  }
+
+  // A route can disappear before an intersection callback or during a POST.
+  // Cancel only once the last subscriber to that batch has gone.
+  const cleanup = new MutationObserver((records) => {
+    if (!records.some((r) => r.removedNodes.length)) return;
+    for (const element of waiting) {
+      if (element.isConnected) continue;
+      near?.unobserve(element);
+      waiting.delete(element);
+    }
+    for (const [controller, batch] of batches) {
+      for (const group of batch) {
+        for (const element of group.elements) if (!element.isConnected) group.elements.delete(element);
+        if (!group.elements.size && groups.get(group.key) === group) groups.delete(group.key);
+      }
+      if (batch.every((group) => !group.elements.size)) controller.abort();
+    }
+    idle();
+  });
+
+  async function load(batch: Group[]) {
+    const controller = new AbortController();
+    batches.set(controller, batch);
+    try {
+      const requests = batch.map(({ link }) => ({ id: link.id, rev: link.rev, anchor_id: link.anchor_id }));
+      const result = await resolve(requests, controller.signal);
+      if (!result || controller.signal.aborted) return;
+      batch.forEach(({ link, elements }, i) => {
+        const item = result.at(i);
+        if (item) for (const element of elements) if (element.isConnected) paint(element, link, item);
+      });
+    } catch (e) {
+      if (!controller.signal.aborted) console.error('図を読み込めません', e);
+    } finally {
+      batches.delete(controller);
+      for (const group of batch) if (groups.get(group.key) === group) groups.delete(group.key);
+      idle();
+    }
+  }
+
+  function flush() {
+    const fresh: Group[] = [];
+    for (const element of queued) {
+      if (!element.isConnected) continue;
+      const link = parseDiagramLink(element.dataset.tasklogDiagramSrc ?? '', doc.location.origin);
+      if (link?.view !== 'embed') continue;
+      const key = JSON.stringify([link.id, link.rev, link.anchor_id]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, link, elements: new Set() };
+        groups.set(key, group);
+        fresh.push(group);
+      }
+      group.elements.add(element);
+    }
+    queued.clear();
+    for (let i = 0; i < fresh.length; i += 50) void load(fresh.slice(i, i + 50));
+    idle();
+  }
+
+  function queue(element: HTMLElement) {
+    if (!queued.size) queueMicrotask(flush);
+    queued.add(element);
+  }
+
+  return (element: HTMLElement) => {
+    cleanup.observe(doc.documentElement, { childList: true, subtree: true });
+    if (near) {
+      waiting.add(element);
+      near.observe(element);
+    } else queue(element);
+  };
+}
+
+const watchers = new WeakMap<Document, ReturnType<typeof watcher>>();
+const visited = new WeakSet<HTMLElement>();
 
 export function observeDiagramEmbeds(root: ParentNode): void {
   for (const element of root.querySelectorAll<HTMLElement>('[data-tasklog-diagram-src]')) {
     if (visited.has(element)) continue;
     visited.add(element);
     element.dataset.tasklogDiagramObserved = '';
-    if (near) near.observe(element);
-    else queue(element);
+    const doc = element.ownerDocument;
+    const observe = watchers.get(doc) ?? watcher(doc);
+    watchers.set(doc, observe);
+    observe(element);
   }
 }

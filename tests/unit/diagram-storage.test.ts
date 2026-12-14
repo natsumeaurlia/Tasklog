@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { crc32, deflateSync } from 'node:zlib';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { sqliteAsD1 } from '../../scripts/lib/sqlite-d1.ts';
 import { orphanCandidates, revisionCandidates } from '../../server/diagrams/maintenance.ts';
@@ -38,6 +39,22 @@ const scene: Scene = {
 };
 const encode = (data: unknown) => new TextEncoder().encode(typeof data === 'string' ? data : JSON.stringify(data));
 const headers = (requestId: string) => ({ 'Idempotency-Key': requestId });
+
+function previewPng(width: number, height: number, level = 6) {
+  function chunk(name: string, payload: Buffer) {
+    const bytes = Buffer.concat([Buffer.alloc(4), Buffer.from(name), payload, Buffer.alloc(4)]);
+    bytes.writeUInt32BE(payload.length, 0);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 2;
+  const pixels = deflateSync(Buffer.alloc((width * 3 + 1) * height), { level });
+  return Uint8Array.from(Buffer.concat([png.subarray(0, 8), chunk('IHDR', header), chunk('IDAT', pixels), chunk('IEND', Buffer.alloc(0))]));
+}
 
 beforeAll(async () => {
   app.use(apiMiddleware as unknown as MiddlewareHandler);
@@ -160,6 +177,65 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
       f.sqlite.prepare("INSERT INTO diagram_spaces(id,kind,name,owner_id) VALUES ('s_duplicate','personal','duplicate',?)").run(f.actor)
     ).toThrow();
     expect(() => f.sqlite.prepare('DELETE FROM diagram_revisions WHERE diagram_id=? AND rev=1').run(d.id)).toThrow();
+  });
+
+  test('private thumbnail grants, dimensions and byte limits are verified before publishing either tier', async () => {
+    const f = await fixture();
+    const team = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();
+    const member = '/api/diagram-spaces/' + team.space.id + '/members/' + f.other;
+    const { id } = await f.create({ space_id: team.space.id, title: '図' });
+    const path = root + '/' + id;
+    const { payload, manifest, previewId } = await f.stage(id);
+    expect((await f.post(path + '/revisions', payload)).status).toBe(201);
+    const large = await f.upload(id, 'preview', previewPng(1280, 640));
+    const thumbnail = previewPng(640, 320);
+    expect((await f.call('PUT', member, { role: 'editor' })).status).toBe(200);
+    const small = await f.upload(id, 'preview', thumbnail, f.other);
+    const first = manifest.pages[0];
+    Object.assign(first, { pixelWidth: 1280, pixelHeight: 640, previewId: large });
+    async function publish(thumbnailId: string) {
+      first.thumbnailId = thumbnailId;
+      const manifest_blob = await f.upload(id, 'manifest', encode(manifest));
+      return f.post(path + '/revisions', { ...payload, manifest_blob, base_rev: 1 });
+    }
+    // Another editor's staged bytes are not the caller's upload grant.
+    expect((await publish(small)).status).toBe(422);
+    expect((await publish(large)).status).toBe(422);
+    expect((await publish(await f.upload(id, 'preview', previewPng(640, 480)))).status).toBe(422);
+    const heavy = previewPng(640, 320, 0);
+    expect(heavy.byteLength).toBeGreaterThan(150_000);
+    expect((await publish(await f.upload(id, 'preview', heavy))).status).toBe(422);
+    first.thumbnailId = payload.source_blob;
+    const invalid = encode(manifest);
+    expect((await f.post(path + '/blobs?purpose=manifest&sha256=' + (await sha256(invalid)), invalid)).status).toBe(422);
+    expect(await f.upload(id, 'preview', thumbnail)).toBe(small);
+    expect((await publish(small)).status).toBe(201);
+    expect((await f.call('PUT', member, { role: 'viewer' })).status).toBe(200);
+    const requests = { items: [{ id }, { id, rev: 1 }, { id }] };
+    const read = f.bucket.get.bind(f.bucket);
+    const reads: string[] = [];
+    f.bucket.get = (...args) => {
+      reads.push(args[0]);
+      return read(...args);
+    };
+    const reply = await f.post(root + '/resolve', requests, f.other);
+    expect(reads).toHaveLength(2);
+    expect(reads.every((key) => key.includes('/manifests/'))).toBe(true);
+    const { items } = await reply.json<{ items: Array<{ thumbnail_url: string | null; preview_url: string }> }>();
+    expect(items[0].thumbnail_url).toBe(blobUrl(id, 2, small));
+    expect(items[0].preview_url).toBe(blobUrl(id, 2, large));
+    expect(items[1].thumbnail_url).toBeNull();
+    expect(items[1].preview_url).toBe(blobUrl(id, 1, previewId));
+    expect(items[2]).toEqual(items[0]);
+    const image = await f.get(blobUrl(id, 2, small), f.other);
+    expect(image.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(new Uint8Array(await image.arrayBuffer())).toEqual(thumbnail);
+    expect((await f.get(blobUrl(id, 1, small), f.other)).status).toBe(404);
+    expect((await f.get(blobUrl(id, 2, payload.source_blob), f.other)).status).toBe(403);
+    expect((await f.call('DELETE', member)).status).toBe(204);
+    expect((await f.get(blobUrl(id, 2, small), f.other)).status).toBe(404);
+    expect((await f.post(path + '/restore', { from_rev: 2, base_rev: 2 })).status).toBe(201);
+    expect((await f.get(blobUrl(id, 3, small))).status).toBe(200);
   });
 
   test('competing saves, retries and restore advance exactly one revision per request', async () => {
@@ -319,12 +395,21 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect(r?.preview_pending).toBe(1);
     const before = await readManifest(f.storage, r!);
     expect(before.pages[0].previewId).toBeNull();
-    const body = { rev: 1, through_seq: 5, manifest_blob: payload.manifest_blob, source_sha256: published.sha256 };
+    const thumbnail = await f.upload(id, 'preview', previewPng(1, 1));
+    manifest.pages[0].thumbnailId = thumbnail;
+    const body = {
+      rev: 1,
+      through_seq: 5,
+      manifest_blob: await f.upload(id, 'manifest', encode(manifest)),
+      source_sha256: published.sha256,
+    };
+    expect((await f.get(blobUrl(id, 1, thumbnail))).status).toBe(404);
     expect((await f.post(path + '/preview', { ...body, through_seq: 4 })).status).toBe(409);
     manifest.pages[0].worldBounds[0] += 1;
     const altered = await f.upload(id, 'manifest', encode(manifest));
     expect((await f.post(path + '/preview', { ...body, manifest_blob: altered })).status).toBe(422);
     expect((await f.post(path + '/preview', body)).status).toBe(200);
+    expect((await f.get(blobUrl(id, 1, thumbnail))).status).toBe(200);
     expect((await f.post(path + '/preview', body)).status).toBe(409);
     expect((await getRevision(f.db, id, 1))?.preview_pending).toBe(0);
     const access = await editableDiagram(f.db, id, f.actor);

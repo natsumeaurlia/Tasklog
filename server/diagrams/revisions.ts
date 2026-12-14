@@ -1,5 +1,6 @@
 import { measurePage } from '../../spec/diagrams/geometry.ts';
 import type { Scene } from '../../spec/diagrams/scene.ts';
+import { fitsThumbnail } from '../../spec/diagrams/thumbnail.ts';
 import { nextUpdatedAt } from '../http.ts';
 import type { diagramRevisions } from '../schema.ts';
 import { diagramAccess, EDITABLE_SPACES, type Diagram, type DiagramAccess } from './access.ts';
@@ -169,17 +170,46 @@ function matchPages(scene: Scene, manifest: DiagramManifest) {
   }
 }
 
+/** Both sizes require the same uploader grant and exact revision membership. */
+export function previewIds(pages: ManifestPage[]): string[] {
+  const ids = new Set<string>();
+  for (const page of pages) {
+    if (page.previewId) ids.add(page.previewId);
+    if (page.thumbnailId) ids.add(page.thumbnailId);
+  }
+  return [...ids];
+}
+
 export async function checkPreviews(storage: R2Bucket, id: string, pages: ManifestPage[], allowPending = false) {
-  const checked = new Map<string, { width: number; height: number }>();
+  const checked = new Map<string, { width: number; height: number; bytes: number }>();
+  async function inspect(blob: string) {
+    const prior = checked.get(blob);
+    if (prior) return prior;
+    const data = await readBlob(storage, id, blob);
+    const result = { ...pngSize(data), bytes: data.length };
+    checked.set(blob, result);
+    return result;
+  }
   for (const page of pages) {
     const blob = page.previewId;
     if (!blob) {
-      if (allowPending) continue;
+      if (allowPending && !page.thumbnailId) continue;
       return invalid('ページのプレビューが必要です');
     }
-    const size = checked.get(blob) ?? pngSize(await readBlob(storage, id, blob));
+    const size = await inspect(blob);
     if (size.width !== page.pixelWidth || size.height !== page.pixelHeight) return invalid('プレビュー画像の寸法が一致しません');
-    checked.set(blob, size);
+    if (page.thumbnailId) {
+      const { width, height, bytes } = await inspect(page.thumbnailId);
+      // Allow one raster pixel of rounding when scaling the original aspect ratio.
+      const distortion = Math.abs(width * size.height - height * size.width);
+      if (
+        !fitsThumbnail(width, height, bytes) ||
+        width > size.width ||
+        height > size.height ||
+        distortion > Math.max(size.width, size.height)
+      )
+        return invalid('縮小画像の寸法・容量または縦横比が正しくありません');
+    }
   }
   return [...checked.keys()];
 }
@@ -215,7 +245,7 @@ async function validateSnapshot(
     return invalid('取り込み元の情報が一致しません');
   if (scene) matchPages(scene, data);
   const assets = scene ? sceneAssets(scene) : [];
-  const previews = data.pages.flatMap((page) => (page.previewId ? [page.previewId] : []));
+  const previews = previewIds(data.pages);
   const attachments = [...new Set([...assets, ...previews])];
   await validateGrants(db, id, actor, attachments);
   await checkPreviews(storage, id, data.pages, !!revision?.preview_pending);

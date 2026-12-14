@@ -11,6 +11,7 @@ import {
   readDiagram,
   reserveDiagram,
   uploadDiagramBlob,
+  uploadDiagramPreviews,
   type DiagramDetail,
   type DiagramInfo,
   type PreviewPage,
@@ -851,7 +852,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             pages.push({
               page_id: page.id,
               name: page.name,
-              preview_blob: await uploadDiagramBlob(current.id, 'preview', data.blob),
+              ...(await uploadDiagramPreviews(current.id, data)),
               world_bounds: data.bounds,
               pixel_width: data.width,
               pixel_height: data.height,

@@ -3,7 +3,7 @@ import { EDITABLE_SPACES } from './access.ts';
 import { inputBody, numberParam, visibleDiagram, type DiagramContext } from './api.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { applyOnce, priorResult, receipt } from './requests.ts';
-import { checkPreviews, editableDiagram, requireRevision } from './revisions.ts';
+import { checkPreviews, editableDiagram, previewIds, requireRevision } from './revisions.ts';
 import {
   blobId,
   blobPurpose,
@@ -101,12 +101,7 @@ export async function setRoomPreview(ctx: DiagramContext) {
   const before = await readManifest(env.STORAGE, revision);
   const next = manifestValue(await readBlob(env.STORAGE, id, manifest));
   if (next.import || pageGeometry(before) !== pageGeometry(next)) return invalid('プレビューのページまたは座標が変更されています');
-  await validateGrants(
-    env.DB,
-    id,
-    user.id,
-    next.pages.flatMap((p) => (p.previewId ? [p.previewId] : []))
-  );
+  await validateGrants(env.DB, id, user.id, previewIds(next.pages));
   const previews = await checkPreviews(env.STORAGE, id, next.pages);
   const newKey = objectKey(id, manifest);
   const update = env.DB.prepare(
