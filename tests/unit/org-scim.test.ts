@@ -39,7 +39,7 @@ async function scimApp() {
     });
     return { ...res, data: scimJson(res) };
   };
-  return { app, sqlite, asAdmin, token, scim };
+  return { app, sqlite, DB: env.DB, asAdmin, token, scim };
 }
 
 /** SCIM answers in `application/scim+json`, which the route app leaves as text. */
@@ -124,6 +124,33 @@ describe('SCIM 2.0 provisioning', () => {
     assert.equal(duplicate.data.scimType, 'uniqueness');
     const notEmail = await scim('', 'POST', { ...NEW_USER, userName: 'kato', emails: [] });
     assert.equal(notEmail.status, 400);
+  });
+
+  it('rechecks an import reservation that lands between SCIM lookup and write', async () => {
+    for (const method of ['POST', 'PUT']) {
+      const { DB, sqlite, scim } = await scimApp();
+      const id = userIdOf(sqlite, 'sato');
+      const prepare = DB.prepare.bind(DB);
+      DB.prepare = (sql: string) => {
+        if (/^(insert into|update) "users"/i.test(sql)) {
+          DB.prepare = prepare;
+          sqlite
+            .prepare(
+              "INSERT INTO users (user_id,email,name,password_hash,role,status,import_staging) VALUES ('reserved',?,'Reserved','','member','invited',1)"
+            )
+            .run('reserved@tasklog.example');
+        }
+        return prepare(sql);
+      };
+      const path = method === 'POST' ? '' : '/' + id;
+      const body = { userName: 'reserved@tasklog.example' };
+      const busy = await scim(path, method, body);
+      assert.equal(busy.status, 503);
+      assert.equal(busy.headers.get('Retry-After'), '60');
+      assert.equal(sqlite.prepare('SELECT email FROM users WHERE id = ?').get(id)?.email, 'sato@tasklog.example');
+      sqlite.exec("DELETE FROM users WHERE user_id='reserved'");
+      assert.equal((await scim(path, method, body)).status, method === 'POST' ? 201 : 200);
+    }
   });
 
   it('pages through the users with startIndex and count', async () => {
