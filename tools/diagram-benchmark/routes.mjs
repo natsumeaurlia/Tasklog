@@ -97,7 +97,7 @@ async function issue(server, root) {
     await page.locator('.issue-detail-container .md-body').first().waitFor();
     await page.waitForLoadState('networkidle');
     const js = bundle(root, paths);
-    const stylesheets = [...new Set(paths)].filter((p) => /^\/assets\/[^/]+\.css$/.test(p)).sort();
+    const stylesheets = [...new Set(paths)].filter((p) => /^\/assets\/[^/]+\.css$/.test(p)).sort((a, b) => a.localeCompare(b));
     const cssGzip6 = stylesheets.reduce((size, asset) => size + gzipSync(readFileSync(join(root, asset)), { level: 6 }).byteLength, 0);
     const diagramCalls = paths.filter((p) => /^\/api\/.*\bdiagrams\b/.test(p)).length;
     assert.deepEqual(js.diagramEntries, []);

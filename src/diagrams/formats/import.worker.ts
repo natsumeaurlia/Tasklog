@@ -3,7 +3,7 @@ import { checkSize, type DiagramFormat, type ImportResponse } from './types.ts';
 
 // Keep the client's DOM tsconfig separate from worker-only globals.
 const worker = self as unknown as {
-  onmessage: (event: MessageEvent<{ file: Blob; format: DiagramFormat }>) => void;
+  onmessage: (event: MessageEvent<unknown>) => void;
   postMessage: (data: ImportResponse, transfer?: Transferable[]) => void;
 };
 
@@ -13,7 +13,8 @@ worker.onmessage = (event) => {
   if (event.origin !== '' && event.origin !== self.location.origin) return;
   if (event.source !== null) return;
   const data = event.data;
-  if (!(data?.file instanceof Blob) || !['drawio', 'mermaid', 'scene'].includes(data.format)) return;
+  if (!data || typeof data !== 'object' || !('file' in data) || !(data.file instanceof Blob) || !('format' in data)) return;
+  if (data.format !== 'drawio' && data.format !== 'mermaid' && data.format !== 'scene') return;
   void readFile(data.file, data.format);
 };
 
