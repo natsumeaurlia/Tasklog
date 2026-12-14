@@ -774,12 +774,11 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         content: String(raw.content || ''),
         status_id: String(raw.status_id || ''),
         ball_holder_id: String(raw.ball_holder_id || ''),
-        // A pick that ends back at the holder shown when this screen loaded is a
-        // cancelled operation, not a saved intent: persisting it would let a later
-        // restore reassign the ball back after someone else has taken it.
-        ball_holder_explicit:
-          (ballHolderExplicit || String(raw.ball_holder_id || '') !== initialBallHolderId) &&
-          String(raw.ball_holder_id || '') !== commentBase.ball_holder_id,
+        // The same explicit flag the submit path uses: a pick that ends back at
+        // the value first shown is a cancelled operation, not a saved intent,
+        // while a restored deliberate pick stays explicit even when it matches
+        // the holder currently on the server.
+        ball_holder_explicit: ballHolderExplicit || String(raw.ball_holder_id || '') !== initialBallHolderId,
         resolution_id: String(raw.resolution_id || ''),
         milestone_id: String(raw.milestone_id || ''),
         due_date: String(raw.due_date || ''),
@@ -801,8 +800,12 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     cmForm.addEventListener('input', () => commentDraftSession?.schedule());
     cmForm.addEventListener('change', () => commentDraftSession?.schedule());
     ballHolderSelect?.addEventListener('change', () => {
-      // Changing back to the loaded holder cancels the operation.
-      ballHolderExplicit = ballHolderSelect.value !== commentBase.ball_holder_id;
+      // Changing back to the value first shown cancels the operation, unless
+      // that value was itself a deliberate pick restored from a draft. Compare
+      // against the first-shown value, not the server's current holder: a
+      // restored untouched draft can show a holder someone else has replaced,
+      // and returning to it must stay untouched so the latest holder is kept.
+      ballHolderExplicit = commentInitial.ball_holder_explicit || ballHolderSelect.value !== initialBallHolderId;
     });
     cmNotifyHost.addEventListener('click', () => commentDraftSession?.schedule());
 

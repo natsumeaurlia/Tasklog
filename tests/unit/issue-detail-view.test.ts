@@ -314,6 +314,49 @@ describe('the issue detail view', () => {
       await tick();
       assert.equal(bodies[2].content, 'cleared draft');
       assert.equal(bodies[2].ball_holder_id, null);
+
+      // The server's holder moved to `other` after an untouched draft showing
+      // `holder` was saved. Picking `other` and changing back to the shown
+      // `holder` cancels the operation, so submitting still omits the holder
+      // and keeps `other` instead of reassigning the ball back.
+      data.issue.ball_holder_id = other.id;
+      data.issue.ball_holder_name = other.name;
+      seedDraft('stale untouched draft', String(holder.id), false);
+      await renderIssueDetail(main, 'TASK-1');
+      const staleBall = main.querySelector('select[name="ball_holder_id"]') as unknown as {
+        value: string;
+        dispatchEvent: (e: Event) => void;
+      };
+      assert.equal(staleBall.value, String(holder.id));
+      staleBall.value = String(other.id);
+      staleBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      staleBall.value = String(holder.id);
+      staleBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 4 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[3].content, 'stale untouched draft');
+      assert.ok(!('ball_holder_id' in bodies[3]));
+
+      // The same round trip on a restored deliberate pick stays explicit:
+      // the pick is sent even though the select ends where it started.
+      seedDraft('stale explicit draft', String(holder.id), true);
+      await renderIssueDetail(main, 'TASK-1');
+      const explicitBall = main.querySelector('select[name="ball_holder_id"]') as unknown as {
+        value: string;
+        dispatchEvent: (e: Event) => void;
+      };
+      explicitBall.value = String(other.id);
+      explicitBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      explicitBall.value = String(holder.id);
+      explicitBall.dispatchEvent(new window.Event('change', { bubbles: true }));
+      main.querySelector('#detail-comment-form')!.dispatchEvent(new window.Event('submit', { cancelable: true }));
+      await waitFor(() => bodies.length === 5 && !memoryDrafts.drafts.has('issue-comment:TASK-1'));
+      await tick();
+      await tick();
+      assert.equal(bodies[4].content, 'stale explicit draft');
+      assert.equal(bodies[4].ball_holder_id, holder.id);
     } finally {
       state.projectMeta = null;
       memoryDrafts.restore();

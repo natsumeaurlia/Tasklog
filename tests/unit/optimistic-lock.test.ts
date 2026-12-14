@@ -59,6 +59,13 @@ describe('optimistic locking on issues', () => {
       sqlite.prepare('SELECT COUNT(*) AS c FROM issue_comments WHERE issue_id = ?').get(created.data.issue.id) as { c: number }
     ).c;
 
+    // Someone else holds the ball now; it lives in issue_ball_holders, so the
+    // conflict snapshot has to fetch it explicitly.
+    const satoUser = sqlite.prepare("SELECT id FROM users WHERE user_id = 'sato'").get() as { id: number };
+    sqlite
+      .prepare('INSERT OR REPLACE INTO issue_ball_holders (issue_id, user_id) VALUES (?, ?)')
+      .run(created.data.issue.id, satoUser.id);
+
     // Stale expected_updated_at is rejected with 409 CONFLICT and the latest issue payload.
     const staleUpdate = await app.request(`/api/issues/${issueKey}`, {
       method: 'PATCH',
@@ -76,6 +83,10 @@ describe('optimistic locking on issues', () => {
     assert.equal(staleUpdate.data.current.description, '佐藤が更新した本文');
     assert.equal(staleUpdate.data.current.updated_at, secondUpdatedAt);
     assert.equal(staleUpdate.data.current.updated_by_name, '佐藤 美咲');
+    // The conflict dialog's ball-holder row reads these; a missing value would
+    // be shown as "unset" even though Sato currently holds the ball.
+    assert.equal(staleUpdate.data.current.ball_holder_id, satoUser.id);
+    assert.equal(staleUpdate.data.current.ball_holder_name, '佐藤 美咲');
 
     // Even a no-op payload with stale expected_updated_at returns 409 CONFLICT.
     const staleNoop = await app.request(`/api/issues/${issueKey}`, {
