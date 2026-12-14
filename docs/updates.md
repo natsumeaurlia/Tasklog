@@ -54,7 +54,7 @@ RETURNING id;
 
 設定時に Cron の登録に失敗しても、新しい更新専用 Worker がすでに稼働していることがあります。配備開始後は自動発行したトークンを残します。Cloudflare で配備履歴と Cron を確認し、必要に応じて同じ版の `update` で再設定してください。CLI が表示した名前のトークンは、使われていないことを確認してから失効させてください。
 
-新しい版をアップロードし、配備先が変わっていないことを確認してから配信を切り替えます。公開 URL のヘルスチェックに含まれる [Worker バージョン ID](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) のハッシュを Cloudflare の配信履歴と照合します。別の環境が同じ版を返しても成功や復旧の根拠にしません。DB は更新専用 Worker の D1 バインディングから読み、組織の IP 制限を変更せずに HTML と JS も確認します。3 回とも異常を確認でき、移行履歴が一致し、自分が切り替えた版だけが稼働している場合に限り、元の Worker に一度戻して再確認します。DB や R2 は復元しません。
+新しい版をアップロードし、配備先が変わっていないことを確認してから配信を切り替えます。公開 URL から取得するヘルスチェック、HTML、JS の各応答に含まれる [Worker バージョン ID](https://developers.cloudflare.com/workers/runtime-apis/bindings/version-metadata/) のハッシュを Cloudflare の配信履歴と照合します。別の環境が同じ版を返しても成功や復旧の根拠にしません。DB は更新専用 Worker の D1 バインディングから読み、組織の IP 制限を維持します。3 回とも異常を確認でき、移行履歴が一致し、自分が切り替えた版だけが稼働している場合に限り、元の Worker に一度戻して再確認します。DB や R2 は復元しません。
 
 通信断、処理の中断、復旧未確認などで「確認中」になったら、次の更新は保留します。Cloudflare の配信履歴、更新専用 Worker のログ、D1 の `update_jobs` の `source_worker`、`target_worker` と実 URL を照合してください。実行が終了し、稼働版と動作が確認できた場合に限り、運用者が該当 ID の状態を修正します。切替前なら `failed`、復旧済みなら `restored`、対象版が正常に動作していれば `done` です。`done` にすると登録版も更新されます。失敗した同一候補は自動で再配備しません。
 

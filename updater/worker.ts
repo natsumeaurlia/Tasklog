@@ -21,11 +21,17 @@ interface Run {
   runId: string;
   runnerId: string;
 }
-const fetchLive = (origin: string, route: string) =>
-  fetch(origin + route, { redirect: 'manual', headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(10000) });
-async function liveBuild(origin: string, versionId: string) {
-  const response = await fetchLive(origin, '/api/health');
+async function fetchLive(origin: string, route: string, versionId: string) {
+  const response = await fetch(origin + route, {
+    redirect: 'manual',
+    headers: { 'Cache-Control': 'no-cache', [DEPLOYMENT_HEADER]: '1' },
+    signal: AbortSignal.timeout(10000),
+  });
   if (response.headers.get(DEPLOYMENT_HEADER) !== (await deploymentHash(versionId))) throw new Error('公開 URL の配信先が一致しません');
+  return response;
+}
+async function liveBuild(origin: string, versionId: string) {
+  const response = await fetchLive(origin, '/api/health', versionId);
   if (!response.ok) return null;
   const { build, status, service } = await response.json<{ build?: typeof BUILD; status: string; service: string }>();
   return status === 'ok' && service === 'tasklog' && build?.distribution === 'official' ? build : null;
@@ -34,11 +40,11 @@ async function healthy(origin: string, versionId: string, release: Pick<Release,
   const build = await liveBuild(origin, versionId);
   if (build?.buildId !== release.buildId || build.version !== release.version) return false;
   // The scheduled Worker reads D1 directly. /api/bootstrap is subject to the organization's IP restrictions.
-  const page = await fetchLive(origin, '/');
+  const page = await fetchLive(origin, '/', versionId);
   const html = await page.text();
   const js = html.match(/<script [^>]*src="(\/assets\/[\w.-]+\.js)"/)?.[1];
   if (!page.ok || !js || !html.includes(`name="tasklog-build" content="${release.buildId}"`)) return false;
-  const asset = await fetchLive(origin, js);
+  const asset = await fetchLive(origin, js, versionId);
   return asset.ok && !!asset.headers.get('content-type')?.includes('javascript') && (await asset.text()).includes(release.buildId);
 }
 

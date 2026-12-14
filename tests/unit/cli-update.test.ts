@@ -80,6 +80,8 @@ type Failure =
   | 'proof'
   | 'cutover'
   | 'wrongOrigin'
+  | 'wrongPage'
+  | 'wrongScript'
   | 'health'
   | 'timeout'
   | 'manual'
@@ -194,8 +196,11 @@ async function fixture(failure?: Failure) {
       return new Response(null, { status: 500, headers: proof });
     if (url.endsWith('/api/bootstrap')) return new Response('IP_NOT_ALLOWED', { status: 403 });
     if (url.endsWith('/api/health')) return Response.json({ service: 'tasklog', status: 'ok', build }, { headers: proof });
-    if (url.endsWith('index.js')) return new Response(build.buildId, { headers: { 'Content-Type': 'application/javascript' } });
-    return new Response(html(build));
+    assert.equal(new Headers(options?.headers).get(DEPLOYMENT_HEADER), '1');
+    const script = url.endsWith('index.js');
+    if (build === after && failure === (script ? 'wrongScript' : 'wrongPage')) proof[DEPLOYMENT_HEADER] = await deploymentHash('other');
+    if (script) return new Response(build.buildId, { headers: { ...proof, 'Content-Type': 'application/javascript' } });
+    return new Response(html(build), { headers: proof });
   }) as typeof fetch;
   async function approve() {
     const {
@@ -273,7 +278,7 @@ describe('Cloudflare update Worker', () => {
     }
   });
   it('only restores after confirmed failure and holds on timeout or failed recovery', async () => {
-    for (const failure of ['health', 'timeout', 'restore', 'wrongOrigin', 'postTimeout'] as const) {
+    for (const failure of ['health', 'timeout', 'restore', 'wrongOrigin', 'wrongPage', 'wrongScript', 'postTimeout'] as const) {
       const f = await fixture(failure);
       await f.run();
       await f.approve();
@@ -281,10 +286,7 @@ describe('Cloudflare update Worker', () => {
       else await assert.rejects(f.run());
       assert.equal(f.job().status, failure === 'health' ? 'restored' : 'unknown');
       await f.run();
-      assert.deepEqual(
-        f.switches,
-        failure === 'timeout' || failure === 'wrongOrigin' || failure === 'postTimeout' ? ['uploaded'] : ['uploaded', 'original']
-      );
+      assert.deepEqual(f.switches, failure === 'health' || failure === 'restore' ? ['uploaded', 'original'] : ['uploaded']);
       assert.equal(f.installed().worker_version, 'original');
     }
   });
