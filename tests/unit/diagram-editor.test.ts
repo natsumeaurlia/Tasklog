@@ -114,6 +114,12 @@ describe('diagram editor geometry', () => {
     assert.ok(index.locked.has('e_child'));
     assert.ok(index.hidden.has('e_d'));
     assert.ok(!index.query([0, 0, 120, 120]).some((s) => s.id === 'e_d'));
+    const entire = index.query(index.worldBounds);
+    assert.deepEqual(
+      entire,
+      page.elements.filter((s) => !index.hidden.has(s.id))
+    );
+    assert.notEqual(entire, page.elements);
   });
   it('hits rotated diamonds precisely and selects the nearest rotated port', () => {
     const shape: Shape = { kind: 'diamond', id: 'e_d', box: [0, 0, 160, 40], rotation: 90 };

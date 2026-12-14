@@ -75,6 +75,21 @@ async function withDom(
 }
 
 describe('diagram editor input', () => {
+  it('preserves the zoom label node when a gesture does not change the displayed percentage', async () => {
+    await withDom(({ document, WheelEvent }, changes) => {
+      const stage = document.querySelector('.tld-stage')!;
+      const button = document.querySelector('[data-command="resetZoom"]')!;
+      const original = button.firstChild;
+      assert.equal(button.textContent, '100%');
+      stage.dispatchEvent(new WheelEvent('wheel', { deltaX: 8, deltaY: 4 }));
+      stage.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: 0.1 }));
+      assert.equal(button.firstChild, original);
+      stage.dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -5 }));
+      assert.equal(button.textContent, '106%');
+      assert.equal(changes.length, 0);
+    });
+  });
+
   it('does not intercept conversion keys and commits exactly once after composition and blur', async () => {
     await withDom(({ document, CompositionEvent, KeyboardEvent, InputEvent }, changes) => {
       const stage = document.querySelector('.tld-stage')!;

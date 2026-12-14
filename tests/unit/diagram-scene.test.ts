@@ -269,6 +269,20 @@ describe('geometry, port routing and anchors', () => {
     expect(grid.query([-1e7, -1e7, 2e7, 2e7], page.elements)).toEqual(page.elements);
   });
 
+  test('a 294-bucket viewport is selective without expanding route or object indexing limits', () => {
+    const grid = new GeometryGrid();
+    const viewport: [number, number, number, number] = [-640, -640, 7680, 4880];
+    grid.add(viewport, 2);
+    grid.add([20_000, 0, 160, 80], 1);
+    grid.add([0, 0, 800, 800], 0);
+    expect(grid.query(viewport, page.elements)).toEqual([left, line]);
+    expect(grid.query([1e6, 1e6, 10, 10], page.elements)).toEqual([line]);
+    expect([...grid.candidates(viewport, page.elements)]).toEqual([0, 1, 2]);
+    const all = grid.query([-1e7, -1e7, 2e7, 2e7], page.elements);
+    expect(all).toEqual(page.elements);
+    expect(all).not.toBe(page.elements);
+  });
+
   test('a dense corridor is explicitly flagged for review without dropping the endpoints', () => {
     const walls = Array.from({ length: 50 }, (_, i): Shape => ({ ...left, id: 'e_dense_' + i, box: [180 + i, 20, 20, 20] }));
     const measured = measurePage({ ...page, elements: [...page.elements, ...walls] });

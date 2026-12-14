@@ -167,6 +167,11 @@ export class PageIndex {
   }
 
   query(area: Box) {
+    const [x, y, w, h] = this.worldBounds;
+    if (within(area, [x, y]) && within(area, [x + w, y + h])) {
+      const all = this.page.elements;
+      return this.hidden.size ? all.filter((s) => !this.hidden.has(s.id)) : all.slice();
+    }
     return this.grid.query(area, this.page.elements).filter((s) => !this.hidden.has(s.id) && overlaps(this.ink(s), area));
   }
 

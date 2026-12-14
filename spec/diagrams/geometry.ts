@@ -315,12 +315,12 @@ export class GeometryGrid {
   private readonly cells = new Map<string, number[]>();
   private readonly overflow: number[] = [];
 
-  private keys([x, y, w, h]: Box) {
+  private keys([x, y, w, h]: Box, limit = 256) {
     const x1 = Math.floor(x / 384),
       x2 = Math.floor((x + w) / 384),
       y1 = Math.floor(y / 384),
       y2 = Math.floor((y + h) / 384);
-    if ((x2 - x1 + 1) * (y2 - y1 + 1) > 256) return;
+    if ((x2 - x1 + 1) * (y2 - y1 + 1) > limit) return;
     const keys: string[] = [];
     for (let i = x1; i <= x2; i++) for (let j = y1; j <= y2; j++) keys.push(i + ':' + j);
     return keys;
@@ -340,10 +340,11 @@ export class GeometryGrid {
   /** Route searches can stop on a dense tile without sorting every shape first. */
   *candidates(box: Box, all: Shape[]) {
     const keys = this.keys(box);
-    if (!keys) {
-      yield* all.keys();
-      return;
-    }
+    if (!keys) yield* all.keys();
+    else yield* this.indices(keys);
+  }
+
+  private *indices(keys: string[]) {
     const seen = new Set(this.overflow);
     yield* this.overflow;
     for (const key of keys)
@@ -355,7 +356,19 @@ export class GeometryGrid {
   }
 
   query(box: Box, all: Shape[]): Shape[] {
-    return [...this.candidates(box, all)].sort((a, b) => a - b).map((i) => all[i]);
+    // Viewports can span more buckets than any one inserted shape. Keep
+    // storage and routing capped separately, and do not sort a full page.
+    const keys = this.keys(box, 1024);
+    if (!keys) return all.slice();
+    // A point hit should not scan the whole page. A broad view, however,
+    // can deduplicate thousands of entries in z-order for one byte per shape.
+    if (keys.length <= 64) return [...this.indices(keys)].sort((a, b) => a - b).map((i) => all[i]);
+    const seen = new Uint8Array(all.length);
+    for (const i of this.overflow) seen[i] = 1;
+    for (const key of keys) for (const i of this.cells.get(key) ?? []) seen[i] = 1;
+    const visible: Shape[] = [];
+    for (let i = 0; i < seen.length; i++) if (seen[i]) visible.push(all[i]);
+    return visible;
   }
 }
 
