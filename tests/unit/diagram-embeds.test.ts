@@ -28,6 +28,7 @@ interface EmbedElement {
   textContent: string | null;
   getAttribute(name: string): string | null;
   querySelector(selector: string): EmbedElement | null;
+  dispatchEvent(event: Event): boolean;
   remove(): void;
 }
 type Entry = { target: EmbedElement; isIntersecting: boolean };
@@ -35,6 +36,7 @@ type Entry = { target: EmbedElement; isIntersecting: boolean };
 async function markdown(
   run: (fixture: {
     add: (query?: string) => EmbedElement;
+    makeClick: () => Event;
     near: (...targets: EmbedElement[]) => void;
     batches: Batch[];
     waiting: Set<EmbedElement>;
@@ -82,14 +84,16 @@ async function markdown(
     });
   };
   try {
-    await withGlobals({ document, MutationObserver, fetch }, () => run({ add, near, batches, waiting }));
+    const makeClick = () => new window.Event('click', { cancelable: true, bubbles: true });
+    document.addEventListener('click', (event: Event) => event.preventDefault());
+    await withGlobals({ document, MutationObserver, fetch }, () => run({ add, near, batches, waiting, makeClick }));
   } finally {
     window.close();
   }
 }
 
 test('ten nearby references share one resolve item; a late subscriber joins it and a pinned revision stays separate', async () => {
-  await markdown(async ({ add, near, batches, waiting }) => {
+  await markdown(async ({ add, near, batches, waiting, makeClick }) => {
     const first = Array.from({ length: 10 }, () => add('&anchor=a_1'));
     const old = add('&anchor=a_1&rev=2');
     const far = add('&anchor=a_2');
@@ -115,6 +119,10 @@ test('ten nearby references share one resolve item; a late subscriber joins it a
       expect(p.querySelector('a img')?.getAttribute('src')).toBe(blobUrl('d_test', 3, small));
       expect(p.querySelector('a')?.getAttribute('href')).toBe('/diagrams/d_test?view=embed&anchor=a_1');
     }
+    // A plain Event with click type exercises bubbling and cancellation
+    // without asking jsdom to navigate to a new document.
+    const img = late.querySelector('img');
+    expect(img?.dispatchEvent(makeClick())).toBe(true);
     expect(old.querySelector('img')?.getAttribute('src')).toBe(blobUrl('d_test', 2, full));
     expect(old.textContent).toContain('版2・最新版あり');
     expect(far.querySelector('img')).toBeNull();

@@ -85,6 +85,10 @@ function paint(element: HTMLElement, link: DiagramReference, item: ResolveRespon
   img.decoding = 'async';
   img.loading = 'lazy';
   img.style.maxWidth = '100%';
+  img.style.cursor = 'pointer';
+  // Keep native link navigation (including modifier clicks). The document's
+  // Markdown lightbox would otherwise zoom the thumbnail instead.
+  img.onclick = (event) => event.stopPropagation();
   img.onerror = () => img.remove();
   img.src = src;
   a.append(img);
