@@ -496,6 +496,22 @@ export async function reindexIssue(db: D1Database, issueId: number): Promise<voi
   });
 }
 
+// The initial count and subsequent cache checks must see the same published rows.
+const BACKFILL_BOUNDS = `
+  (SELECT id FROM issues WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS issue_min,
+  (SELECT id FROM issues WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS issue_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
+  (SELECT id FROM wikis WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS wiki_min,
+  (SELECT id FROM wikis WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS wiki_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
+  (SELECT id FROM documents WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id ASC LIMIT 1) AS doc_min,
+  (SELECT id FROM documents WHERE project_id NOT IN (SELECT id FROM projects WHERE importing = 1) ORDER BY id DESC LIMIT 1) AS doc_max,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
+  (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max,
+  (SELECT import_epoch FROM space_settings WHERE id = 1) AS import_epoch`;
+
 interface BoundaryCheckRow {
   issue_min: number | null;
   issue_max: number | null;
@@ -563,24 +579,7 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
   let usedBoundary = cached !== undefined;
 
   if (usedBoundary && cached) {
-    const row = await db
-      .prepare(
-        `SELECT
-           (SELECT id FROM issues ORDER BY id ASC LIMIT 1) AS issue_min,
-           (SELECT id FROM issues ORDER BY id DESC LIMIT 1) AS issue_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
-           (SELECT id FROM wikis ORDER BY id ASC LIMIT 1) AS wiki_min,
-           (SELECT id FROM wikis ORDER BY id DESC LIMIT 1) AS wiki_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
-           (SELECT id FROM documents ORDER BY id ASC LIMIT 1) AS doc_min,
-           (SELECT id FROM documents ORDER BY id DESC LIMIT 1) AS doc_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max,
-           (SELECT import_epoch FROM space_settings WHERE id = 1) AS import_epoch`
-      )
-      .first<BoundaryCheckRow>();
+    const row = await db.prepare(`SELECT ${BACKFILL_BOUNDS}`).first<BoundaryCheckRow>();
     if (!row) return 0;
     if (row.import_epoch !== cached.epoch) {
       verifiedDbs.delete(db);
@@ -621,19 +620,7 @@ export async function ensureSearchIndexBackfilled(db: D1Database, opts: { maxRow
            (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'wiki') AS indexed_wikis,
            (SELECT COUNT(*) FROM documents) - (SELECT COUNT(*) FROM documents d JOIN projects p ON p.id = d.project_id WHERE p.importing = 1) AS total_docs,
            (SELECT COUNT(*) FROM search_index_meta WHERE entity_type = 'document') AS indexed_docs,
-           (SELECT id FROM issues ORDER BY id ASC LIMIT 1) AS issue_min,
-           (SELECT id FROM issues ORDER BY id DESC LIMIT 1) AS issue_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id ASC LIMIT 1) AS meta_issue_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'issue' ORDER BY entity_id DESC LIMIT 1) AS meta_issue_max,
-           (SELECT id FROM wikis ORDER BY id ASC LIMIT 1) AS wiki_min,
-           (SELECT id FROM wikis ORDER BY id DESC LIMIT 1) AS wiki_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id ASC LIMIT 1) AS meta_wiki_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'wiki' ORDER BY entity_id DESC LIMIT 1) AS meta_wiki_max,
-           (SELECT id FROM documents ORDER BY id ASC LIMIT 1) AS doc_min,
-           (SELECT id FROM documents ORDER BY id DESC LIMIT 1) AS doc_max,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id ASC LIMIT 1) AS meta_doc_min,
-           (SELECT entity_id FROM search_index_meta WHERE entity_type = 'document' ORDER BY entity_id DESC LIMIT 1) AS meta_doc_max,
-           (SELECT import_epoch FROM space_settings WHERE id = 1) AS import_epoch`
+           ${BACKFILL_BOUNDS}`
       )
       .first<CountCheckRow>();
     if (!counts) return 0;

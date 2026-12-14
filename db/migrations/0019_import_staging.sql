@@ -24,6 +24,7 @@ CREATE INDEX IF NOT EXISTS idx_issue_templates_assignee ON issue_templates(defau
 CREATE INDEX IF NOT EXISTS idx_project_webhooks_created_by ON project_webhooks(created_by);
 CREATE INDEX IF NOT EXISTS idx_recurring_issues_assignee ON recurring_issues(assignee_id);
 CREATE INDEX IF NOT EXISTS idx_recurring_issues_created_by ON recurring_issues(created_by);
+CREATE INDEX IF NOT EXISTS idx_recurring_issues_updated_by ON recurring_issues(updated_by);
 CREATE INDEX IF NOT EXISTS idx_issue_share_links_created_by ON issue_share_links(created_by);
 CREATE INDEX IF NOT EXISTS idx_saved_filters_project_id ON saved_filters(project_id);
 CREATE INDEX IF NOT EXISTS idx_notifications_comment_id ON notifications(comment_id) WHERE comment_id IS NOT NULL;

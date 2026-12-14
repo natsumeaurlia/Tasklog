@@ -365,7 +365,8 @@ export function bundleListsError(bundle: unknown): string | null {
   if (Array.isArray(bundle.issues)) {
     for (const it of bundle.issues) {
       if (!isRecord(it)) continue;
-      if (it.created_at !== undefined && !isScalar(it.created_at)) return 'issues の項目に使えない値があります';
+      if (['summary', 'description', 'created_at'].some((key) => it[key] !== undefined && !isScalar(it[key])))
+        return 'issues の項目に使えない値があります';
       if (Array.isArray(it.comments)) {
         for (const cm of it.comments) {
           if (!isRecord(cm)) continue;
@@ -684,6 +685,7 @@ export async function stageProjectImports(
 ): Promise<StagedImport[]> {
   const keys = await db.prepare('SELECT UPPER(project_key) AS k FROM projects').all<{ k: string }>();
   const taken = new Set(keys.results.map((row) => row.k));
+  const nextSuffix = new Map<string, number>();
   const byName =
     importer.role === 'admin'
       ? await usersByUniqueName(db, [...(links.invitedIds ?? []), ...(links.reservedStagedIds ?? [])])
@@ -693,7 +695,9 @@ export async function stageProjectImports(
     const key = sanitizeProjectKey(p.project_key || 'IMPORT');
     const base = key.length < 2 ? 'IMPORT' : key;
     let projectKey = base;
-    for (let suffix = 2; taken.has(projectKey); suffix++) projectKey = `${base}_${suffix}`;
+    let suffix = nextSuffix.get(base) ?? 2;
+    while (taken.has(projectKey)) projectKey = `${base}_${suffix++}`;
+    nextSuffix.set(base, suffix);
     taken.add(projectKey);
     const projName = String(p.name || projectKey);
     const flag = (v: unknown) => (v === 0 || v === false ? 0 : 1);
@@ -902,7 +906,7 @@ function* populateImportedProject(
     const ids = Array.isArray(item.category_refs)
       ? item.category_refs.map((ref: unknown) => categoryByRef.get(String(ref)))
       : [item.category_name, ...(Array.isArray(item.category_names) ? item.category_names : [])].map((name) =>
-          categoryMap.get(String(name))
+          name == null ? undefined : categoryMap.get(String(name))
         );
     return [...new Set<number>(ids.filter((id: number | undefined) => id !== undefined))];
   });

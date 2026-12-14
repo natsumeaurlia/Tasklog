@@ -257,6 +257,41 @@ describe('project JSON export and import', () => {
     );
   });
 
+  it('keeps missing category names unassigned and advances suffixes past other project keys', async () => {
+    const { app, as, sqlite } = await workspace();
+    const projects = ['DUP', 'DUP_2', 'DUP', 'DUP_3', 'DUP'].map((project_key) => ({ project: { project_key, name: project_key } }));
+    const res = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('admin'),
+      body: {
+        projects: [
+          {
+            ...projects[0],
+            categories: [{ name: 'undefined' }, { name: 'null' }],
+            issues: [
+              { summary: 'omitted' },
+              { summary: 'empty', category_name: null, category_names: [null] },
+              { summary: 'literal', category_name: 'undefined' },
+            ],
+          },
+          ...projects.slice(1),
+        ],
+      },
+    });
+    assert.equal(res.status, 201);
+    assert.deepEqual(
+      res.data.projects.map((p: { project: { project_key: string } }) => p.project.project_key),
+      ['DUP', 'DUP_2', 'DUP_3', 'DUP_3_2', 'DUP_4']
+    );
+    const rows = sqlite
+      .prepare('SELECT c.name FROM issues i LEFT JOIN categories c ON i.category_id=c.id WHERE i.project_id=? ORDER BY i.key_id')
+      .all(res.data.projects[0].project.id);
+    assert.deepEqual(
+      rows.map((row) => row.name),
+      [null, null, 'undefined']
+    );
+  });
+
   it('imports a 2,000-issue + comment bundle in batched multi-row queries within D1 limits', async () => {
     const { app, sqlite, DB, as } = await workspace();
     const d1Queries = () => (DB as unknown as { _queries: () => number })._queries();
@@ -453,7 +488,11 @@ describe('project JSON export and import', () => {
     const before = { projects: count('projects'), users: count('users') };
     const invitee = [{ ref: 'u1', name: '新規', email: 'never-invited@example.com' }];
 
+    const lastIds = () => sqlite.prepare("SELECT name, seq FROM sqlite_sequence WHERE name IN ('users','projects') ORDER BY name").all();
+    const initial = lastIds();
     for (const bad of [
+      { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: [{ summary: { toString: null } }] },
+      { project: { project_key: 'BAD', name: 'Bad' }, users: invitee, issues: [{ description: { toString: null } }] },
       { project: { project_key: 'BAD', name: 'Bad' }, users: {} },
       { project: { project_key: 'BAD', name: 'Bad' }, users: null },
       { project: { project_key: 'BAD', name: 'Bad' }, users: false },
@@ -510,6 +549,8 @@ describe('project JSON export and import', () => {
       assert.equal(res.data.error?.code, 'IMPORT_FAILED');
     }
     assert.deepEqual({ projects: count('projects'), users: count('users') }, before);
+
+    assert.deepEqual(lastIds(), initial, 'validation must run before any project or invitation is inserted');
 
     // Mid-import failure after project row creation (e.g. bound value > 2MB or duplicate key_id) rolls back projects and invited users.
     const tooBig = await app.request('/api/migration/json/import', {
@@ -742,11 +783,13 @@ describe('project JSON export and import', () => {
             sqlite.prepare("UPDATE projects SET updated_at = datetime('now', '-10 minutes') WHERE project_key = 'SLOW1'").run();
             nowOffset += 65_000;
           } else if (!cleanedMidSlow2 && entries.some((s) => s.sql.includes('INSERT OR IGNORE INTO wikis ') && s.params.includes('W2'))) {
-            cleanedMidSlow2 = true;
             await cleanupStaleImports(DB);
+            cleanedMidSlow2 = true;
           }
         }
       );
+      assert.equal(touchedDuringSlow2, true);
+      assert.equal(cleanedMidSlow2, true);
       assert.equal(agedSelfRes.result.status, 201, JSON.stringify(agedSelfRes.result.data));
       assert.equal(one<{ n: number }>(sqlite, "SELECT COUNT(*) AS n FROM projects WHERE project_key IN ('SLOW1', 'SLOW2')").n, 2);
     } finally {
@@ -851,6 +894,13 @@ describe('project JSON export and import', () => {
         "INSERT INTO projects (project_key, name, importing, created_by, updated_at) VALUES ('RETRY', 'Interrupted', 1, 1, datetime('now', '-10 minutes'))"
       )
       .run();
+    const other = await app.request('/api/migration/json/import', {
+      method: 'POST',
+      headers: as('sato'),
+      body: { project: { project_key: 'OTHER', name: 'Other' } },
+    });
+    assert.equal(other.status, 201);
+    assert.equal(sqlite.prepare("SELECT importing FROM projects WHERE project_key = 'RETRY'").get()?.importing, 1);
     const retryRes = await app.request('/api/migration/json/import', {
       method: 'POST',
       headers: as('admin'),
@@ -1269,24 +1319,13 @@ describe('project JSON export and import', () => {
       )
       .run(Number(stuckRes.lastInsertRowid), adminUser.id, adminUser.id);
 
-    await ensureSearchIndexBackfilled(DB);
-    const seenSql: string[] = [];
-    const origPrep = DB.prepare.bind(DB);
-    DB.prepare = (sql: string) => {
-      seenSql.push(sql);
-      return origPrep(sql);
-    };
-    try {
-      await ensureSearchIndexBackfilled(DB);
-      await ensureSearchIndexBackfilled(DB);
-    } finally {
-      DB.prepare = origPrep;
-    }
-    assert.equal(seenSql.length, 2);
-    assert.equal(
-      seenSql.some((s) => s.includes('indexed_issues') || s.includes('NOT EXISTS')),
-      false
-    );
+    const hidden = Number(stuckRes.lastInsertRowid);
+    const beforeHidden = queries();
+    assert.equal(await ensureSearchIndexBackfilled(DB), 0);
+    sqlite.prepare("INSERT INTO wikis (project_id,name,content) VALUES (?,'Hidden','w')").run(hidden);
+    sqlite.prepare("INSERT INTO documents (project_id,title) VALUES (?,'Hidden')").run(hidden);
+    assert.equal(await ensureSearchIndexBackfilled(DB), 0);
+    assert.equal(queries() - beforeHidden, 2, 'staged rows must not trigger extra backfill queries');
 
     // Publishing another project increments import_epoch, invalidating the cache so new issues backfill immediately.
     const pub = await app.request('/api/migration/json/import', {

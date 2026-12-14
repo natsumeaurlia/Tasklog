@@ -33,7 +33,7 @@ export const POST = defineHandler(async (c) => {
       const listsError = bundleListsError(bundle);
       if (listsError) return error(listsError, 400, 'IMPORT_FAILED');
     }
-    await cleanupStaleImports(env.DB);
+    if (user.role === 'admin') await cleanupStaleImports(env.DB);
     const links = await linkBundleUsers(
       env.DB,
       user,
