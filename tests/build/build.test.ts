@@ -36,14 +36,18 @@ describe('production build', () => {
     assert.ok((script.headers.get('Content-Type') ?? '').includes('javascript'));
   });
 
-  it('downloads the Mermaid renderer only when a page asks for it', async () => {
+  it('keeps Mermaid and diagram tools out of the normal issue view download', async () => {
     type Chunk = { imports?: string[]; dynamicImports?: string[] };
     const manifest = await (await fetch(`${baseUrl}/.vite/manifest.json`)).json<Record<string, Chunk>>();
-    const loaded = new Set(['index.html', 'src/markdown.ts']);
+    const loaded = new Set(['index.html', 'src/markdown.ts', 'src/views/issue-detail.ts']);
     for (const key of loaded) for (const dep of manifest[key].imports ?? []) loaded.add(dep);
-    const eagerMermaid = [...loaded].filter((key) => key.includes('mermaid'));
-    assert.deepEqual(eagerMermaid, []);
-    assert.deepEqual(manifest['src/markdown.ts'].dynamicImports, ['src/mermaid-diagram.ts']);
+    const eagerDiagrams = [...loaded].filter((key) =>
+      key.includes('mermaid') || key.startsWith('src/diagrams/') || key.startsWith('src/views/diagrams'));
+    assert.deepEqual(eagerDiagrams, []);
+    assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/mermaid-diagram.ts'));
+    assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/diagrams/embeds.ts'));
+    assert.ok(manifest['src/markdown.ts'].dynamicImports?.includes('src/diagrams/picker.ts'));
+    assert.ok(manifest['src/views/diagrams.ts'].dynamicImports?.includes('src/diagrams/editor.ts'));
   });
 
   it('falls back to the SPA shell for page URLs and runs the API worker', async () => {

@@ -305,7 +305,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
             </div>
           </div>
           <div class="card-body doc-view-body">
-            <div class="md-body">${renderMarkdown(current.content || 'まだ内容がありません。「編集」から記述できます。')}</div>
+            <div class="md-body">${renderMarkdown(current.content || 'まだ内容がありません。「編集」から記述できます。', { diagrams: true })}</div>
             <div class="text-xs text-muted mt-3 doc-view-meta">
               最終更新: ${esc(current.updated_by_name || '')} (${esc(formatDateTime(current.updated_at))})
             </div>

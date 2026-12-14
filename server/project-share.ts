@@ -23,6 +23,7 @@ export const LINK_ROUTES: ReadonlySet<string> = new Set([
   'GET /api/projects/:key/documents/:id',
   'GET /api/projects/:key/files',
   'GET /api/attachments/:id/download',
+  'GET /api/share/project/diagram-crops/:cropId',
 ]);
 
 export const CLEAR_LINK_COOKIE = `${COOKIE}=; Path=/api; Max-Age=0`;

@@ -1,0 +1,198 @@
+import { describe, it } from 'bun:test';
+import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
+import type { AnchorTarget, Scene } from '../../spec/diagrams/scene.ts';
+
+// The client has its own DOM types. These checks exercise user events without
+// pretending that a mock canvas measures actual rendering or native IME timing.
+const editorModule = '../../src/diagrams/editor.ts';
+
+async function withDom(
+  test: (
+    window: JSDOM['window'],
+    changes: Scene[],
+    editor: { getScene(): Scene; applyRemote(scene: Scene): void; getTarget(): AnchorTarget; focus(target: AnchorTarget): void }
+  ) => void,
+  readOnly = false
+) {
+  const { window } = new JSDOM('<main></main>');
+  const { document } = window;
+  const host = document.querySelector('main')!;
+  const changes: Scene[] = [];
+  const fonts = Object.assign(new window.EventTarget(), { ready: Promise.resolve() });
+  Object.defineProperty(document, 'fonts', { value: fonts });
+  Object.assign(window.HTMLCanvasElement.prototype, {
+    getContext() {
+      return { canvas: this };
+    },
+  });
+  Object.assign(window.HTMLElement.prototype, { setPointerCapture() {} });
+  Object.defineProperties(window.HTMLElement.prototype, { clientWidth: { value: 800 }, clientHeight: { value: 600 } });
+  const env = {
+    window,
+    document,
+    Option: window.Option,
+    AbortController: window.AbortController,
+    ResizeObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+  };
+  const saved = Object.keys(env).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  try {
+    Object.assign(globalThis, env);
+    const { mountDiagramEditor } = await import(editorModule);
+    const scene: Scene = {
+      schema: 1,
+      pages: [{ id: 'p_1', name: '受付', elements: [{ id: 'e_1', kind: 'rect', box: [0, 0, 160, 80], text: '申込' }] }],
+    };
+    const editor = mountDiagramEditor(host, scene, { readOnly, onChange: (s: Scene) => changes.push(s) });
+    try {
+      assert.equal(host.querySelectorAll('canvas').length, 3);
+      editor.focus({ kind: 'element', pageId: 'p_1', elementId: 'e_1' });
+      test(window, changes, editor);
+    } finally {
+      editor.dispose();
+      editor.dispose();
+      assert.equal(host.childElementCount, 0);
+    }
+  } finally {
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    window.close();
+  }
+}
+
+describe('diagram editor input', () => {
+  it('does not intercept conversion keys and commits exactly once after composition and blur', async () => {
+    await withDom(({ document, CompositionEvent, KeyboardEvent, InputEvent }, changes) => {
+      const stage = document.querySelector('.tld-stage')!;
+      const key = (key: string, isComposing = false) => new KeyboardEvent('keydown', { key, isComposing, bubbles: true, cancelable: true });
+      stage.dispatchEvent(key('Enter'));
+      const input = document.querySelector('textarea')!;
+      assert.equal(input.value, '申込');
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.value = '申込受付';
+      for (const name of ['Escape', 'Enter', 'Delete']) assert.equal(input.dispatchEvent(key(name, true)), true);
+      assert.equal(changes.length, 0);
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      input.dispatchEvent(new InputEvent('input', { bubbles: true }));
+      assert.ok(input.isConnected);
+      input.blur();
+      assert.equal(changes.length, 1);
+      const first = changes[0].pages[0].elements[0];
+      assert.equal(first.kind, 'rect');
+      assert.equal(first.text, '申込受付');
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true }));
+      const undone = changes[1].pages[0].elements[0];
+      assert.equal(undone.kind, 'rect');
+      assert.equal(undone.text, '申込');
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true }));
+      assert.deepEqual(changes[2], changes[0]);
+    });
+  });
+
+  it('does not change the document through keyboard shortcuts on a read-only page', async () => {
+    await withDom(({ document, KeyboardEvent }, changes) => {
+      const stage = document.querySelector('.tld-stage')!;
+      for (const key of ['Delete', 'Enter', 'ArrowUp', 'd', 'g', 'z', 'a']) {
+        stage.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ctrlKey: key.length === 1 }));
+      }
+      assert.equal(document.querySelector('textarea'), null);
+      assert.equal(changes.length, 0);
+      assert.ok(document.querySelector('[data-tool="rect"]')!.hidden);
+    }, true);
+  });
+
+  it('keeps the active shape and page during IME even when an external anchor requests a page switch', async () => {
+    await withDom(({ document, KeyboardEvent, CompositionEvent }, changes, editor) => {
+      const next = editor.getScene();
+      next.pages.push({ id: 'p_2', name: '新規', elements: [{ id: 'e_2', kind: 'rect', box: [0, 0, 100, 60] }] });
+      editor.applyRemote(next);
+      document.querySelector('.tld-stage')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const input = document.querySelector('textarea')!;
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.value = '入力中';
+      const target: AnchorTarget = { kind: 'element', pageId: 'p_2', elementId: 'e_2' };
+      editor.focus(target);
+      assert.deepEqual(editor.getTarget(), { kind: 'element', pageId: 'p_1', elementId: 'e_1' });
+      assert.ok(input.isConnected);
+      assert.equal(changes.length, 0);
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      editor.focus(target);
+      assert.deepEqual(editor.getTarget(), target);
+      assert.equal(changes.length, 1);
+      const shape = changes[0].pages[0].elements[0];
+      assert.equal(shape.kind, 'rect');
+      assert.equal(shape.text, '入力中');
+    });
+  });
+
+  it('preserves page-name composition and caret across remote changes, then renames the latest page only', async () => {
+    await withDom(({ document, Event, KeyboardEvent, CompositionEvent }, changes, editor) => {
+      document.querySelector('.tld-stage')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const input = document.querySelector('.tld-inspector input[type=text]')!;
+      input.focus();
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      input.value = '受付中';
+      input.setSelectionRange(1, 2);
+      const remote = editor.getScene();
+      remote.pages[0].elements.push({ kind: 'ellipse', id: 'e_2', box: [200, 40, 80, 80] });
+      editor.applyRemote(remote);
+      assert.equal(document.activeElement, input);
+      assert.equal(input.value, '受付中');
+      assert.equal(input.selectionStart, 1);
+      assert.equal(input.selectionEnd, 2);
+      assert.equal(changes.length, 0);
+      input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+      input.blur();
+      assert.equal(changes.length, 1);
+      assert.equal(changes[0].pages[0].name, '受付中');
+      assert.equal(changes[0].pages[0].elements.length, 2);
+    });
+  });
+
+  it('retains unrelated remote updates during a drag but never overwrites a changed target', async () => {
+    await withDom(({ document, KeyboardEvent, PointerEvent }, changes, editor) => {
+      const stage = document.querySelector('.tld-stage')!;
+      const pointer = (type: string, x: number, y: number) =>
+        stage.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: x, clientY: y, bubbles: true }));
+      for (const key of ['r', 'Enter']) stage.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      pointer('pointerdown', 420, 300);
+      const remote = editor.getScene();
+      const other = remote.pages[0].elements[0];
+      assert.equal(other.kind, 'rect');
+      other.text = '別の編集';
+      editor.applyRemote(remote);
+      pointer('pointerup', 470, 350);
+      assert.equal(changes.length, 2);
+      const edited = editor.getScene().pages[0].elements;
+      assert.deepEqual(edited[0], other);
+      assert.equal(edited[1].kind, 'rect');
+      assert.deepEqual(edited[1].box, [50, 50, 160, 80]);
+      pointer('pointerdown', 470, 350);
+      edited[1].text = '同じ図形を更新';
+      editor.applyRemote({ ...remote, pages: [{ ...remote.pages[0], elements: edited }] });
+      pointer('pointerup', 510, 410);
+      assert.equal(changes.length, 2);
+      assert.deepEqual(editor.getScene().pages[0].elements, edited);
+    });
+  });
+
+  it('creates a shape and a second page from keyboard and toolbar controls', async () => {
+    await withDom(({ document, KeyboardEvent }, changes) => {
+      const stage = document.querySelector('.tld-stage')!;
+      for (const key of ['r', 'Enter']) stage.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      assert.equal(changes[0].pages[0].elements.length, 2);
+      document.querySelector('[data-command="addPage"]')!.click();
+      assert.equal(changes[1].pages.length, 2);
+      document.querySelector('[data-command="undo"]')!.click();
+      assert.deepEqual(changes[2], changes[0]);
+    });
+  });
+});

@@ -33,6 +33,8 @@ export interface NotifyInput {
 }
 
 export interface NotifyAndEmailInput extends Omit<NotifyInput, 'senderId' | 'reasonFor'> {
+  /** Recoverable callers can resume the in-app activity until this fence runs immediately before mail. */
+  beforeDelivery?: () => Promise<void>;
   sender?: { id?: number | null; name?: string | null } | null;
   /** Origin of the request that triggered the notification: the links in the mail point there. */
   origin: string;
@@ -187,7 +189,8 @@ async function notifyUsers(
     reason = 'mention',
     reasonFor,
     excludeGuests = false,
-  }: NotifyInput
+  }: NotifyInput,
+  resume = false
 ): Promise<number[]> {
   const named = [...new Set(userIds.filter((id) => id && id !== senderId))] as number[];
   if (named.length === 0) return [];
@@ -219,6 +222,8 @@ async function notifyUsers(
   const unique = await filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
   if (unique.length === 0) return [];
   const now = nowSql();
+  const resumable = resume && activityId !== null && issueId !== null;
+  const once = resumable ? 'AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.issue_id=? AND n.activity_id=? AND n.user_id=u.id)' : '';
   const res = await db.batch(
     unique.map((uid) =>
       db
@@ -233,6 +238,7 @@ async function notifyUsers(
               AND (? IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = ?))
               AND (? IS NULL OR EXISTS (SELECT 1 FROM issue_comments cm WHERE cm.id = ?))
               AND (? IS NULL OR EXISTS (SELECT 1 FROM activities a WHERE a.id = ?))
+              ${once}
            RETURNING user_id`
         )
         .bind(
@@ -253,10 +259,22 @@ async function notifyUsers(
           commentId,
           commentId,
           activityId,
-          activityId
+          activityId,
+          ...(resumable ? [issueId, activityId] : [])
         )
     )
   );
+  // An earlier execution may have committed notifications but not started delivery. Recheck the
+  // currently eligible users instead of mailing everybody who once received this activity.
+  if (resumable) {
+    const rows = await db
+      .prepare(
+        'SELECT DISTINCT user_id FROM notifications WHERE issue_id=? AND activity_id=? AND user_id IN (SELECT value FROM json_each(?))'
+      )
+      .bind(issueId, activityId, JSON.stringify(unique))
+      .all<{ user_id: number }>();
+    return rows.results.map((row) => row.user_id);
+  }
   return res.flatMap((r) => (r.results as { user_id: number }[]).map((row) => row.user_id));
 }
 
@@ -270,6 +288,7 @@ export async function notifyUsersAndEmail(
   {
     userIds = [],
     sender = null,
+    beforeDelivery,
     origin,
     projectId = null,
     issueId = null,
@@ -299,17 +318,21 @@ export async function notifyUsersAndEmail(
           : reviewerIds.includes(uid)
             ? 'review'
             : undefined;
-  const recipients = await notifyUsers(env.DB, {
-    userIds,
-    senderId: sender?.id || null,
-    projectId,
-    issueId,
-    commentId,
-    activityId,
-    reason,
-    reasonFor,
-    excludeGuests,
-  });
+  const recipients = await notifyUsers(
+    env.DB,
+    {
+      userIds,
+      senderId: sender?.id || null,
+      projectId,
+      issueId,
+      commentId,
+      activityId,
+      reason,
+      reasonFor,
+      excludeGuests,
+    },
+    Boolean(beforeDelivery)
+  );
   if (recipients.length === 0) return [];
 
   const sendJob = (async () => {
@@ -321,28 +344,30 @@ export async function notifyUsersAndEmail(
       env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
     ]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
+    const subscribers = (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[]).filter(
+      (u) => u.email && u.email_notifications !== 0
+    );
+    if (subscribers.length) await beforeDelivery?.();
     return Promise.all(
-      (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[])
-        .filter((u) => u.email && u.email_notifications !== 0)
-        .map(async (u) => ({
-          userId: u.id,
-          ...(await sendNotificationEmail(
-            env,
-            env.DB,
-            {
-              toEmail: u.email,
-              origin,
-              issueKey,
-              summary,
-              description,
-              commentText,
-              changes,
-              actorName: sender?.name || 'Tasklog',
-              reason: reasonFor(u.id) ?? reason,
-            },
-            mailOrg
-          )),
-        }))
+      subscribers.map(async (u) => ({
+        userId: u.id,
+        ...(await sendNotificationEmail(
+          env,
+          env.DB,
+          {
+            toEmail: u.email,
+            origin,
+            issueKey,
+            summary,
+            description,
+            commentText,
+            changes,
+            actorName: sender?.name || 'Tasklog',
+            reason: reasonFor(u.id) ?? reason,
+          },
+          mailOrg
+        )),
+      }))
     );
   })();
 

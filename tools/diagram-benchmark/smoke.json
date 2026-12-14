@@ -1,0 +1,749 @@
+{
+  "platform": "linux",
+  "release": "6.18.64",
+  "arch": "x64",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "chromium": "158.0.8127.0",
+  "playwright": "1.62.1",
+  "bytes": {
+    "leafer": {
+      "raw": 216119,
+      "gzip9": 70736
+    },
+    "noddle": {
+      "raw": 305962,
+      "gzip9": 101109
+    },
+    "driver": {
+      "raw": 5753,
+      "gzip9": 2952
+    }
+  },
+  "ms": 1000,
+  "repeat": 1,
+  "dpr": 1,
+  "leafer": {
+    "startup": 120.40000000002328,
+    "jsonBytes": 348,
+    "pngBytes": 25930,
+    "measurements": [
+      {
+        "count": 1000,
+        "visible": 1000,
+        "nodes": 1000,
+        "edges": 1500,
+        "complex": false,
+        "loadMs": 143.79999999993015,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 59,
+              "p50": 16.7,
+              "p95": 24.4,
+              "max": 43.2
+            },
+            "commit": {
+              "count": 59,
+              "p50": 7.3,
+              "p95": 13.9,
+              "max": 32.9
+            },
+            "nextFrame": {
+              "count": 59,
+              "p50": 16.7,
+              "p95": 24.4,
+              "max": 43.2
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 59,
+              "p50": 16.6,
+              "p95": 24.5,
+              "max": 37.4
+            },
+            "commit": {
+              "count": 59,
+              "p50": 6.6,
+              "p95": 10.9,
+              "max": 14.2
+            },
+            "nextFrame": {
+              "count": 59,
+              "p50": 16.6,
+              "p95": 24.5,
+              "max": 37.4
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 59,
+              "p50": 16.7,
+              "p95": 20.3,
+              "max": 47.1
+            },
+            "commit": {
+              "count": 59,
+              "p50": 6.6,
+              "p95": 12,
+              "max": 12.5
+            },
+            "nextFrame": {
+              "count": 59,
+              "p50": 16.6,
+              "p95": 20.3,
+              "max": 47.1
+            }
+          }
+        },
+        "sceneBytes": 321824
+      },
+      {
+        "count": 10000,
+        "visible": 500,
+        "nodes": 10000,
+        "edges": 15000,
+        "complex": false,
+        "loadMs": 778.3000000000466,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 39,
+              "p50": 24.5,
+              "p95": 38.7,
+              "max": 40.2
+            },
+            "commit": {
+              "count": 39,
+              "p50": 16.9,
+              "p95": 29.9,
+              "max": 30.4
+            },
+            "nextFrame": {
+              "count": 39,
+              "p50": 24.5,
+              "p95": 38.7,
+              "max": 40.2
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 46,
+              "p50": 21.6,
+              "p95": 27.9,
+              "max": 34
+            },
+            "commit": {
+              "count": 46,
+              "p50": 14.7,
+              "p95": 18.8,
+              "max": 20.5
+            },
+            "nextFrame": {
+              "count": 46,
+              "p50": 21.6,
+              "p95": 27.9,
+              "max": 33.9
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 54,
+              "p50": 17.9,
+              "p95": 25.7,
+              "max": 26.5
+            },
+            "commit": {
+              "count": 54,
+              "p50": 11.8,
+              "p95": 16.9,
+              "max": 18.9
+            },
+            "nextFrame": {
+              "count": 54,
+              "p50": 17.9,
+              "p95": 25.7,
+              "max": 26.5
+            }
+          }
+        },
+        "sceneBytes": 3285083
+      },
+      {
+        "count": 5000,
+        "visible": 5000,
+        "nodes": 5000,
+        "edges": 7500,
+        "complex": false,
+        "loadMs": 260.5,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 17,
+              "p50": 53.5,
+              "p95": 99.4,
+              "max": 99.4
+            },
+            "commit": {
+              "count": 17,
+              "p50": 44.4,
+              "p95": 87.8,
+              "max": 87.8
+            },
+            "nextFrame": {
+              "count": 17,
+              "p50": 53.5,
+              "p95": 99.4,
+              "max": 99.4
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 19,
+              "p50": 55.4,
+              "p95": 76.8,
+              "max": 76.8
+            },
+            "commit": {
+              "count": 19,
+              "p50": 46.8,
+              "p95": 63.2,
+              "max": 63.2
+            },
+            "nextFrame": {
+              "count": 19,
+              "p50": 55.4,
+              "p95": 76.8,
+              "max": 76.8
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 17,
+              "p50": 58,
+              "p95": 74.2,
+              "max": 74.2
+            },
+            "commit": {
+              "count": 17,
+              "p50": 48.3,
+              "p95": 62.3,
+              "max": 62.3
+            },
+            "nextFrame": {
+              "count": 17,
+              "p50": 58,
+              "p95": 74.2,
+              "max": 74.2
+            }
+          }
+        },
+        "sceneBytes": 1632863
+      },
+      {
+        "count": 10000,
+        "visible": 10000,
+        "nodes": 10000,
+        "edges": 15000,
+        "complex": false,
+        "loadMs": 521.2999999999302,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 9,
+              "p50": 136.2,
+              "p95": 144.2,
+              "max": 144.2
+            },
+            "commit": {
+              "count": 9,
+              "p50": 127.3,
+              "p95": 139.3,
+              "max": 139.3
+            },
+            "nextFrame": {
+              "count": 9,
+              "p50": 136.2,
+              "p95": 144.2,
+              "max": 144.2
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 10,
+              "p50": 113.7,
+              "p95": 150.9,
+              "max": 150.9
+            },
+            "commit": {
+              "count": 10,
+              "p50": 105.3,
+              "p95": 144.9,
+              "max": 144.9
+            },
+            "nextFrame": {
+              "count": 10,
+              "p50": 113.7,
+              "p95": 150.8,
+              "max": 150.8
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 9,
+              "p50": 112.6,
+              "p95": 213,
+              "max": 213
+            },
+            "commit": {
+              "count": 9,
+              "p50": 103.1,
+              "p95": 207,
+              "max": 207
+            },
+            "nextFrame": {
+              "count": 9,
+              "p50": 112.6,
+              "p95": 212.9,
+              "max": 212.9
+            }
+          }
+        },
+        "sceneBytes": 3285083
+      },
+      {
+        "count": 100,
+        "visible": 100,
+        "nodes": 100,
+        "edges": 150,
+        "complex": true,
+        "loadMs": 65.20000000006985,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 61,
+              "p50": 16.7,
+              "p95": 16.9,
+              "max": 19.6
+            },
+            "commit": {
+              "count": 61,
+              "p50": 0.8,
+              "p95": 1.1,
+              "max": 1.5
+            },
+            "nextFrame": {
+              "count": 61,
+              "p50": 16.7,
+              "p95": 16.9,
+              "max": 19.6
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 60,
+              "p50": 16.7,
+              "p95": 17.3,
+              "max": 19.5
+            },
+            "commit": {
+              "count": 60,
+              "p50": 0.8,
+              "p95": 1.9,
+              "max": 2.8
+            },
+            "nextFrame": {
+              "count": 60,
+              "p50": 16.7,
+              "p95": 17.3,
+              "max": 19.5
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 61,
+              "p50": 16.7,
+              "p95": 17,
+              "max": 17.4
+            },
+            "commit": {
+              "count": 61,
+              "p50": 0.8,
+              "p95": 1.1,
+              "max": 1.4
+            },
+            "nextFrame": {
+              "count": 61,
+              "p50": 16.7,
+              "p95": 17,
+              "max": 17.4
+            }
+          }
+        },
+        "sceneBytes": 31883
+      }
+    ]
+  },
+  "noddle": {
+    "startup": 61,
+    "jsonBytes": 348,
+    "pngBytes": 25917,
+    "measurements": [
+      {
+        "count": 1000,
+        "visible": 1000,
+        "nodes": 1000,
+        "edges": 1500,
+        "complex": false,
+        "loadMs": 142.5,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 58,
+              "p50": 16.7,
+              "p95": 18.8,
+              "max": 59.7
+            },
+            "commit": {
+              "count": 58,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.4
+            },
+            "nextFrame": {
+              "count": 58,
+              "p50": 16.6,
+              "p95": 18.8,
+              "max": 59.7
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 20,
+              "p50": 47.4,
+              "p95": 75.5,
+              "max": 79
+            },
+            "commit": {
+              "count": 20,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.8
+            },
+            "nextFrame": {
+              "count": 20,
+              "p50": 47.4,
+              "p95": 75.5,
+              "max": 79
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 16,
+              "p50": 61.7,
+              "p95": 108.8,
+              "max": 108.8
+            },
+            "commit": {
+              "count": 16,
+              "p50": 48.8,
+              "p95": 100.7,
+              "max": 100.7
+            },
+            "nextFrame": {
+              "count": 16,
+              "p50": 61.7,
+              "p95": 108.8,
+              "max": 108.8
+            }
+          }
+        },
+        "sceneBytes": 321824
+      },
+      {
+        "count": 10000,
+        "visible": 500,
+        "nodes": 10000,
+        "edges": 15000,
+        "complex": false,
+        "loadMs": 3510.4000000000233,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 53,
+              "p50": 16.7,
+              "p95": 44.6,
+              "max": 53.3
+            },
+            "commit": {
+              "count": 53,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.1
+            },
+            "nextFrame": {
+              "count": 53,
+              "p50": 16.7,
+              "p95": 44.6,
+              "max": 53.3
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 3,
+              "p50": 580.9,
+              "p95": 714.2,
+              "max": 714.2
+            },
+            "commit": {
+              "count": 3,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "nextFrame": {
+              "count": 3,
+              "p50": 580.9,
+              "p95": 714.1,
+              "max": 714.1
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 2,
+              "p50": 648.2,
+              "p95": 778.6,
+              "max": 778.6
+            },
+            "commit": {
+              "count": 2,
+              "p50": 634.7,
+              "p95": 655.9,
+              "max": 655.9
+            },
+            "nextFrame": {
+              "count": 2,
+              "p50": 648.2,
+              "p95": 778.6,
+              "max": 778.6
+            }
+          }
+        },
+        "sceneBytes": 3285083
+      },
+      {
+        "count": 5000,
+        "visible": 5000,
+        "nodes": 5000,
+        "edges": 7500,
+        "complex": false,
+        "loadMs": 1136.7999999999302,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 18,
+              "p50": 46.4,
+              "p95": 180.3,
+              "max": 180.3
+            },
+            "commit": {
+              "count": 18,
+              "p50": 0,
+              "p95": 9.9,
+              "max": 9.9
+            },
+            "nextFrame": {
+              "count": 18,
+              "p50": 46.4,
+              "p95": 180.3,
+              "max": 180.3
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 6,
+              "p50": 231.3,
+              "p95": 258.8,
+              "max": 258.8
+            },
+            "commit": {
+              "count": 6,
+              "p50": 0,
+              "p95": 0,
+              "max": 0
+            },
+            "nextFrame": {
+              "count": 6,
+              "p50": 231.3,
+              "p95": 258.8,
+              "max": 258.8
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 3,
+              "p50": 369.6,
+              "p95": 487,
+              "max": 487
+            },
+            "commit": {
+              "count": 3,
+              "p50": 303.4,
+              "p95": 407,
+              "max": 407
+            },
+            "nextFrame": {
+              "count": 3,
+              "p50": 369.6,
+              "p95": 487,
+              "max": 487
+            }
+          }
+        },
+        "sceneBytes": 1632863
+      },
+      {
+        "count": 10000,
+        "visible": 10000,
+        "nodes": 10000,
+        "edges": 15000,
+        "complex": false,
+        "loadMs": 1733.3999999999069,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 25,
+              "p50": 41.2,
+              "p95": 53.3,
+              "max": 55.7
+            },
+            "commit": {
+              "count": 25,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.2
+            },
+            "nextFrame": {
+              "count": 25,
+              "p50": 41.2,
+              "p95": 53.3,
+              "max": 55.7
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 3,
+              "p50": 682.7,
+              "p95": 904.3,
+              "max": 904.3
+            },
+            "commit": {
+              "count": 3,
+              "p50": 0,
+              "p95": 0.2,
+              "max": 0.2
+            },
+            "nextFrame": {
+              "count": 3,
+              "p50": 682.7,
+              "p95": 904.1,
+              "max": 904.1
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 2,
+              "p50": 551.3,
+              "p95": 636.9,
+              "max": 636.9
+            },
+            "commit": {
+              "count": 2,
+              "p50": 520.2,
+              "p95": 532.8,
+              "max": 532.8
+            },
+            "nextFrame": {
+              "count": 2,
+              "p50": 551.3,
+              "p95": 636.9,
+              "max": 636.9
+            }
+          }
+        },
+        "sceneBytes": 3285083
+      },
+      {
+        "count": 100,
+        "visible": 100,
+        "nodes": 100,
+        "edges": 150,
+        "complex": true,
+        "loadMs": 386.9000000001397,
+        "stats": {
+          "pan": {
+            "frames": {
+              "count": 58,
+              "p50": 16.7,
+              "p95": 16.8,
+              "max": 64.2
+            },
+            "commit": {
+              "count": 58,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.2
+            },
+            "nextFrame": {
+              "count": 58,
+              "p50": 16.7,
+              "p95": 16.8,
+              "max": 64.2
+            }
+          },
+          "zoom": {
+            "frames": {
+              "count": 53,
+              "p50": 16.8,
+              "p95": 39.5,
+              "max": 43.4
+            },
+            "commit": {
+              "count": 53,
+              "p50": 0,
+              "p95": 0.1,
+              "max": 0.5
+            },
+            "nextFrame": {
+              "count": 53,
+              "p50": 16.8,
+              "p95": 39.5,
+              "max": 43.4
+            }
+          },
+          "drag": {
+            "frames": {
+              "count": 59,
+              "p50": 16.6,
+              "p95": 23.1,
+              "max": 51.8
+            },
+            "commit": {
+              "count": 59,
+              "p50": 4.6,
+              "p95": 12.7,
+              "max": 15.9
+            },
+            "nextFrame": {
+              "count": 59,
+              "p50": 16.6,
+              "p95": 23.1,
+              "max": 51.8
+            }
+          }
+        },
+        "sceneBytes": 31883
+      }
+    ]
+  }
+}

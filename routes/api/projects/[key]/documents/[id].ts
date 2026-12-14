@@ -1,3 +1,4 @@
+import { refreshDiagramMentions } from '#server/diagrams/mentions.ts';
 import { and, eq, getTableColumns } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
@@ -91,6 +92,7 @@ export const PATCH = defineHandler(async (c) => {
     body: updated.content || '',
     updatedAt: updated.updated_at,
   });
+  await refreshDiagramMentions(env, 'document', docId, user.id, new URL(request.url).origin);
   return json({ document: updated });
 });
 

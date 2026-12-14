@@ -3,6 +3,7 @@ import type { CloudContext } from 'void';
 import { recordAuditLog } from './audit.ts';
 import { hashPassword, randomHex, sha256Hex } from './auth.ts';
 import { apiContext } from './context.ts';
+import { ownsDiagramSpace } from './diagrams/access.ts';
 import { nowSql } from './http.ts';
 import { orm } from './orm.ts';
 import { orgSettings, sessions, users } from './schema.ts';
@@ -267,6 +268,7 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
 
 export async function deleteUser(db: D1Database, user: ScimUser, request: Request): Promise<Response | null> {
   if (await lastActiveAdmin(db, user)) return scimError(400, 'The last active admin of the space cannot be deleted.', 'mutability');
+  if (await ownsDiagramSpace(db, user.id)) return scimError(409, 'Transfer diagram spaces before deleting their owner.', 'mutability');
   await deleteUserRow(db, user.id);
   await recordAuditLog(db, { action: 'SCIMでユーザーを削除', category: 'user', target: user.email, request });
   return null;

@@ -4,7 +4,7 @@
 // one (see DEFAULT_DEPENDS_ON_DB_AGE in tests/unit/schema-parity.test.ts).
 import { sql } from 'drizzle-orm';
 import type { UpdateJob } from '../spec/updates.ts';
-import { integer, primaryKey, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { check, foreignKey, index, integer, primaryKey, real, sqliteTable, text, unique, uniqueIndex } from 'drizzle-orm/sqlite-core';
 import type {
   AiProvider,
   CustomFieldRow,
@@ -651,3 +651,270 @@ export const updateJobs = sqliteTable('update_jobs', {
   created_at: integer().notNull().default(epoch),
   updated_at: integer().notNull().default(epoch),
 });
+
+export const diagramSpaces = sqliteTable(
+  'diagram_spaces',
+  {
+    id: text().primaryKey(),
+    kind: text({ enum: ['personal', 'team', 'project'] }).notNull(),
+    name: text().notNull(),
+    owner_id: integer().references(() => users.id),
+    project_id: integer()
+      .unique()
+      .references(() => projects.id, { onDelete: 'cascade' }),
+  },
+  (t) => [
+    uniqueIndex('ds_personal')
+      .on(t.owner_id)
+      .where(sql`${t.kind}='personal'`),
+    check('space_kind', sql`${t.kind} IN ('personal','team','project')`),
+    check(
+      'space_owner',
+      sql`(${t.kind}='project' AND ${t.project_id} IS NOT NULL AND ${t.owner_id} IS NULL) OR (${t.kind} IN ('personal','team') AND ${t.owner_id} IS NOT NULL AND ${t.project_id} IS NULL)`
+    ),
+  ]
+);
+
+export const diagramMembers = sqliteTable(
+  'diagram_members',
+  {
+    space_id: text()
+      .notNull()
+      .references(() => diagramSpaces.id, { onDelete: 'cascade' }),
+    user_id: integer()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    role: text({ enum: ['viewer', 'commenter', 'editor'] }).notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.space_id, t.user_id] }),
+    index('dm_user').on(t.user_id, t.space_id),
+    check('member_role', sql`${t.role} IN ('viewer','commenter','editor')`),
+  ]
+);
+
+export const diagrams = sqliteTable(
+  'diagrams',
+  {
+    id: text().primaryKey(),
+    space_id: text()
+      .notNull()
+      .references(() => diagramSpaces.id, { onDelete: 'cascade' }),
+    title: text().notNull(),
+    format: text({ enum: ['scene', 'drawio', 'mermaid'] }).notNull(),
+    write_mode: text({ enum: ['single', 'room'] })
+      .notNull()
+      .default('single'),
+    epoch: integer().notNull().default(1),
+    head: integer().notNull().default(0),
+    created_by: integer().references(() => users.id, { onDelete: 'set null' }),
+    updated_at: text().notNull().default(now),
+    archived_at: text(),
+  },
+  (t) => [
+    index('dg_list').on(t.space_id, t.archived_at, sql`${t.updated_at} DESC`, sql`${t.id} DESC`),
+    check('diagram_title', sql`length(${t.title}) BETWEEN 1 AND 200`),
+    check('diagram_format', sql`${t.format} IN ('scene','drawio','mermaid')`),
+    check('diagram_mode', sql`${t.write_mode} IN ('single','room')`),
+    check('diagram_epoch', sql`${t.epoch}>=1`),
+    check('diagram_head', sql`${t.head}>=0`),
+  ]
+);
+
+export const diagramRevisions = sqliteTable(
+  'diagram_revisions',
+  {
+    diagram_id: text()
+      .notNull()
+      .references(() => diagrams.id, { onDelete: 'cascade' }),
+    rev: integer().notNull(),
+    request_id: text().notNull(),
+    request_hash: text().notNull(),
+    source_key: text().notNull(),
+    manifest_key: text().notNull(),
+    sha256: text().notNull(),
+    purpose: text({ enum: ['auto', 'manual', 'review', 'restore', 'import'] }).notNull(),
+    preview_pending: integer().notNull().default(0),
+    room_seq: integer(),
+    created_by: integer().references(() => users.id, { onDelete: 'set null' }),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [
+    primaryKey({ columns: [t.diagram_id, t.rev] }),
+    unique().on(t.diagram_id, t.request_id),
+    check('positive_revision', sql`${t.rev}>0`),
+    check('pending_preview', sql`${t.preview_pending} IN (0,1)`),
+    check('revision_purpose', sql`${t.purpose} IN ('auto','manual','review','restore','import')`),
+  ]
+);
+
+export const diagramAnchors = sqliteTable(
+  'diagram_anchors',
+  {
+    diagram_id: text()
+      .notNull()
+      .references(() => diagrams.id, { onDelete: 'cascade' }),
+    id: text().notNull(),
+    target_json: text().notNull(),
+    created_rev: integer().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.diagram_id, t.id] }),
+    foreignKey({ columns: [t.diagram_id, t.created_rev], foreignColumns: [diagramRevisions.diagram_id, diagramRevisions.rev] }),
+    check('valid_target', sql`json_valid(${t.target_json})`),
+  ]
+);
+
+export const diagramMentions = sqliteTable(
+  'diagram_mentions',
+  {
+    source_type: text({ enum: ['issue', 'comment', 'wiki', 'document'] }).notNull(),
+    source_id: integer().notNull(),
+    occurrence: integer().notNull(),
+    body_hash: text().notNull(),
+    diagram_id: text()
+      .notNull()
+      .references(() => diagrams.id, { onDelete: 'cascade' }),
+    anchor_id: text(),
+    pinned_rev: integer(),
+    embedded: integer().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.source_type, t.source_id, t.occurrence] }),
+    foreignKey({ columns: [t.diagram_id, t.anchor_id], foreignColumns: [diagramAnchors.diagram_id, diagramAnchors.id] }),
+    foreignKey({ columns: [t.diagram_id, t.pinned_rev], foreignColumns: [diagramRevisions.diagram_id, diagramRevisions.rev] }),
+    check('mention_source', sql`${t.source_type} IN ('issue','comment','wiki','document')`),
+    check('mention_embedded', sql`${t.embedded} IN (0,1)`),
+    index('dmn_target').on(t.diagram_id, t.anchor_id, t.source_type, t.source_id),
+  ]
+);
+
+export const diagramIssueLinks = sqliteTable(
+  'diagram_issue_links',
+  {
+    id: text().primaryKey(),
+    diagram_id: text().notNull(),
+    anchor_id: text().notNull(),
+    issue_id: integer()
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    role: text({ enum: ['work', 'bug', 'review', 'test'] }).notNull(),
+    created_by: integer().references(() => users.id, { onDelete: 'set null' }),
+  },
+  (t) => [
+    foreignKey({ columns: [t.diagram_id, t.anchor_id], foreignColumns: [diagramAnchors.diagram_id, diagramAnchors.id] }).onDelete(
+      'cascade'
+    ),
+    unique().on(t.diagram_id, t.anchor_id, t.issue_id, t.role),
+    check('link_role', sql`${t.role} IN ('work','bug','review','test')`),
+    index('dil_issue').on(t.issue_id, t.diagram_id),
+  ]
+);
+
+export const diagramThreads = sqliteTable(
+  'diagram_threads',
+  {
+    id: text().primaryKey(),
+    diagram_id: text().notNull(),
+    anchor_id: text().notNull(),
+    rev: integer().notNull(),
+    resolved_at: text(),
+  },
+  (t) => [
+    foreignKey({ columns: [t.diagram_id, t.anchor_id], foreignColumns: [diagramAnchors.diagram_id, diagramAnchors.id] }).onDelete(
+      'cascade'
+    ),
+    foreignKey({ columns: [t.diagram_id, t.rev], foreignColumns: [diagramRevisions.diagram_id, diagramRevisions.rev] }),
+    index('dt_target').on(t.diagram_id, t.anchor_id, t.resolved_at),
+  ]
+);
+
+export const diagramMessages = sqliteTable(
+  'diagram_messages',
+  {
+    id: text().primaryKey(),
+    thread_id: text()
+      .notNull()
+      .references(() => diagramThreads.id, { onDelete: 'cascade' }),
+    author_id: integer().references(() => users.id, { onDelete: 'set null' }),
+    body: text().notNull(),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [check('message_length', sql`length(${t.body}) BETWEEN 1 AND 10000`), index('dmsg_list').on(t.thread_id, t.created_at, t.id)]
+);
+
+export const diagramRequests = sqliteTable(
+  'diagram_requests',
+  {
+    actor_id: integer()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    op: text().notNull(),
+    request_id: text().notNull(),
+    request_hash: text().notNull(),
+    result_json: text().notNull(),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [primaryKey({ columns: [t.actor_id, t.op, t.request_id] }), check('valid_result', sql`json_valid(${t.result_json})`)]
+);
+
+export const diagramBlobUploads = sqliteTable(
+  'diagram_blob_uploads',
+  {
+    diagram_id: text()
+      .notNull()
+      .references(() => diagrams.id, { onDelete: 'cascade' }),
+    actor_id: integer()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    blob_id: text().notNull(),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [
+    primaryKey({ columns: [t.diagram_id, t.actor_id, t.blob_id] }),
+    index('dbu_actor').on(t.actor_id),
+    index('dbu_blob').on(t.diagram_id, t.blob_id),
+  ]
+);
+
+export const diagramRevisionBlobs = sqliteTable(
+  'diagram_revision_blobs',
+  {
+    diagram_id: text().notNull(),
+    rev: integer().notNull(),
+    blob_id: text().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.diagram_id, t.rev, t.blob_id] }),
+    foreignKey({ columns: [t.diagram_id, t.rev], foreignColumns: [diagramRevisions.diagram_id, diagramRevisions.rev] }).onDelete('cascade'),
+    index('drb_blob').on(t.diagram_id, t.blob_id),
+  ]
+);
+
+export const diagramEffects = sqliteTable(
+  'diagram_effects',
+  {
+    event_id: text().notNull(),
+    issue_id: integer()
+      .notNull()
+      .references(() => issues.id, { onDelete: 'cascade' }),
+    effect: text().notNull(),
+    state: text().notNull(),
+    attempts: integer().notNull().default(0),
+    retry_after: text(),
+    payload_json: text(),
+  },
+  (t) => [
+    check('valid_effect_payload', sql`${t.payload_json} IS NULL OR json_valid(${t.payload_json})`),
+    primaryKey({ columns: [t.event_id, t.effect] }),
+    index('de_pending').on(t.state, t.retry_after),
+    index('de_issue').on(t.issue_id),
+  ]
+);
+
+export const diagramCleanup = sqliteTable('diagram_cleanup', {
+  prefix: text().primaryKey(),
+  queued_at: text().notNull().default(now),
+});
+
+export { diagramPublicCrops, projectShareLinks } from './diagrams/public-crop-schema.ts';

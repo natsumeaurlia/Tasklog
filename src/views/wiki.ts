@@ -225,7 +225,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
                   ? `<div class="flex gap-2 mb-3">${currentWiki.tags.map((t: ApiData) => `<span class="bl-chip" style="background:color-mix(in srgb, var(--link) 9%, #fff);color:var(--link);">#${esc(t)}</span>`).join('')}</div>`
                   : ''
               }
-              <div class="md-body">${renderMarkdown(currentWiki.content)}</div>
+              <div class="md-body">${renderMarkdown(currentWiki.content, { diagrams: true })}</div>
               ${
                 currentAttachments.length
                   ? `<div class="mt-3" style="padding-top:14px;border-top:1px solid #ececec;">

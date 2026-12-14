@@ -1,0 +1,255 @@
+// Run after a TASKLOG_DIAGRAM_ROOM_WORKER=tasklog-diagram-rooms bun run build. No remote resources are contacted.
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
+import { parse as parseConfig } from 'jsonc-parser';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import * as Y from 'yjs';
+import { SYNC, UPDATE, newRoomDocument, packFrame, unpackFrame, readRoomScene, writeRoomScene } from '../spec/diagrams/collaboration.ts';
+
+const app = JSON.parse(readFileSync('dist/ssr/wrangler.json', 'utf8'));
+const room = parseConfig(readFileSync('workers/diagram-rooms/wrangler.jsonc', 'utf8'));
+assert.deepEqual(app.durable_objects?.bindings, [{ name: 'DIAGRAM_ROOMS', class_name: 'DiagramRoom', script_name: room.name }]);
+assert.deepEqual(room.migrations[0].new_sqlite_classes, ['DiagramRoom']);
+assert.equal(room.workers_dev, false);
+assert.equal(room.preview_urls, false);
+const source = execFileSync('bun', ['build', 'server/diagrams/room.ts', '--target=browser'], {
+  encoding: 'utf8',
+  maxBuffer: 8 * 1024 * 1024,
+});
+const common = {
+  modules: true,
+  compatibilityDate: app.compatibility_date,
+  compatibilityFlags: app.compatibility_flags,
+  d1Databases: { DB: 'local-diagram-db' },
+  r2Buckets: { STORAGE: 'local-diagram-storage' },
+};
+const mf = new Miniflare(
+  convertV4MiniflareOptions({
+    cf: false,
+    host: '127.0.0.1',
+    port: 0,
+    workers: [
+      {
+        ...common,
+        name: 'tasklog',
+        modulesRoot: 'dist/ssr',
+        modules: [
+          'index.js',
+          ...readdirSync('dist/ssr/assets')
+            .filter((file) => file.endsWith('.js'))
+            .map((file) => 'assets/' + file),
+        ].map((path) => ({ type: 'ESModule', path: 'dist/ssr/' + path })),
+        bindings: { ...app.vars, DIAGRAMS_MODE: 'room', DIAGRAMS_REALTIME: '1' },
+        durableObjects: { DIAGRAM_ROOMS: { className: 'DiagramRoom', scriptName: room.name, useSQLite: true } },
+      },
+      { ...common, name: room.name, script: source, durableObjects: { DIAGRAM_ROOMS: { className: 'DiagramRoom', useSQLite: true } } },
+    ],
+  })
+);
+
+const cookies = [];
+const count = 20;
+const origin = 'https://tasklog.local';
+const endpoint = origin + '/api/diagrams/d_local/room';
+async function seed(db) {
+  // Apply the same SQLite schema as the app without relying on D1.exec's line splitting.
+  const sql = new DatabaseSync(':memory:');
+  for (const file of readdirSync('db/migrations')
+    .filter((file) => file.endsWith('.sql'))
+    .sort())
+    sql.exec(readFileSync('db/migrations/' + file, 'utf8'));
+  const statements = sql
+    .prepare(
+      "SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow') AND sql IS NOT NULL ORDER BY type='table' DESC, rowid"
+    )
+    .all();
+  sql.close();
+  for (let i = 0; i < statements.length; i += 25) await db.batch(statements.slice(i, i + 25).map((row) => db.prepare(row.sql)));
+  await db.prepare('INSERT INTO org_settings(id) VALUES(1)').run();
+  for (let id = 1; id <= count; id++) {
+    const token = crypto.randomUUID();
+    cookies.push('tasklog_session=' + token);
+    await db.batch([
+      db
+        .prepare("INSERT INTO users(id,user_id,name,email,password_hash) VALUES(?,?,?,?,'')")
+        .bind(id, 'user' + id, 'User ' + id, 'test' + id + '@example.invalid'),
+      db
+        .prepare("INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,'2999-01-01 00:00:00')")
+        .bind(crypto.createHash('sha256').update(token).digest('hex'), id),
+    ]);
+  }
+  await db.batch([
+    db.prepare("INSERT INTO diagram_spaces(id,kind,name,owner_id) VALUES('s_test','team','Room',1)"),
+    db.prepare("INSERT INTO diagram_members(space_id,user_id,role) SELECT 's_test',id,'editor' FROM users WHERE id>1"),
+    db.prepare("INSERT INTO diagrams(id,space_id,title,format,write_mode,created_by) VALUES('d_local','s_test','Room','scene','room',1)"),
+  ]);
+}
+
+const request = (index) => mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket', Cookie: cookies[index] } });
+async function changeDiagram(method, suffix, body) {
+  const response = await mf.dispatchFetch(origin + '/api/diagrams/d_local' + suffix, {
+    method,
+    headers: { Origin: origin, Cookie: cookies[0], 'Content-Type': 'application/json', 'Idempotency-Key': crypto.randomUUID() },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error('Expected a diagram change, got ' + response.status + ': ' + (await response.text()).slice(0, 250));
+  return response.json();
+}
+
+async function open(index, epoch = 1) {
+  const response = await request(index);
+  if (response.status !== 101)
+    throw new Error('Expected a websocket, got ' + response.status + ': ' + (await response.text()).slice(0, 250));
+  const socket = response.webSocket;
+  const queued = [];
+  const listeners = new Map();
+  const doc = newRoomDocument();
+  socket.accept();
+  socket.addEventListener('message', (event) => {
+    const message = typeof event.data === 'string' ? JSON.parse(event.data) : unpackFrame(event.data);
+    const type = message.type ?? message.kind;
+    if (type === 'members') return;
+    if (type === SYNC || type === UPDATE) Y.applyUpdate(doc, message.bytes);
+    const callback = listeners.get(type);
+    if (callback) {
+      listeners.delete(type);
+      callback(message);
+    } else queued.push({ type, message });
+  });
+  function wait(type, timeoutMs = 10000) {
+    const index = queued.findIndex((event) => event.type === type);
+    if (index >= 0) return Promise.resolve(queued.splice(index, 1)[0].message);
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error('Timed out: ' + type + ', queued: ' + queued.map((e) => e.type).join(','))),
+        timeoutMs
+      );
+      listeners.set(type, (value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      });
+    });
+  }
+  socket.send(JSON.stringify({ type: 'hello', clientId: crypto.randomUUID(), epoch, protocol: 1, lastSeq: 0 }));
+  const ready = await wait('ready');
+  assert.equal(ready.actor, index + 1);
+  assert.equal(ready.epoch, epoch);
+  socket.send(packFrame(SYNC, { epoch, seq: 0 }, Y.encodeStateVector(doc)));
+  const sync = await wait(SYNC);
+  return { doc, socket, wait, epoch, seq: sync.header.seq };
+}
+
+function addNote(client, number) {
+  const scene = readRoomScene(client.doc);
+  const before = Y.encodeStateVector(client.doc);
+  scene.pages[0].elements.push({ kind: 'note', id: 'e_' + number, box: [number * 10, 0, 40, 20], text: '確認' + number });
+  writeRoomScene(client.doc, scene);
+  const opId = crypto.randomUUID();
+  const data = packFrame(UPDATE, { epoch: client.epoch, seq: client.seq, opId }, Y.encodeStateAsUpdate(client.doc, before));
+  client.socket.send(data);
+  return { opId, data };
+}
+
+try {
+  const db = await mf.getD1Database('DB', 'tasklog');
+  await seed(db);
+  assert.equal((await mf.dispatchFetch(endpoint, { headers: { Origin: origin, Upgrade: 'websocket' } })).status, 401);
+  const clients = [];
+  for (let i = 0; i < count; i++) clients.push(await open(i));
+  const first = clients[0];
+  const ops = clients.map((client, index) => addNote(client, index + 1));
+  const acknowledgments = await Promise.all(clients.map((client) => client.wait('ack')));
+  assert.deepEqual(
+    acknowledgments.map((a) => a.seq).sort((a, b) => a - b),
+    Array.from({ length: count }, (_, i) => i + 1)
+  );
+  for (const client of clients) {
+    for (let j = 1; j < count; j++) await client.wait(UPDATE);
+    assert.equal(readRoomScene(client.doc).pages[0].elements.length, count);
+  }
+  for (const client of clients) assert.deepEqual(readRoomScene(client.doc), readRoomScene(first.doc));
+  await mf.unsafeEvictDurableObject(room.name, 'DiagramRoom', { name: 'd_local', webSockets: 'hibernate' });
+  first.socket.send(JSON.stringify({ type: 'checkpoint', requestId: crypto.randomUUID(), throughSeq: count }));
+  const checkpoint = await first.wait('checkpointed');
+  assert.equal(checkpoint.throughSeq, count);
+  const revision = await db.prepare("SELECT rev,preview_pending,room_seq FROM diagram_revisions WHERE diagram_id='d_local'").first();
+  assert.deepEqual(revision, { rev: 1, preview_pending: 1, room_seq: count });
+
+  await mf.unsafeEvictDurableObject(room.name, 'DiagramRoom', { name: 'd_local', webSockets: 'hibernate' });
+  first.socket.close();
+  const again = await open(0);
+  assert.equal(again.seq, count);
+  again.socket.send(ops[0].data);
+  assert.deepEqual(await again.wait('ack'), acknowledgments[0]);
+  const removed = clients.at(-1);
+  await db.prepare("UPDATE diagram_members SET role='viewer' WHERE user_id=?").bind(count).run();
+  addNote(again, count + 1);
+  assert.equal((await again.wait('ack')).seq, count + 1);
+  await removed.wait('denied');
+  assert.equal(readRoomScene(removed.doc).pages[0].elements.length, count);
+  assert.equal((await request(count - 1)).status, 403);
+  const last = clients[1];
+  last.socket.send(JSON.stringify({ type: 'unrecognized' }));
+  await last.wait('invalid');
+  // A restore must drain the dirty old epoch before creating a new revision.
+  const restored = await changeDiagram('POST', '/restore', { base_rev: 1, from_rev: 1 });
+  assert.equal(restored.rev, 3);
+  assert.equal((await again.wait('reset')).epoch, 2);
+  const afterRestore = await open(0, 2);
+  assert.equal(afterRestore.seq, 0);
+  assert.equal(readRoomScene(afterRestore.doc).pages[0].elements.length, count);
+  const prior = await db.prepare("SELECT room_seq FROM diagram_revisions WHERE diagram_id='d_local' AND rev=2").first();
+  assert.equal(prior.room_seq, count + 1);
+  addNote(afterRestore, count + 2);
+  assert.equal((await afterRestore.wait('ack')).seq, 1);
+  const single = await changeDiagram('PATCH', '', { write_mode: 'single', base_rev: 3, epoch: 2 });
+  assert.equal(single.diagram.head, 4);
+  assert.equal(single.epoch, 3);
+  assert.equal((await afterRestore.wait('reset')).epoch, 3);
+  assert.equal((await request(0)).status, 409);
+  const back = await changeDiagram('PATCH', '', { write_mode: 'room', base_rev: 4, epoch: 3 });
+  assert.equal(back.epoch, 4);
+  const reopened = await open(0, 4);
+  assert.equal(reopened.seq, 0);
+  assert.equal(readRoomScene(reopened.doc).pages[0].elements.length, count + 1);
+  let seq = 0;
+  let head = 4;
+  if (process.argv.includes('--alarms')) {
+    addNote(reopened, 1000);
+    seq++;
+    assert.equal((await reopened.wait('ack')).seq, seq);
+    await mf.unsafeEvictDurableObject(room.name, 'DiagramRoom', { name: 'd_local', webSockets: 'hibernate' });
+    assert.equal((await reopened.wait('checkpointed', 45000)).throughSeq, seq);
+    head++;
+    console.log('PASS: 30-second Durable Object alarm after hibernation');
+  }
+  for (let index = 0; index < 100; index++) {
+    addNote(reopened, 1001 + index);
+    seq++;
+    assert.equal((await reopened.wait('ack')).seq, seq);
+  }
+  const auto = await reopened.wait('checkpointed');
+  head++;
+  assert.equal(auto.throughSeq, seq);
+  assert.equal(auto.rev, head);
+  addNote(reopened, 1101);
+  assert.equal((await reopened.wait('ack')).seq, ++seq);
+  for (const { socket } of [reopened, afterRestore, again, ...clients]) if (socket.readyState === 1) socket.close();
+  const deadline = Date.now() + 10000;
+  let lastSaved;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    lastSaved = await db.prepare("SELECT rev,room_seq FROM diagram_revisions WHERE diagram_id='d_local' ORDER BY rev DESC LIMIT 1").first();
+  } while (lastSaved.rev === head && Date.now() < deadline);
+  assert.deepEqual(lastSaved, { rev: head + 1, room_seq: seq });
+  console.log(
+    'PASS: Void HTTP 101, ' +
+      count +
+      ' editors, SQLite ACK, live-socket hibernation, D1/R2 checkpoint, reconnect and dedup, ACL loss, invalid message, revision restore, single/room handoff, 100-op and last-departure checkpoint'
+  );
+} finally {
+  await mf.dispose();
+}

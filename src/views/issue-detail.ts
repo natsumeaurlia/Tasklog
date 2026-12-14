@@ -399,7 +399,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     .join('')}</div>`
                 : ''
             }
-            ${c.content ? `<div class="md-body" style="margin:8px 0 0 50px;">${renderMarkdown(c.content)}</div>` : ''}
+            ${c.content ? `<div class="md-body" style="margin:8px 0 0 50px;">${renderMarkdown(c.content, { diagrams: true })}</div>` : ''}
           </div>
         `;
           })
@@ -507,7 +507,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     </div>
                   </div>
                 </form>`
-              : `<div class="md-body" style="min-height:44px;">${renderMarkdown(i.description || '（詳細はまだ入力されていません）')}</div>`
+              : `<div class="md-body" style="min-height:44px;">${renderMarkdown(i.description || '（詳細はまだ入力されていません）', { diagrams: true })}</div>`
           }
 
           <div class="issue-meta-table" id="issue-meta-body" style="${metaCollapsed ? 'display:none;' : ''}">

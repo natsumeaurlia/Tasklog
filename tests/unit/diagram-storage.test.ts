@@ -1,0 +1,550 @@
+import { beforeAll, describe, expect, test } from 'bun:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import { sqliteAsD1 } from '../../scripts/lib/sqlite-d1.ts';
+import { orphanCandidates, revisionCandidates } from '../../server/diagrams/maintenance.ts';
+import { Hono, type Handler, type MiddlewareHandler } from 'hono';
+import apiMiddleware from '../../middleware/01.api.ts';
+import { measurePage } from '../../spec/diagrams/geometry.ts';
+import type { Scene } from '../../spec/diagrams/scene.ts';
+import { diagramAccess, roomAccess, ownsDiagramSpace } from '../../server/diagrams/access.ts';
+import {
+  commitRoomCheckpoint,
+  editableDiagram,
+  getRevision,
+  restoreRevision,
+  roomSource,
+  saveRevision,
+} from '../../server/diagrams/revisions.ts';
+import { blobUrl, objectKey, readManifest, sha256, type DiagramManifest } from '../../server/diagrams/storage.ts';
+import { createBackgroundContext, createMemoryBucket } from '../helpers/memory-db.ts';
+import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
+import { loadApiRoutes, METHODS } from '../helpers/route-app.ts';
+
+const app = new Hono();
+const root = '/api/diagrams';
+const png = Uint8Array.from(
+  Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+);
+const scene: Scene = {
+  schema: 1,
+  pages: [
+    { id: 'p_1', name: '受付', elements: [{ id: 'e_1', kind: 'rect', box: [0, 0, 160, 80], text: '申込' }] },
+    { id: 'p_2', name: '確認', elements: [] },
+  ],
+};
+const encode = (data: unknown) => new TextEncoder().encode(typeof data === 'string' ? data : JSON.stringify(data));
+const headers = (requestId: string) => ({ 'Idempotency-Key': requestId });
+
+beforeAll(async () => {
+  app.use(apiMiddleware as unknown as MiddlewareHandler);
+  for (const [path, module] of Object.entries(await loadApiRoutes())) {
+    if (
+      !['/api/org/users/:id', '/api/projects/:key', '/api/projects/:key/members/:id'].includes(path) &&
+      !/^(\/api\/(diagram-spaces|diagrams)(\/|$)|\/api\/projects\/:key\/diagrams$)/.test(path)
+    )
+      continue;
+    for (const method of METHODS) if (module[method]) app.on(method, path, module[method] as Handler);
+  }
+});
+
+type CreateResult = { diagram: { id: string; space_id: string; head: number; epoch: number; title: string; updated_at: string } };
+type Details = CreateResult & {
+  capabilities: { can_edit: boolean; can_manage: boolean; can_comment: boolean };
+  revision: { source_url: string; manifest_url: string; preview_pending: boolean };
+  pages: { preview_url: string }[];
+};
+type Staged = { source_blob: string; manifest_blob: string; purpose: 'manual'; base_rev: number; epoch: number };
+async function fixture(flags: Record<string, unknown> = {}) {
+  const bucket = createMemoryBucket();
+  const { env, sqlite } = await seededEnv({ STORAGE: bucket, DIAGRAMS_ENABLED: '1', ...flags });
+  const actor = userIdOf(sqlite, 'sato'),
+    other = userIdOf(sqlite, 'suzuki'),
+    admin = userIdOf(sqlite, 'admin');
+  const project = Number(sqlite.prepare("SELECT id FROM projects WHERE project_key='TASK'").get()?.id);
+  const users = new Map([actor, other, admin].map((id) => [id, sessionCookieFor(sqlite, id)]));
+  const background = createBackgroundContext();
+  const ctx = { waitUntil: (p: Promise<unknown>) => background.waitUntil(p), passThroughOnException() {}, props: {} };
+  async function call(method: string, path: string, body?: unknown, user = actor, key: string = crypto.randomUUID()) {
+    const form = body instanceof Uint8Array;
+    const data = body === undefined ? undefined : form ? body : JSON.stringify(body);
+    const request = new Request('http://localhost:8787' + path, {
+      method,
+      body: data,
+      headers: {
+        ...(users.has(user) ? { Cookie: users.get(user)! } : {}),
+        ...(key ? headers(key) : {}),
+        'Content-Type': form ? 'application/octet-stream' : 'application/json',
+      },
+    });
+    const res = await app.request(request, undefined, env, ctx);
+    await background.flush();
+    return res;
+  }
+  const post = (path: string, body: unknown, user = actor, key?: string) => call('POST', path, body, user, key);
+  const get = (path: string, user = actor) => call('GET', path, undefined, user);
+  async function create(body: object = { personal: true, title: '下書き', format: 'scene' }, user = actor, key?: string) {
+    const response = await post(root, body, user, key);
+    expect(response.status).toBe(201);
+    return (await response.json<CreateResult>()).diagram;
+  }
+  async function upload(id: string, purpose: string, data: Uint8Array, user = actor) {
+    const path = `${root}/${id}/blobs?purpose=${purpose}&sha256=${await sha256(data)}`;
+    const response = await post(path, data, user);
+    expect(response.status).toBe(201);
+    return (await response.json<{ blob_id: string }>()).blob_id;
+  }
+  async function stage(id: string, model = scene, user = actor) {
+    const source_blob = await upload(id, 'source', encode(model), user);
+    const previewId = await upload(id, 'preview', png, user);
+    const manifest: DiagramManifest = {
+      schema: 1,
+      pages: model.pages.map((page) => {
+        const { worldBounds, elements } = measurePage(page);
+        return { pageId: page.id, name: page.name, worldBounds, elements, pixelWidth: 1, pixelHeight: 1, previewId };
+      }),
+    };
+    const manifest_blob = await upload(id, 'manifest', encode(manifest), user);
+    const payload: Staged = { source_blob, manifest_blob, base_rev: 0, epoch: 1, purpose: 'manual' };
+    return { payload, manifest, previewId };
+  }
+  return { env, db: env.DB, storage: env.STORAGE, sqlite, actor, other, admin, project, bucket, call, post, get, create, upload, stage };
+}
+
+describe('diagram routes with the API middleware and migrated SQLite', () => {
+  test('off by default, sign-in required, and mutations require a UUID', async () => {
+    const disabled = await fixture({ DIAGRAMS_ENABLED: undefined });
+    expect((await disabled.get(root)).status).toBe(404);
+    expect((await disabled.post(root, { personal: true, title: 'test' })).status).toBe(404);
+    const f = await fixture();
+    expect((await f.get(root, 0)).status).toBe(401);
+    expect((await f.post(root, { personal: true, title: 'test' }, f.actor, '')).status).toBe(422);
+    expect((await f.post(root, { personal: true, title: 'test', write_mode: 'room' })).status).toBe(422);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+  });
+
+  test('a reservation is idempotent, private and empty until a complete two-page snapshot is committed', async () => {
+    const f = await fixture();
+    const key = crypto.randomUUID(),
+      body = { personal: true, title: '下書き', format: 'scene' };
+    const d = await f.create(body, f.actor, key);
+    expect(await f.create(body, f.actor, key)).toEqual(d);
+    expect((await f.post(root, { ...body, title: '別名' }, f.actor, key)).status).toBe(409);
+    expect(d.head).toBe(0);
+    expect((await f.get(root + '/' + d.id, f.admin)).status).toBe(404);
+    expect((await (await f.get(root + '/' + d.id)).json<Details>()).revision).toBeNull();
+    const assetId = await f.upload(d.id, 'asset', png);
+    const model = structuredClone(scene);
+    model.pages[1].elements.push({ id: 'e_2', kind: 'image', box: [1, 2, 3, 4], assetId, alt: '確認' });
+    const { payload } = await f.stage(d.id, model);
+    expect((await f.get(blobUrl(d.id, 1, payload.source_blob))).status).toBe(404);
+    const path = root + '/' + d.id;
+    const published = await f.post(path + '/revisions', { ...payload, title: '受付フロー' });
+    expect(published.status).toBe(201);
+    const detail = await (await f.get(path)).json<Details>();
+    expect(detail.diagram.title).toBe('受付フロー');
+    expect(detail.diagram.head).toBe(1);
+    expect(JSON.stringify(detail)).not.toContain('diagrams/v1/');
+    const original = await f.get(detail.revision.source_url);
+    expect(await original.json()).toEqual(model);
+    expect(original.headers.get('Cache-Control')).toContain('no-store');
+    expect(new Uint8Array(await (await f.get(detail.pages[1].preview_url)).arrayBuffer())).toEqual(png);
+    expect((await f.get(blobUrl(d.id, 1, assetId))).status).toBe(200);
+    expect((await f.get(detail.revision.source_url, f.other)).status).toBe(404);
+    expect(f.sqlite.prepare('SELECT id FROM diagram_anchors').all()).toEqual([{ id: 'whole' }]);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_spaces').get()?.n).toBe(1);
+    expect(() =>
+      f.sqlite.prepare("INSERT INTO diagram_spaces(id,kind,name,owner_id) VALUES ('s_duplicate','personal','duplicate',?)").run(f.actor)
+    ).toThrow();
+    expect(() => f.sqlite.prepare('DELETE FROM diagram_revisions WHERE diagram_id=? AND rev=1').run(d.id)).toThrow();
+  });
+
+  test('competing saves, retries and restore advance exactly one revision per request', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = `${root}/${id}`;
+    const { payload } = await f.stage(id);
+    const key = crypto.randomUUID();
+    const send = (title: string, k: string) => f.post(path + '/revisions', { ...payload, title }, f.actor, k);
+    const k2 = crypto.randomUUID();
+    const [a, b] = await Promise.all([send('左', key), send('右', k2)]);
+    expect([a.status, b.status].sort((a, b) => a - b)).toEqual([201, 409]);
+    const winner = a.status === 201 ? ['左', key] : ['右', k2];
+    const conflict = a.status === 409 ? a : b;
+    expect((await conflict.json<{ current: { head: number } }>()).current.head).toBe(1);
+    expect((await send(winner[0], winner[1])).status).toBe(201);
+    expect((await send('別の内容', winner[1])).status).toBe(409);
+    expect((await f.post(path + '/revisions', { ...payload, base_rev: 1, epoch: 2 })).status).toBe(409);
+    const advanced = await f.post(path + '/revisions', { ...payload, base_rev: 1 });
+    expect(advanced.status).toBe(201);
+    const restore = { base_rev: 2, from_rev: 1 };
+    const restoreKey = crypto.randomUUID();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await f.post(path + '/restore', restore, f.actor, restoreKey);
+      expect((await res.json<{ rev: number }>()).rev).toBe(3);
+    }
+    const history = await (await f.get(path + '/revisions?limit=2')).json<{ items: { rev: number }[]; next_before: number }>();
+    expect(history.items.map((r) => r.rev)).toEqual([3, 2]);
+    expect(history.next_before).toBe(2);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_anchors').get()?.n).toBe(1);
+  });
+
+  test('invalid or missing bytes, staged data for a different diagram, and an R2 failure leave no revision', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id;
+    const bad = encode('not a scene');
+    expect((await f.post(path + '/blobs?purpose=source&sha256=' + (await sha256(bad)), bad)).status).toBe(422);
+    expect((await f.post(path + '/blobs?purpose=preview&sha256=' + (await sha256(bad)), bad)).status).toBe(422);
+    expect((await f.post(path + '/blobs?purpose=source&sha256=' + (await sha256(png)), bad)).status).toBe(422);
+    const { payload, manifest, previewId } = await f.stage(id);
+    const second = await f.create();
+    expect((await f.post(root + '/' + second.id + '/revisions', payload)).status).toBe(422);
+    manifest.pages[0].pixelWidth = 2;
+    const wrong = await f.upload(id, 'manifest', encode(manifest));
+    expect((await f.post(path + '/revisions', { ...payload, manifest_blob: wrong })).status).toBe(422);
+    f.bucket.objects.delete(objectKey(id, previewId));
+    expect((await f.post(path + '/revisions', payload)).status).toBe(503);
+    f.bucket.put = async () => {
+      throw new Error('synthetic storage failure');
+    };
+    const response = await f.post(path + '/blobs?purpose=preview&sha256=' + (await sha256(png)), png);
+    expect(response.status).toBe(503);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revisions').get()?.n).toBe(0);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_anchors').get()?.n).toBe(0);
+  });
+
+  test('a D1 error during attachment indexing rolls back both revision and head', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const { payload } = await f.stage(id);
+    const access = await editableDiagram(f.db, id, f.actor);
+    f.sqlite.exec("CREATE TRIGGER fail_index BEFORE INSERT ON diagram_revision_blobs BEGIN SELECT RAISE(ABORT,'test failure'); END");
+    await assert.rejects(saveRevision(f.db, f.storage, access, f.actor, crypto.randomUUID(), payload), /test failure/);
+    expect((await editableDiagram(f.db, id, f.actor)).head).toBe(0);
+    expect(await getRevision(f.db, id, 1)).toBeNull();
+    f.sqlite.exec('DROP TRIGGER fail_index');
+    await saveRevision(f.db, f.storage, access, f.actor, crypto.randomUUID(), payload);
+    f.bucket.objects.delete(objectKey(id, payload.source_blob));
+    expect((await f.post(root + '/' + id + '/revisions', { ...payload, base_rev: 1 })).status).toBe(503);
+    expect((await editableDiagram(f.db, id, f.actor)).head).toBe(1);
+  });
+
+  test('team roles, scoped anchors and independent copies are evaluated on the server', async () => {
+    const f = await fixture();
+    const team = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();
+    const space_id = team.space.id;
+    const member = `/api/diagram-spaces/${space_id}/members/${f.other}`;
+    const { id } = await f.create({ space_id, title: '設計図' });
+    const path = root + '/' + id;
+    const { payload } = await f.stage(id);
+    await f.call('PUT', member, { role: 'editor' });
+    expect((await f.post(path + '/revisions', payload, f.other)).status).toBe(422);
+    expect((await f.post(path + '/revisions', payload)).status).toBe(201);
+    const anchor = { rev: 1, target: { kind: 'element', pageId: 'p_1', elementId: 'e_1' } };
+    const createAnchor = async () => (await f.post(path + '/anchors', anchor)).json<{ anchor_id: string }>();
+    const first = await createAnchor();
+    expect(first.anchor_id).toMatch(/^a_/);
+    expect(await createAnchor()).toEqual(first);
+    expect((await f.post(path + '/anchors', { rev: 1, target: { kind: 'region', pageId: 'p_1', bounds: [0, 0, 999, 9] } })).status).toBe(
+      422
+    );
+    expect((await f.post(path + '/anchors', { ...anchor, rev: 9 })).status).toBe(404);
+    const copy = { rev: 1, destination_space_id: 'personal', title: '複製' };
+    const duplicate = await (await f.post(path + '/copy', copy)).json<CreateResult>();
+    expect(duplicate.diagram.id).not.toBe(id);
+    expect((await f.get(root + '/' + duplicate.diagram.id, f.other)).status).toBe(404);
+    expect(f.sqlite.prepare('SELECT id FROM diagram_anchors WHERE diagram_id=?').all(duplicate.diagram.id)).toEqual([{ id: 'whole' }]);
+    expect((await f.call('PATCH', path, { archived: true }, f.other)).status).toBe(403);
+    expect((await f.call('PUT', member, { role: 'commenter' })).status).toBe(200);
+    const viewer = await (await f.get(path, f.other)).json<Details>();
+    expect(viewer.capabilities.can_comment).toBe(true);
+    expect(viewer.capabilities.can_edit).toBe(false);
+    expect(viewer.revision.source_url).toBeUndefined();
+    expect((await f.get(viewer.pages[0].preview_url, f.other)).status).toBe(200);
+    expect((await f.get(blobUrl(id, 1, payload.source_blob), f.other)).status).toBe(403);
+    expect((await f.post(path + '/copy', copy, f.other)).status).toBe(403);
+    expect((await f.call('DELETE', member)).status).toBe(204);
+    expect((await f.get(viewer.pages[0].preview_url, f.other)).status).toBe(404);
+    expect((await f.get(path, f.other)).status).toBe(404);
+  });
+
+  test('project visibility and archive checks apply to lists, downloads and immutable copies', async () => {
+    const f = await fixture();
+    const { id } = await f.create({ title: '登録フロー', project_id: f.project }, f.admin);
+    const path = root + '/' + id;
+    f.sqlite.prepare("UPDATE project_members SET role='guest' WHERE project_id=? AND user_id=?").run(f.project, f.actor);
+    const projectList = await (await f.get('/api/projects/TASK/diagrams')).json<{ items: { id: string }[] }>();
+    expect(projectList.items.map((item) => item.id)).toEqual([id]);
+    expect((await f.post(root, { project_id: f.project, title: '作成' })).status).toBe(403);
+    expect((await f.call('PATCH', path, { title: '変更' })).status).toBe(403);
+    f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.actor);
+    expect((await f.get(path)).status).toBe(404);
+    expect((await f.get('/api/projects/TASK/diagrams')).status).toBe(404);
+    f.sqlite.prepare('UPDATE projects SET importing=1 WHERE id=?').run(f.project);
+    expect(await diagramAccess(f.db, id, f.admin)).toBeNull();
+    f.sqlite.prepare('UPDATE projects SET importing=0 WHERE id=?').run(f.project);
+    const { payload } = await f.stage(id, scene, f.admin);
+    expect((await f.post(path + '/revisions', payload, f.admin)).status).toBe(201);
+    f.sqlite.prepare('DELETE FROM projects WHERE id=?').run(f.project);
+    expect(f.sqlite.prepare('SELECT prefix FROM diagram_cleanup').get()?.prefix).toBe('diagrams/v1/' + id + '/');
+    expect(await getRevision(f.db, id, 1)).toBeNull();
+  });
+
+  test('a room checkpoint is durable, cannot be overwritten via HTTP and can only publish a matching preview once', async () => {
+    const f = await fixture({ DIAGRAMS_REALTIME: '1', DIAGRAM_ROOMS: {} });
+    const { id } = await f.create({ title: '会議', personal: true, write_mode: 'room' });
+    const path = root + '/' + id;
+    const blank = await roomSource(f.db, f.storage, id, 0);
+    expect(blank).toEqual(await roomSource(f.db, f.storage, id, 0));
+    const { payload, manifest } = await f.stage(id);
+    expect((await f.post(path + '/revisions', payload)).status).toBe(409);
+    const checkpoint = {
+      diagramId: id,
+      actor: f.actor,
+      epoch: 1,
+      baseRev: 0,
+      throughSeq: 5,
+      requestId: crypto.randomUUID(),
+      scene,
+      purpose: 'manual' as const,
+    };
+    const published = await commitRoomCheckpoint(f.db, f.storage, checkpoint);
+    expect(published.rev).toBe(1);
+    expect(await roomSource(f.db, f.storage, id, 1)).toEqual(scene);
+    const r = await getRevision(f.db, id, 1);
+    expect(r?.preview_pending).toBe(1);
+    const before = await readManifest(f.storage, r!);
+    expect(before.pages[0].previewId).toBeNull();
+    const body = { rev: 1, through_seq: 5, manifest_blob: payload.manifest_blob, source_sha256: published.sha256 };
+    expect((await f.post(path + '/preview', { ...body, through_seq: 4 })).status).toBe(409);
+    manifest.pages[0].worldBounds[0] += 1;
+    const altered = await f.upload(id, 'manifest', encode(manifest));
+    expect((await f.post(path + '/preview', { ...body, manifest_blob: altered })).status).toBe(422);
+    expect((await f.post(path + '/preview', body)).status).toBe(200);
+    expect((await f.post(path + '/preview', body)).status).toBe(409);
+    expect((await getRevision(f.db, id, 1))?.preview_pending).toBe(0);
+    const access = await editableDiagram(f.db, id, f.actor);
+    const restored = await restoreRevision(f.db, f.storage, access, f.actor, crypto.randomUUID(), 1, 1, async (run) => {
+      const drained = await commitRoomCheckpoint(f.db, f.storage, {
+        ...checkpoint,
+        baseRev: 1,
+        throughSeq: 6,
+        requestId: crypto.randomUUID(),
+      });
+      return run({ rev: drained.rev, throughSeq: 6 });
+    });
+    expect(restored.rev).toBe(3);
+    expect((await roomAccess(f.db, id, f.actor))?.epoch).toBe(2);
+    expect((await getRevision(f.db, id, 2))?.room_seq).toBe(6);
+    f.sqlite.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.actor);
+    expect(await roomAccess(f.db, id, f.actor)).toBeNull();
+    expect(await commitRoomCheckpoint(f.db, f.storage, checkpoint)).toEqual(published);
+    await assert.rejects(commitRoomCheckpoint(f.db, f.storage, { ...checkpoint, requestId: crypto.randomUUID() }));
+  });
+
+  test('non-scene originals round-trip byte for byte without a renderer or a room', async () => {
+    const f = await fixture();
+    for (const [format, source] of [
+      ['drawio', '<mxfile><diagram name="図">encoded</diagram></mxfile>'],
+      ['mermaid', 'graph TD\nA-->B'],
+    ]) {
+      const { id } = await f.create({ personal: true, title: '取り込み', format });
+      const bytes = encode(source);
+      const source_blob = await f.upload(id, 'source', bytes);
+      const manifest_blob = await f.upload(id, 'manifest', encode({ schema: 1, pages: [] }));
+      const path = root + '/' + id;
+      expect((await f.post(path + '/revisions', { source_blob, manifest_blob, purpose: 'import', epoch: 1, base_rev: 0 })).status).toBe(
+        201
+      );
+      const detail = await (await f.get(path)).json<Details>();
+      expect(detail.pages).toEqual([]);
+      expect(new Uint8Array(await (await f.get(detail.revision.source_url)).arrayBuffer())).toEqual(new Uint8Array(bytes));
+    }
+  });
+  test('owner transfer protects the old account from partial deletion and removes implicit access', async () => {
+    const f = await fixture();
+    const original = await f.create();
+    const target = await f.create({ personal: true, title: '他の個人図' }, f.other);
+    const userPath = '/api/org/users/' + f.actor;
+    expect((await f.call('DELETE', userPath, undefined, f.admin)).status).toBe(409);
+    expect(await ownsDiagramSpace(f.db, f.actor)).toBe(true);
+    const path = '/api/diagram-spaces/' + original.space_id;
+    const transfer = { owner_id: f.other, kind: 'team', confirm_transfer: true, name: '引継ぎ' };
+    expect((await f.call('PATCH', path, { owner_id: f.other })).status).toBe(422);
+    expect((await f.call('PATCH', path, transfer, f.other)).status).toBe(404);
+    const key = crypto.randomUUID();
+    expect((await f.call('PATCH', path, transfer, f.actor, key)).status).toBe(200);
+    expect((await f.call('PATCH', path, transfer, f.actor, key)).status).toBe(200);
+    expect(await ownsDiagramSpace(f.db, f.actor)).toBe(false);
+    expect(await diagramAccess(f.db, original.id, f.actor)).toBeNull();
+    expect((await diagramAccess(f.db, original.id, f.other))?.kind).toBe('team');
+    expect((await diagramAccess(f.db, target.id, f.other))?.kind).toBe('personal');
+    expect((await f.call('PATCH', path, { owner_id: f.actor }, f.other)).status).toBe(409);
+    expect((await f.call('PUT', path + '/members/' + f.actor, { role: 'editor' }, f.other)).status).toBe(200);
+    expect((await f.call('PATCH', path, { owner_id: f.actor }, f.other)).status).toBe(200);
+    expect((await diagramAccess(f.db, original.id, f.actor))?.canManage).toBe(true);
+    expect(await diagramAccess(f.db, original.id, f.other)).toBeNull();
+  });
+
+  test('list cursor, title precondition and reversible archive preserve the correct visible items', async () => {
+    const f = await fixture();
+    const [a, b] = await Promise.all([f.create({ personal: true, title: '手続き甲' }), f.create({ personal: true, title: '手続き乙' })]);
+    await f.create({ project_id: f.project, title: 'プロジェクト' }, f.admin);
+    const query = root + '?limit=1&space_id=personal&q=手続き&format=scene';
+    type Page = { items: { id: string }[]; next_cursor: string | null };
+    const mine = await (await f.get(root + '?owner_id=me')).json<Page>();
+    expect(new Set(mine.items.map((d) => d.id))).toEqual(new Set([a.id, b.id]));
+    expect((await (await f.get(root + '?owner_id=' + f.admin)).json<Page>()).items).toHaveLength(1);
+    expect((await f.get(root + '?owner_id=invalid')).status).toBe(422);
+    const first = await (await f.get(query)).json<Page>();
+    const second = await (await f.get(query + '&cursor=' + encodeURIComponent(first.next_cursor!))).json<Page>();
+    expect(new Set([first.items[0].id, second.items[0].id])).toEqual(new Set([a.id, b.id]));
+    expect(second.next_cursor).toBeNull();
+    const path = root + '/' + a.id;
+    const patch = (body: object) => f.call('PATCH', path, body);
+    expect((await patch({ title: '整理済み', updated_at: a.updated_at })).status).toBe(200);
+    expect((await patch({ title: '古い変更', updated_at: a.updated_at })).status).toBe(409);
+    expect((await patch({ archived: true })).status).toBe(200);
+    expect((await f.get(path)).status).toBe(404);
+    expect((await (await f.get(root + '?archived=1')).json<Page>()).items.map((item) => item.id)).toEqual([a.id]);
+    expect((await patch({ archived: false })).status).toBe(200);
+    expect((await f.get(path)).status).toBe(200);
+  });
+
+  test('uploads enforce actual image bytes while accepting a scene above the ordinary JSON route limit', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const big = structuredClone(scene);
+    big.pages[0].elements = [{ id: 'e_big', kind: 'text', box: [0, 0, 100, 100], text: 'x'.repeat(2 * 1024 * 1024) }];
+    expect(await f.upload(id, 'source', encode(big))).toMatch(/^b_s_/);
+    const tooLarge = new Uint8Array(10 * 1024 * 1024 + 1);
+    const path = root + '/' + id + '/blobs?purpose=asset&sha256=' + (await sha256(tooLarge));
+    expect((await f.post(path, tooLarge)).status).toBe(413);
+  });
+});
+
+describe('migration and read-only retention', () => {
+  test('upgrading a populated pre-diagrams database keeps existing rows and adds the ownership and cleanup constraints', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    try {
+      sqlite.exec('PRAGMA foreign_keys=ON');
+      const dir = path.join(import.meta.dirname, '../../db/migrations');
+      const file = '0020_diagrams.sql';
+      for (const entry of fs
+        .readdirSync(dir)
+        .filter((name) => name.endsWith('.sql') && name < file)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+        sqlite.exec(fs.readFileSync(path.join(dir, entry), 'utf8'));
+      }
+      const db = sqliteAsD1(sqlite);
+      await seedDemoDataIfEmpty({ DB: db });
+      const counts = () => sqlite.prepare('SELECT (SELECT count(*) FROM users) AS users,(SELECT count(*) FROM issues) AS issues').get();
+      const before = counts();
+      expect(Number(before?.issues)).toBeGreaterThan(0);
+      for (const statement of fs.readFileSync(path.join(dir, file), 'utf8').split('--> statement-breakpoint')) sqlite.exec(statement);
+      expect(counts()).toEqual(before);
+      expect(sqlite.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+      expect(sqlite.prepare('SELECT COUNT(*) AS n FROM diagram_spaces').get()?.n).toBe(0);
+      expect(() => sqlite.prepare("INSERT INTO diagram_anchors VALUES ('d_1','whole','{}',99)").run()).toThrow();
+    } finally {
+      sqlite.close();
+    }
+  });
+
+  test('retention reports only old unreferenced candidates and leaves both stores intact', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const { payload } = await f.stage(id);
+    for (let base_rev = 0; base_rev < 5; base_rev++) {
+      expect((await f.post(root + '/' + id + '/revisions', { ...payload, base_rev, purpose: 'auto' })).status).toBe(201);
+    }
+    f.sqlite.exec(`UPDATE diagram_revisions SET created_at=datetime('now','-60 days') WHERE rev IN (1,4,5);
+     UPDATE diagram_revisions SET created_at=date('now','-4 days') || ' 12:00:00' WHERE rev IN (2,3);`);
+    f.sqlite
+      .prepare(
+        "INSERT INTO diagram_mentions(source_type,source_id,occurrence,body_hash,diagram_id,anchor_id,pinned_rev,embedded) VALUES ('issue',1,0,'body',?,'whole',4,1)"
+      )
+      .run(id);
+    expect(await revisionCandidates(f.db, id)).toEqual([2]);
+    const uploaded = new Date('2000-01-01T00:00:00Z');
+    const published = objectKey(id, payload.source_blob);
+    const staged = objectKey(id, await f.upload(id, 'source', encode({ schema: 1, pages: [scene.pages[1]] })));
+    const orphan = objectKey(id, 'b_s_' + '0'.repeat(64));
+    const fresh = objectKey(id, 'b_s_' + '1'.repeat(64));
+    const before = f.bucket.objects.size;
+    expect(
+      await orphanCandidates(f.db, [
+        { key: published, uploaded },
+        { key: staged, uploaded },
+        { key: orphan, uploaded },
+        { key: fresh, uploaded: new Date() },
+      ])
+    ).toEqual([orphan]);
+    expect(f.bucket.objects.size).toBe(before);
+    expect((await getRevision(f.db, id, 2))?.rev).toBe(2);
+  });
+
+  test('an access change between validation and the conditional D1 batch cannot publish a revision', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const { payload } = await f.stage(id);
+    const access = await editableDiagram(f.db, id, f.actor);
+    const db = new Proxy(f.db, {
+      get(target, prop) {
+        if (prop !== 'batch') return Reflect.get(target, prop);
+        return (statements: D1PreparedStatement[]) => {
+          f.sqlite.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.actor);
+          return target.batch(statements);
+        };
+      },
+    });
+    await assert.rejects(saveRevision(db, f.storage, access, f.actor, crypto.randomUUID(), payload));
+    expect(await getRevision(f.db, id, 1)).toBeNull();
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revision_blobs').get()?.n).toBe(0);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_anchors').get()?.n).toBe(0);
+  });
+});
+
+describe('live access refresh', () => {
+  test('membership, role, archive and deletion wake only relevant room diagrams after access changes', async () => {
+    const notified: string[] = [];
+    const rooms = {
+      idFromName: (id: string) => id,
+      get: (id: string) => ({
+        async fetch(url: string) {
+          if (url.endsWith('/recheck')) notified.push(id);
+          return new Response(null, { status: 204 });
+        },
+      }),
+    };
+    const f = await fixture({ DIAGRAMS_REALTIME: '1', DIAGRAM_ROOMS: rooms });
+    const team = await (await f.post('/api/diagram-spaces', { kind: 'team', name: '開発' })).json<{ space: { id: string } }>();
+    const room = await f.create({ title: 'チーム', write_mode: 'room', space_id: team.space.id });
+    const projectRoom = await f.create({ title: '共同', write_mode: 'room', project_id: f.project }, f.admin);
+    await f.create({ title: '単独', write_mode: 'single', project_id: f.project }, f.admin);
+    await f.create({ title: '別の図', write_mode: 'room', personal: true }, f.admin);
+    const membership = '/api/diagram-spaces/' + team.space.id + '/members/' + f.other;
+    expect((await f.call('PUT', membership, { role: 'editor' })).status).toBe(200);
+    expect(notified.splice(0)).toEqual([room.id]);
+    expect((await f.call('DELETE', membership)).status).toBe(204);
+    expect(notified.splice(0)).toEqual([room.id]);
+    const project = '/api/projects/TASK';
+    expect((await f.call('DELETE', project + '/members/' + f.actor, undefined, f.admin)).status).toBe(200);
+    expect(notified.splice(0)).toEqual([projectRoom.id]);
+    expect(await roomAccess(f.db, projectRoom.id, f.actor)).toBeNull();
+    expect((await f.call('PATCH', '/api/org/users/' + f.actor, { role: 'guest' }, f.admin)).status).toBe(200);
+    expect(notified.splice(0)).toEqual([room.id]);
+    expect(await roomAccess(f.db, room.id, f.actor)).toBeNull();
+    expect((await f.call('PATCH', project, { archived: true }, f.admin)).status).toBe(200);
+    expect(notified.splice(0)).toEqual([projectRoom.id]);
+    expect((await roomAccess(f.db, projectRoom.id, f.admin))?.canEdit).toBe(false);
+    expect((await f.call('DELETE', project, undefined, f.admin)).status).toBe(200);
+    expect(notified.splice(0)).toEqual([projectRoom.id]);
+    expect(await roomAccess(f.db, projectRoom.id, f.admin)).toBeNull();
+    expect(f.sqlite.prepare('SELECT prefix FROM diagram_cleanup WHERE prefix=?').get('diagrams/v1/' + projectRoom.id + '/')).toBeTruthy();
+  });
+});

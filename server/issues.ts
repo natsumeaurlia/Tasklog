@@ -1,3 +1,4 @@
+import { refreshDiagramMentions } from './diagrams/mentions.ts';
 import { and, asc, eq, exists, sql } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import {
@@ -772,26 +773,26 @@ export async function applyIssueUpdate(
   }
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [updated]);
+  await refreshDiagramMentions(env, 'issue', issue.id, user.id, origin);
+  if (commentId !== null) await refreshDiagramMentions(env, 'comment', commentId, user.id, origin);
   return { error: null, issue: hydrated, changeLog, commentId };
 }
 
+export type NewIssuePlan = CurrentIssuePeople & { issueKey: string; summary: string; description: string; now: string };
+
 /**
- * Adds an issue to `project` with the next key, then records its activity, notifies the assignees, reviewers,
- * ball holder, chosen users and those mentioned in the description, and sends the `issue.created` webhook.
- * `customFields` must already be checked with `mergeCustomFields`.
+ * Reserve the issue number once; never reuse it after a failed write. The caller can append writes that
+ * resolve the new row by its unique key. D1 commits them together with the issue, categories and people.
  */
-export async function createIssue(
+export async function insertNewIssue(
   env: Env,
-  ctx: BackgroundContext,
   user: AuthUser,
   project: Pick<ProjectRow, 'id' | 'project_key'>,
   body: CheckedIssueInput,
-  /** The site origin that links in notification mail point to. */
-  origin: string,
-  customFields: CustomFieldValues = {},
-  /** Start/due times validated by `resolveTimes`. */
-  times: Partial<Record<TimeField, string>> = {}
-): Promise<HydratedIssue<IssueRow>> {
+  customFields: CustomFieldValues,
+  times: Partial<Record<TimeField, string>>,
+  related?: (plan: NewIssuePlan) => D1PreparedStatement[]
+) {
   const summary = String(body.summary || '').trim();
   const description = String(body.description || '');
   const now = nowSql();
@@ -862,33 +863,96 @@ export async function createIssue(
       updated_at: now,
     })
     .returning();
-  const [[created]] = await db
-    // The categories go in with the issue, so no request finds the issue without them and changes them in between.
-    .batch([insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1))])
-    // A category deleted since the input was checked fails on its foreign key, and no row is written. The check then says which.
+  const plan = { issueKey, summary, description, now, assigneeIds, reviewerIds, ballHolderId };
+  const first = rawBatchItem(env.DB, insertIssue);
+  const categories = insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1)).toSQL();
+  const writes = [first.statement, env.DB.prepare(categories.sql).bind(...categories.params)];
+  for (const [role, ids] of [
+    ['assignee', assigneeIds],
+    ['reviewer', reviewerIds],
+  ] as const) {
+    if (ids.length)
+      writes.push(
+        env.DB.prepare(
+          `INSERT INTO issue_assignees (issue_id, user_id, role, created_at)
+        SELECT i.id, u.value, ?, ? FROM issues i, json_each(?) u WHERE i.issue_key=? ORDER BY u.key`
+        ).bind(role, now, JSON.stringify(ids), issueKey)
+      );
+  }
+  if (ballHolderId !== null)
+    writes.push(
+      env.DB.prepare('INSERT INTO issue_ball_holders (issue_id,user_id,updated_at) SELECT id,?,? FROM issues WHERE issue_key=?').bind(
+        ballHolderId,
+        now,
+        issueKey
+      )
+    );
+  const [result] = await env.DB.batch([...writes, ...(related?.(plan) ?? [])])
+    // A reference deleted since the input was checked fails on its foreign key. Check again to say which.
     .catch(async (err: unknown) => {
       const again = await checkIssueInput(env.DB, project.id, body);
       throw again.error === null ? err : new IssueValidationError(again.error);
     });
+  return { created: first.rows(result)[0], plan };
+}
 
+export async function notifyNewIssue(
+  env: Env,
+  ctx: BackgroundContext,
+  user: Pick<AuthUser, 'id' | 'name'>,
+  projectId: number,
+  issueId: number,
+  activityId: number | null,
+  origin: string,
+  { issueKey, summary, description, assigneeIds, reviewerIds, ballHolderId }: NewIssuePlan,
+  explicit: number[],
+  beforeDelivery?: () => Promise<void>
+) {
+  const notifyList: number[] = [...assigneeIds, ...reviewerIds];
+  if (ballHolderId !== null) notifyList.push(ballHolderId);
+  notifyList.push(user.id, ...explicit);
+  const mentioned = await resolveMentionUserIds(env.DB, `${summary}\n${description}`);
+  notifyList.push(...mentioned);
+  return notifyUsersAndEmail(env, ctx, {
+    beforeDelivery,
+    userIds: notifyList,
+    sender: user,
+    origin,
+    projectId,
+    issueId,
+    issueKey,
+    summary,
+    description,
+    activityId,
+    reason: 'create',
+    mentionedIds: mentioned,
+    assignedIds: assigneeIds,
+    reviewerIds,
+    ballHolderId,
+  });
+}
+
+/**
+ * Adds an issue to `project` with the next key, then records its activity, notifies the assignees, reviewers,
+ * ball holder, chosen users and those mentioned in the description, and sends the `issue.created` webhook.
+ * `customFields` must already be checked with `mergeCustomFields`.
+ */
+export async function createIssue(
+  env: Env,
+  ctx: BackgroundContext,
+  user: AuthUser,
+  project: Pick<ProjectRow, 'id' | 'project_key'>,
+  body: CheckedIssueInput,
+  /** The site origin that links in notification mail point to. */
+  origin: string,
+  customFields: CustomFieldValues = {},
+  /** Start/due times validated by `resolveTimes`. */
+  times: Partial<Record<TimeField, string>> = {}
+): Promise<HydratedIssue<IssueRow>> {
+  const { created, plan } = await insertNewIssue(env, user, project, body, customFields, times);
+  const { issueKey, summary, description } = plan;
   const issueId = created.id;
-  const syncStmts = [
-    ...buildPeopleSyncStatements(
-      env.DB,
-      issueId,
-      {
-        assigneeIds: assigneeIds.length > 0 ? assigneeIds : undefined,
-        reviewerIds: reviewerIds.length > 0 ? reviewerIds : undefined,
-        ballHolderId: ballHolderId !== null ? ballHolderId : undefined,
-      },
-      now
-    ),
-  ];
-  if (syncStmts.length > 0) {
-    const [first, ...rest] = syncStmts;
-    await db.batch([first, ...rest]);
-  }
-
+  await refreshDiagramMentions(env, 'issue', issueId, user.id, origin);
   await upsertSearchIndex(env.DB, {
     entityType: 'issue',
     entityId: issueId,
@@ -907,29 +971,8 @@ export async function createIssue(
     userId: user.id,
   });
 
-  const notifyList: number[] = [...assigneeIds, ...reviewerIds];
-  if (ballHolderId !== null) notifyList.push(ballHolderId);
-  if (created.created_by) notifyList.push(created.created_by);
-  if (Array.isArray(body.notify_user_ids)) notifyList.push(...body.notify_user_ids.map(Number));
-  const mentioned = await resolveMentionUserIds(env.DB, `${summary}\n${description}`);
-  notifyList.push(...mentioned);
-  await notifyUsersAndEmail(env, ctx, {
-    userIds: notifyList,
-    sender: user,
-    origin,
-    projectId: project.id,
-    issueId,
-    issueKey,
-    summary,
-    description,
-    activityId,
-    reason: 'create',
-    mentionedIds: mentioned,
-    assignedIds: assigneeIds,
-    reviewerIds,
-    ballHolderId,
-  });
-
+  const explicit = Array.isArray(body.notify_user_ids) ? body.notify_user_ids.map(Number) : [];
+  await notifyNewIssue(env, ctx, user, project.id, issueId, activityId, origin, plan, explicit);
   dispatchProjectWebhooks(env, ctx, {
     projectId: project.id,
     event: 'issue.created',

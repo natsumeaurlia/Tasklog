@@ -100,6 +100,31 @@ const projectDeleted = proj('プロジェクトを削除');
  * listed here nor exempt below.
  */
 export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
+  'POST /api/diagrams': proj('図を作成', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'PATCH /api/diagrams/:id': proj('図の設定を更新', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/anchors': proj('図にアンカーを追加', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/blobs': proj('図のデータを保存', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/copy': proj('図を複製', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/preview': proj('図のプレビューを確定', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/restore': proj('図の版を復元', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/revisions': proj('図の版を保存', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'PATCH /api/diagram-spaces/:id': proj('図スペースの所有者を更新', (s) => numbered('図スペース', s.params.id)),
+  'POST /api/diagram-spaces': proj('共有スペースを作成', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'PUT /api/diagram-spaces/:id/members/:userId': proj('図のメンバー権限を更新', (s) =>
+    numbered('図', s.params.id ?? s.result?.diagram?.id)
+  ),
+  'DELETE /api/diagram-spaces/:id/members/:userId': proj('図のメンバー権限を削除', (s) =>
+    numbered('図', s.params.id ?? s.result?.diagram?.id)
+  ),
+  'POST /api/diagrams/:id/public-crops': proj('図の固定範囲を共有する', (s) => numbered('図', s.params.id)),
+  'DELETE /api/diagrams/:id/public-crops/:cropId': proj('図の公開範囲を取り消す', (s) => numbered('図', s.params.id)),
+  'POST /api/diagrams/:id/issues': issueEntry('図から課題を追加'),
+  'POST /api/diagrams/:id/links': proj('図に課題を関連付ける', (s) => numbered('図', s.params.id)),
+  'DELETE /api/diagrams/:id/links/:link': proj('図の関連付けを解除する', (s) => numbered('図', s.params.id)),
+  'POST /api/diagrams/:id/threads': proj('図に指摘を付ける', (s) => numbered('図', s.params.id)),
+  'POST /api/diagrams/:id/threads/:thread/messages': proj('図の指摘に返信する', (s) => numbered('図', s.params.id)),
+  'PATCH /api/diagrams/:id/threads/:thread': proj('図の指摘状態を更新する', (s) => numbered('図', s.params.id)),
+
   'POST /api/projects': proj('プロジェクトを作成'),
   'PATCH /api/projects/:key': projectUpdated,
   'DELETE /api/projects/:key': projectDeleted,
@@ -309,6 +334,7 @@ const NOT_FOUND_ONLY = 'only ever answers 404';
 
 /** State-changing routes the middleware does not log, each with the reason. */
 export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
+  'POST /api/diagrams/resolve': 'read-only batch: resolves previews without changing diagrams',
   'PATCH /api/org': RECORDS_ITS_OWN,
   'PATCH /api/space': RECORDS_ITS_OWN,
   'POST /api/org/scim-token': RECORDS_ITS_OWN,

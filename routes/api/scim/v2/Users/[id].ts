@@ -1,6 +1,7 @@
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { apiContext, rawParam } from '#server/context.ts';
+import { snapshotRooms } from '#server/diagrams/recheck.ts';
 import {
   deleteUser,
   findUser,
@@ -32,7 +33,9 @@ async function changeUser(c: CloudContext, read: (body: Record<string, unknown>)
   const body = await scimBody(request);
   const changes = body && read(body);
   if (!changes) return scimError(400, 'The request body is not a valid SCIM request.', 'invalidSyntax');
+  const refresh = changes.active === false && user.status === 'active' ? await snapshotRooms(apiContext(c), { user: user.id }) : undefined;
   const updated = await updateUser(env.DB, user, changes, request);
+  if (!(updated instanceof Response)) refresh?.();
   return updated instanceof Response ? updated : scimJson(userResource(updated, url.origin));
 }
 
@@ -50,5 +53,9 @@ export const PATCH = defineHandler((c) => changeUser(c, patchChanges));
 export const DELETE = defineHandler(async (c) => {
   const { denied, user } = await scimTarget(c);
   if (denied) return denied;
-  return (await deleteUser(c.env.DB, user, c.req.raw)) ?? new Response(null, { status: 204 });
+  const refresh = await snapshotRooms(apiContext(c), { user: user.id });
+  const error = await deleteUser(c.env.DB, user, c.req.raw);
+  if (error) return error;
+  refresh?.();
+  return new Response(null, { status: 204 });
 });

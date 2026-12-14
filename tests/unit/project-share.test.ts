@@ -253,7 +253,9 @@ describe('project share links', () => {
     await w.adminCall('POST', '/api/issues/TASK-1/watch');
     const view = await w.link();
     const paths = viewPaths(ids);
-    assert.deepEqual(Object.keys(paths), [...LINK_ROUTES]);
+    assert.deepEqual([...Object.keys(paths), 'GET /api/share/project/diagram-crops/:cropId'], [...LINK_ROUTES]);
+    // An existing project link without an explicitly published crop grants no image.
+    assert.equal((await view.call('GET', '/api/share/project/diagram-crops/c_00000000-0000-0000-0000-000000000000')).status, 404);
     const tables = (
       w.sqlite.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'rate_limits'").all() as { name: string }[]
     ).map(({ name }) => name);

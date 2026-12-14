@@ -1,0 +1,204 @@
+import { containsBounds } from '../../spec/diagrams/anchor.ts';
+import { copySelection, moveSelection, removeSelection } from '../../spec/diagrams/commands.ts';
+import { resolveEnd } from '../../spec/diagrams/geometry.ts';
+import { createId } from '../../spec/diagrams/scene.ts';
+import type { Box, End, Page, Point, Scene, Shape } from '../../spec/diagrams/scene.ts';
+import { add, center, rotate, subtract } from './editor-geometry.ts';
+import type { BoxShape, CreationTool, PageIndex } from './editor-geometry.ts';
+
+export const labels = {
+  rect: '長方形',
+  ellipse: '楕円',
+  diamond: 'ひし形',
+  text: 'テキスト',
+  note: '付箋',
+  pen: 'ペン',
+  image: '画像',
+  connector: 'コネクタ',
+  group: 'グループ',
+  frame: 'フレーム',
+} satisfies Record<Shape['kind'], string>;
+
+export function shapeName(shape: Shape) {
+  if (shape.kind === 'image') return shape.alt || labels.image;
+  return ('text' in shape && shape.text?.trim().slice(0, 64)) || labels[shape.kind];
+}
+
+export const newSize: Record<CreationTool, Point> = {
+  rect: [160, 80],
+  ellipse: [136, 88],
+  diamond: [144, 108],
+  text: [180, 48],
+  note: [144, 144],
+  frame: [480, 320],
+};
+
+export function createShape(kind: CreationTool, box: Box, parentId?: string): Extract<BoxShape, { kind: CreationTool }> {
+  const shape = { id: createId('e'), kind, box, ...(parentId ? { parentId } : {}) };
+  switch (kind) {
+    case 'note':
+      return { ...shape, style: { fill: '#fff1ab', stroke: '#665515', width: 1 } };
+    case 'frame':
+      return { ...shape, style: { stroke: '#94a3b8', width: 1, fontSize: 13, align: 'start' }, text: 'フレーム' };
+    case 'text':
+      return { ...shape, style: { width: 0, align: 'start' } };
+    default:
+      return shape;
+  }
+}
+
+export function insertShape(index: PageIndex, shape: Shape) {
+  const { page } = index;
+  if (shape.kind === 'frame') {
+    const wrapped = page.elements.map((item) =>
+      item.parentId === shape.parentId &&
+      !index.locked.has(item.id) &&
+      !index.hidden.has(item.id) &&
+      containsBounds(shape.box, index.boxes.get(item.id)!)
+        ? { ...item, parentId: shape.id }
+        : item
+    );
+    return { ...page, elements: [shape, ...wrapped] };
+  }
+  if (!shape.parentId && 'box' in shape) {
+    const frame = index
+      .query(shape.box)
+      .findLast((item) => item.kind === 'frame' && !item.rotation && !index.locked.has(item.id) && containsBounds(item.box, shape.box));
+    if (frame) return editPage(page, [{ ...shape, parentId: frame.id }]);
+  }
+  return editPage(page, [shape]);
+}
+
+export function updatePage(scene: Scene, page: Page): Scene {
+  return { ...scene, pages: scene.pages.map((p) => (p.id === page.id ? page : p)) };
+}
+
+export function editPage(page: Page, upserts: Shape[], remove: string[] = []): Page {
+  const byId = new Map(upserts.map((s) => [s.id, s]));
+  const removed = new Set(remove);
+  const elements: Shape[] = [];
+  for (const shape of page.elements) {
+    if (!removed.has(shape.id)) elements.push(byId.get(shape.id) ?? shape);
+    byId.delete(shape.id);
+  }
+  return { ...page, elements: elements.concat(Array.from(byId.values())) };
+}
+
+export function removeFrom(page: Page, ids: string[]) {
+  const cmd = removeSelection(page, ids);
+  return editPage(page, cmd.upsert, cmd.remove);
+}
+
+export function duplicatePage(source: Page): Page {
+  const ids = source.elements.map((s) => s.id);
+  return { id: createId('p'), name: source.name.slice(0, 94) + ' のコピー', elements: copySelection(source, ids, [0, 0]) };
+}
+
+export function topLevel(elements: Shape[]): string[] {
+  const ids = new Set(elements.map((s) => s.id));
+  return elements.filter((s) => !s.parentId || !ids.has(s.parentId)).map((s) => s.id);
+}
+
+export function makeGroup(index: PageIndex, ids: string[]) {
+  if (ids.length < 2) return;
+  const selected = new Set(ids);
+  const items = index.page.elements.filter((s) => selected.has(s.id));
+  const parentId = items[0].parentId;
+  if (!items.every((s) => s.parentId === parentId)) return;
+  for (const id of index.descendants(ids)) {
+    const item = index.byId.get(id)!;
+    if (item.kind === 'connector' && item.parentId === parentId) selected.add(item.id);
+  }
+  const group: Shape = { kind: 'group', id: createId('e'), box: index.bounds(selected), ...(parentId ? { parentId } : {}) };
+  const elements = index.page.elements.map((s) => (selected.has(s.id) ? { ...s, parentId: group.id } : s));
+  elements.splice(index.page.elements.indexOf(items[0]), 0, group);
+  return { page: { ...index.page, elements }, selected: [group.id] };
+}
+
+export function splitGroup(index: PageIndex, group: Shape) {
+  if (group.kind !== 'group' && group.kind !== 'frame') return;
+  const children = (index.children.get(group.id) ?? []).map((shape) => {
+    const next = { ...shape };
+    if (group.parentId) next.parentId = group.parentId;
+    else delete next.parentId;
+    return next;
+  });
+  const detach = (end: End): End => ('id' in end && end.id === group.id ? { point: resolveEnd(end, index.byId) } : end);
+  const changes = new Map(children.map((s) => [s.id, s]));
+  for (const id of index.links.get(group.id) ?? []) {
+    const shape = changes.get(id) ?? index.byId.get(id)!;
+    if (shape.kind === 'connector') changes.set(id, { ...shape, from: detach(shape.from), to: detach(shape.to) });
+  }
+  return { page: editPage(index.page, Array.from(changes.values()), [group.id]), selected: children.map((s) => s.id) };
+}
+
+export function reorder(index: PageIndex, ids: string[], front: boolean) {
+  const selected = index.descendants(ids);
+  const moved: Shape[] = [],
+    others: Shape[] = [];
+  for (const shape of index.page.elements) (selected.has(shape.id) ? moved : others).push(shape);
+  return { ...index.page, elements: front ? others.concat(moved) : moved.concat(others) };
+}
+
+export function align(index: PageIndex, ids: string[], axis: 0 | 1, factor: 0 | 0.5 | 1) {
+  const bounds = index.bounds(ids);
+  const changes: Shape[] = [];
+  for (const id of ids) {
+    const box = index.boxes.get(id)!;
+    const delta: Point = [0, 0];
+    delta[axis] = bounds[axis] - box[axis] + (bounds[axis + 2] - box[axis + 2]) * factor;
+    if (delta[axis]) changes.push(...moveSelection(index.page, [id], delta));
+  }
+  return editPage(index.page, changes);
+}
+
+// Vertices, waypoints and child boxes all use world coordinates. Resolve a
+// subtree once so a selected parent and child never compound a transform.
+export function transform(index: PageIndex, ids: Iterable<string>, source: Box, target: Box, degrees = 0): Shape[] {
+  const sx = target[2] / source[2],
+    sy = target[3] / source[3];
+  const origin = center(target);
+  const point = ([x, y]: Point): Point => rotate([target[0] + (x - source[0]) * sx, target[1] + (y - source[1]) * sy], origin, degrees);
+  const end = (e: End): End => ('point' in e ? { point: point(e.point) } : e);
+  const out: Shape[] = [];
+  for (const id of index.descendants(ids)) {
+    const shape = index.byId.get(id)!;
+    if (shape.kind === 'connector') out.push({ ...shape, from: end(shape.from), to: end(shape.to), via: shape.via.map(point) });
+    else if (shape.kind === 'pen') out.push({ ...shape, points: shape.points.map(point) });
+    else {
+      const [x, y] = point(center(shape.box));
+      const w = Math.max(0.01, shape.box[2] * sx),
+        h = Math.max(0.01, shape.box[3] * sy);
+      const next = { ...shape, box: [x - w / 2, y - h / 2, w, h] as Box };
+      if (degrees) next.rotation = ((next.rotation ?? 0) + degrees) % 360;
+      out.push(next);
+    }
+  }
+  return out;
+}
+
+export function noteGrid(text: string, start: Point) {
+  const rows = text.replace(/\r\n?/g, '\n').trimEnd().split('\n');
+  const cells: Shape[] = [];
+  for (const [i, row] of rows.entries())
+    for (const [j, label] of row.split('\t').entries()) {
+      if (!label.trim()) continue;
+      const [x, y] = add(start, [j * 160, i * 160]);
+      cells.push({ ...createShape('note', [x, y, 144, 144]), text: label });
+      if (cells.length > 500) throw new Error('付箋は一度に500枚まで貼り付けられます。');
+    }
+  return cells;
+}
+
+export function resizeCorner(box: Box, corner: number, position: Point, rotation = 0): Box {
+  const [x, y, w, h] = box;
+  const right = corner === 1 || corner === 2,
+    bottom = corner >= 2;
+  const opposite: Point = [right ? x : x + w, bottom ? y : y + h];
+  const fixed = rotate(opposite, center(box), rotation);
+  const [a, b] = subtract(rotate(position, fixed, -rotation), fixed);
+  const width = Math.max(4, right ? a : -a),
+    height = Math.max(4, bottom ? b : -b);
+  const nextCenter = rotate(add(fixed, [right ? width / 2 : -width / 2, bottom ? height / 2 : -height / 2]), fixed, rotation);
+  return [nextCenter[0] - width / 2, nextCenter[1] - height / 2, width, height];
+}

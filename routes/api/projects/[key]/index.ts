@@ -1,6 +1,7 @@
 import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
+import { snapshotRooms } from '#server/diagrams/recheck.ts';
 import { deleteStoredFiles } from '#server/files.ts';
 import { error, isValidHexColor, json, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { deleteProjectSearchIndex } from '#server/jp-search.ts';
@@ -131,6 +132,7 @@ export const PATCH = defineHandler(async (c) => {
   }
   let updated: ProjectRow | null = project;
   if (Object.keys(set).length > 0) {
+    const refresh = set.archived === 1 && !project.archived ? await snapshotRooms(apiContext(c), { project: project.id }) : undefined;
     const db = orm(env.DB);
     const [, [row = null]] = await db.batch([
       db
@@ -140,6 +142,7 @@ export const PATCH = defineHandler(async (c) => {
       db.select().from(projects).where(eq(projects.id, project.id)),
     ]);
     updated = row;
+    if (row) refresh?.();
   }
   return json({ project: updated });
 });
@@ -148,8 +151,10 @@ export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, project } = await requireProjectAdmin(c, 'NOT_FOUND');
   if (denied) return denied;
+  const refresh = await snapshotRooms(apiContext(c), { project: project.id });
   await deleteStoredFiles(env, 'project_id', project.id);
   await deleteProjectSearchIndex(env.DB, project.id);
   await orm(env.DB).delete(projects).where(eq(projects.id, project.id));
+  refresh?.();
   return json({ ok: true });
 });

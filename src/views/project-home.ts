@@ -1,4 +1,5 @@
 import { api, bindStarButtons, esc, formatDateShort, ICONS, openAiDrawer, safeColor, type ApiData } from '../api.ts';
+import { sharedCropImages } from '../diagrams/shared-crop-images.ts';
 import { ACT_FILTER_LABELS, bindActivityFilterMenu, renderActivityList, startFeedVisit } from './dashboard.ts';
 
 function renderBurndownSvg(burndown: ApiData): string {
@@ -119,6 +120,8 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
               <button type="button" class="btn-pill" id="ph-act-filter-btn">${ICONS.sliders} 表示設定</button>
             </div>
           </div>
+
+          ${sharedCropImages(data.diagram_crops)}
 
           <div class="ai-suggest-box">
             <div class="ai-suggest-title">

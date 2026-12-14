@@ -6,7 +6,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import { error } from './http.ts';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
-const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|projects\/[^/]+\/(files\/upload|import\/csv))$/;
+const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|diagrams\/[^/]+\/blobs|projects\/[^/]+\/(files\/upload|import\/csv))$/;
 /** Responses that carry a stored file rather than an app page, so they get no app CSP. */
 const ATTACHMENT_DOWNLOAD_RE = /^\/api\/(attachments\/[^/]+\/download|share\/files\/[^/]+\/items\/[^/]+)$/;
 const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;

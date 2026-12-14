@@ -2,6 +2,7 @@ import { eq } from 'drizzle-orm';
 import { randomHex, sha256Hex, verifyPassword } from './auth.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
+import { publicCropIds } from './diagrams/public-crop.ts';
 import { sanitizeDisplayName } from './email.ts';
 import { error, json, nowSql } from './http.ts';
 import { PRIORITY_MAP } from './issues.ts';
@@ -39,6 +40,7 @@ export interface ShareLinkMetadata {
 
 interface ActiveShareRow {
   id: number;
+  token_hash: string;
   issue_id: number;
   enabled: number;
   allow_comments: number;
@@ -212,7 +214,7 @@ async function resolveActiveShare(db: D1Database, rawParamValue: string): Promis
   const tokenHash = await sha256Hex(token);
   return db
     .prepare(
-      `SELECT l.id, l.issue_id, l.enabled, l.allow_comments, l.allow_approval,
+      `SELECT l.id, l.token_hash, l.issue_id, l.enabled, l.allow_comments, l.allow_approval,
               l.approval_status, l.approved_by_name, l.approved_at, l.approval_note,
               i.project_id, i.issue_key, i.summary, i.description, i.priority_id,
               i.start_date, i.due_date, i.start_time, i.due_time, i.assignee_id, i.created_by,
@@ -303,7 +305,7 @@ async function notifyShareStakeholders(
 }
 
 /** Public read view for a valid, enabled share token. Never exposes emails, internal notes, or private project data. */
-export async function handlePublicShareGet(db: D1Database, rawParamValue: string): Promise<Response> {
+export async function handlePublicShareGet(db: D1Database, rawParamValue: string, includeCrops = false): Promise<Response> {
   const link = await resolveActiveShare(db, rawParamValue);
   if (!link) return shareNotFound();
 
@@ -339,6 +341,7 @@ export async function handlePublicShareGet(db: D1Database, rawParamValue: string
       updated_at: link.issue_updated_at,
     },
     share: formatPublicShareState(link),
+    ...(includeCrops ? { diagram_crops: await publicCropIds(db, { kind: 'issue', tokenHash: link.token_hash }) } : {}),
     comments: commentRows.map((cm) => ({
       id: cm.id,
       author_name: cm.guest_author_name || cm.user_name || '担当者',

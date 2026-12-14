@@ -40,6 +40,9 @@ let ssoEnforced = false;
 /** This deployment can send mail, so a password reset link can reach its owner. */
 let passwordResetByMail = false;
 let setupTokenRequired = false;
+let diagramsEnabled = false;
+let diagramsRealtime = false;
+let disposeDiagrams: (() => void) | undefined;
 
 const AUTH_BRAND = `
   <div class="auth-brand">
@@ -525,6 +528,9 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         ...(proj.chart_enabled !== 0
           ? [{ id: 'gantt', label: 'ガントチャート', icon: ICONS.gantt, href: `/projects/${proj.project_key}/gantt` }]
           : []),
+        ...(diagramsEnabled && !state.user?.link
+          ? [{ id: 'diagrams', label: '図', icon: ICONS.grid, href: `/projects/${proj.project_key}/diagrams` }]
+          : []),
         { id: 'docs', label: 'ドキュメント', icon: ICONS.docs, href: `/projects/${proj.project_key}/docs` },
         ...(proj.wiki_enabled !== 0 ? [{ id: 'wiki', label: 'Wiki', icon: ICONS.wiki, href: `/projects/${proj.project_key}/wiki` }] : []),
         ...(proj.files_enabled !== 0
@@ -566,6 +572,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           </a>
           <a href="/" data-nav="/" class="topbar-nav-item ${location.pathname === '/' ? 'active' : ''}">ダッシュボード</a>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-projects-btn">プロジェクト</button></div>
+          ${diagramsEnabled && !state.user?.link ? '<a href="/diagrams" data-nav="/diagrams" class="topbar-nav-item">図</a>' : ''}
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-recent-btn">最近見た項目</button></div>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-filters-btn">フィルタ</button></div>
           <div style="position:relative;"><button type="button" class="topbar-plus-btn" id="nav-quick-add" title="課題・プロジェクトを追加" aria-label="クイック追加">${ICONS.plus}</button></div>
@@ -1465,6 +1472,8 @@ function takeReturnTo(): string | null {
 
 async function route() {
   const seq = ++navSeq;
+  disposeDiagrams?.();
+  disposeDiagrams = undefined;
   closeDropdowns();
   closeCommandPalette();
   if (mfaSetupRequired) {
@@ -1545,6 +1554,25 @@ async function route() {
       return;
     }
 
+    const diagramMatch = path.match(/^\/diagrams(?:\/([A-Za-z0-9_-]+)(\/edit)?)?$/);
+    if (diagramMatch) {
+      state.currentProject = null;
+      state.projectMeta = null;
+      const content = buildShell(null, null);
+      if (!diagramsEnabled) {
+        content.innerHTML = forbiddenHtml('この環境では図が無効になっています。');
+        return;
+      }
+      const { renderDiagrams } = await import('./views/diagrams.ts');
+      if (seq !== navSeq) return;
+      disposeDiagrams = renderDiagrams(content, {
+        id: diagramMatch[1],
+        edit: Boolean(diagramMatch[2]),
+        realtime: diagramsRealtime,
+      });
+      return;
+    }
+
     // 3. Space Settings
     if (path === '/space-settings') {
       state.currentProject = null;
@@ -1618,6 +1646,7 @@ async function route() {
         board: 'board',
         gantt: 'gantt',
         docs: 'docs',
+        diagrams: 'diagrams',
         wiki: 'wiki',
         files: 'files',
         git: 'git',
@@ -1626,7 +1655,18 @@ async function route() {
       const content = buildShell(meta, sidebarMap[section] || 'home', { flush: section === 'settings' });
 
       const disabledFeature = { gantt: 'chart', wiki: 'wiki', files: 'files', git: 'git' }[section];
-      if (disabledFeature && meta.project[`${disabledFeature}_enabled`] === 0) {
+      if (section === 'diagrams') {
+        if (!diagramsEnabled) {
+          content.innerHTML = forbiddenHtml('この環境では図が無効になっています。');
+          return;
+        }
+        const { renderDiagrams } = await import('./views/diagrams.ts');
+        if (seq !== navSeq) return;
+        disposeDiagrams = renderDiagrams(content, {
+          project: { key: projKey, id: Number(meta.project.id), name: String(meta.project.name) },
+          realtime: diagramsRealtime,
+        });
+      } else if (disabledFeature && meta.project[`${disabledFeature}_enabled`] === 0) {
         content.innerHTML = forbiddenHtml('この機能はプロジェクト設定で使用しない設定になっています。');
       } else if (section === 'settings' && !canManageProject(meta.project)) {
         content.innerHTML = forbiddenHtml('プロジェクト設定はプロジェクト管理者のみ変更できます。');
@@ -1674,6 +1714,9 @@ async function bootstrap() {
     state.space = me.space;
     state.user = me.user;
     state.serverBuild = me.build ?? null;
+    diagramsEnabled = me.diagramsEnabled === true;
+    state.diagramsEnabled = diagramsEnabled && !state.user?.link;
+    diagramsRealtime = me.diagramsRealtime === true;
     state.canUpdate = !!me.canUpdate;
     state.needsSetup = me.needsSetup;
     state.ssoEnabled = !!me.ssoEnabled;

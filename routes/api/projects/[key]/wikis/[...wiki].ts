@@ -1,3 +1,4 @@
+import { refreshDiagramMentions } from '#server/diagrams/mentions.ts';
 import { and, count, desc, eq, getTableColumns, inArray, ne, notInArray, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
@@ -235,6 +236,7 @@ export const PATCH = defineHandler(async (c) => {
     updatedAt: now,
     isInternal: updated.is_internal ? 1 : 0,
   });
+  await refreshDiagramMentions(env, 'wiki', updated.id, user.id, new URL(request.url).origin);
   return json({ wiki: { ...updated, tags: nextTags } });
 });
 

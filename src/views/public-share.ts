@@ -1,6 +1,7 @@
 import '../css/share.css';
 import { api, avatarHtml, esc, formatDateWithTime, formatDateTime, ICONS, safeColor, toast } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
+import { sharedCropImages } from '../diagrams/shared-crop-images.ts';
 import { renderMarkdown } from '../markdown.ts';
 
 const AUTHOR_STORAGE_KEY = 'tasklog_share_author_name';
@@ -118,7 +119,7 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
               ${cm.is_client ? '<span class="client-author-badge">クライアント</span>' : ''}
               <span class="text-xs text-muted" style="margin-left:auto;">${esc(formatDateTime(cm.created_at))}</span>
             </div>
-            <div class="md-body">${renderMarkdown(cm.content)}</div>
+            <div class="md-body">${renderMarkdown(cm.content, { hidePrivateDiagrams: true })}</div>
           </div>
         `
           )
@@ -158,7 +159,8 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
               <span>期限日: <strong>${esc(formatDateWithTime(issue.due_date, issue.due_time) || '未設定')}</strong></span>
             </div>
 
-            <div class="md-body">${renderMarkdown(issue.description || '（詳細は入力されていません）')}</div>
+            <div class="md-body">${renderMarkdown(issue.description || '（詳細は入力されていません）', { hidePrivateDiagrams: true })}</div>
+            ${sharedCropImages(data.diagram_crops, token)}
           </section>
 
           ${

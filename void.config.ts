@@ -1,5 +1,7 @@
 import { defineConfig } from 'void/config';
 
+// The SQLite class belongs to a separate private Worker. A default build has no room resources.
+const roomWorker = process.env.TASKLOG_DIAGRAM_ROOM_WORKER;
 export default defineConfig({
   inference: {
     bindings: { db: true, storage: true, ai: true },
@@ -30,6 +32,11 @@ export default defineConfig({
   },
   cloudflare: {
     name: 'tasklog',
+    ...(roomWorker
+      ? {
+          durable_objects: { bindings: [{ name: 'DIAGRAM_ROOMS', class_name: 'DiagramRoom', script_name: roomWorker }] },
+        }
+      : {}),
     // To deploy onto a D1 database and an R2 bucket you made yourself, bind them here.
     // Without these, `void deploy` provisions new ones.
     // d1_databases: [

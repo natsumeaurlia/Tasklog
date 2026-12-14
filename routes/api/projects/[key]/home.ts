@@ -3,6 +3,8 @@ import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
+import { diagramsEnabled } from '#server/diagrams/access.ts';
+import { publicCropIds } from '#server/diagrams/public-crop.ts';
 import { json, safeJsonParse } from '#server/http.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { isGuestRole, requireProject } from '#server/projects.ts';
@@ -260,6 +262,9 @@ export const GET = defineHandler(async (c) => {
     categoryStats,
     uncategorized,
     members: user.link ? [] : (membersRes.results as HomeMember[]),
+    ...(user.link && diagramsEnabled(env)
+      ? { diagram_crops: await publicCropIds(env.DB, { kind: 'project', id: user.link.id, projectId: project.id }) }
+      : {}),
     burndown,
     activities: (activitiesRes.results as ActivityFeedRow[]).map((a) => ({
       ...a,

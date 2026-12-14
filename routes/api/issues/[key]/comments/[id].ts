@@ -1,3 +1,4 @@
+import { refreshDiagramMentions } from '#server/diagrams/mentions.ts';
 import { eq } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { defineHandler } from 'void';
@@ -43,6 +44,8 @@ export const PATCH = defineHandler(async (c) => {
     .set({ content: String(body.content || ''), updated_at: nowSql() })
     .where(eq(issueComments.id, comment.id))
     .run();
+  const currentUser = c.get('currentUser');
+  if (currentUser) await refreshDiagramMentions(env, 'comment', comment.id, currentUser.id, new URL(request.url).origin);
   await reindexIssue(env.DB, comment.issue_id);
   return json({ ok: true });
 });

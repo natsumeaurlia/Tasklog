@@ -591,6 +591,32 @@ describe('tasklog deploy', () => {
     }
   });
 
+  it('preserves an existing external DiagramRoom without migrating the app or guessing an unrecognized binding', async () => {
+    const room = {
+      name: 'DIAGRAM_ROOMS',
+      type: 'durable_object_namespace',
+      class_name: 'DiagramRoom',
+      script_name: 'tasklog-private-rooms',
+    };
+    const updated = await deploy(['--yes'], { wrangler: existing([...TASKLOG_BINDINGS, room]) });
+    assert.equal(updated.code, 0);
+    const config = updated.calls.find((call) => call.command === UPLOAD)!.config;
+    assert.deepEqual(config.durable_objects, {
+      bindings: [{ name: room.name, class_name: room.class_name, script_name: room.script_name }],
+    });
+    assert.equal(config.migrations, undefined);
+    for (const other of [
+      { ...room, class_name: 'Other' },
+      { ...room, script_name: '' },
+      { ...room, script_name: 'tasklog' },
+      { ...room, environment: 'staging' },
+    ]) {
+      const rejected = await deploy(['--yes'], { wrangler: existing([...TASKLOG_BINDINGS, other]) });
+      assert.equal(rejected.code, 1);
+      assert.ok(!rejected.calls.some((call) => call.command === UPLOAD));
+    }
+  });
+
   it('goes by what it sends, not by what the build names', async () => {
     const wider = path.join(scratch, 'wider');
     fs.cpSync(server, wider, { recursive: true });

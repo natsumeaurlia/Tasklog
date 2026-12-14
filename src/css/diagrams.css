@@ -1,0 +1,105 @@
+.diagrams-page {
+  max-width: 1440px;
+  margin-inline: auto;
+  padding: 1rem;
+}
+
+.diagrams-header,
+.diagrams-bar,
+.diagrams-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.diagrams-header {
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}
+
+.diagrams-header h1 {
+  margin-block: 0.25rem;
+}
+
+.diagrams-file {
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  position: absolute;
+}
+
+.diagrams-bar input,
+.diagrams-header input {
+  max-width: 17rem;
+}
+
+.diagram-list {
+  margin-top: 0.85rem;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.diagram-list-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.7rem;
+  border: 1px solid currentColor;
+  border-radius: 0.4rem;
+}
+
+.diagram-stage {
+  min-height: 420px;
+  height: min(76vh, 920px);
+}
+
+.diagram-preview {
+  overflow: auto;
+  text-align: center;
+  padding: 1rem;
+}
+
+.diagram-preview img {
+  width: auto;
+  max-width: 100%;
+  object-fit: contain;
+}
+
+.diagram-notice {
+  min-height: 1.5em;
+}
+
+@media (max-width: 768px) {
+  .diagram-stage {
+    height: 68dvh;
+  }
+}
+
+@media print {
+  body:has(.diagram-preview img) .topbar,
+  body:has(.diagram-preview img) .project-sidebar,
+  body:has(.diagram-preview img) .diagrams-bar,
+  body:has(.diagram-preview img) .diagrams-pages {
+    display: none;
+  }
+
+  .diagram-preview img {
+    max-height: 85vh;
+  }
+}
+
+.diagrams-compare {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 0.75rem;
+}
+
+.diagrams-compare figure {
+  margin: 0;
+}
+
+.diagrams-compare img {
+  max-width: 100%;
+  height: auto;
+}

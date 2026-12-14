@@ -65,7 +65,7 @@ export const ANY_CATEGORY_SQL =
 // The SELECTs of the two functions below fill the table by position: the columns in the order schema.ts declares them.
 
 /** To batch with the insert of the issue `issueKey`. A category deleted meanwhile fails the batch on its foreign key. */
-export function insertCategoriesOfNewIssue(d1: D1Database, issueKey: string, others: readonly number[]): BatchItem<'sqlite'> {
+export function insertCategoriesOfNewIssue(d1: D1Database, issueKey: string, others: readonly number[]) {
   return orm(d1)
     .insert(issueCategories)
     .select(sql`SELECT issues.id, value FROM issues, json_each(${JSON.stringify(others)}) WHERE issue_key = ${issueKey}`);

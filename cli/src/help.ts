@@ -6,6 +6,7 @@ import { displayWidth } from './output.ts';
 
 /** What each command noun manages, in the order the overview lists them. */
 export const NOUNS: Readonly<Record<string, string>> = {
+  diagram: '図',
   issue: '課題',
   project: 'プロジェクト',
   wiki: 'Wiki',

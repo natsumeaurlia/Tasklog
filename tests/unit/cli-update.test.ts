@@ -75,6 +75,7 @@ const archive = JSON.stringify({
 const answer = (result: unknown) => Response.json({ success: true, result });
 const noop = async () => {};
 type Failure =
+  | 'rooms'
   | 'patches'
   | 'unsigned'
   | 'withdrawn'
@@ -119,6 +120,7 @@ async function fixture(failure?: Failure) {
     integrity: await digest(new TextEncoder().encode(archive)),
   });
   const signature = sign(null, Buffer.from(payload), privateKey).toString('base64');
+  const room = { name: 'DIAGRAM_ROOMS', type: 'durable_object_namespace', class_name: 'DiagramRoom', script_name: 'private-rooms' };
   let current = 'original';
   let checkedUpload = false;
   let approved = false;
@@ -161,7 +163,16 @@ async function fixture(failure?: Failure) {
       }
       if (uploads && url.endsWith('/versions/original')) checkedUpload = true;
       if (url.includes('/versions/'))
-        return answer({ resources: { bindings: failure === 'drift' ? [...bindings, { name: 'OTHER', type: 'kv_namespace' }] : bindings } });
+        return answer({
+          resources: {
+            bindings:
+              failure === 'drift'
+                ? [...bindings, { name: 'OTHER', type: 'kv_namespace' }]
+                : failure === 'rooms'
+                  ? [...bindings, room]
+                  : bindings,
+          },
+        });
       if (url.endsWith('/assets-upload-session')) return answer({ jwt: failure === 'single' ? single : 'session', buckets: [['hash']] });
       if (url.endsWith('/versions?bindings_inherit=strict')) {
         uploads++;
@@ -169,6 +180,11 @@ async function fixture(failure?: Failure) {
         const metadata = parseJsonText(form.get('metadata'));
         assert.equal(metadata.assets.jwt, 'complete');
         assert.ok(metadata.keep_bindings.includes('secret_text'));
+        if (failure === 'rooms')
+          assert.deepEqual(
+            metadata.bindings.find((b: { name: string }) => b.name === room.name),
+            room
+          );
         assert.equal(await (form.get('index.js') as Blob).text(), after.buildId);
         if (failure === 'cutover') sqlite.exec('DELETE FROM sessions');
         if (failure === 'changed') current = 'other';
@@ -255,6 +271,14 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.job().status, 'done');
     assert.equal(f.installed().worker_version, 'uploaded');
     assert.equal(f.installed().candidate_id, null);
+    assert.deepEqual(f.switches, ['uploaded']);
+  });
+  it('keeps the verified external DiagramRoom on a one-click update', async () => {
+    const f = await fixture('rooms');
+    await f.run();
+    await f.approve();
+    await f.run();
+    assert.equal(f.uploads(), 1);
     assert.deepEqual(f.switches, ['uploaded']);
   });
   it('skips unsigned and incompatible newer patches, then keeps the approved release pinned', async () => {

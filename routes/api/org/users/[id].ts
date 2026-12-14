@@ -5,6 +5,8 @@ import { sendSignupApprovedEmail } from '#server/account-email.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAdmin } from '#server/auth.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
+import { ownsDiagramSpace } from '#server/diagrams/access.ts';
+import { snapshotRooms } from '#server/diagrams/recheck.ts';
 import { describeMailResult } from '#server/email.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
@@ -62,10 +64,12 @@ export const PATCH = defineHandler(async (c) => {
     }
   }
   if (body.role && ['admin', 'member', 'guest'].includes(body.role)) {
+    const refresh = await snapshotRooms(apiContext(c), { user: targetId });
     const roleRes = await env.DB.prepare('UPDATE users SET role = ?, updated_at = ? WHERE id = ? AND import_staging = 0')
       .bind(body.role, nowSql(), targetId)
       .run();
     if (roleRes.meta.changes) {
+      refresh?.();
       if (body.role === 'guest') {
         // A guest is at most a project member. Left stored, the administrator role would come back if the user is made a member again.
         await env.DB.prepare("UPDATE project_members SET role = 'member' WHERE user_id = ? AND role = 'admin'").bind(targetId).run();
@@ -97,7 +101,11 @@ export const DELETE = defineHandler(async (c) => {
     .bind(targetId)
     .first<Pick<UserRow, 'email'>>();
   if (!target) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
+  if (await ownsDiagramSpace(env.DB, targetId))
+    return error('このユーザーが所有する図のスペースを先に移管してください', 409, 'DIAGRAM_SPACE_OWNER');
+  const refresh = await snapshotRooms(apiContext(c), { user: targetId });
   await deleteUserRow(env.DB, targetId);
+  refresh?.();
   await recordAuditLog(env.DB, { user, action: 'ユーザーを削除', category: 'user', target: target.email, request });
   return json({ ok: true });
 });

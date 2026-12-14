@@ -1,6 +1,7 @@
 import { BUILD } from '../spec/build.ts';
 import { updateOperator } from './updates.ts';
 import { count, eq, sql } from 'drizzle-orm';
+import { diagramsEnabled } from './diagrams/access.ts';
 import { aiAvailable } from './ai.ts';
 import { accountPolicyFromOrg } from './auth.ts';
 import type { ApiContext } from './context.ts';
@@ -28,8 +29,11 @@ export const AVATAR_COLORS = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D633
 /** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 /** Deletes a user. `projects.created_by` is the one reference to users without ON DELETE, so it is cleared first. */
 export async function deleteUserRow(db: D1Database, userId: number): Promise<void> {
-  await orm(db).update(projects).set({ created_by: null }).where(eq(projects.created_by, userId));
-  await orm(db).delete(users).where(eq(users.id, userId));
+  const database = orm(db);
+  await database.batch([
+    database.update(projects).set({ created_by: null }).where(eq(projects.created_by, userId)),
+    database.delete(users).where(eq(users.id, userId)),
+  ]);
 }
 
 export async function bootstrapResponse({
@@ -92,6 +96,8 @@ export async function bootstrapResponse({
     ssoEnabled: !!sso,
     ssoProviderName: sso?.sso_provider_name || 'SSO',
     aiAvailable: aiAvailable(env, org),
+    diagramsEnabled: diagramsEnabled(env),
+    diagramsRealtime: env.DIAGRAMS_MODE === 'room' || env.DIAGRAMS_REALTIME === '1' || env.DIAGRAMS_REALTIME === 'true',
     importProjectGuest: true,
     unreadNotifications,
     pendingUsers,

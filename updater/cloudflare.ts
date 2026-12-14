@@ -1,3 +1,4 @@
+import { existingDiagramRoom, type DiagramRoomBinding } from '../spec/diagrams/room-binding.ts';
 import type { Bundle, Target } from './types.ts';
 
 interface Binding {
@@ -43,10 +44,14 @@ export function cloudflare(target: Target, token: string) {
     if (versions.length !== 1 || versions[0].percentage !== 100 || !versions[0].version_id) throw new Error('Expected a single deployment');
     return versions[0].version_id;
   }
+  let verifiedRoom: DiagramRoomBinding | undefined;
+  let checked = false;
   async function checkBindings(id: string) {
     const {
       resources: { bindings },
     } = await request<{ resources: { bindings: Binding[] } }>(script + '/versions/' + encodeURIComponent(id));
+    const room = existingDiagramRoom(bindings, target.name);
+    if (checked && room?.script_name !== verifiedRoom?.script_name) throw new Error('Diagram room binding changed');
     const db = bindings.find((b) => b.name === 'DB' && b.type === 'd1');
     const storage = bindings.find((b) => b.name === 'STORAGE' && b.type === 'r2_bucket');
     const model = bindings.find((b) => b.name === 'WORKERS_AI_MODEL' && b.type === 'plain_text');
@@ -63,12 +68,15 @@ export function cloudflare(target: Target, token: string) {
           !['plain_text', 'json', 'secret_text', 'secret_key'].includes(b.type) &&
           b !== db &&
           b !== storage &&
+          !(room && b.name === room.name && b.type === room.type) &&
           !(b.name === 'AI' && b.type === 'ai') &&
           !(b.name === 'ASSETS' && b.type === 'assets') &&
           !(b.name === 'TASKLOG_VERSION_METADATA' && b.type === 'version_metadata')
       )
     )
       throw new Error('Worker bindings differ from the registered installation');
+    verifiedRoom = room;
+    checked = true;
   }
   async function check(id: string) {
     await checkBindings(id);
@@ -112,6 +120,7 @@ export function cloudflare(target: Target, token: string) {
         compatibility_flags: bundle.compatibility_flags,
         keep_bindings: ['plain_text', 'json', 'secret_text', 'secret_key'],
         bindings: [
+          ...(verifiedRoom ? [verifiedRoom] : []),
           { name: 'TASKLOG_VERSION_METADATA', type: 'version_metadata' },
           { name: 'DB', type: 'd1', id: target.database },
           { name: 'STORAGE', type: 'r2_bucket', bucket_name: target.bucket, jurisdiction: target.jurisdiction },

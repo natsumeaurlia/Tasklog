@@ -1,4 +1,5 @@
 import { marked } from 'marked';
+import { diagramRefs, parseDiagramLink } from '../spec/diagrams/markdown.ts';
 import DOMPurify from 'dompurify';
 import { api, asText, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
 import { isImeComposing } from './ime.ts';
@@ -46,6 +47,11 @@ export function drawDiagram(code: Element, load = () => import('./mermaid-diagra
 
 if (typeof document !== 'undefined') {
   new MutationObserver(() => {
+    if (state.diagramsEnabled && document.querySelector('[data-tasklog-diagram-src]:not([data-tasklog-diagram-observed])')) {
+      void import('./diagrams/embeds.ts')
+        .then(({ observeDiagramEmbeds }) => observeDiagramEmbeds(document))
+        .catch((e: unknown) => console.error('図の表示を開始できません', e));
+    }
     for (const code of document.querySelectorAll('code.language-mermaid')) {
       code.classList.remove('language-mermaid');
       void drawDiagram(code);
@@ -103,7 +109,13 @@ function blockExternalImages(root: DocumentFragment) {
   root.querySelectorAll('code.language-mermaid').forEach((code) => code.removeAttribute('class'));
 }
 
-function renderInnerMarkdown(text: string, allowExternalImages: boolean, dom: MarkdownDom | null): string {
+function renderInnerMarkdown(
+  text: string,
+  allowExternalImages: boolean,
+  dom: MarkdownDom | null,
+  allowDiagrams: boolean,
+  hidePrivateDiagrams: boolean
+): string {
   let html = marked.parse(text) as string;
   // Auto-link issue keys (e.g. TASK-12) and @mentions in text outside of HTML tags/attributes. Whole
   // `<a>` elements are matched first and kept as they are, so a link's own text never gets a link nested in it.
@@ -123,7 +135,38 @@ function renderInnerMarkdown(text: string, allowExternalImages: boolean, dom: Ma
     if (!nav.startsWith('/') || nav.startsWith('//')) el.removeAttribute('data-nav');
   });
   if (!allowExternalImages) blockExternalImages(tpl.content);
+  if (hidePrivateDiagrams || state.user?.link) {
+    for (const link of tpl.content.querySelectorAll<HTMLAnchorElement>('a[href]')) {
+      const href = link.getAttribute('href') ?? '';
+      try {
+        const local = new URL(href, dom.document.location.origin);
+        if (local.origin === dom.document.location.origin && local.pathname.startsWith('/diagrams/'))
+          link.replaceWith(dom.document.createTextNode('（非公開の図）'));
+      } catch (e) {
+        if (!(e instanceof TypeError)) throw e;
+      }
+    }
+  }
   restrictMediaToOwnOrigin(tpl.content);
+  if (allowDiagrams && text.includes('/diagrams/')) {
+    const origin = dom.document.location.origin;
+    if (origin !== 'null') {
+      const allowed = diagramRefs(text, origin).filter((ref) => ref.view === 'embed');
+      for (const p of tpl.content.querySelectorAll<HTMLElement>('p')) {
+        const child = p.firstChild;
+        if (p.childNodes.length !== 1 || child?.nodeName !== 'A' || p.closest('blockquote, pre')) continue;
+        const href = (child as Element).getAttribute('href') ?? '';
+        const ref = parseDiagramLink(href, origin);
+        if (ref?.view !== 'embed') continue;
+        const match = allowed.findIndex(
+          (candidate) => candidate.id === ref.id && candidate.anchor_id === ref.anchor_id && candidate.rev === ref.rev
+        );
+        if (match < 0) continue;
+        allowed.splice(match, 1);
+        p.dataset.tasklogDiagramSrc = href;
+      }
+    }
+  }
   return tpl.innerHTML;
 }
 
@@ -136,7 +179,12 @@ function renderInnerMarkdown(text: string, allowExternalImages: boolean, dom: Ma
  */
 export function renderMarkdown(
   raw: unknown,
-  { allowExternalImages = true, dom = pageDom() }: { allowExternalImages?: boolean; dom?: MarkdownDom | null } = {}
+  {
+    allowExternalImages = true,
+    dom = pageDom(),
+    diagrams = false,
+    hidePrivateDiagrams = false,
+  }: { allowExternalImages?: boolean; dom?: MarkdownDom | null; diagrams?: boolean; hidePrivateDiagrams?: boolean } = {}
 ): string {
   if (!raw) return '<p class="text-muted">（記述なし）</p>';
   const normalized = asText(raw).replace(/\r\n/g, '\n');
@@ -147,14 +195,14 @@ export function renderMarkdown(
   const withPlaceholders = normalized.replace(/:::details\s*(.*)\n([\s\S]*?):::/g, (_, title, body) => {
     const idx = detailBlocks.length;
     detailBlocks.push(
-      `<details class="fold-toggle"><summary>${esc(title.trim() || '詳細を表示')}</summary><div class="fold-toggle-body">${renderInnerMarkdown(body.trim(), allowExternalImages, dom)}</div></details>`
+      `<details class="fold-toggle"><summary>${esc(title.trim() || '詳細を表示')}</summary><div class="fold-toggle-body">${renderInnerMarkdown(body.trim(), allowExternalImages, dom, diagrams && state.diagramsEnabled, hidePrivateDiagrams)}</div></details>`
     );
     return `\n\n${placeholder}${idx}END\n\n`;
   });
 
   // One pass, so a block is never searched again once it is in place. A function, because a replacement
   // string would expand `$'` and `$&` written in the block after it was sanitized.
-  return renderInnerMarkdown(withPlaceholders, allowExternalImages, dom).replace(
+  return renderInnerMarkdown(withPlaceholders, allowExternalImages, dom, diagrams && state.diagramsEnabled, hidePrivateDiagrams).replace(
     new RegExp(`<p>${placeholder}(\\d+)END</p>|${placeholder}(\\d+)END`, 'g'),
     (_, a?: string, b?: string) => detailBlocks[Number(a ?? b)]
   );
@@ -383,6 +431,7 @@ export function renderMarkdownToolbarHtml(prefix = 'md', { mention = true, showP
         ${mention ? '<button type="button" class="md-tool-btn" data-md-act="mention" title="メンバーにメンション (@)">@</button>' : ''}
         <button type="button" class="md-tool-btn" data-md-act="image" title="画像・ファイルをアップロード挿入（コピペ/D&Dも対応）">${ICONS.image}</button>
         <input type="file" id="${prefix}-inline-upload" style="display:none;" multiple />
+        ${state.diagramsEnabled ? '<button type="button" class="md-tool-btn" data-md-act="diagram" title="図を挿入">図</button>' : ''}
         <button type="button" class="md-tool-btn" data-md-act="toggle" title="折りたたみトグル (:::details)">${ICONS.sliders}</button>
       </div>
       <div class="md-toolbar-group">
@@ -476,7 +525,13 @@ export function bindMarkdownToolbar(
       const act = btn.dataset.mdAct!;
       if (act === 'image') fileIn?.click();
       else if (act === 'mention') mentionCtrl.openPicker();
-      else {
+      else if (act === 'diagram' && state.diagramsEnabled) {
+        void import('./diagrams/picker.ts')
+          .then(({ openDiagramPicker }) => {
+            if (ta.isConnected) openDiagramPicker(projectKey, prefix === 'cm', (value) => insertMarkdownSyntax(ta, value));
+          })
+          .catch((e: unknown) => toast(e instanceof Error ? e.message : '図の一覧を開けません', 'error'));
+      } else {
         const pair = MD_ACTIONS[act];
         if (pair) insertMarkdownSyntax(ta, pair[0], pair[1]);
       }
