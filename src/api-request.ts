@@ -12,6 +12,7 @@ export interface ApiOptions {
   method?: string;
   headers?: Record<string, string>;
   body?: unknown;
+  signal?: AbortSignal;
 }
 
 export async function api(path: string, options: ApiOptions = {}): Promise<ApiData> {
@@ -19,6 +20,7 @@ export async function api(path: string, options: ApiOptions = {}): Promise<ApiDa
     method: options.method || 'GET',
     headers: { ...options.headers },
     credentials: 'same-origin',
+    signal: options.signal,
   };
   if (options.body !== undefined && !(options.body instanceof FormData)) {
     opts.headers['Content-Type'] = 'application/json';

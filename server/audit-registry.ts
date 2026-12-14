@@ -336,6 +336,8 @@ const NOT_FOUND_ONLY = 'only ever answers 404';
 
 /** State-changing routes the middleware does not log, each with the reason. */
 export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
+  'PUT /api/diagrams/:id/subscription': 'personal bookkeeping: subscribes the current user only',
+  'PATCH /api/diagrams/:id/subscription': 'personal bookkeeping: marks revisions read for the current user only',
   'POST /api/diagrams/resolve': 'read-only batch: resolves previews without changing diagrams',
   'PATCH /api/org': RECORDS_ITS_OWN,
   'PATCH /api/space': RECORDS_ITS_OWN,

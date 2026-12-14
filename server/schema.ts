@@ -721,6 +721,24 @@ export const diagrams = sqliteTable(
   ]
 );
 
+export const diagramWatchers = sqliteTable(
+  'diagram_watchers',
+  {
+    user_id: integer()
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    diagram_id: text()
+      .notNull()
+      .references(() => diagrams.id, { onDelete: 'cascade' }),
+    seen_rev: integer().notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.user_id, t.diagram_id] }),
+    index('dw_diagram').on(t.diagram_id),
+    check('seen_revision', sql`${t.seen_rev}>=0`),
+  ]
+);
+
 export const diagramRevisions = sqliteTable(
   'diagram_revisions',
   {

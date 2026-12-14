@@ -164,6 +164,17 @@ const DIAGRAM_PARAMS: Fields = { diagram: reqStr('図のID') };
 
 const SECTIONS = [
   section('diagram', '図', '閲覧権限のある図を一覧・詳細・履歴から確認する。', [
+    get('diagram.updates', '/api/diagrams/updates', '購読中の図の未読更新を確認する', { access: 'session' }),
+    put('diagram.subscription', DIAGRAM + '/subscription', '図の更新購読を設定する', {
+      access: 'session',
+      params: DIAGRAM_PARAMS,
+      body: { subscribed: bool('購読する。false は解除', { required: true }) },
+    }),
+    patch('diagram.updatesRead', DIAGRAM + '/subscription', '購読中の図の指定版までを既読にする', {
+      access: 'session',
+      params: DIAGRAM_PARAMS,
+      body: { through_rev: reqInt('既読にする確定版') },
+    }),
     post('diagram.reserve', '/api/diagrams', '図の下書きIDを発行する', {
       body: {
         title: reqStr('図の名前'),
@@ -177,7 +188,9 @@ const SECTIONS = [
     post('diagram.resolve', '/api/diagrams/resolve', '閲覧可能な図の表示情報を最大50件解決する', {
       body: { items: f('object[]', '図ID・アンカー・版の参照') },
     }),
-    get('diagram.spaceList', '/api/diagram-spaces', '閲覧可能な図の共有先を一覧する'),
+    get('diagram.spaceList', '/api/diagram-spaces', '閲覧可能な図の共有先を一覧する', {
+      query: { copy_targets: int('1で複製可能なプロジェクトも含める') },
+    }),
     post('diagram.spaceCreate', '/api/diagram-spaces', 'チーム用の図スペースを作成する', { body: { name: reqStr('スペース名') } }),
     patch('diagram.spaceTransfer', '/api/diagram-spaces/{space}', '図スペースの所有者を変更する', {
       params: { space: reqStr('スペースID') },
@@ -189,6 +202,7 @@ const SECTIONS = [
     }),
     get('diagram.projectList', PJ + '/diagrams', 'プロジェクトの図を一覧する', {
       params: P,
+      query: { cursor: str('続きのカーソル'), limit: int('件数上限') },
       cli: 'diagram project-list',
       tool: 'tasklog_project_diagrams',
     }),
@@ -228,7 +242,12 @@ const SECTIONS = [
     }),
     post('diagram.copy', DIAGRAM + '/copy', '図を別の原本として複製する', {
       params: DIAGRAM_PARAMS,
-      body: { rev: int('版'), title: str('新しい図の名前'), destination_space_id: str('複製先のID') },
+      body: {
+        rev: reqInt('版'),
+        title: reqStr('新しい図の名前'),
+        destination_space_id: str('複製先のID'),
+        destination_project_id: int('複製先のプロジェクトID'),
+      },
     }),
     post('diagram.anchor', DIAGRAM + '/anchors', 'ページ・要素・範囲の参照を確定する', {
       params: DIAGRAM_PARAMS,
@@ -360,7 +379,7 @@ const SECTIONS = [
       cli: 'diagram issues',
       tool: 'tasklog_diagram_issues',
       params: DIAGRAM_PARAMS,
-      query: { anchor_id: str('図の対象ID'), status_id: int('状態ID'), assignee_id: int('担当者ID') },
+      query: { anchor_id: str('図の対象ID'), status_id: int('状態ID'), assignee_id: int('担当者ID'), cursor: str('続きのカーソル') },
       list: ls('items', 'issue_key', 'summary', 'status_name', 'due_date'),
     }),
   ]),

@@ -49,6 +49,7 @@ export interface DiagramDetail {
   revision: DiagramRevision | null;
   pages: PreviewPage[];
   drawio_editor?: { actor_id: number };
+  seen_rev?: number | null;
   capabilities: { can_edit: boolean; can_comment: boolean; can_manage: boolean; can_read_source: boolean };
   write_mode?: 'single' | 'room';
   epoch?: number;
@@ -213,10 +214,16 @@ export async function publishDiagramRevision(
   return commitDiagramRevision(id, base, epoch, title, key, purpose, await prepareDiagramBlobs(id, scene, pages, original, importManifest));
 }
 
-export function cloneDiagram(id: string, title: string, rev?: number): Promise<{ diagram: DiagramInfo }> {
+export function cloneDiagram(
+  id: string,
+  title: string,
+  rev: number,
+  destination: { destination_space_id?: string; destination_project_id?: number },
+  key: string = crypto.randomUUID()
+): Promise<{ diagram: DiagramInfo }> {
   return api(diagramsPath(id) + '/copy', {
     method: 'POST',
-    headers: { 'Idempotency-Key': crypto.randomUUID() },
-    body: { title, rev, destination_space_id: 'personal' },
+    headers: { 'Idempotency-Key': key },
+    body: { title, rev, ...destination },
   });
 }

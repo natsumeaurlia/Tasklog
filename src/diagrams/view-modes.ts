@@ -120,7 +120,20 @@ export function mountDiagramModes(
   const cache = new Map<string, ViewerTarget>();
   let selected = target?.state === 'ok' ? (params.get('anchor') ?? 'whole') : 'whole';
   if (target) cache.set(params.get('anchor') ?? 'whole', target);
-  if (layer && page) focusRect(layer, page, target?.focus);
+  if (layer && page) {
+    focusRect(layer, page, target?.focus);
+    if (img && target?.state === 'ok' && target.focus) {
+      const rect = layer.querySelector<HTMLElement>('[data-diagram-focus]');
+      const showAnchor = () => {
+        if (!rect?.isConnected || signal.aborted || !img.naturalWidth) return;
+        const bounds = rect.getBoundingClientRect();
+        if (bounds.top < 0 || bounds.bottom > window.innerHeight || bounds.left < 0 || bounds.right > window.innerWidth)
+          rect.scrollIntoView({ block: 'center', inline: 'nearest' });
+      };
+      if (img.complete) queueMicrotask(showAnchor);
+      else img.addEventListener('load', showAnchor, { once: true, signal });
+    }
+  }
   if (target?.state === 'detached') {
     const notice = host.querySelector<HTMLElement>('[data-detached]')!;
     notice.innerHTML = '指定された要素はこの版にありません。' + lastSeen(target, params.get('anchor') ?? '', diagram.id);

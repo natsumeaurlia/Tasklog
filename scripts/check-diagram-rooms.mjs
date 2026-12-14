@@ -400,6 +400,11 @@ async function checkRoomBrowser() {
     const source = await (await peer.request.get(base + detail.revision.source_url)).json();
     assert.equal(source.pages[0].elements[0].text, '確定した版');
     assert.deepEqual(writes, [0]);
+    // Follow only after revision 1. A committed update is visible to the
+    // subscriber in the app, without changing the shared diagram or sending mail.
+    await peer.goto(base + '/diagrams/d_local');
+    await peer.getByRole('button', { name: '更新を購読', exact: true }).click();
+    await peer.getByRole('button', { name: '更新を購読', pressed: true }).waitFor();
     let unpause;
     const gate = new Promise((resolve) => {
       unpause = resolve;
@@ -436,10 +441,30 @@ async function checkRoomBrowser() {
       await peer.getByText('最新の版の画像を準備中。表示は版1です。', { exact: true }).waitFor();
       unpause();
       await nextImage;
+      await peer.goto(base + '/diagrams');
+      await peer.getByText('購読している図の更新', { exact: true }).click();
+      const unread = peer.getByRole('link', { name: 'Room（未読 1 版）', exact: true });
+      await unread.waitFor();
+      assert.equal(await unread.getAttribute('href'), '/diagrams/d_local?rev=2');
+      await peer.getByRole('button', { name: '版2まで既読', exact: true }).click();
+      await peer.getByText('未読の更新はありません。', { exact: false }).waitFor();
     } finally {
       unpause();
     }
-    console.log('PASS: two local browsers edited a room, one editor rendered the committed snapshot, and the peer read fixed JSON and PNG');
+    await peer.goto(base + '/diagrams/d_local?rev=2');
+    await peer.getByRole('button', { name: '複製', exact: true }).click();
+    const copyDialog = peer.getByRole('dialog');
+    await copyDialog.getByLabel('複製先', { exact: true }).selectOption('s_test');
+    await copyDialog.getByRole('button', { name: '複製する', exact: true }).click();
+    await peer.waitForURL((url) => /^\/diagrams\/d_[a-f0-9-]+$/.test(url.pathname));
+    const copyId = new URL(peer.url()).pathname.split('/').at(-1);
+    const copy = await (await peer.request.get(base + '/api/diagrams/' + copyId)).json();
+    assert.equal(copy.diagram.space_id, 's_test');
+    assert.equal(copy.revision.rev, 1);
+    assert.equal(copy.seen_rev, null);
+    console.log(
+      'PASS: two local browsers edited a room, one editor rendered the committed snapshot; the peer read fixed JSON and PNG, followed changes, and copied into a team'
+    );
   } finally {
     await browser.close();
   }

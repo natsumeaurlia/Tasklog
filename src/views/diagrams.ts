@@ -100,8 +100,76 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <form class="diagrams-bar"><label>図を検索 <input name="q" type="search" maxlength="120"></label>
       <label>形式 <select name="format"><option value="">すべて</option><option value="scene">標準図</option><option value="drawio">draw.io</option><option value="mermaid">Mermaid</option></select></label>
       <label><input name="archived" type="checkbox" value="1"> アーカイブ済み</label><button class="btn" type="submit">検索</button></form>
+      ${options.project ? '' : '<details data-diagram-updates><summary>購読している図の更新</summary><div data-update-list aria-live="polite"></div></details>'}
       <div class="diagram-list" aria-live="polite"><p>読み込み中…</p></div>
       </section>`;
+    const updates = host.querySelector<HTMLDetailsElement>('[data-diagram-updates]');
+    if (updates) {
+      const list = updates.querySelector<HTMLElement>('[data-update-list]')!;
+      let active: AbortController | undefined;
+      async function readUpdates() {
+        active?.abort();
+        const controller = new AbortController();
+        active = controller;
+        list.innerHTML = '<p>読み込み中…</p>';
+        try {
+          const response: { items: { id: string; title: string; rev: number; unread: number }[] } = await api('/api/diagrams/updates', {
+            signal: controller.signal,
+          });
+          if (!stillHere() || controller.signal.aborted) return;
+          list.replaceChildren();
+          if (!response.items.length) {
+            list.textContent = '未読の更新はありません。図の詳細から購読できます。';
+            return;
+          }
+          const items = document.createElement('ul');
+          for (const item of response.items) {
+            const row = document.createElement('li');
+            const link = document.createElement('a');
+            const href = diagramHref(item.id) + '?rev=' + item.rev;
+            link.href = href;
+            link.dataset.nav = href;
+            link.textContent = item.title + '（未読 ' + item.unread + ' 版）';
+            row.append(link, ' ');
+            const mark = document.createElement('button');
+            mark.type = 'button';
+            mark.className = 'btn btn-sm';
+            mark.textContent = '版' + item.rev + 'まで既読';
+            mark.onclick = () => {
+              mark.disabled = true;
+              void api(diagramsPath(item.id) + '/subscription', {
+                method: 'PATCH',
+                headers: { 'Idempotency-Key': crypto.randomUUID() },
+                body: { through_rev: item.rev },
+              })
+                .then(() => {
+                  if (stillHere() && updates?.open) return readUpdates();
+                })
+                .catch((e: unknown) => {
+                  if (stillHere()) toast(message(e), 'error');
+                })
+                .finally(() => {
+                  mark.disabled = false;
+                });
+            };
+            row.append(mark);
+            items.append(row);
+          }
+          list.append(items);
+        } catch (e) {
+          if (stillHere() && !controller.signal.aborted) list.textContent = message(e);
+        }
+      }
+      updates.addEventListener(
+        'toggle',
+        () => {
+          if (updates.open) void readUpdates();
+          else active?.abort();
+        },
+        { signal }
+      );
+      signal.addEventListener('abort', () => active?.abort(), { once: true });
+    }
     const list = host.querySelector<HTMLElement>('.diagram-list')!;
     const form = host.querySelector<HTMLFormElement>('form')!;
     let seq = 0;
@@ -309,6 +377,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-git-file>Git用に取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
       ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
       ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
+      ${!diagram.archived_at && revision ? '<button type="button" class="btn" data-subscription aria-pressed="' + (detail.seen_rev != null) + '">更新を購読</button>' : ''}
       ${capabilities.can_manage ? `<button type="button" class="btn" data-archive>${diagram.archived_at ? 'アーカイブ解除' : 'アーカイブ'}</button>` : ''}
       ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
       ${safePreview ? '<button type="button" class="btn" data-print>印刷・PDF</button>' : ''}
@@ -358,6 +427,18 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     };
     const print = host.querySelector<HTMLButtonElement>('[data-print]');
     if (print) print.onclick = () => window.print();
+    action('[data-subscription]', async () => {
+      const next = detail.seen_rev == null;
+      const result: { seen_rev: number | null } = await api(diagramsPath(diagram.id) + '/subscription', {
+        method: 'PUT',
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+        body: { subscribed: next },
+      });
+      if (!stillHere()) return;
+      detail.seen_rev = result.seen_rev;
+      host.querySelector('[data-subscription]')?.setAttribute('aria-pressed', String(result.seen_rev != null));
+      toast(result.seen_rev == null ? '図の更新購読を解除しました' : '図の更新を購読しました');
+    });
     action('[data-votes]', async () => {
       const panel = host.querySelector<HTMLElement>('[data-vote-panel]');
       if (!panel || !voteRevision) return;
@@ -470,8 +551,60 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (stillHere()) download(file, filename);
     });
     action('[data-copy]', async () => {
-      const res = await cloneDiagram(diagram.id, diagram.title.slice(0, 194) + '（複製）', revision?.rev);
-      if (stillHere()) navigate(diagramHref(res.diagram.id));
+      if (!revision || !capabilities.can_read_source) return;
+      const source = revision.rev;
+      const {
+        items,
+        projects,
+      }: {
+        items: { id: string; kind: string; name: string; can_edit: boolean }[];
+        projects?: { id: number; name: string }[];
+      } = await api('/api/diagram-spaces?copy_targets=1', { signal });
+      if (!stillHere()) return;
+      const team = items.filter((item) => item.kind === 'team' && item.can_edit);
+      const destinations = [
+        { key: 'personal', label: '個人（非公開）', destination: { destination_space_id: 'personal' } },
+        ...team.map((space) => ({ key: space.id, label: 'チーム: ' + space.name, destination: { destination_space_id: space.id } })),
+        ...(projects ?? []).map((project) => ({
+          key: 'project:' + project.id,
+          label: 'プロジェクト: ' + project.name,
+          destination: { destination_project_id: project.id },
+        })),
+      ];
+      openModal(
+        '図を複製',
+        `<form><p>版${source}の原本・素材をコピーします。元の課題リンク、指摘、購読、共有権限は引き継ぎません。</p>
+        <label for="diagram-copy-destination">複製先</label> <select id="diagram-copy-destination" name="destination">${destinations.map((d) => `<option value="${esc(d.key)}">${esc(d.label)}</option>`).join('')}</select>
+        <p role="status"></p><button type="submit" class="btn btn-primary">複製する</button></form>`,
+        (dialog, close) => {
+          const form = dialog.querySelector<HTMLFormElement>('form')!;
+          const submit = dialog.querySelector<HTMLButtonElement>('button[type=submit]')!;
+          const status = dialog.querySelector('[role=status]')!;
+          const copyRequests = new Map<string, string>();
+          form.onsubmit = (event) => {
+            event.preventDefault();
+            if (submit.disabled || !stillHere()) return;
+            const selected = destinations.find((d) => d.key === new FormData(form).get('destination'));
+            if (!selected) return;
+            const request = copyRequests.get(selected.key) ?? crypto.randomUUID();
+            copyRequests.set(selected.key, request);
+            submit.disabled = true;
+            status.textContent = '複製しています…';
+            void cloneDiagram(diagram.id, diagram.title.slice(0, 194) + '（複製）', source, selected.destination, request)
+              .then((res) => {
+                if (!stillHere() || !dialog.isConnected || !dialog.open) return;
+                close();
+                navigate(diagramHref(res.diagram.id));
+              })
+              .catch((e: unknown) => {
+                if (dialog.isConnected) status.textContent = message(e);
+              })
+              .finally(() => {
+                submit.disabled = false;
+              });
+          };
+        }
+      );
     });
     action('[data-history]', async () => {
       const response: { items: RevisionEntry[] } = await api(diagramsPath(diagram.id) + '/revisions');

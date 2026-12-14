@@ -18,6 +18,7 @@ import { headConflict, requireRevision } from './revisions.ts';
 import { previousRoomPreview } from './preview-fallback.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, blobUrl, manifestId, readManifest } from './storage.ts';
+import { diagramSubscription } from './subscriptions.ts';
 
 function formatOf(input: unknown): Diagram['format'] {
   if (input === 'scene' || input === 'drawio' || input === 'mermaid') return input;
@@ -114,7 +115,8 @@ export async function getDiagram(ctx: DiagramContext) {
   const { env, url, id } = ctx;
   const d = await visibleDiagram(ctx, url.searchParams.get('archived') === '1');
   const rev = url.searchParams.has('rev') ? numberParam(url.searchParams.get('rev')) : d.head;
-  if (rev === 0) return json({ ...info(d), revision: null, pages: [] });
+  const seen_rev = d.archived_at ? null : await diagramSubscription(env.DB, ctx.user.id, id);
+  if (rev === 0) return json({ ...info(d), revision: null, pages: [], seen_rev });
   const r = await requireRevision(env.DB, id, rev);
   const data = await readManifest(env.STORAGE, r);
   const source = blobId('source', r.sha256);
@@ -149,6 +151,7 @@ export async function getDiagram(ctx: DiagramContext) {
     ...info(d),
     revision,
     pages,
+    seen_rev,
     ...(canOpenDrawioEditor(ctx, d) ? { drawio_editor: { actor_id: ctx.user.id } } : {}),
   });
 }

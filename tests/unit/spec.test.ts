@@ -41,6 +41,14 @@ const UNDOCUMENTED = new Set(
 
 const unused: Transport = () => Promise.reject(new Error('This test sends no request'));
 
+it('keeps pagination available to both the CLI and MCP projection of diagram reads', () => {
+  for (const id of ['diagram.projectList', 'diagram.issues']) {
+    const operation = OPERATIONS.find((op) => op.id === id);
+    assert.ok(operation?.cli && operation.tool);
+    assert.ok(operation.query && Object.hasOwn(operation.query, 'cursor'));
+    assert.equal(operation.query.cursor.type, 'string');
+  }
+});
 describe('API catalogue', () => {
   it('describes every handler of every route file, and nothing that is not served', () => {
     const documented = new Set<string>();
