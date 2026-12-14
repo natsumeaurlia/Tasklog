@@ -3,9 +3,10 @@ import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json } from '#server/http.ts';
 import { diagramAccess, diagramsEnabled } from '#server/diagrams/access.ts';
-import { getRevision } from '#server/diagrams/revisions.ts';
+import { DiagramError } from '#server/diagrams/errors.ts';
+import { getRevision, type Revision } from '#server/diagrams/revisions.ts';
 import { blobUrl, readManifest } from '#server/diagrams/storage.ts';
-import { parseAnchorTarget } from '../../../spec/diagrams/anchor.ts';
+import { parseAnchorTarget, type AnchorTarget } from '../../../spec/diagrams/anchor.ts';
 
 interface ResolveItem {
   id: string;
@@ -28,6 +29,42 @@ function isItem(item: unknown): item is ResolveItem {
   );
 }
 
+// A deep history must not turn a single Markdown render into an unbounded
+// R2 scan. A continuation is an older *revision*, never a storage key.
+async function lastVisible(
+  db: D1Database,
+  storage: R2Bucket,
+  current: Revision,
+  target: AnchorTarget,
+  budget: { remaining: number }
+): Promise<{ last_seen_rev?: number; more_history_rev?: number }> {
+  if (current.rev <= 1 || target.kind === 'whole') return {};
+  const limit = Math.min(8, budget.remaining);
+  const rows = await db
+    .prepare('SELECT * FROM diagram_revisions WHERE diagram_id=? AND rev<? AND manifest_key<>? ORDER BY rev DESC LIMIT ?')
+    .bind(current.diagram_id, current.rev, current.manifest_key, limit + 1)
+    .all<Revision>();
+  const seen = new Set<string>();
+  for (const row of rows.results.slice(0, limit)) {
+    if (seen.has(row.manifest_key)) continue;
+    seen.add(row.manifest_key);
+    budget.remaining--;
+    try {
+      const manifest = await readManifest(storage, row);
+      const page = manifest.pages.find((p) => p.pageId === target.pageId);
+      if (page && (target.kind !== 'element' || page.elements.some((e) => e.id === target.elementId))) {
+        return { last_seen_rev: row.rev };
+      }
+    } catch (err) {
+      if (!(err instanceof DiagramError)) throw err;
+      // A missing snapshot makes the exact last appearance unknowable.
+      return {};
+    }
+  }
+  const more = rows.results.at(limit);
+  return more ? { more_history_rev: more.rev } : {};
+}
+
 export const POST = defineHandler(async (c) => {
   const { env, request } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
@@ -45,6 +82,7 @@ export const POST = defineHandler(async (c) => {
     return error('図は最大50件まで指定できます', 422);
   }
   const out = [];
+  const budget = { remaining: 16 };
   // Avoid an unbounded burst of D1/R2 subrequests on a dense issue.
   for (const item of body.items) {
     const access = await diagramAccess(env.DB, item.id, user.id);
@@ -74,7 +112,9 @@ export const POST = defineHandler(async (c) => {
       if (target.kind === 'region') focus = target.bounds;
       if (target.kind === 'element') focus = page?.elements.find((entry) => entry.id === target.elementId)?.bounds;
       if (!page || (target.kind === 'element' && !focus)) {
-        out.push({ state: 'detached', rev, head: access.head });
+        const history = await lastVisible(env.DB, env.STORAGE, revision, target, budget);
+        const allowed = await diagramAccess(env.DB, item.id, user.id);
+        out.push(allowed ? { state: 'detached', rev, head: access.head, ...history } : unavailable);
         continue;
       }
     }

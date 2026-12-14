@@ -1,4 +1,4 @@
-import { parseDiagramLink } from '../../spec/diagrams/markdown.ts';
+import { parseDiagramLink, type DiagramReference } from '../../spec/diagrams/markdown.ts';
 
 interface ResolveResponse {
   items: Array<{
@@ -8,6 +8,7 @@ interface ResolveResponse {
     rev?: number;
     head?: number;
     last_seen_rev?: number;
+    more_history_rev?: number;
   }>;
 }
 
@@ -39,6 +40,57 @@ function queue(element: HTMLElement): void {
   }
 }
 
+async function resolve(items: Array<{ id: string; rev?: number; anchor_id?: string }>, signal?: AbortSignal) {
+  const res = await fetch('/api/diagrams/resolve', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+    signal,
+  });
+  if (!res.ok) return;
+  const result: ResolveResponse = await res.json();
+  return result.items;
+}
+
+function detached(note: HTMLElement, link: DiagramReference, item: ResolveResponse['items'][number]) {
+  if (item.state === 'unavailable') {
+    note.remove();
+    return;
+  }
+  note.textContent = '対象は移動または削除済み';
+  if (!link.anchor_id) return;
+  const rev = item.state === 'ok' ? item.rev : item.last_seen_rev;
+  if (rev) {
+    const a = document.createElement('a');
+    a.href = '/diagrams/' + encodeURIComponent(link.id) + '?' + new URLSearchParams({ anchor: link.anchor_id, rev: String(rev) });
+    a.textContent = '最後に表示された版（' + rev + '）を開く';
+    note.append(' ・ ', a);
+    return;
+  }
+  const earlier = item.more_history_rev;
+  if (!earlier) return;
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.textContent = 'さらに前の版を探す';
+  button.onclick = () => {
+    button.disabled = true;
+    void resolve([{ id: link.id, anchor_id: link.anchor_id, rev: earlier }])
+      .then((items) => {
+        if (!note.isConnected) return;
+        const older = items?.at(0);
+        if (!older) throw new Error('履歴を取得できません');
+        detached(note, link, older);
+      })
+      .catch((err: unknown) => {
+        console.error('図の履歴を取得できません', err);
+        button.textContent = '履歴を再取得';
+        button.disabled = false;
+      });
+  };
+  note.append(' ・ ', button);
+}
+
 async function flush(): Promise<void> {
   ticking = false;
   const batch = [...pending].slice(0, 50);
@@ -57,24 +109,15 @@ async function flush(): Promise<void> {
   });
   cleanup.observe(document.documentElement, { childList: true, subtree: true });
   try {
-    const res = await fetch('/api/diagrams/resolve', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ items: requests }),
-      signal: controller.signal,
-    });
-    if (!res.ok) return;
-    const result: ResolveResponse = await res.json();
+    const result = await resolve(requests, controller.signal);
+    if (!result) return;
     items.forEach(({ element, link }, index) => {
       if (!element.isConnected) return;
-      const item = result.items.at(index);
+      const item = result.at(index);
       if (!item) return;
       if (item.state === 'detached') {
         const note = document.createElement('small');
-        note.textContent = item.last_seen_rev
-          ? '対象は移動または削除済み（最後の版 ' + item.last_seen_rev + '）'
-          : '対象は移動または削除済み';
+        detached(note, link, item);
         element.append(note);
         return;
       }

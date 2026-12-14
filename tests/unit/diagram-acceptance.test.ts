@@ -1,5 +1,8 @@
 import { beforeAll, expect, test } from 'bun:test';
 import assert from 'node:assert/strict';
+import createDOMPurify from 'dompurify';
+import { JSDOM } from 'jsdom';
+import { objectKey } from '../../server/diagrams/storage.ts';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
@@ -11,7 +14,8 @@ import { loadApiRoutes, METHODS } from '../helpers/route-app.ts';
 // Exercise the same JSON and binary client requests as the page, with only local
 // sessions, migrated SQLite and R2 in memory. The client has its own DOM tsconfig.
 const client = '../../src/';
-const { api } = await import(client + 'api.ts');
+const { renderMarkdown } = await import(client + 'markdown.ts');
+const { api, state } = await import(client + 'api.ts');
 const { reserveDiagram, readDiagram, prepareDiagramBlobs, uploadDiagramBlob, commitDiagramRevision } = await import(
   client + 'diagrams/client.ts'
 );
@@ -270,4 +274,111 @@ scenario('Wiki and document edits replace only their own mentions; stale writes 
   expect(await sources()).toMatchObject([{ source_type: 'wiki', anchor_id: right }]);
   await write(wikiPath, {}, 'DELETE');
   expect(await sources()).toEqual([]);
+});
+
+async function inMarkdown(raw: string, enabled: boolean, run: (dom: JSDOM['window']) => Promise<void>) {
+  const { window } = new JSDOM('<body></body>', { url: origin });
+  const dom = { document: window.document, purify: createDOMPurify(window) };
+  const globals = { document: window.document, location: window.location, MutationObserver: window.MutationObserver };
+  const old = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+  const diagramsEnabled = state.diagramsEnabled;
+  try {
+    Object.assign(globalThis, globals);
+    state.diagramsEnabled = enabled;
+    dom.document.body.innerHTML = renderMarkdown(raw, { dom, diagrams: true });
+    const { observeDiagramEmbeds } = await import(client + 'diagrams/embeds.ts');
+    observeDiagramEmbeds(dom.document);
+    await run(window);
+  } finally {
+    state.diagramsEnabled = diagramsEnabled;
+    for (const [key, descriptor] of old) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+    window.close();
+  }
+}
+
+function displayed(window: JSDOM['window'], selector: string): Promise<void> {
+  const { document, MutationObserver } = window;
+  if (document.querySelector(selector)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector(selector)) return;
+      clearTimeout(deadline);
+      observer.disconnect();
+      resolve();
+    });
+    const deadline = setTimeout(() => {
+      observer.disconnect();
+      reject(new Error('Missing diagram element: ' + selector));
+    }, 2000);
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+}
+scenario('A05: a comment pins rev 7 while the present-day anchor reports its last visible revision', async (f) => {
+  const id = await f.create();
+  const path = pathOf(id);
+  const anchor_id = await anchor(id, 'e_1');
+  const target = { id, anchor_id };
+  for (let base = 1; base < 7; base++) await publish(id, model(), base);
+  const { commentId } = await write(issue1 + '/comments', { content: ref(id, anchor_id, 7) });
+  const removed = model();
+  removed.pages[0].elements.shift();
+  await publish(id, removed, 7);
+  const resolve = () => write(root + '/resolve', { items: [{ ...target, rev: 7 }, target] });
+  const { items } = await resolve();
+  expect(items[0]).toMatchObject({ state: 'ok', rev: 7, head: 8, page_id: 'p_1' });
+  expect(items[0].preview_url).toContain('/revisions/7/');
+  expect((await f.local(items[0].preview_url)).status).toBe(200);
+  expect(items[1]).toEqual({ state: 'detached', rev: 8, head: 8, last_seen_rev: 7 });
+  expect((await api(issue1 + '/diagrams')).mentions).toMatchObject([{ pinned_rev: 7, source_id: commentId, anchor_id }]);
+  expect((await api(path + '/backlinks')).items).toMatchObject([{ source_type: 'comment', pinned_rev: 7 }]);
+  await inMarkdown(ref(id, anchor_id, 7) + '\n\n' + ref(id, anchor_id), true, async (window) => {
+    await displayed(window, 'small a');
+    const { document } = window;
+    expect(document.querySelector('img')?.getAttribute('src')).toBe(items[0].preview_url);
+    expect(document.body.textContent).toContain('版7・最新版あり');
+    expect(document.querySelector('small a')?.getAttribute('href')).toBe('/diagrams/' + id + '?anchor=' + anchor_id + '&rev=7');
+  });
+  await publish(id, removed, 8);
+  expect((await resolve()).items[1].last_seen_rev).toBe(7);
+  await publish(id, model(), 9);
+  await publish(id, removed, 10);
+  const versions = await write(root + '/resolve', { items: [{ ...target, rev: 8 }, target] });
+  expect(versions.items).toMatchObject([{ last_seen_rev: 7 }, { last_seen_rev: 10 }]);
+  f.as(f.guest);
+  expect((await resolve()).items[1]).toEqual({ state: 'detached', rev: 11, head: 11, last_seen_rev: 10 });
+  f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.guest);
+  expect((await resolve()).items).toEqual([{ state: 'unavailable' }, { state: 'unavailable' }]);
+  expect((await f.local(items[0].preview_url)).status).toBe(404);
+});
+
+scenario('A05: older appearances are paged; loss of access during a history read removes the hint', async (f) => {
+  const id = await f.create();
+  const anchor_id = await anchor(id, 'e_1');
+  const removed = model();
+  removed.pages[0].elements.shift();
+  for (let base = 1; base < 11; base++) {
+    removed.pages[0].name = '別のページ名' + base;
+    await publish(id, removed, base);
+  }
+  await inMarkdown(ref(id, anchor_id), true, async (window) => {
+    await displayed(window, 'small button');
+    expect(window.document.querySelector('small a')).toBeNull();
+    window.document.querySelector('button')!.click();
+    await displayed(window, 'small a');
+    expect(window.document.querySelector('small a')?.getAttribute('href')).toBe('/diagrams/' + id + '?anchor=' + anchor_id + '&rev=1');
+  });
+  const original = (await readDiagram(id, 1)).revision;
+  const historical = objectKey(id, original.manifest_blob);
+  const read = f.bucket.get.bind(f.bucket);
+  f.bucket.get = async (...args) => {
+    const result = await read(...args);
+    if (args[0] === historical) f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.guest);
+    return result;
+  };
+  f.as(f.guest);
+  const response = await write(root + '/resolve', { items: [{ id, anchor_id, rev: 2 }] });
+  expect(response.items).toEqual([{ state: 'unavailable' }]);
 });
