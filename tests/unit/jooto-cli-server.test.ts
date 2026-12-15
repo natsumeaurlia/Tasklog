@@ -23,6 +23,7 @@ import * as uploadRoute from '../../routes/api/projects/[key]/files/upload.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as wikiRoute from '../../routes/api/projects/[key]/wikis/[...wiki].ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
+import { discardRejectedUpload } from '../../server/files.ts';
 import type { Env } from '../../server/types.ts';
 import { ApiError, UsageError } from '../../spec/client.ts';
 import { jootoApiFixture } from '../helpers/jooto-api-fixture.ts';
@@ -293,6 +294,49 @@ describe('tasklog import jooto: public API v1', () => {
         [`/api/projects/REFUSED${status}/files/upload`]
       );
     }
+  });
+
+  it('distinguishes a D1 SQLite rejection from a transport error while the upload may still commit', async () => {
+    const { DB } = createMemoryDb();
+    const STORAGE = createMemoryBucket();
+    const key = 'JOOTO/document.txt';
+    await STORAGE.put(key, 'body');
+    const env = { DB, STORAGE } as unknown as Env;
+    await discardRejectedUpload(env, key, new Error('D1_ERROR: Network connection lost'));
+    assert.ok(await STORAGE.head(key));
+    await discardRejectedUpload(env, key, new Error('D1_ERROR: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT'));
+    assert.equal(await STORAGE.head(key), null);
+  });
+
+  it('discards unreferenced file bytes when SQLite rejects the attachment and sends them once on confirmed retry', async () => {
+    const { run, count, sqlite, STORAGE, seen } = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'REJECTEDFILE', '--json'];
+    const keys = () => [...STORAGE.objects.keys()].filter((key) => key.startsWith('REJECTEDFILE/'));
+    const rows = () => count("SELECT count(*) AS n FROM attachments WHERE r2_key LIKE 'REJECTEDFILE/%'");
+    sqlite.exec("CREATE TRIGGER reject_file BEFORE INSERT ON attachments BEGIN SELECT RAISE(ABORT, 'attachment refused'); END");
+    await assert.rejects(run(cmd), (err) => err instanceof ApiError && err.status === 500);
+    assert.equal(rows(), 0);
+    assert.deepEqual(keys(), []);
+    sqlite.exec('DROP TRIGGER reject_file');
+    await assert.rejects(run(cmd), /--resend/);
+    assert.ok(seen.every((r) => r.method === 'GET'));
+    await run([...cmd, '--resend']);
+    assert.equal(rows(), 1);
+    assert.equal(keys().length, 1);
+    assert.equal(new TextDecoder().decode(STORAGE.objects.get(keys()[0])), 'test');
+  });
+
+  it('retains a stored attachment when SQLite reports an error after the row was inserted', async () => {
+    const { run, sqlite, seen, download } = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'STORED', '--json'];
+    // RAISE(FAIL) preserves the row that caused this AFTER trigger to fire.
+    sqlite.exec("CREATE TRIGGER late_error AFTER INSERT ON attachments BEGIN SELECT RAISE(FAIL, 'late error'); END");
+    await assert.rejects(run(cmd), (err) => err instanceof ApiError && err.status === 500);
+    const file = sqlite.prepare("SELECT id FROM attachments WHERE r2_key LIKE 'STORED/%'").get() as { id: number };
+    assert.equal(new TextDecoder().decode(await download(file.id)), 'test');
+    const done = await run(cmd);
+    assert.equal(JSON.parse(done.out).imported.projects[0].attachments.found, 1);
+    assert.ok(seen.every((r) => r.method === 'GET'));
   });
 
   it('does not repeat an upload that may still be in flight, and reconciles a late success', async () => {

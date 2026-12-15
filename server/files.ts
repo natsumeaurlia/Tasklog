@@ -46,6 +46,22 @@ export async function deleteStorageKeys(env: Pick<Env, 'STORAGE'>, keys: string[
   for (let i = 0; i < keys.length; i += 1000) await env.STORAGE.delete(keys.slice(i, i + 1000));
 }
 
+/**
+ * Only clean up a definitive SQLite rejection. After a transport failure the insert may still commit.
+ * D1 includes the SQLite result name in the message. Local node:sqlite sets the error code instead.
+ */
+export async function discardRejectedUpload(env: Pick<Env, 'DB' | 'STORAGE'>, key: string, cause: unknown): Promise<void> {
+  if (!(cause instanceof Error)) return;
+  if (!/\bSQLITE_[A-Z0-9_]+$/.test(cause.message) && !('code' in cause && cause.code === 'ERR_SQLITE_ERROR')) return;
+  try {
+    const linked = await orm(env.DB).select({ id: attachments.id }).from(attachments).where(eq(attachments.r2_key, key)).get();
+    if (!linked) await env.STORAGE.delete(key);
+  } catch (cleanupError) {
+    // Do not log the filename or replace the original insert error.
+    console.error('Could not clean up a rejected attachment upload', cleanupError instanceof Error ? cleanupError.name : 'Unknown error');
+  }
+}
+
 export function normalizeFolder(p: string | null | undefined): string {
   let s = (p || '/').trim();
   if (!s.startsWith('/')) s = '/' + s;
