@@ -27,7 +27,7 @@ const routes = {
 export const POST = defineHandler(async (c) => {
   const request = c.req.raw;
   const grant = await requireConnection(c.env, request);
-  if (!grant) return challenge(new URL(request.url).origin);
+  if (!grant) return challenge(c.env, new URL(request.url).origin);
   let message: unknown;
   try {
     message = await request.json();
@@ -49,7 +49,7 @@ export const POST = defineHandler(async (c) => {
 
 const unsupported = defineHandler(async (c) => {
   const grant = await requireConnection(c.env, c.req.raw);
-  if (!grant) return challenge(new URL(c.req.url).origin);
+  if (!grant) return challenge(c.env, new URL(c.req.url).origin);
   return new Response(null, { status: 405, headers: { Allow: 'POST' } });
 });
 

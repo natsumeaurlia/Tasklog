@@ -3,7 +3,8 @@ import { error, json, parseBody } from '../http.ts';
 import { visibleProjects } from '../projects.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '../rate-limit.ts';
 import { constantTimeEqual } from '../totp.ts';
-import type { AuthUser, Env } from '../types.ts';
+import type { AuthUser } from '../types.ts';
+import { eventOrigins, type EventEnv as ConnectorEnv } from './webhook.ts';
 
 export const RESOURCE_PATH = '/api/connector/mcp';
 const SCOPES = ['tasks:read', 'tasks:write', 'content:read', 'content:write', 'items:delete', 'events:subscribe', 'offline_access'];
@@ -11,17 +12,17 @@ const CODE_MS = 5 * 60_000;
 const ACCESS_SECONDS = 3600;
 const REFRESH_MS = 90 * 86400_000;
 const utf8 = new TextEncoder();
-type ConnectorEnv = Pick<Env, 'DB'> & Partial<Pick<Env, 'MCP_CONNECTOR_SECRET'>>;
+const scopesFor = (env: ConnectorEnv) => (eventOrigins(env).length ? SCOPES : SCOPES.filter((s) => s !== 'events:subscribe'));
 export const configured = (env: ConnectorEnv) => (env.MCP_CONNECTOR_SECRET?.length ?? 0) >= 32;
 export const unavailable = () => error('このスペースでは AI 連携の設定が完了していません。', 503, 'CONNECTOR_DISABLED');
 const invalid = (code = 'invalid_request') => json({ error: code }, 400);
 
-export function metadata(url: URL): Response | null {
+export function metadata(env: ConnectorEnv, url: URL): Response | null {
   const origin = url.origin;
   const resource = origin + RESOURCE_PATH;
   const base = '/.well-known/oauth-protected-resource';
   if (url.pathname === base || url.pathname === base + RESOURCE_PATH) {
-    return json({ resource, authorization_servers: [origin], scopes_supported: SCOPES, bearer_methods_supported: ['header'] });
+    return json({ resource, authorization_servers: [origin], scopes_supported: scopesFor(env), bearer_methods_supported: ['header'] });
   }
   if (url.pathname !== '/.well-known/oauth-authorization-server') return null;
   return json({
@@ -34,13 +35,13 @@ export function metadata(url: URL): Response | null {
     token_endpoint_auth_methods_supported: ['none'],
     code_challenge_methods_supported: ['S256'],
     authorization_response_iss_parameter_supported: true,
-    scopes_supported: SCOPES,
+    scopes_supported: scopesFor(env),
   });
 }
 
-export function challenge(origin: string): Response {
+export function challenge(env: ConnectorEnv, origin: string): Response {
   return error('Tasklog に接続してください。', 401, 'UNAUTHORIZED', {
-    'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${RESOURCE_PATH}", scope="${SCOPES.join(' ')}"`,
+    'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource${RESOURCE_PATH}", scope="${scopesFor(env).join(' ')}"`,
   });
 }
 
@@ -106,7 +107,8 @@ export async function authorization(env: ConnectorEnv, url: URL) {
     hasDuplicateKeys(q)
   )
     return null;
-  return { name, id, redirect, pkce, resource, scope };
+  const supported = scopesFor(env);
+  return { name, id, redirect, pkce, resource, scope: scope.filter((s) => supported.includes(s)) };
 }
 
 export interface ProjectChoice {

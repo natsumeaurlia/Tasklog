@@ -1,6 +1,6 @@
 import { and, desc, eq, lt, sql } from 'drizzle-orm';
 import { hmacSha256Hex } from './auth.ts';
-import { enqueueEvents } from './connector/events.ts';
+import { enqueueEvents, type QueuedEvent } from './connector/events.ts';
 import { asText, nowSql, safeJsonParse } from './http.ts';
 import { orm } from './orm.ts';
 import { DEFAULT_EVENTS, isValidHttpUrl } from './project-webhooks.ts';
@@ -226,9 +226,10 @@ export function dispatchProjectWebhooks(
     event,
     actor = null,
     payload = {},
-  }: { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload }
+  }: { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload },
+  queued?: QueuedEvent
 ): void {
-  const events = enqueueEvents(env, { projectId, event, actor, payload }).catch((err: unknown) => {
+  const events = enqueueEvents(env, { projectId, event, actor, payload }, queued).catch((err: unknown) => {
     console.error('Tasklog MCP event failed:', err instanceof Error ? err.name : 'Error');
   });
   if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(events);

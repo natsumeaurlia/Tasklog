@@ -27,11 +27,17 @@ export function validSecret(value: unknown): value is string {
 }
 
 // The operator, never the subscriber, chooses the exact trusted HTTPS origins the Worker may contact.
-export function allowedCallback(env: EventEnv, raw: unknown): raw is string {
-  if (typeof raw !== 'string' || raw.length > 4096 || !isValidHttpUrl(raw)) return false;
+export function eventOrigins(env: EventEnv) {
+  return (env.MCP_EVENT_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.startsWith('https://') && isValidHttpUrl(s) && new URL(s).origin === s);
+}
+
+export function allowedCallback(env: EventEnv, raw: string) {
+  if (raw.length > 4096 || !isValidHttpUrl(raw)) return false;
   const url = new URL(raw);
-  const allowed = (env.MCP_EVENT_ORIGINS ?? 'https://chatgpt.com,https://api.openai.com').split(',').map((s) => s.trim());
-  return url.protocol === 'https:' && !url.hash && allowed.includes(url.origin);
+  return !url.hash && eventOrigins(env).includes(url.origin);
 }
 
 async function sealingKey(env: EventEnv) {

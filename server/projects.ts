@@ -87,6 +87,14 @@ export function visibleProjects(user: AuthUser, column: string): { sql: string; 
 const qb = new QueryBuilder(dialect);
 const pmInt = alias(projectMembers, 'pm_int');
 
+// Add to the write itself so sharing cannot be withdrawn between the read and the commit.
+export function connectorWriteWhere(user: AuthUser, projectId: number) {
+  if (!user.connector) return undefined;
+  return sql`EXISTS (SELECT 1 FROM mcp_grants g JOIN projects p ON p.id=${projectId}
+    WHERE g.id=${user.connector.grantId} AND g.user_id=${user.id} AND g.expires_at>${Date.now()}
+    AND p.archived=0 AND p.id IN (SELECT value FROM json_each(g.project_ids)) AND ${visibleProjectsWhere(user, sql`p.id`)})`;
+}
+
 export function visibleInternalWhere(user: AuthUser, projectCol: SQLWrapper, internalCol: SQLWrapper): SQL {
   if (user.role === 'admin') return sql`1 = 1`;
   const open = sql`${internalCol} = 0`;

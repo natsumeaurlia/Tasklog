@@ -22,6 +22,7 @@ import {
   readCategoryChange,
 } from './categories.ts';
 import type { IssueCategoryHydration } from './categories.ts';
+import { prepareEvent, type QueuedEvent } from './connector/events.ts';
 import { apiContext, rawParam } from './context.ts';
 import {
   asText,
@@ -41,7 +42,7 @@ import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
-import { hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
+import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
 import { customFields, issueComments, issueTypes, issues, projects, users } from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
@@ -623,17 +624,27 @@ export async function applyIssueUpdate(
   const now = nextUpdatedAt(issue.updated_at);
   let updated: IssueRow = issue;
   const written = Object.keys(set).length > 0 || peopleChanged;
+  const change = {
+    projectId: issue.project_id,
+    event: commentText && !changeLog.length ? 'issue.commented' : 'issue.updated',
+    actor: user,
+    payload: { issue_key: issue.issue_key, summary: body.summary || issue.summary, change_log: changeLog },
+  };
+  let queued: QueuedEvent | undefined;
   if (written) {
     const db = orm(env.DB);
     const where = and(
       eq(issues.id, issue.id),
+      connectorWriteWhere(user, issue.project_id),
       expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
       ...pairsAsRead
     );
     // The lists go first, each under the condition the row is updated on, and the row last: in one batch they all
     // apply, or none do when the issue changed in the meantime or a statement fails.
     const stillAsRead = exists(db.select({ id: issues.id }).from(issues).where(where));
+    const plan = !isInternal && (changeLog.length || commentText) ? prepareEvent(env, change, stillAsRead) : undefined;
     const [first, ...rest] = [
+      ...(plan ? [plan.insert] : []),
       ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
       ...buildPeopleSyncStatements(
         env.DB,
@@ -652,7 +663,9 @@ export async function applyIssueUpdate(
         .where(where)
         .returning(),
     ];
-    const [saved] = (await db.batch([first, ...rest])).at(-1) as [IssueRow?];
+    const results = await db.batch([first, ...rest]);
+    const [saved] = results.at(-1) as [IssueRow?];
+    if (plan) queued = plan.queued(results[0] as D1Result);
     if (!saved) {
       const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
       return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
@@ -671,17 +684,19 @@ export async function applyIssueUpdate(
   let commentId: number | null = null;
   if (changeLog.length > 0 || commentText) {
     const storeInternal = isInternal ? 1 : 0;
-    const cmRes = await orm(env.DB)
-      .insert(issueComments)
-      .values({
-        issue_id: issue.id,
-        content: commentText,
-        change_log_json: JSON.stringify(changeLog),
-        is_internal: storeInternal,
-        created_by: user.id,
-        created_at: now,
-        updated_at: now,
-      });
+    const db = orm(env.DB);
+    const comment = db.insert(issueComments).values({
+      issue_id: issue.id,
+      content: commentText,
+      change_log_json: JSON.stringify(changeLog),
+      is_internal: storeInternal,
+      created_by: user.id,
+      created_at: now,
+      updated_at: now,
+    });
+    const plan = !written && !isInternal ? prepareEvent(env, change) : undefined;
+    const [cmRes, deliveries] = plan ? await db.batch([comment, plan.insert]) : [await comment];
+    if (plan && deliveries) queued = plan.queued(deliveries);
     commentId = cmRes.meta.last_row_id;
 
     const activityContent: Record<string, unknown> = {
@@ -748,19 +763,15 @@ export async function applyIssueUpdate(
     if (!isInternal) {
       const statusName =
         changeLog.find((c) => c.field === 'status_id')?.new || (statusIdForWebhook ? resolveFk('statuses', statusIdForWebhook) : '未設定');
-      dispatchProjectWebhooks(env, ctx, {
-        projectId: issue.project_id,
-        event: commentText && changeLog.length === 0 ? 'issue.commented' : 'issue.updated',
-        actor: user,
-        payload: {
-          issue_id: issue.id,
-          issue_key: issue.issue_key,
-          summary: body.summary || issue.summary,
-          status_name: statusName,
-          comment: commentText,
-          change_log: changeLog,
+      dispatchProjectWebhooks(
+        env,
+        ctx,
+        {
+          ...change,
+          payload: { ...change.payload, issue_id: issue.id, status_name: statusName, comment: commentText },
         },
-      });
+        queued
+      );
     }
   }
 
@@ -862,9 +873,11 @@ export async function createIssue(
       updated_at: now,
     })
     .returning();
-  const [[created]] = await db
+  const change = { projectId: project.id, event: 'issue.created', actor: user, payload: { issue_key: issueKey, summary } };
+  const plan = prepareEvent(env, change);
+  const [[created], , deliveries] = await db
     // The categories go in with the issue, so no request finds the issue without them and changes them in between.
-    .batch([insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1))])
+    .batch([insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1)), ...(plan ? [plan.insert] : [])])
     // A category deleted since the input was checked fails on its foreign key, and no row is written. The check then says which.
     .catch(async (err: unknown) => {
       const again = await checkIssueInput(env.DB, project.id, body);
@@ -930,12 +943,15 @@ export async function createIssue(
     ballHolderId,
   });
 
-  dispatchProjectWebhooks(env, ctx, {
-    projectId: project.id,
-    event: 'issue.created',
-    actor: user,
-    payload: { issue_id: issueId, issue_key: issueKey, summary, description: description.slice(0, 500) },
-  });
+  dispatchProjectWebhooks(
+    env,
+    ctx,
+    {
+      ...change,
+      payload: { ...change.payload, issue_id: issueId, description: description.slice(0, 500) },
+    },
+    plan?.queued(deliveries)
+  );
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [created]);
   return hydrated;

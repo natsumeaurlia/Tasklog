@@ -66,34 +66,7 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
 
-  // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
-  const visible = visibleProjects(user, 'i.project_id');
-  const watchers = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
-      .from(issueWatchers)
-      .innerJoin(users, eq(users.id, issueWatchers.user_id))
-      .where(eq(issueWatchers.issue_id, issue.id))
-  );
-  const starCount = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select({ c: count().as('c') })
-      .from(stars)
-      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
-  );
-  const events = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select(getTableColumns(githubEvents))
-      .from(githubEventIssues)
-      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
-      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
-      .orderBy(desc(githubEvents.created_at))
-      .limit(20)
-  );
-  const stmts: D1PreparedStatement[] = [
+  const common = [
     env.DB.prepare(
       `SELECT i.*, p.project_key, p.name as project_name,
               st.name as status_name, st.color as status_color, st.is_closed,
@@ -127,6 +100,45 @@ export const GET = defineHandler(async (c) => {
        WHERE cm.issue_id = ? ${visibleCommentsSql(user, role)}
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
+  ];
+  const [people, ball, categories] = peopleHydrationStatements(env.DB, JSON.stringify([issue.id]));
+  if (user.connector) {
+    const [row, comments, roles, holders] = await env.DB.batch([...common, people, ball]);
+    const detail = row.results[0] as IssueDetail | undefined;
+    if (!detail) return apiNotFound(c);
+    const [item] = await applyPeopleHydration(env.DB, [detail], [roles, holders, null]);
+    return json({ issue: item, comments: comments.results });
+  }
+
+  // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
+  const visible = visibleProjects(user, 'i.project_id');
+  const watchers = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
+      .from(issueWatchers)
+      .innerJoin(users, eq(users.id, issueWatchers.user_id))
+      .where(eq(issueWatchers.issue_id, issue.id))
+  );
+  const starCount = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ c: count().as('c') })
+      .from(stars)
+      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
+  );
+  const events = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select(getTableColumns(githubEvents))
+      .from(githubEventIssues)
+      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
+      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
+      .orderBy(desc(githubEvents.created_at))
+      .limit(20)
+  );
+  const stmts: D1PreparedStatement[] = [
+    ...common,
     env.DB.prepare(
       `WITH page AS (SELECT id FROM issues WHERE parent_issue_id = ?)
        SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
@@ -186,8 +198,8 @@ export const GET = defineHandler(async (c) => {
       ) - 1
     : -1;
   const hydrationStart = stmts.length;
-  stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
-  if (!user.link && !user.connector) {
+  stmts.push(people, ball, categories);
+  if (!user.link) {
     stmts.push(
       env.DB.prepare(
         `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)

@@ -116,6 +116,30 @@ describe('Tasklog AI connections', () => {
     assert.equal((await h.refresh(next.data.refresh_token)).status, 400);
   });
 
+  it('cancels the issue edit and handoff if sharing is withdrawn before the write', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect();
+    const { issue } = await tool('create_issue', { project: 'TASK', summary: '原稿', ball_holder: 'me' });
+    const batch = h.env.DB.batch.bind(h.env.DB);
+    h.env.DB.batch = (statements) => {
+      if (statements.length > 2) {
+        h.env.DB.batch = batch;
+        h.sqlite.exec("UPDATE mcp_grants SET project_ids='[2]'");
+      }
+      return batch(statements);
+    };
+    await rejected('update_issue', {
+      issue: issue.issue_key,
+      summary: '変更',
+      assignees: ['sato'],
+      ball_holder: 'sato',
+      expected_updated_at: issue.updated_at,
+    });
+    const read = await h.app.request('/api/issues/' + issue.issue_key, { headers: h.headers });
+    assert.equal(read.data.issue.summary, '原稿');
+    assert.equal(read.data.issue.ball_holder_id, h.userId);
+  });
+
   it('does not grant unrequested offline access, write tools or subscriptions', async () => {
     const h = await setup();
     const result = await h.post(
@@ -129,6 +153,19 @@ describe('Tasklog AI connections', () => {
     assert.equal(h.sqlite.prepare('SELECT refresh_hash FROM mcp_grants').get()!.refresh_hash, null);
     assert.equal((await h.rpc(token.data.access_token, 'events/list')).data.error.code, -32601);
     assert.equal((await h.rpc(token.data.access_token, 'tools/list')).data.result.tools.length, 4);
+  });
+
+  it('leaves event delivery off until an operator explicitly enables destinations', async () => {
+    const h = await setup();
+    Reflect.deleteProperty(h.env, 'MCP_EVENT_ORIGINS');
+    const info = await h.app.request('/.well-known/oauth-authorization-server');
+    assert.ok(!info.data.scopes_supported.includes('events:subscribe'));
+    const unauthenticated = await h.post(mcp, { jsonrpc, id: 1, method: 'initialize' });
+    assert.ok(!unauthenticated.headers.get('www-authenticate')?.includes('events:subscribe'));
+    Object.assign(h.env, { MCP_EVENT_ORIGINS: ' , http://events.example' });
+    const { call, tool } = await h.connect();
+    assert.equal((await call('events/list')).data.error.code, -32601);
+    assert.equal((await tool('list_projects')).projects[0].project_key, 'TASK');
   });
 
   it('limits even an admin to selected projects and read-only tools, and applies edits immediately', async () => {
@@ -301,6 +338,26 @@ describe('Tasklog AI connections', () => {
     ]);
   });
 
+  it('keeps a wiki and its files if another editor makes it internal during deletion', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect(true, false, fullAccess);
+    const project = 'TASK';
+    const { wiki } = await tool('create_wiki', { project, name: '公開手順', content: '手順' });
+    const key = 'wiki-file';
+    h.sqlite.prepare('INSERT INTO attachments(project_id, wiki_id, filename, r2_key) VALUES (1, ?, ?, ?)').run(wiki.id, key, key);
+    await h.env.STORAGE.put(key, 'file');
+    const batch = h.env.DB.batch.bind(h.env.DB);
+    h.env.DB.batch = (statements) => {
+      h.env.DB.batch = batch;
+      h.sqlite.prepare('UPDATE wikis SET is_internal=1, version=version+1 WHERE id=?').run(wiki.id);
+      return batch(statements);
+    };
+    await rejected('delete_wiki', { project, wiki: wiki.id, confirm: wiki.name });
+    assert.equal(h.sqlite.prepare('SELECT is_internal FROM wikis WHERE id=?').get(wiki.id)?.is_internal, 1);
+    assert.ok(h.sqlite.prepare('SELECT 1 FROM attachments WHERE wiki_id=?').get(wiki.id));
+    assert.ok(await h.env.STORAGE.get(key));
+  });
+
   it('edits public wikis and documents with version checks and never removes an entire document tree', async () => {
     const h = await setup();
     const { tool, rejected } = await h.connect(true, false, fullAccess);
@@ -447,9 +504,19 @@ describe('Tasklog AI connections', () => {
         ['issue.created', 'issue.updated', 'issue.commented']
       );
       assert.ok(incoming[1].data.changed.includes('ball_holder_id'));
+      // Stop after the issue commit, before the ordinary webhook dispatcher can run.
+      h.sqlite.exec("CREATE TEMP TRIGGER stop_activity BEFORE INSERT ON activities BEGIN SELECT RAISE(ABORT, 'interrupted'); END;");
+      const interrupted = await h.post('/api/projects/TASK/issues', { summary: '保存後に中断' }, human);
+      assert.equal(interrupted.status, 500);
+      h.sqlite.exec('DROP TRIGGER stop_activity');
+      const committed = h.sqlite.prepare("SELECT issue_key FROM issues WHERE summary='保存後に中断'").get();
+      assert.ok(committed);
+      await retryEvents(h.env);
+      assert.equal(incoming.at(-1)?.data.issue_key, committed.issue_key);
+
       assert.equal((await h.app.request(grants + '/1', { method: 'DELETE', headers: h.headers })).status, 200);
       await h.post('/api/projects/TASK/issues', { summary: '解除後' }, human);
-      assert.equal(incoming.length, 3);
+      assert.equal(incoming.length, 4);
     } finally {
       globalThis.fetch = original;
     }
@@ -521,6 +588,47 @@ describe('Tasklog AI connections', () => {
     }
   });
 
+  it('does not transfer claimed deliveries to a recreated subscription and allows removal after disabling its origin', async () => {
+    const h = await setup();
+    const { call, tool } = await h.connect();
+    const params = {
+      name: 'issue.created',
+      arguments: { project: 'TASK' },
+      delivery: { mode: 'webhook', url: callback, secret: secret() },
+    };
+    const original = globalThis.fetch;
+    let sent = 0;
+    globalThis.fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(typeof init?.body === 'string');
+      const { challenge } = JSON.parse(init.body);
+      if (challenge) return Response.json({ challenge });
+      sent++;
+      return new Response(null, { status: 204 });
+    }, original);
+    try {
+      assert.ok((await call('events/subscribe', params)).data.result.id);
+      h.sqlite.exec(`CREATE TEMP TABLE saved AS SELECT * FROM mcp_subscriptions;
+        CREATE TEMP TRIGGER recreate AFTER UPDATE OF due_at ON mcp_deliveries BEGIN
+          DELETE FROM mcp_subscriptions;
+          INSERT INTO mcp_subscriptions SELECT * FROM saved;
+        END;`);
+      await tool('create_issue', { project: 'TASK', summary: '旧購読の通知' });
+      assert.equal(sent, 0);
+      h.sqlite.exec(`DROP TRIGGER recreate;
+        INSERT INTO mcp_deliveries(subscription_id,event_id,body,due_at) SELECT id,'expired','{}',0 FROM mcp_subscriptions;
+        UPDATE mcp_subscriptions SET expires_at=0;`);
+      assert.ok((await call('events/subscribe', params)).data.result.id);
+      await retryEvents(h.env);
+      assert.equal(sent, 0);
+      Reflect.deleteProperty(h.env, 'MCP_EVENT_ORIGINS');
+      assert.equal((await call('events/subscribe', params)).data.error.code, -32602);
+      assert.deepEqual((await call('events/unsubscribe', params)).data.result, {});
+      assert.equal(h.sqlite.prepare('SELECT count(*) n FROM mcp_subscriptions').get()!.n, 0);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('attempts every new delivery in batches and leaves retries scheduled', async () => {
     const h = await setup();
     const { call, tool } = await h.connect();
@@ -550,6 +658,14 @@ describe('Tasklog AI connections', () => {
           .map((row) => row.attempts),
         [1]
       );
+      // A worker can stop between the final send and recording its outcome. The lease must remain recoverable.
+      h.sqlite.exec(`UPDATE mcp_deliveries SET attempts=2, due_at=0;
+        CREATE TEMP TRIGGER stop_worker BEFORE DELETE ON mcp_deliveries BEGIN SELECT RAISE(ABORT, 'interrupted'); END;`);
+      await assert.rejects(retryEvents(h.env), /interrupted/);
+      h.sqlite.exec('DROP TRIGGER stop_worker; UPDATE mcp_deliveries SET due_at=0');
+      await retryEvents(h.env);
+      assert.equal(received.length, 23);
+      assert.equal(h.sqlite.prepare('SELECT count(*) n FROM mcp_deliveries').get()!.n, 0);
     } finally {
       globalThis.fetch = original;
     }

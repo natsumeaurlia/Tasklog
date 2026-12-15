@@ -31,7 +31,7 @@ export default defineMiddleware(async (c, next) => {
     // The router matches the decoded path, so `/%61pi/...` is an API route too and must pass this gate.
     const path = c.req.path;
     if (request.method === 'GET' && path.startsWith('/.well-known/')) {
-      const discovery = metadata(url);
+      const discovery = metadata(c.env, url);
       if (discovery) return discovery;
     }
     if (!path.startsWith('/api/')) return next();

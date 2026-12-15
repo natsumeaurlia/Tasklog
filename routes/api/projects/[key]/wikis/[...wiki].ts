@@ -3,12 +3,20 @@ import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { apiContext, apiNotFound, rawParam } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
-import { claimInlineAttachments, deleteStoredFiles } from '#server/files.ts';
+import { claimInlineAttachments, deleteStorageKeys } from '#server/files.ts';
 import { conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
-import { featureDisabled, hidesInternal, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import {
+  connectorWriteWhere,
+  featureDisabled,
+  hidesInternal,
+  isGuestRole,
+  parseBoolFlag,
+  requireProject,
+  wikiNameProblem,
+} from '#server/projects.ts';
 import { activities, attachments as attachmentsTable, recentlyViewed, stars, users, wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 import type { AuthUser, ProjectRow, UserRole, WikiRow } from '#server/types.ts';
@@ -233,12 +241,32 @@ export const PATCH = defineHandler(async (c) => {
 
 export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
-  const { denied, wiki } = await requireWiki(c);
+  const { denied, user, wiki } = await requireWiki(c);
   if (denied) return denied;
 
-  await deleteStoredFiles(env, 'wiki_id', wiki.id);
-  await deleteSearchIndex(env.DB, 'wiki', wiki.id);
-  await orm(env.DB).delete(wikis).where(eq(wikis.id, wiki.id)).run();
+  const db = orm(env.DB);
+  const [files, removed] = await db.batch([
+    db.select({ key: attachmentsTable.r2_key }).from(attachmentsTable).where(eq(attachmentsTable.wiki_id, wiki.id)),
+    db
+      .delete(wikis)
+      .where(
+        and(
+          eq(wikis.id, wiki.id),
+          eq(wikis.version, wiki.version),
+          eq(wikis.is_internal, wiki.is_internal),
+          connectorWriteWhere(user, wiki.project_id)
+        )
+      )
+      .returning({ id: wikis.id }),
+  ]);
+  if (!removed.length) return error('Wikiページが変更されました。再度確認してください。', 409, 'CONFLICT');
+  await Promise.all([
+    deleteSearchIndex(env.DB, 'wiki', wiki.id),
+    deleteStorageKeys(
+      env,
+      files.flatMap(({ key }) => key || [])
+    ),
+  ]);
   return json({ ok: true });
 });
 
