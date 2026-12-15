@@ -51,6 +51,11 @@ export function isGuestRole(user: AuthUser, role?: UserRole | null): boolean {
   return user.role === 'guest' || role === 'guest';
 }
 
+/** OAuth connections only see public comments and Wiki pages, even for project admins. */
+export function hidesInternal(user: AuthUser, role: UserRole | null): boolean {
+  return !!user.connector || isGuestRole(user, role);
+}
+
 /** Whether the user is a guest for `projectId`. Space admins are never guests. */
 export async function isProjectGuest(db: D1Database, user: AuthUser, projectId: number): Promise<boolean> {
   if (user.role === 'admin') return false;

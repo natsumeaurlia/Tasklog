@@ -41,7 +41,7 @@ import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
-import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
+import { hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
 import { customFields, issueComments, issueTypes, issues, projects, users } from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
@@ -64,7 +64,7 @@ type NameRow = { name: string };
 
 /** SQL over `issue_comments` aliased `cm` that keeps the comments the reader is shown. */
 export function visibleCommentsSql(user: AuthUser, role: UserRole | null): string {
-  if (!user.connector && !isGuestRole(user, role)) return '';
+  if (!hidesInternal(user, role)) return '';
   // What the GitHub webhook writes names a commit or pull request of the repository, which a link is not shown.
   const fromGithub = "cm.content LIKE '**GitHub Commit `%`**: %' OR cm.content LIKE '**GitHub PR #% (%)**: %'";
   return `AND cm.is_internal = 0 ${user.link ? `AND NOT (${fromGithub})` : ''}`;

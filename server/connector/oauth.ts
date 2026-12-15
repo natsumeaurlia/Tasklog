@@ -116,6 +116,11 @@ export interface ProjectChoice {
   icon_color: string;
 }
 
+export function sharedProject(projects: ProjectChoice[], ref: string) {
+  const key = ref.toUpperCase();
+  return /^\d+$/.test(key) ? projects.find((p) => p.id === Number(key)) : projects.find((p) => p.project_key === key);
+}
+
 export async function availableProjects(db: D1Database, user: AuthUser, ids?: string) {
   const visible = visibleProjects(user, 'p.id');
   const filter = ids === undefined ? '' : ' AND p.id IN (SELECT value FROM json_each(?))';
@@ -270,7 +275,7 @@ export async function connection(env: ConnectorEnv, request: Request): Promise<C
   return {
     id: grant_id,
     scope: scope.split(' '),
-    user: { ...user, connector: client_name },
+    user: { ...user, connector: { grantId: grant_id, name: client_name } },
     projects: await availableProjects(env.DB, user, project_ids),
     resource,
   };

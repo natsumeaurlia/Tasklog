@@ -425,10 +425,11 @@ export async function recordApiAudit(c: CloudContext, body: Promise<RequestBody>
   }
   try {
     const source: AuditSource = { params: c.req.param(), body: (await body) ?? {}, result: await jsonResult(c.res) };
+    const user = c.get('currentUser');
     await recordAuditLog(c.env.DB, {
-      user: c.get('currentUser'),
+      user,
       category: entry.category,
-      ...(c.get('currentUser')?.connector ? { details: { connector: c.get('currentUser')?.connector } } : {}),
+      ...(user?.connector ? { details: { connector: user.connector.name } } : {}),
       action: typeof entry.action === 'string' ? entry.action : entry.action(source),
       target: entry.target(source),
       request,

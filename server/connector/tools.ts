@@ -5,7 +5,7 @@ import { OPERATIONS } from '../../spec/operations.ts';
 import type { Fields, Operation } from '../../spec/types.ts';
 import { asText } from '../http.ts';
 import { getIssueByKeyOrId } from '../issues.ts';
-import type { Connection } from './oauth.ts';
+import { sharedProject, type Connection } from './oauth.ts';
 
 const instructions = [
   '最初に list_projects で共有されたプロジェクトを確認してください。対象が曖昧ならユーザーに選んでもらいます。',
@@ -245,8 +245,7 @@ export function scopedTransport(db: D1Database, grant: Connection, send: Transpo
     const body = req.body ?? {};
     let path: string;
     if (projectRoute) {
-      const ref = projectRoute[1];
-      const project = grant.projects.find((p) => (/^\d+$/.test(ref) ? p.id === Number(ref) : p.project_key === ref.toUpperCase()));
+      const project = sharedProject(grant.projects, projectRoute[1]);
       if (!project || (!read && !suffix)) return missing;
       path = '/api/projects/' + project.id + suffix;
       if (remove) {

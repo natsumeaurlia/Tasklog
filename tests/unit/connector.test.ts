@@ -258,6 +258,22 @@ describe('Tasklog AI connections', () => {
     await rejected('get_issue', { issue: key });
   });
 
+  it('requires an unambiguous user before changing a handoff or posting its comment', async () => {
+    const h = await setup();
+    h.sqlite.exec("UPDATE users SET name='同姓同名' WHERE user_id IN ('sato','suzuki')");
+    const { tool, rejected } = await h.connect();
+    const { issue } = await tool('create_issue', { project: 'TASK', summary: '校正', ball_holder: 'me' });
+    const edit = { issue: issue.issue_key, expected_updated_at: issue.updated_at, comment: 'お願いします' };
+    for (const field of ['ball_holder', 'assignee', 'reviewers']) {
+      await rejected('update_issue', { ...edit, [field]: field === 'reviewers' ? ['同姓同名'] : '同姓同名' });
+    }
+    const read = await tool('get_issue', { issue: issue.issue_key });
+    assert.equal(read.issue.ball_holder_id, h.userId);
+    assert.deepEqual(read.comments, []);
+    const updated = await tool('update_issue', { ...edit, ball_holder: 'suzuki' });
+    assert.equal(updated.issue.ball_holder_id, h.sqlite.prepare("SELECT id FROM users WHERE user_id='suzuki'").get()!.id);
+  });
+
   it('requires separate consent for reading, writing and deleting project content', async () => {
     const h = await setup();
     const names = async (write: boolean, options: object) => {
@@ -297,7 +313,11 @@ describe('Tasklog AI connections', () => {
     const edit = { ...target, content: '完成', expected_version: wiki.version };
     await tool('update_wiki', edit);
     await rejected('update_wiki', edit);
-    assert.equal((await tool('get_wiki', target)).wiki.content, '完成');
+    const latest = await tool('get_wiki', target);
+    const web = await h.app.request('/api/projects/TASK/wikis/' + wiki.id, { headers: h.headers });
+    assert.equal(latest.wiki.content, '完成');
+    assert.ok(web.data.revisions.length);
+    assert.deepEqual(latest, { wiki: { ...web.data.wiki, url: wiki.url } });
     const hidden = await h.post(
       '/api/projects/TASK/wikis',
       { name: '秘密の手順', content: 'secret', is_internal: true, tags: ['hidden'] },
@@ -371,7 +391,7 @@ describe('Tasklog AI connections', () => {
   it('lets a subscribed assistant read a task created by a human and return a public comment to the board', async () => {
     const h = await setup('sato');
     const { call, tool } = await h.connect();
-    const incoming: { name: string; data: { issue_key: string; url: string } }[] = [];
+    const incoming: { name: string; data: { issue_key: string; url: string; changed: string[] } }[] = [];
     const original = globalThis.fetch;
     const delivery = { mode: 'webhook', url: callback, secret: secret() };
     const lookup = () => h.app.request(grants, { headers: h.headers });
@@ -390,12 +410,16 @@ describe('Tasklog AI connections', () => {
       const before = await h.post('/api/projects/TASK/issues', { summary: '購読許可のみ' }, human);
       assert.ok(before.data.issue.issue_key);
       assert.equal(incoming.length, 0);
-      for (const name of ['issue.created', 'issue.commented']) {
+      for (const name of ['issue.created', 'issue.commented', 'issue.updated']) {
         const response = await call('events/subscribe', { name, arguments: { project: 'TASK' }, delivery });
         assert.ok(response.data.result.id);
       }
       const { data } = await lookup();
-      assert.deepEqual(data.grants[0].watches.map((w: { name: string }) => w.name).sort(), ['issue.commented', 'issue.created']);
+      assert.deepEqual(data.grants[0].watches.map((w: { name: string }) => w.name).sort(), [
+        'issue.commented',
+        'issue.created',
+        'issue.updated',
+      ]);
       assert.ok(!JSON.stringify(data).includes(callback));
       assert.ok(!JSON.stringify(data).includes(delivery.secret));
       const issue = await h.post(
@@ -415,9 +439,43 @@ describe('Tasklog AI connections', () => {
       const board = await h.app.request('/api/issues/' + task.issue_key, { headers: human });
       assert.equal(board.data.comments.at(-1).content, '納期はいつですか？');
       assert.equal(incoming.length, 1);
+      const other = await h.connect();
+      await other.tool('update_issue', { issue: task.issue_key, ball_holder: 'me', expected_updated_at: board.data.issue.updated_at });
+      await other.tool('add_comment', { issue: task.issue_key, body: '明日です' });
+      assert.deepEqual(
+        incoming.map((e) => e.name),
+        ['issue.created', 'issue.updated', 'issue.commented']
+      );
+      assert.ok(incoming[1].data.changed.includes('ball_holder_id'));
       assert.equal((await h.app.request(grants + '/1', { method: 'DELETE', headers: h.headers })).status, 200);
       await h.post('/api/projects/TASK/issues', { summary: '解除後' }, human);
-      assert.equal(incoming.length, 1);
+      assert.equal(incoming.length, 3);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('uses one subscription for a numeric project key and its ID, including on unsubscribe', async () => {
+    const h = await setup();
+    h.sqlite.exec("UPDATE projects SET project_key='101' WHERE id=1");
+    const { call, tool } = await h.connect();
+    const { project } = await tool('get_project', { project: '1' });
+    const delivery = { mode: 'webhook', url: callback, secret: secret() };
+    const params = (ref: string) => ({ name: 'issue.created', arguments: { project: ref }, delivery });
+    const original = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(typeof init?.body === 'string');
+      return Response.json({ challenge: JSON.parse(init.body).challenge });
+    }, original);
+    try {
+      const legacy = await call('events/subscribe', params(project.project_key));
+      assert.ok(legacy.data.result.id);
+      const byId = params(String(project.id));
+      assert.equal((await call('events/subscribe', byId)).data.result?.id, legacy.data.result.id);
+      assert.equal((await call('events/unsubscribe', params('999'))).data.error.code, -32602);
+      assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM mcp_subscriptions').get()!.n, 1);
+      assert.deepEqual((await call('events/unsubscribe', byId)).data.result, {});
+      assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM mcp_subscriptions').get()!.n, 0);
     } finally {
       globalThis.fetch = original;
     }

@@ -48,10 +48,11 @@ function grantCard(grant: Grant) {
     .map((project) => {
       const events = grant.watches.filter((s) => s.project_id === project.id).map((s) => eventLabels.get(s.name) ?? s.name);
       const key = esc(project.project_key);
+      const target = /^\d+$/.test(key) ? `プロジェクト ID ${project.id}` : key;
       return `<div class="flex items-start gap-2 mt-3"><span class="connector-mark" style="background:${safeColor(project.icon_color)}"></span>
         <div>${esc(project.name)} (${key})
         ${events.length ? `<small class="connector-watch">${ICONS.bell} ${esc([...new Set(events)].join('・'))}を購読中</small>` : ''}
-        ${canWatch && grant.client_name === 'ChatGPT' ? `<button type="button" class="auth-link-button" data-copy="${key}">${ICONS.copy} Dots 用の依頼文をコピー</button>` : ''}
+        ${canWatch && grant.client_name === 'ChatGPT' ? `<button type="button" class="auth-link-button" data-copy="${target}">${ICONS.copy} Dots 用の依頼文をコピー</button>` : ''}
         </div></div>`;
     })
     .join('');

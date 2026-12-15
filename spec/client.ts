@@ -186,12 +186,14 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
       return user.id;
     }
     users ??= get<{ users: ResolvedUser[] }>(transport, '/api/users').then((data) => data.users);
-    const found = (await users).find((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
-    if (!found)
+    const matches = (await users).filter((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
+    if (matches.length > 1)
+      throw new UsageError(`「${scalarText(value)}」に複数のユーザーが一致します。対象を確認し、数値 ID を指定してください`);
+    if (!matches.length)
       throw new UsageError(
         `ユーザー「${scalarText(value)}」が見つかりません。ユーザーID・氏名・メールアドレス・me のいずれかで指定してください`
       );
-    return found.id;
+    return matches[0].id;
   }
 
   return async (lookup, value) => {

@@ -2,15 +2,15 @@ import { RpcError } from '../../spec/mcp.ts';
 import { recordAuditLog } from '../audit.ts';
 import { randomHex } from '../auth.ts';
 import { consumeRateLimit } from '../rate-limit.ts';
-import { configured, digest, LIVE_USER } from './oauth.ts';
-import type { Connection } from './oauth.ts';
+import type { AuthUser } from '../types.ts';
+import { configured, digest, LIVE_USER, sharedProject, type Connection } from './oauth.ts';
 import { allowedCallback, postSigned, seal, unseal, validSecret, verifyCallback } from './webhook.ts';
 import type { Destination, EventEnv } from './webhook.ts';
 
 const names = new Map([
   ['issue.created', 'プロジェクトに課題が作成されたとき。チャットからの登録も含む。'],
-  ['issue.updated', '課題の状態・担当・期限などが変更されたとき。AI 連携からの更新を除く。'],
-  ['issue.commented', '課題に公開コメントだけが追加されたとき。AI 連携からの返信を除く。'],
+  ['issue.updated', '課題の状態・担当・ボール持ち・期限などが変更されたとき。この接続からの更新を除く。'],
+  ['issue.commented', '課題に公開コメントだけが追加されたとき。この接続からの返信を除く。'],
 ]);
 const DELIVERY_BATCH = 20;
 const canSubscribe = `${LIVE_USER} AND p.archived=0 AND p.importing=0
@@ -27,7 +27,7 @@ function catalog() {
     delivery: ['webhook'],
     inputSchema: {
       type: 'object',
-      properties: { project: { ...text, description: 'list_projects で取得したプロジェクトキー' } },
+      properties: { project: { ...text, description: 'list_projects のプロジェクトキーまたは ID。数字だけのキーは ID を指定する。' } },
       required: ['project'],
       additionalProperties: false,
     },
@@ -55,8 +55,10 @@ export async function eventRequest(env: EventEnv, grant: Connection, method: str
     !allowedCallback(env, delivery.url)
   )
     throw new RpcError(-32602, 'Invalid event, project or webhook destination');
-  const key = args.project.toUpperCase();
-  const project = grant.projects.find((p) => p.project_key === key);
+  // Previously subscriptions only accepted keys, including numeric ones. Keep their IDs and sealed destinations valid.
+  const project = sharedProject(grant.projects, args.project) ?? grant.projects.find((p) => p.project_key === args.project);
+  if (!project) throw new RpcError(-32602, 'Project not shared');
+  const key = project.project_key;
   const hash = await digest(env, JSON.stringify([grant.id, delivery.url]));
   const id = 'sub_' + (await digest(env, JSON.stringify([hash, name, key])));
   const action = method === 'events/unsubscribe' ? '課題の購読を解除' : '課題を購読';
@@ -65,11 +67,7 @@ export async function eventRequest(env: EventEnv, grant: Connection, method: str
     await recordAuditLog(env.DB, { category: 'webhook', action, user: grant.user, target: name, request });
     return {};
   }
-  if (
-    !project ||
-    !validSecret(delivery.secret) ||
-    (ttlMs != null && (typeof ttlMs !== 'number' || !Number.isSafeInteger(ttlMs) || ttlMs < 1))
-  )
+  if (!validSecret(delivery.secret) || (ttlMs != null && (typeof ttlMs !== 'number' || !Number.isSafeInteger(ttlMs) || ttlMs < 1)))
     throw new RpcError(-32602, 'Invalid subscription parameters');
   const limit = await consumeRateLimit(env.DB, { key: 'mcp:events:' + grant.id, limit: 60, windowSec: 60 });
   if (!limit.allowed) throw new RpcError(-32000, 'Too many subscription requests');
@@ -111,22 +109,22 @@ export async function eventRequest(env: EventEnv, grant: Connection, method: str
 interface Change {
   projectId: number;
   event: string;
-  actor?: { name?: string | null; connector?: string } | null;
+  actor?: { name?: string | null; connector?: AuthUser['connector'] } | null;
   payload?: Record<string, unknown>;
 }
 
 export async function enqueueEvents(env: EventEnv, change: Change) {
   const { projectId, event, actor, payload } = change;
   if (!configured(env) || !names.has(event) || !payload || typeof payload.issue_key !== 'string') return;
-  // A chat-created issue can wake a dot. Replies and edits made through this connector never wake it again.
-  if (actor?.connector && event !== 'issue.created') return;
+  // Creation can wake the originating assistant. Only suppress its own replies and edits.
+  const skipGrant = event === 'issue.created' ? null : actor?.connector?.grantId;
   const timestamp = new Date();
   const subscriptions = await env.DB.prepare(
     `SELECT s.id,p.project_key,g.resource FROM mcp_subscriptions s
     JOIN projects p ON p.id=s.project_id JOIN mcp_grants g ON g.id=s.grant_id
-    WHERE s.project_id=? AND s.name=? AND s.expires_at>?`
+    WHERE s.project_id=? AND s.name=? AND s.expires_at>? AND s.grant_id IS NOT ?`
   )
-    .bind(projectId, event, timestamp.getTime())
+    .bind(projectId, event, timestamp.getTime(), skipGrant ?? null)
     .all<{ id: string; project_key: string; resource: string }>();
   if (!subscriptions.results.length) return;
   const issue = payload.issue_key;

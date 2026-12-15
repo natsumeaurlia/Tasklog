@@ -6,7 +6,7 @@ import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
-import { isGuestRole } from '#server/projects.ts';
+import { hidesInternal } from '#server/projects.ts';
 import { issueComments } from '#server/schema.ts';
 import type { IssueCommentRow } from '#server/types.ts';
 
@@ -23,7 +23,7 @@ async function requireOwnComment(
   const comment = await env.DB.prepare('SELECT * FROM issue_comments WHERE id = ? AND issue_id = ?')
     .bind(Number(id), issue.id)
     .first<IssueCommentRow>();
-  if (!comment || (user.connector && !comment.content) || (comment.is_internal === 1 && (user.connector || isGuestRole(user, role)))) {
+  if (!comment || (user.connector && !comment.content) || (comment.is_internal === 1 && hidesInternal(user, role))) {
     return { denied: error('コメントが見つかりません', 404, 'NOT_FOUND'), comment: null };
   }
   if (comment.created_by !== user.id && role !== 'admin') {
