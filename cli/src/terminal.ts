@@ -109,6 +109,10 @@ export function terminalIo(): Io {
   return {
     env: process.env,
     out: (text) => void process.stdout.write(`${process.stdout.isTTY ? printable(text) : text}\n`),
+    writeLine: (text) =>
+      new Promise<void>((resolve, reject) => {
+        process.stdout.write(`${process.stdout.isTTY ? printable(text) : text}\n`, (error) => (error ? reject(error) : resolve()));
+      }),
     err: (text) => void process.stderr.write(`${process.stderr.isTTY ? printable(text) : text}\n`),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     canPrompt: Boolean(process.stdin.isTTY && (process.stdout.isTTY || process.stderr.isTTY)),

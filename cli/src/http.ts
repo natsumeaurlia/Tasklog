@@ -68,21 +68,36 @@ export async function fetchFrom(
     } catch (err) {
       throw new ConnectionError(start.origin, err);
     }
-    const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get('Location') : null;
-    if (location === null) return response;
-    await response.body?.cancel();
+    const method = (request.method ?? 'GET').toUpperCase();
+    const readChoice = options?.sameOriginOnly && response.status === 300 && (method === 'GET' || method === 'HEAD');
+    const raw = REDIRECT_STATUSES.has(response.status) || readChoice ? response.headers.get('Location') : null;
+    // Fetch exposes header bytes as Latin-1. Preserve a leading BOM so it cannot become a redirect to the same upload.
+    const location =
+      raw && options?.sameOriginOnly && /[^\x20-\x7e]/.test(raw)
+        ? new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(Buffer.from(raw, 'latin1'))
+        : raw;
+    if (location === null || (options?.sameOriginOnly && location === '')) return response;
     let next: URL;
     try {
       next = new URL(location, target);
     } catch (err) {
+      await response.body?.cancel();
       throw new ConnectionError(start.origin, err);
     }
+    // A fragment is never sent over HTTP. Replaying an upload at the same URL can create a second copy.
+    if (
+      options?.sameOriginOnly &&
+      method === 'POST' &&
+      (response.status === 307 || response.status === 308) &&
+      next.href.split('#', 1)[0] === target.href.split('#', 1)[0]
+    )
+      return response;
+    await response.body?.cancel();
     if (next.origin !== start.origin) throw toAnotherOrigin(start, next);
     if (next.username || next.password) {
       throw new ConnectionError(start.origin, new Error('転送先の URL に認証情報が含まれています'));
     }
     if (redirects === maxRedirects) throw new ConnectionError(start.origin, new Error('redirect count exceeded'));
-    const method = (request.method ?? 'GET').toUpperCase();
     const toGet =
       response.status === 303
         ? method !== 'GET' && method !== 'HEAD'
