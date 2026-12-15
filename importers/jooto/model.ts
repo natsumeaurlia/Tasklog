@@ -272,12 +272,19 @@ export class CsvBoard {
   }
 
   snapshot(kind: 'old_csv' | 'new_csv', name: string, fingerprint: string): JootoSnapshot {
+    // CSV has no membership list. Only assignments imply participation, not a past comment.
+    const assigned = new Set(
+      this.tasks.flatMap((task) => [
+        ...task.assignee_keys,
+        ...task.checklists.flatMap((list) => list.items.flatMap((item) => item.assignee_keys)),
+      ])
+    );
     const board: JBoard = {
       key: name,
       title: name,
       description: '',
       archived: false,
-      members: [],
+      members: [...assigned].map((user_key) => ({ user_key, role: 'member' })),
       lists: [...this.lists.values()],
       labels: [...this.labels.values()],
       tasks: this.tasks,

@@ -326,6 +326,17 @@ describe('Jooto to Tasklog: people and keys', () => {
     assert.deepEqual(withViewers.bundle.issues[0].assignee_refs, ['u2', 'u1', 'u4']);
   });
 
+  it('retains non-member authors without granting project access and only ranks known priority labels', () => {
+    const source = {
+      ...SNAPSHOT,
+      users: [...USERS, { key: 'u9', name: '退会 九郎', display_name: '', email: 'retired@example.com', org_role: 'staff' as const }],
+    };
+    const board = { ...BOARD, labels: BOARD.labels.map((l) => (l.key === 'c3' ? { ...l, name: 'constructor' } : l)) };
+    const result = boardToImport(source, board, { now: NOW });
+    assert.equal(result.bundle.users.find((u) => u.ref === 'u9')?.project_role, 'none');
+    assert.equal(result.bundle.issues[0].priority_id, 2);
+  });
+
   it('decides the project key from the option, the name or JOOTO', () => {
     assert.equal(projectKeyFor('Web 改修', undefined), 'WEB');
     assert.equal(projectKeyFor('社内業務', undefined), 'JOOTO');

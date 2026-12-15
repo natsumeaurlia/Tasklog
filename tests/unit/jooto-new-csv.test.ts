@@ -108,6 +108,23 @@ describe('Jooto new CSV', () => {
     assert.ok(snapshot.warnings.some((warning) => warning.includes('コメント 1 件')));
   });
 
+  it('distinguishes list and task names containing separators and leaves an invalid comment time unset', () => {
+    const result = readNewCsv({
+      boardName: 'x',
+      fingerprint: '',
+      timeZone: 'UTC',
+      files: [
+        { name: 'tasks.csv', text: [TASKS_HEADER, 'A,B/task:C', 'A/task:B,C'].join('\n') },
+        { name: 'comments.csv', text: [COMMENTS_HEADER, 'A/task:B,C,2026/3/2,24:00,担当者,対象'].join('\n') },
+      ],
+    });
+    const [a, b] = result.boards[0].tasks;
+    assert.equal(a.comments.length, 0);
+    assert.equal(b.comments[0].body, '対象');
+    assert.equal(b.comments[0].created_at, null);
+    assert.match(result.warnings.join(''), /投稿日時/);
+  });
+
   it('reads a task file without items as one task per row', () => {
     const tasks = readNewCsv({
       boardName: 'x',

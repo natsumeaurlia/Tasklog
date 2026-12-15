@@ -165,6 +165,17 @@ describe('Jooto old CSV: snapshot', () => {
     );
   });
 
+  it('compares task numbers by value and keeps unknown emoji names intact', () => {
+    assert.equal(restoreEmoji(':constructor: :__proto__:'), ':constructor: :__proto__:');
+    const text = [HEADER, 'A,01,一', 'B,1,二'].join('\n');
+    const result = readOldCsv({ boardName: 'x', text, fingerprint: '', timeZone: 'UTC' });
+    assert.deepEqual(
+      result.boards[0].tasks.map((t) => t.number),
+      [1, null]
+    );
+    assert.match(result.warnings.join(''), /重複/);
+  });
+
   it('warns about a date it cannot read and a repeated task number', () => {
     const text = [HEADER, 'A,1,一,,,,来週,,,,', 'A,1,二,,,,,,,,'].join('\n');
     const read = readOldCsv({ boardName: 'x', text, fingerprint: '', timeZone: 'Asia/Tokyo' });

@@ -12,7 +12,7 @@ export interface BundleUser {
   email: string;
   role: 'member' | 'guest';
   /** Their role in the project. */
-  project_role?: 'admin' | 'member' | 'guest';
+  project_role?: 'admin' | 'member' | 'guest' | 'none';
 }
 
 export interface BundleProject {

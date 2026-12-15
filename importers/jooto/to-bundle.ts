@@ -96,7 +96,11 @@ const SOURCE_LABELS: Readonly<Record<JSourceKind, string>> = {
 const ARCHIVE_COLOR = '#9E9E9E';
 const STATUS_ORDER: readonly JStatus[] = ['to_do', 'in_progress', 'done', 'cancel', 'pending'];
 const CLOSED_LIST_NAMES = new Set(['完了', '完了済み', '済', '終了', 'クローズ', 'done', 'closed', 'complete', 'completed']);
-const PRIORITY_LABELS: Readonly<Partial<Record<string, number>>> = { '優先度:高': 2, '優先度:中': 3, '優先度:低': 4 };
+const PRIORITY_LABELS = new Map([
+  ['優先度:高', 2],
+  ['優先度:中', 3],
+  ['優先度:低', 4],
+]);
 const NORMAL_PRIORITY = 3;
 
 /** The export cannot become a bundle Tasklog takes as it is. */
@@ -186,7 +190,7 @@ function projectUsers(
       name: user.display_name || user.name,
       email: user.email,
       role: guest || user.org_role === null ? 'guest' : 'member',
-      project_role: guest ? 'guest' : boardRole === 'owner' ? 'admin' : 'member',
+      project_role: boardRole === undefined ? 'none' : guest ? 'guest' : boardRole === 'owner' ? 'admin' : 'member',
     });
   }
   return { users: out, refs: new Set(out.map((user) => user.ref)), excluded };
@@ -334,7 +338,7 @@ function issueOf(project: Project, task: JTask) {
   const archived = project.isArchived(task);
   const list = project.listByKey.get(task.list_key);
   const categories = task.label_keys.flatMap((key) => project.categoryOf.get(key) ?? []);
-  const ranks = task.label_keys.flatMap((key) => PRIORITY_LABELS[project.labelName.get(key) ?? ''] ?? []);
+  const ranks = task.label_keys.flatMap((key) => PRIORITY_LABELS.get(project.labelName.get(key) ?? '') ?? []);
   const assignees = project.refs(task.assignee_keys);
   const customValues: Record<string, string> = {};
   if (task.status !== null) customValues[FIELD_STATUS] = statusName(task.status);

@@ -73,11 +73,11 @@ function taskOf(board: CsvBoard, { line, cell }: Row, timeZone: string): JTask {
   if (!cell('タスク名').trim()) throw new Error(`${line} 行目: タスク名が空です`);
   const numberText = cell('タスク番号').trim();
   const number = Number(numberText);
-  const whole = Number.isInteger(number) && number > 0;
+  const whole = /^\d+$/.test(numberText) && Number.isSafeInteger(number) && number > 0;
   if (!whole) board.warnings.push(`${line} 行目: タスク番号「${numberText}」が正の整数ではありません`);
-  const key = board.taskKey(`#${numberText}`, (n) => `#${numberText}~${n}`);
-  if (key !== `#${numberText}`)
-    board.warnings.push(`${line} 行目: タスク番号 ${numberText} が重複しているため、別のタスクとして番号を振り直します`);
+  const baseKey = `#${whole ? number : numberText}`;
+  const key = board.taskKey(baseKey, (n) => `${baseKey}~${n}`);
+  if (key !== baseKey) board.warnings.push(`${line} 行目: タスク番号 ${numberText} が重複しているため、別のタスクとして番号を振り直します`);
   const date = (column: Column): JDate => {
     const parsed = parseOldDate(cell(column), timeZone);
     if (parsed === undefined) board.warnings.push(`${line} 行目: ${column}「${cell(column)}」を日付として読めないため空にしました`);
@@ -86,7 +86,7 @@ function taskOf(board: CsvBoard, { line, cell }: Row, timeZone: string): JTask {
   const labels = cell('ラベル').trim();
   return board.addTask({
     key,
-    number: key === `#${numberText}` && whole ? number : null,
+    number: key === baseKey && whole ? number : null,
     list_key: board.list(cell('リスト').trim()),
     title: cell('タスク名').trim(),
     description: unescapeMarkdown(cell('説明')),

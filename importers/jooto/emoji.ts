@@ -21,7 +21,7 @@ export function restoreEmoji(text: string): string {
   let copied = 0;
   SHORTCODE.lastIndex = 0;
   for (let match = SHORTCODE.exec(text); match !== null; match = SHORTCODE.exec(text)) {
-    const emoji = SHORTCODES[match[1]];
+    const emoji = Object.hasOwn(SHORTCODES, match[1]) ? SHORTCODES[match[1]] : undefined;
     if (emoji === undefined) {
       SHORTCODE.lastIndex = match.index + match[0].length - 1;
       continue;

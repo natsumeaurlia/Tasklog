@@ -89,6 +89,12 @@ function dateTime(board: CsvBoard, { where, cell }: Row, dateColumn: string, tim
   return date ? { date, time: time ?? null } : null;
 }
 
+/** Escape the separator inside either name so a comment can identify exactly one pair. */
+function taskName(cell: Row['cell']): string {
+  const part = (value: string) => value.trim().replaceAll('%', '%25').replaceAll('/', '%2F');
+  return `list:${part(cell('リスト名'))}/task:${part(cell('タスク名'))}`;
+}
+
 /** The task a row starts, keyed by its list and name (`name`), numbered in the order tasks appear. */
 function taskOf(board: CsvBoard, row: Row, name: string): JTask {
   const { where, cell } = row;
@@ -174,7 +180,7 @@ export function readNewCsv(source: NewCsvSource): JootoSnapshot {
   let previous: { name: string; task: JTask; first: Row } | null = null;
   for (const row of taskTable.rows) {
     if (isTemplateNote(row.cell('ステータス'))) continue;
-    const name = `list:${row.cell('リスト名').trim()}/task:${row.cell('タスク名').trim()}`;
+    const name = taskName(row.cell);
     let task: JTask | null =
       taskTable.kind !== 'new_tasks' && previous?.name === name && continuesTask(previous.first, row) ? previous.task : null;
     if (!task) {
@@ -187,7 +193,7 @@ export function readNewCsv(source: NewCsvSource): JootoSnapshot {
 
   let unmatched = 0;
   for (const { where, cell } of commentTables.flatMap((table) => table.rows)) {
-    const task = firstByName.get(`list:${cell('リスト名').trim()}/task:${cell('タスク名').trim()}`);
+    const task = firstByName.get(taskName(cell));
     if (!task) {
       unmatched++;
       continue;
@@ -195,7 +201,7 @@ export function readNewCsv(source: NewCsvSource): JootoSnapshot {
     const date = parseSlashDate(cell('コメント投稿日'));
     const time = parseClock(cell('コメント投稿時間'));
     if (date === undefined || time === undefined) board.warnings.push(`${where}: コメントの投稿日時を読めないため、取り込み時刻にします`);
-    const created = date ? utcSql(zonedInstant(date, time ?? '00:00', source.timeZone)) : null;
+    const created = date && time !== undefined ? utcSql(zonedInstant(date, time ?? '00:00', source.timeZone)) : null;
     board.addComment(task, cell('コメント投稿者').trim(), cell('コメント投稿内容').trim(), created);
   }
   if (unmatched > 0) board.warnings.push(`コメント ${unmatched} 件は、同じリスト名・タスク名のタスクが無いため取り込みません`);
