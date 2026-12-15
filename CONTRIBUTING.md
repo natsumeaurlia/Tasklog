@@ -46,3 +46,14 @@ bun run build     # 本番ビルド確認
 - TypeScript は `strict`・`noUnusedLocals`・`noUnusedParameters`・`verbatimModuleSyntax`・`erasableSyntaxOnly` を有効にしています。
 - `oxlint` は `typeAware: true`・`denyWarnings: true`・`reportUnusedDisableDirectives: "error"` で実行されます。`no-floating-promises`・`no-base-to-string`・`no-silent-catch` や、API ルート・CLI・仕様定義に対する `no-explicit-any` が有効です。
 - 型エラーや Lint 警告を `oxlint-disable` や `@ts-ignore` で隠さず、原因を修正してください。
+
+## メンテナ向けのレビュー設定
+
+[独立したレビューを必須にするルールセット](.github/rulesets/independent-review.json) は、デフォルトブランチへの変更に、コードオーナーを含む 2 人の承認と指摘の解決を求めます。管理者も対象です。差分が変わると古い承認は無効になり、最後に変更をプッシュした人以外の承認が必要です。削除・強制プッシュを禁止し、マージ方式は squash に限定します。
+
+**作成者以外に承認できる人が 2 人いない場合は、有効にするとマージできなくなります。** 自動レビューやワークフローの実行承認は、PR の承認に数えません。
+
+1. 書き込み権限を持ち、レビューを引き受ける人を確認します。各自が PR を作っても残りのメンバーで承認できる体制を用意します。
+2. デフォルトブランチの [`.github/CODEOWNERS`](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) に、担当者の GitHub ユーザー名を `*` の後ろに空白区切りで並べます。設定ファイル自身も対象に含めます。別のメンバーが開いた PR で担当者にレビュー依頼が届くことを確認します。
+3. **Settings → Rules → Rulesets → New ruleset → Import a ruleset** で JSON を追加します。既存の必須チェックはそのまま残します。初期状態は **Disabled** です。上の準備ができたら **Active** に変更します。
+4. PR のマージ欄で承認不足が表示されること、承認後の差分変更で再び承認が必要になることを確認します。元に戻す場合は、追加した **Default branch review** だけを **Disabled** にします。
