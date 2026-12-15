@@ -15,7 +15,14 @@ export function saveReaction(
   issueKey: string,
   commentId: number,
   emoji: Reaction | 'none' | 'keep',
-  notification?: { notification_id: number; is_read: boolean; if_emoji?: Reaction | 'none'; if_read_version?: number; undo_id?: string }
+  notification?: {
+    notification_id: number;
+    is_read: boolean;
+    if_emoji?: Reaction | 'none';
+    if_read_version?: number;
+    undo_id?: string;
+    request_id?: string;
+  }
 ) {
   return api(`/api/issues/${encodeURIComponent(issueKey)}/comments/${commentId}/reaction`, {
     method: 'POST',

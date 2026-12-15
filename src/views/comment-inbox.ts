@@ -36,6 +36,7 @@ type Card = {
   reason: string;
   is_read: number;
   read_version: number;
+  swipeRequestId?: string;
   content: string;
   is_internal: number;
   guest_author_name: string;
@@ -169,6 +170,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   let filter: Filter = 'unread';
   let cards: Card[] = [];
   let before: number | null = null;
+  const operationId = () => crypto.getRandomValues(new Uint32Array(4)).join('-');
   let replyRequestId = '';
   let last: { card: Card; changed: boolean; sent?: Reaction; undoId?: string } | null = null;
   let selected: Reaction | undefined;
@@ -372,6 +374,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     message();
     result.textContent = '';
     const changed = Boolean(card.is_read) !== read;
+    let allowUndo = true;
     const sent = changed && read && !content && selected !== card.my_reaction ? selected : undefined;
     try {
       if (content) {
@@ -380,22 +383,28 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           body: {
             content,
             request_id: replyRequestId,
+            if_read_version: card.read_version,
             is_internal: Boolean(card.is_internal),
             notification_id: card.id,
             last_reply_id: card.reply_id ?? 0,
           },
         });
+        allowUndo = saved.undoable !== false;
         card.reply_id = saved.commentId;
         card.read_version = saved.read_version;
         text.value = '';
         form.hidden = true;
         await refresh();
       } else if (changed) {
+        card.swipeRequestId ??= operationId();
         const saved = await saveReaction(card.issue_key, card.comment_id, sent ?? 'keep', {
+          request_id: card.swipeRequestId,
+          if_read_version: card.read_version,
           notification_id: card.id,
           is_read: read,
           if_emoji: sent ? (card.my_reaction ?? 'none') : undefined,
         });
+        card.swipeRequestId = undefined;
         card.read_version = saved.read_version;
         await refresh();
       }
@@ -407,7 +416,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           { duration: 160, easing: 'ease-in', fill: 'forwards' }
         ).finished;
       }
-      last = { card, changed, sent };
+      last = allowUndo ? { card, changed, sent } : null;
       if (content) result.textContent = '返信しました';
       else if (sent) result.textContent = `${card.issue_key} に ${sent} を送信`;
       else if (changed) result.textContent = read ? '既読にしました' : '未読に戻しました';
@@ -431,7 +440,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     try {
       if (last.changed) {
         const { card, sent } = last;
-        last.undoId ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
+        last.undoId ??= operationId();
         const saved = await saveReaction(card.issue_key, card.comment_id, sent ? (card.my_reaction ?? 'none') : 'keep', {
           notification_id: card.id,
           is_read: Boolean(card.is_read),
@@ -463,7 +472,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   readButton.onclick = () => advance(true);
   controls.querySelector<HTMLButtonElement>('[data-unread]')!.onclick = () => advance(false);
   reply.onclick = () => {
-    replyRequestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
+    replyRequestId = operationId();
     form.hidden = false;
     form.querySelector('label')!.textContent = cards.at(0)?.is_internal ? '社内メモで返信（ゲストには非公開）' : '課題にコメントを追加';
     updateControls();

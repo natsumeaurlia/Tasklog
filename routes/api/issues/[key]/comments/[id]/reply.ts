@@ -18,9 +18,17 @@ export const POST = defineHandler(async (c) => {
   const commentId = Number(digitsParam(c, 'id'));
   if (!commentId || user.link || user.connector) return apiNotFound(c);
   const { env, ctx, url, request } = apiContext(c);
-  const { content, notification_id: id, last_reply_id: previous, request_id: requestId, is_internal: internal } = await parseBody(request);
+  const {
+    content,
+    notification_id: id,
+    last_reply_id: previous,
+    request_id: requestId,
+    if_read_version: version,
+    is_internal: internal,
+  } = await parseBody(request);
   if (typeof content !== 'string' || !content.trim()) return error('返信を入力してください', 400, 'INVALID_REPLY');
   if (
+    (version !== undefined && (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0)) ||
     typeof requestId !== 'string' ||
     !/^[a-z0-9-]{7,64}$/i.test(requestId) ||
     typeof id !== 'number' ||
@@ -39,7 +47,9 @@ export const POST = defineHandler(async (c) => {
   const target = db
     .select({
       replyId: sql<number | null>`${commentInboxReplies.reply_id}`.as('last_reply_id'),
-      savedId: commentReplyRequests.reply_id,
+      savedId: sql<number | null>`${commentReplyRequests.reply_id}`.as('saved_request'),
+      readVersion: notifications.read_version,
+      wasRead: notifications.is_read,
       fingerprint: commentReplyRequests.fingerprint,
     })
     .from(notifications)
@@ -72,7 +82,12 @@ export const POST = defineHandler(async (c) => {
       db
         .select()
         .from(target.as('card'))
-        .where(sql`coalesce(last_reply_id, 0) = ${replyId}`)
+        .where(
+          and(
+            sql`coalesce(last_reply_id, 0) = ${replyId}`,
+            sql`read_version = ${original.readVersion} AND saved_request IS ${original.savedId}`
+          )
+        )
     );
   const finish = async (replyId: number, readVersion: number) => {
     await emailNotifiedUsers(
@@ -81,6 +96,7 @@ export const POST = defineHandler(async (c) => {
       {
         sender: user,
         origin: url.origin,
+        issueId: issue.id,
         issueKey: issue.issue_key,
         summary: issue.summary,
         commentText: content.trim(),
@@ -91,7 +107,9 @@ export const POST = defineHandler(async (c) => {
       { replyId }
     );
     if (!internal) await dispatchReplyWebhooks(env, ctx, replyId);
-    return json({ commentId: replyId, read_version: readVersion });
+    // A confirmed retry may arrive after another device has read the card again.
+    const superseded = version !== undefined && original.wasRead === 1 && readVersion !== version + 1;
+    return json({ commentId: replyId, read_version: readVersion, undoable: superseded ? false : undefined });
   };
   const conflict = () => error('返信が変更または削除されています。再読み込みしてください', 409, 'CONFLICT');
   if (original.savedId !== null) {
@@ -127,6 +145,8 @@ export const POST = defineHandler(async (c) => {
     return conflict();
   }
   if ((original.replyId ?? 0) !== previous) return conflict();
+  if (version !== undefined && version !== original.readVersion)
+    return error('既読状態が変更されています。再読み込みしてください', 409, 'CONFLICT');
 
   const result = await applyIssueUpdate(env, ctx, user, issue, { comment: content, is_internal: internal }, url.origin, role, {
     notificationId: id,

@@ -13,7 +13,7 @@ import type { Env, OrgSettingsRow } from './types.ts';
  */
 export type MailProvider = 'dev-inbox' | 'cloudflare-email' | 'void-platform' | 'resend';
 
-export type MailSkipReason = 'missing_recipient' | 'domain_blocked' | 'no_provider_configured' | 'no_sender_configured';
+export type MailSkipReason = 'not_pending' | 'missing_recipient' | 'domain_blocked' | 'no_provider_configured' | 'no_sender_configured';
 
 /** A skipped mail was never handed to a provider; `detail` says why, in words an admin can act on. */
 export type EmailSendResult =
@@ -131,7 +131,8 @@ export async function sendMail(
   env: MailEnv,
   db: D1Database,
   { toEmail, subject, text }: MailInput,
-  preloadedOrg?: OrgSettingsRow | null
+  preloadedOrg?: OrgSettingsRow | null,
+  claim?: () => Promise<boolean>
 ): Promise<EmailSendResult> {
   if (!toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const safeSubject = sanitizeHeader(subject);
@@ -149,6 +150,7 @@ export async function sendMail(
 
   const transport = await resolveMailTransport(env, org);
   if (!transport.ready) return { skipped: true, reason: transport.reason, detail: transport.problem };
+  if (claim && !(await claim())) return { skipped: true, reason: 'not_pending', detail: '送信対象の通知がありません。' };
   if (transport.provider === 'resend') {
     return sendViaResend(org?.resend_api_key || env.RESEND_API_KEY || '', transport.from!, { toEmail, subject: safeSubject, text });
   }
@@ -314,10 +316,11 @@ export async function sendNotificationEmail(
   env: MailEnv,
   db: D1Database,
   input: NotificationEmailInput,
-  preloadedOrg?: OrgSettingsRow | null
+  preloadedOrg?: OrgSettingsRow | null,
+  claim?: () => Promise<boolean>
 ): Promise<EmailSendResult> {
   if (!input.toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const { subject, text } = buildNotificationEmail(org, input);
-  return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org);
+  return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org, claim);
 }

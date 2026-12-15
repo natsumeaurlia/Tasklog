@@ -224,11 +224,12 @@ export interface FilterNotifiableInput {
   reasonFor?: (userId: number) => string | undefined;
 }
 
-/**
- * Applies per-issue mutes and per-user notification mode:
- * - Issue mute suppresses every notification for that issue except a direct `@mention` (`reason === 'mention'`).
- * - User `mentions_only` mode suppresses notifications except direct `@mention` (`'mention'`) or direct assignment (`'assign'`).
- */
+export function allowsNotification(reason: string, muted: boolean, mentionsOnly: boolean) {
+  if (reason === 'mention') return true;
+  if (muted) return false;
+  return !mentionsOnly || reason === 'assign' || reason === 'ball';
+}
+
 export async function filterNotifiableUsers(
   d1: D1Database,
   { userIds, issueId, reason, reasonFor }: FilterNotifiableInput
@@ -255,12 +256,5 @@ export async function filterNotifiableUsers(
   const mentionsOnlyUsers = new Set(mentionsOnlyRows.map((r) => r.user_id));
   const mutedUsers = new Set(mutedRows.map((r) => r.user_id));
 
-  return userIds.filter((uid) => {
-    const effectiveReason = reasonFor?.(uid) ?? reason;
-    if (mutedUsers.has(uid) && effectiveReason !== 'mention') return false;
-    if (mentionsOnlyUsers.has(uid) && effectiveReason !== 'mention' && effectiveReason !== 'assign' && effectiveReason !== 'ball') {
-      return false;
-    }
-    return true;
-  });
+  return userIds.filter((uid) => allowsNotification(reasonFor?.(uid) ?? reason, mutedUsers.has(uid), mentionsOnlyUsers.has(uid)));
 }

@@ -755,9 +755,16 @@ export async function applyIssueUpdate(
       const targets = notificationTargets(inboxDelivery);
       const recipients = await notifiableUserIds(env.DB, targets);
       const rows = recipients.map((id) => ({ id, reason: targets.reasonFor(id) ?? targets.reason }));
-      // There is one auto-numbered comment in this batch. Record its activity and bell entries
-      // before the receipt closes the guard, so a failure leaves the entire reply retryable.
+      // Marking the card read closes the original guard. Only the batch that advanced its version
+      // may write the immutable request receipt and latest reply pointer.
       const replyId = sql`(SELECT MAX(id) FROM issue_comments WHERE issue_id = ${issue.id})`;
+      const action = crypto.randomUUID();
+      const claimed = exists(
+        db
+          .select({ id: notifications.id })
+          .from(notifications)
+          .where(and(eq(notifications.id, inboxReply.notificationId), eq(notifications.inbox_action, action)))
+      );
       const batch = await commitIssueChange(
         env,
         event,
@@ -773,19 +780,23 @@ export async function applyIssueUpdate(
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
           WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}`
           ),
+          queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
           db
             .update(notifications)
-            .set({ is_read: 1 })
+            .set({
+              is_read: 1,
+              inbox_action: action,
+              read_version: sql`${notifications.read_version} + CASE WHEN ${notifications.is_read} = 1 THEN 1 ELSE 0 END`,
+            })
             .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
-          queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
           db
             .insert(commentReplyRequests)
             .select(
-              sql`SELECT ${inboxReply.notificationId}, ${inboxReply.requestId}, ${inboxReply.fingerprint}, ${replyId} WHERE ${stillAsRead}`
+              sql`SELECT ${inboxReply.notificationId}, ${inboxReply.requestId}, ${inboxReply.fingerprint}, ${replyId} WHERE ${claimed}`
             ),
           db
             .insert(commentInboxReplies)
-            .select(sql`SELECT ${inboxReply.notificationId}, ${replyId} WHERE ${stillAsRead}`)
+            .select(sql`SELECT ${inboxReply.notificationId}, ${replyId} WHERE ${claimed}`)
             .onConflictDoUpdate({ target: commentInboxReplies.notification_id, set: { reply_id: sql`excluded.reply_id` } }),
           db
             .select({ read_version: notifications.read_version })

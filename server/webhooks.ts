@@ -1,4 +1,4 @@
-import { and, desc, eq, lt, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, gt, gte, lt, lte, sql } from 'drizzle-orm';
 import { hmacSha256Hex } from './auth.ts';
 import { dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { asText, nowSql, safeJsonParse } from './http.ts';
@@ -126,11 +126,25 @@ function buildPayload(
   };
 }
 
+type ReplyDelivery = { id: string; replyId: number; lease: number };
+
+function pendingDelivery(webhookId: number, delivery: ReplyDelivery, exhausted = false) {
+  return and(
+    eq(pendingReplyWebhooks.reply_id, delivery.replyId),
+    eq(pendingReplyWebhooks.webhook_id, webhookId),
+    eq(pendingReplyWebhooks.delivery_id, delivery.id),
+    eq(pendingReplyWebhooks.lease_until, delivery.lease),
+    exhausted
+      ? and(gte(pendingReplyWebhooks.attempts, 3), lte(pendingReplyWebhooks.lease_until, Date.now()))
+      : gt(pendingReplyWebhooks.lease_until, Date.now())
+  );
+}
+
 export async function deliverSingleWebhook(
   env: Pick<Env, 'DB' | 'APP_URL'>,
   webhook: ProjectWebhookRow,
   { event, project, actor, payload }: WebhookEvent,
-  delivery?: { id: string; replyId: number; lease: number }
+  delivery?: ReplyDelivery
 ): Promise<WebhookDeliveryResult> {
   const started = Date.now();
   const bodyObj = buildPayload(webhook.payload_format, {
@@ -158,6 +172,16 @@ export async function deliverSingleWebhook(
   if (!isValidHttpUrl(webhook.url)) {
     excerpt = '許可されていないWebhook URLです';
   } else {
+    // Signing may yield while a subscription changes. Its trigger revokes the old claim.
+    if (delivery) {
+      const owned = await orm(env.DB)
+        .select({ id: pendingReplyWebhooks.delivery_id })
+        .from(pendingReplyWebhooks)
+        .where(pendingDelivery(webhook.id, delivery))
+        .get();
+      if (!owned || Date.now() >= delivery.lease)
+        return { webhook_id: webhook.id, status_code: 0, ok: false, response_excerpt: '配信の確保が失効しました', duration_ms: 0 };
+    }
     try {
       const res = await fetch(webhook.url, {
         method: 'POST',
@@ -179,58 +203,45 @@ export async function deliverSingleWebhook(
       excerpt = String((err as Error | undefined)?.message || 'Network error').slice(0, 240);
     }
   }
-  const durationMs = Date.now() - started;
-  const now = nowSql();
+  const result = { webhook_id: webhook.id, status_code: statusCode, ok, response_excerpt: excerpt, duration_ms: Date.now() - started };
+  await recordWebhookDelivery(env.DB, event, result, delivery);
+  return result;
+}
 
+export async function recordWebhookDelivery(
+  d1: D1Database,
+  event: string,
+  { webhook_id: webhookId, status_code: statusCode, ok, response_excerpt: excerpt, duration_ms: durationMs }: WebhookDeliveryResult,
+  delivery?: ReplyDelivery & { exhausted?: boolean }
+) {
+  const now = nowSql();
+  const db = orm(d1);
+  const owner = delivery ? pendingDelivery(webhookId, delivery, delivery.exhausted) : undefined;
+  const allowed = owner ? exists(db.select({ id: pendingReplyWebhooks.delivery_id }).from(pendingReplyWebhooks).where(owner)) : sql`1`;
+  const fiftieth = db
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .where(eq(webhookDeliveries.webhook_id, webhookId))
+    .orderBy(desc(webhookDeliveries.id))
+    .limit(1)
+    .offset(49);
+  // A stale sender must not overwrite the outcome recorded by its successor.
   try {
-    const db = orm(env.DB);
-    const fiftieth = db
-      .select({ id: webhookDeliveries.id })
-      .from(webhookDeliveries)
-      .where(eq(webhookDeliveries.webhook_id, webhook.id))
-      .orderBy(desc(webhookDeliveries.id))
-      .limit(1)
-      .offset(49);
-    // A committed delivery log and removal from the retry queue must never diverge.
-    const complete = delivery
-      ? [
-          db
-            .delete(pendingReplyWebhooks)
-            .where(
-              and(
-                eq(pendingReplyWebhooks.reply_id, delivery.replyId),
-                eq(pendingReplyWebhooks.webhook_id, webhook.id),
-                eq(pendingReplyWebhooks.delivery_id, delivery.id),
-                eq(pendingReplyWebhooks.lease_until, delivery.lease)
-              )
-            ),
-        ]
-      : [];
     await db.batch([
       db
         .update(projectWebhooks)
         .set({ last_status: statusCode, last_error: ok ? '' : excerpt, last_triggered_at: now })
-        .where(eq(projectWebhooks.id, webhook.id)),
-      db.insert(webhookDeliveries).values({
-        webhook_id: webhook.id,
-        delivery_id: delivery?.id,
-        event,
-        status_code: statusCode,
-        ok: ok ? 1 : 0,
-        response_excerpt: excerpt,
-        duration_ms: durationMs,
-        created_at: now,
-      }),
+        .where(and(eq(projectWebhooks.id, webhookId), allowed)),
+      db.insert(webhookDeliveries).select(sql`SELECT NULL, ${webhookId}, ${event}, ${statusCode}, ${Number(ok)},
+        ${excerpt}, ${durationMs}, ${now}, ${delivery?.id ?? null} WHERE ${allowed}`),
       db
         .delete(webhookDeliveries)
-        .where(and(eq(webhookDeliveries.webhook_id, webhook.id), lt(webhookDeliveries.id, sql`coalesce(${fiftieth}, 0)`))),
-      ...complete,
+        .where(and(eq(webhookDeliveries.webhook_id, webhookId), lt(webhookDeliveries.id, sql`coalesce(${fiftieth}, 0)`), allowed)),
+      ...(owner ? [db.delete(pendingReplyWebhooks).where(owner)] : []),
     ]);
   } catch (err) {
     console.error('Failed to record webhook delivery:', err);
   }
-
-  return { webhook_id: webhook.id, status_code: statusCode, ok, response_excerpt: excerpt, duration_ms: durationMs };
 }
 
 /**

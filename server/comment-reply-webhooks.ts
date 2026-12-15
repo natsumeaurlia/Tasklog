@@ -3,7 +3,7 @@ import type { BackgroundContext } from './db.ts';
 import { orm } from './orm.ts';
 import { pendingReplyWebhooks } from './schema.ts';
 import type { Env, ProjectWebhookRow } from './types.ts';
-import { deliverSingleWebhook } from './webhooks.ts';
+import { deliverSingleWebhook, recordWebhookDelivery } from './webhooks.ts';
 
 const subscribed = `h.active = 1 AND EXISTS (
   SELECT 1 FROM json_each(CASE WHEN json_valid(h.events_json) THEN h.events_json ELSE '[]' END)
@@ -36,7 +36,7 @@ type Hook = ProjectWebhookRow & {
 export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, replyId?: number) {
   const now = Date.now();
   const lease = now + 60_000;
-  const [claimed, hooks] = await env.DB.batch([
+  const [claimed, hooks, exhausted] = await env.DB.batch([
     env.DB.prepare(
       `UPDATE pending_reply_webhooks SET lease_until = ?, attempts = attempts + 1
        WHERE rowid IN (
@@ -55,11 +55,33 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
       JOIN projects p ON p.id = h.project_id LEFT JOIN statuses s ON s.id = i.status_id
       WHERE w.lease_until = ? AND ${subscribed}`
     ).bind(lease),
+    env.DB.prepare(
+      `SELECT reply_id, webhook_id, delivery_id, lease_until FROM pending_reply_webhooks
+       WHERE lease_until <= ? AND attempts >= 3 ${replyId === undefined ? '' : 'AND reply_id = ?'}
+       ORDER BY lease_until, rowid LIMIT 20`
+    ).bind(now, ...(replyId === undefined ? [] : [replyId])),
   ]);
+  type Claim = { reply_id: number; webhook_id: number; delivery_id: string };
+  await Promise.all(
+    (exhausted.results as (Claim & { lease_until: number })[]).map((row) =>
+      recordWebhookDelivery(
+        env.DB,
+        'issue.commented',
+        {
+          webhook_id: row.webhook_id,
+          status_code: 0,
+          ok: false,
+          duration_ms: 0,
+          response_excerpt: '配信結果不明（3回の処理が中断）',
+        },
+        { id: row.delivery_id, replyId: row.reply_id, lease: row.lease_until, exhausted: true }
+      )
+    )
+  );
   if (!claimed.results.length) return;
   const active = new Map((hooks.results as Hook[]).map((h) => [h.delivery_id, h]));
   const work = Promise.all(
-    (claimed.results as { reply_id: number; webhook_id: number; delivery_id: string }[]).map(async (row) => {
+    (claimed.results as Claim[]).map(async (row) => {
       const hook = active.get(row.delivery_id);
       if (!hook) {
         await env.DB.prepare('DELETE FROM pending_reply_webhooks WHERE reply_id = ? AND webhook_id = ? AND lease_until = ?')

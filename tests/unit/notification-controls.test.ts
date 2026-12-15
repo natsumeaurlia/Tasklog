@@ -224,6 +224,76 @@ describe('smart notification controls', () => {
     assert.equal((await reply('request-1')).status, 409);
   });
 
+  it('rejects stale first swipes and replies and lets only the same swipe recover a lost response', async () => {
+    const { card, react, post, sqlite } = await commentCard();
+    const swipe = { notification_id: card.id, is_read: true, emoji: 'keep', if_read_version: card.read_version, request_id: 'swipe-01' };
+    await post(`/api/notifications/${card.id}/read`);
+    assert.equal((await react(swipe)).status, 409);
+    const reply = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      content: '古いカード',
+      notification_id: card.id,
+      last_reply_id: 0,
+      request_id: 'reply-01',
+      is_internal: false,
+      if_read_version: card.read_version,
+    });
+    assert.equal(reply.status, 409);
+    assert.equal(sqlite.prepare("SELECT 1 FROM issue_comments WHERE content = '古いカード'").get(), undefined);
+    await post(`/api/notifications/${card.id}/unread`);
+    const current = { ...swipe, emoji: EMOJI.done, if_read_version: card.read_version + 2 };
+    const saved = await react(current);
+    assert.equal(saved.status, 200);
+    assert.deepEqual((await react(current)).data, saved.data);
+    assert.equal((await react({ ...current, request_id: 'swipe-02' })).status, 409);
+  });
+
+  it('invalidates an earlier undo on replying to an already read card exactly once', async () => {
+    const { card, react, post } = await commentCard();
+    const read = await react({ notification_id: card.id, is_read: true, emoji: 'keep' });
+    const reply = () =>
+      post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '返信しました',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'reply-01',
+        is_internal: false,
+        if_read_version: read.data.read_version,
+      });
+    const first = await reply();
+    assert.equal(first.status, 200);
+    assert.equal(first.data.read_version, read.data.read_version + 1);
+    assert.deepEqual((await reply()).data, first.data);
+    assert.equal(
+      (await react({ notification_id: card.id, is_read: false, emoji: 'keep', if_read_version: read.data.read_version })).status,
+      409
+    );
+  });
+
+  it('refuses a concurrent copy of a reply deleted between lookup and commit', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    const prepare = DB.prepare.bind(DB);
+    let raced = false;
+    DB.prepare = (query) => {
+      if (!raced && query.includes('insert into "comment_reply_requests"')) {
+        raced = true;
+        // After deletion only the immutable receipt and the notification's new version remain.
+        sqlite.prepare("INSERT INTO comment_reply_requests VALUES (?, 'request-1', 'already-posted', 99999)").run(card.id);
+        sqlite.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(card.id);
+      }
+      return prepare(query);
+    };
+    const res = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      content: '削除された返信',
+      notification_id: card.id,
+      last_reply_id: 0,
+      request_id: 'request-1',
+      is_internal: false,
+    });
+    assert.ok(raced);
+    assert.equal(res.status, 409);
+    assert.equal(sqlite.prepare("SELECT 1 FROM issue_comments WHERE content = '削除された返信'").get(), undefined);
+  });
+
   it('refuses to undo over a later unread and read-all cycle even when the read flag looks unchanged', async () => {
     const { app, headers, deck, card, post, react } = await commentCard();
     const action = { notification_id: card.id, is_read: true, emoji: EMOJI.done };
@@ -426,6 +496,73 @@ describe('smart notification controls', () => {
     } finally {
       globalThis.fetch = actualFetch;
     }
+  });
+
+  it('retains unsent mail when the worker stops after reading recipients and never resends a completed address', async () => {
+    const { card, post, DB, sqlite } = await commentCard();
+    const reply = () =>
+      post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '@sato 送信の再開',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'reply-mail',
+        is_internal: false,
+      });
+    const batch = DB.batch.bind(DB);
+    DB.batch = async <T>(queries: D1PreparedStatement[]) => {
+      const result = await batch<T>(queries);
+      if (
+        result.some((part) => part.results.some((row) => typeof row === 'object' && row !== null && 'email_notifications' in row)) &&
+        sqlite.prepare('SELECT 1 FROM comment_inbox_replies').get()
+      ) {
+        DB.batch = batch;
+        throw new Error('worker stopped after recipient lookup');
+      }
+      return result;
+    };
+    inbox.clear();
+    assert.equal((await reply()).status, 500);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 0);
+    const retries = await Promise.all([reply(), reply()]);
+    assert.ok(retries.every((r) => r.status === 200));
+    assert.equal((await reply()).status, 200);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
+  });
+
+  it('rechecks pending mail against current mutes and mentions-only preferences while still sending explicit mentions', async () => {
+    const { card, post, app, as, sqlite, DB } = await commentCard();
+    const path = `/api/issues/${card.issue_id}`;
+    await app.request(path + '/watch', { method: 'POST', headers: as('suzuki') });
+    const reply = () =>
+      post(`${path}/comments/${card.comment_id}/reply`, {
+        content: '@tanaka 送信待ち',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'reply-mail',
+        is_internal: false,
+      });
+    const prepare = DB.prepare.bind(DB);
+    DB.prepare = (query) => {
+      if (query.includes('SELECT * FROM org_settings WHERE id = 1') && sqlite.prepare('SELECT 1 FROM comment_inbox_replies').get()) {
+        DB.prepare = prepare;
+        throw new Error('stopped before mail');
+      }
+      return prepare(query);
+    };
+    inbox.clear();
+    assert.equal((await reply()).status, 500);
+    const pending = sqlite.prepare(
+      `SELECT user_id FROM users WHERE id IN (SELECT user_id FROM notifications WHERE reply_email_pending = 1)`
+    );
+    const targets = pending.all().map((u) => u.user_id);
+    for (const name of ['sato', 'suzuki', 'tanaka']) assert.ok(targets.includes(name), name);
+    for (const name of ['sato', 'tanaka']) await app.request(path + '/mute', { method: 'POST', headers: as(name) });
+    await app.request('/api/notifications/preferences', { method: 'PATCH', headers: as('suzuki'), body: { mode: 'mentions_only' } });
+    assert.equal((await reply()).status, 200);
+    assert.equal((await reply()).status, 200);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 0);
+    assert.equal(mailTo(inbox, 'suzuki@tasklog.example').length, 0);
+    assert.equal(mailTo(inbox, 'tanaka@tasklog.example').length, 1);
   });
 
   it('recovers expired webhook leases via cron and reuses the delivery ID if the delivery record could not commit', async () => {

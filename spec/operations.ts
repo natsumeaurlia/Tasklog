@@ -870,6 +870,7 @@ const SECTIONS = [
       body: {
         notification_id: reqInt('自分の通知ID'),
         request_id: reqStr('返信ごとの識別子（英数字とハイフンで7〜64文字）。同じ返信の再送には同じ値を使う'),
+        if_read_version: int('新規返信の保存時に照合するカード取得時の read_version。再送時は同じ値を使う'),
         last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
         content: reqStr('返信本文'),
         is_internal: bool('元コメントと同じ公開範囲', { required: true }),
@@ -885,7 +886,8 @@ const SECTIONS = [
           { enum: [...Object.keys(REACTIONS), 'none', 'keep'] }
         ),
         notification_id: int('自分のコメント通知ID（正の整数）。keep または is_read 指定時は必須'),
-        if_read_version: int('通知の read_version が一致するときだけ変更する。notification_id が必要。undo_id 指定時は必須'),
+        if_read_version: int('カード取得時の read_version。notification_id が必要。request_id または undo_id 指定時は必須'),
+        request_id: str('スワイプの識別子（英数字とハイフンで7〜64文字）。再送には同じ値を使う。undo_id と併用不可'),
         undo_id: str('取り消し操作の識別子（英数字とハイフンで7〜64文字）。if_read_version が必要。再送には同じ値を使う'),
         is_read: bool('既読状態（真偽値）。keep または notification_id 指定時は必須'),
         if_emoji: str('変更前の応答。未設定なら none', { enum: [...Object.keys(REACTIONS), 'none'] }),

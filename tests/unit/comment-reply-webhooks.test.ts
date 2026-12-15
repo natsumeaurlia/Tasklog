@@ -1,0 +1,113 @@
+import { describe, it } from 'bun:test';
+import assert from 'node:assert/strict';
+import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import { dispatchReplyWebhooks } from '../../server/comment-reply-webhooks.ts';
+import { deliverSingleWebhook } from '../../server/webhooks.ts';
+import type { Env, ProjectWebhookRow } from '../../server/types.ts';
+import { createMemoryDb } from '../helpers/memory-db.ts';
+
+async function queuedReply() {
+  const { DB, sqlite } = createMemoryDb();
+  await seedDemoDataIfEmpty({ DB });
+  const reply = sqlite
+    .prepare(
+      `SELECT c.id, i.project_id FROM issue_comments c JOIN issues i ON c.issue_id = i.id
+    WHERE c.is_internal = 0 AND c.created_by IS NOT NULL LIMIT 1`
+    )
+    .get() as { id: number; project_id: number };
+  const hook = sqlite
+    .prepare(
+      `INSERT INTO project_webhooks (project_id, name, url, secret)
+    VALUES (?, 'demo', 'https://hooks.example.net/receiver', 'test') RETURNING *`
+    )
+    .get(reply.project_id) as unknown as ProjectWebhookRow;
+  sqlite
+    .prepare("INSERT INTO pending_reply_webhooks (reply_id, webhook_id, delivery_id) VALUES (?, ?, 'delivery-1')")
+    .run(reply.id, hook.id);
+  const env = { DB } as Env;
+  return {
+    sqlite,
+    env,
+    reply,
+    hook,
+    run: () => dispatchReplyWebhooks(env, null),
+    pending: () => sqlite.prepare('SELECT * FROM pending_reply_webhooks').all(),
+    deliveries: () => sqlite.prepare('SELECT status_code, response_excerpt, delivery_id FROM webhook_deliveries').all(),
+    status: () => sqlite.prepare('SELECT last_status, last_error FROM project_webhooks WHERE id = ?').get(hook.id),
+  };
+}
+
+describe('queued comment reply webhooks', () => {
+  it('retires expired final attempts once, with an unknown outcome and a delivery ID', async () => {
+    const { sqlite, run, pending, deliveries, status } = await queuedReply();
+    sqlite.prepare('UPDATE pending_reply_webhooks SET attempts = 3, lease_until = ?').run(Date.now() + 60_000);
+    await run();
+    assert.equal(pending().length, 1);
+    assert.equal(deliveries().length, 0);
+    sqlite.exec('UPDATE pending_reply_webhooks SET lease_until = 0');
+    await Promise.all([run(), run()]);
+    assert.equal(pending().length, 0);
+    assert.equal(deliveries().length, 1);
+    assert.equal(deliveries()[0].delivery_id, 'delivery-1');
+    assert.equal(deliveries()[0].status_code, 0);
+    assert.match(String(deliveries()[0].response_excerpt), /結果不明/);
+    assert.equal(status()?.last_error, deliveries()[0].response_excerpt);
+  });
+
+  it('does not send to the old subscription when it changes during signing', async () => {
+    const { sqlite, env, hook, reply, pending, deliveries, status } = await queuedReply();
+    const lease = Date.now() + 60_000;
+    sqlite.prepare('UPDATE pending_reply_webhooks SET lease_until = ?, attempts = 1').run(lease);
+    const actualFetch = globalThis.fetch;
+    let sends = 0;
+    globalThis.fetch = (async (_url: string) => {
+      sends++;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      const work = deliverSingleWebhook(
+        env,
+        hook,
+        {
+          event: 'issue.commented',
+          actor: null,
+          project: null,
+          payload: { comment_id: reply.id },
+        },
+        { id: 'delivery-1', replyId: reply.id, lease }
+      );
+      sqlite.exec("UPDATE project_webhooks SET url = 'https://hooks.example.net/new'");
+      await work;
+      assert.equal(pending().length, 0);
+      assert.equal(sends, 0);
+      assert.equal(deliveries().length, 0);
+      assert.equal(status()?.last_status, null);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('keeps a successor’s successful delivery when the old sender finishes later', async () => {
+    const { sqlite, run, pending, deliveries, status } = await queuedReply();
+    const actualFetch = globalThis.fetch;
+    let sends = 0;
+    globalThis.fetch = (async (_url: string) => {
+      if (++sends > 1) return new Response(null, { status: 204 });
+      sqlite.exec('UPDATE pending_reply_webhooks SET lease_until = 0');
+      await run();
+      return new Response(null, { status: 503 });
+    }) as typeof fetch;
+    try {
+      await run();
+      assert.equal(sends, 2);
+      assert.equal(pending().length, 0);
+      assert.equal(status()?.last_status, 204);
+      assert.deepEqual(
+        deliveries().map((row) => row.status_code),
+        [204]
+      );
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+});

@@ -19,11 +19,16 @@ export const POST = defineHandler(async (c) => {
     if_emoji: expected,
     if_read_version: version,
     undo_id: undoId,
+    request_id: requestId,
   } = await parseBody(c.req.raw);
   if (version !== undefined && (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || !notificationId))
     return error('既読状態のバージョンを確認してください', 400, 'INVALID_NOTIFICATION');
-  if (undoId !== undefined && (typeof undoId !== 'string' || !/^[a-z0-9-]{7,64}$/i.test(undoId) || version === undefined))
-    return error('取り消し操作のIDを確認してください', 400, 'INVALID_NOTIFICATION');
+  const operationId = undoId === undefined ? requestId : undoId;
+  if (
+    (undoId !== undefined && requestId !== undefined) ||
+    (operationId !== undefined && (typeof operationId !== 'string' || !/^[a-z0-9-]{7,64}$/i.test(operationId) || version === undefined))
+  )
+    return error('操作のIDを確認してください', 400, 'INVALID_NOTIFICATION');
   const keep = emoji === 'keep' && notificationId !== undefined;
   if (!keep && emoji !== 'none' && !isReaction(emoji)) return error('リアクションを選んでください', 400, 'INVALID_REACTION');
   if (expected !== undefined && expected !== 'none' && !isReaction(expected))
@@ -55,8 +60,10 @@ export const POST = defineHandler(async (c) => {
 
   const stale = () => error('既読状態または応答が変更されています。再読み込みしてください', 409, 'CONFLICT');
   const current = isReaction(comment.emoji) ? comment.emoji : 'none';
-  // A receipt proves this exact undo completed. It ceases to match after any later read or response edit.
-  const receipt = undoId ? await sha256Hex(JSON.stringify([undoId, version, expected, emoji, read])) : null;
+  // Only a retry of this exact swipe or undo can reuse the committed version.
+  const receipt = operationId
+    ? await sha256Hex(JSON.stringify([requestId === undefined ? undoId : 'swipe:' + operationId, version, expected, emoji, read]))
+    : null;
   if (receipt && comment.inbox_action === receipt + comment.read_version) return json({ ok: true, read_version: comment.read_version });
   if (version !== undefined && comment.read_version !== version) return stale();
   if (expected !== undefined && current !== expected && (version !== undefined || current !== emoji)) return stale();

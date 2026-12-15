@@ -107,8 +107,10 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     const path = '/api/issues/TASK-2/comments/12/reaction';
     const undoId = (writes.at(-1)!.body as { undo_id: string }).undo_id;
     assert.ok(undoId);
+    const swipeId = (writes[0].body as { request_id: string }).request_id;
+    assert.ok(swipeId);
     assert.deepEqual(writes.slice(), [
-      { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none' } },
+      { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none', if_read_version: 0, request_id: swipeId } },
       { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 7, undo_id: undoId } },
     ]);
     await click('[data-unread]');
@@ -124,7 +126,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.match(request_id, /^[a-z0-9-]{7,64}$/i);
     const reply = {
       path: replyPath,
-      body: { request_id, content: '確認しました', is_internal: true, notification_id: 1, last_reply_id: 0 },
+      body: { request_id, if_read_version: 0, content: '確認しました', is_internal: true, notification_id: 1, last_reply_id: 0 },
     };
     assert.deepEqual(writes.slice(2), [reply, reply]);
     assert.match($('.inbox-empty').textContent, /未読のコメントが1件/);
@@ -145,7 +147,12 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
       finish = resolve;
     });
     await click('[data-read]');
-    assert.deepEqual(writes.at(-1), { path, body: { emoji: 'keep', notification_id: 2, is_read: true } });
+    const readId = (writes.at(-1)!.body as { request_id: string }).request_id;
+    assert.ok(readId);
+    assert.deepEqual(writes.at(-1), {
+      path,
+      body: { emoji: 'keep', notification_id: 2, is_read: true, if_read_version: 0, request_id: readId },
+    });
     bellCount = 4;
     await click('#comment-inbox-trigger');
     assert.equal(state.unreadNotifications, 4);
