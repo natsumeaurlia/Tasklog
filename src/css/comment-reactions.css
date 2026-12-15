@@ -47,11 +47,11 @@
   font-weight: 600;
 }
 .reaction-option {
+  width: 36px;
   height: 36px;
-  font-size: 17px;
+  font-size: 18px;
   padding: 0 8px;
 }
-.response-label,
 .reaction-add {
   font-size: 12px;
   font-weight: 600;

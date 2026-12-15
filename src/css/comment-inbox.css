@@ -240,9 +240,9 @@ dialog.comment-inbox {
   margin-bottom: 14px;
 }
 .inbox-reactions .reaction-option {
-  flex-direction: column;
+  width: 100%;
   border-radius: 10px;
-  height: 58px;
+  height: 44px;
   font-size: 21px;
   padding: 0;
 }
@@ -315,12 +315,6 @@ dialog.comment-inbox {
   font-size: 14px;
   border-radius: 22px;
 }
-.inbox-hint {
-  font-size: 12px;
-  color: var(--text-secondary);
-  text-align: center;
-  margin-top: 12px;
-}
 .inbox-error {
   color: #b42318;
   font-size: 13px;
@@ -359,9 +353,6 @@ dialog.comment-inbox {
   .inbox-reactions {
     gap: 4px;
   }
-  .inbox-reactions .response-label {
-    font-size: 11px;
-  }
   .inbox-actions {
     gap: 6px;
   }
@@ -399,9 +390,6 @@ dialog.comment-inbox {
   .inbox-actions {
     grid-template-columns: 1fr auto 1.15fr;
   }
-  .inbox-reactions .response-label {
-    font-size: 10px;
-  }
   .comment-inbox .notif-tabs {
     padding-inline: 6px;
   }
@@ -420,9 +408,6 @@ dialog.comment-inbox {
   }
   .inbox-stage {
     padding-block: 6px 12px;
-  }
-  .inbox-reactions .reaction-option {
-    height: 48px;
   }
   .inbox-stack {
     margin-bottom: 18px;

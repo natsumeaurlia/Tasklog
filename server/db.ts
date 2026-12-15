@@ -266,36 +266,8 @@ async function notifyUsers(db: D1Database, input: NotifyInput): Promise<number[]
   return res.flatMap((r) => (r.results as { user_id: number }[]).map((row) => row.user_id));
 }
 
-/**
- * Creates in-app notifications and mails the recipients who opted into email alerts.
- * Each recipient is told why they hear about it: a mention, being made assignee, or `reason` for everyone else.
- */
-export async function notifyUsersAndEmail(
-  env: Env,
-  ctx: BackgroundContext,
-  {
-    userIds = [],
-    sender = null,
-    notifySenderInApp = false,
-    origin,
-    projectId = null,
-    issueId = null,
-    issueKey = '',
-    summary = '',
-    description = '',
-    commentId = null,
-    commentText = '',
-    changes = [],
-    activityId = null,
-    reason = 'update',
-    mentionedIds = [],
-    assigneeId = null,
-    excludeGuests = false,
-    assignedIds = [],
-    reviewerIds = [],
-    ballHolderId = null,
-  }: NotifyAndEmailInput
-): Promise<NotificationEmailOutcome[]> {
+export function notificationTargets(input: NotifyAndEmailInput) {
+  const { mentionedIds = [], ballHolderId, assigneeId, assignedIds = [], reviewerIds = [] } = input;
   const reasonFor = (uid: number) =>
     mentionedIds.includes(uid)
       ? 'mention'
@@ -306,18 +278,37 @@ export async function notifyUsersAndEmail(
           : reviewerIds.includes(uid)
             ? 'review'
             : undefined;
-  const recipients = await notifyUsers(env.DB, {
-    userIds,
-    senderId: sender?.id || null,
-    notifySenderInApp,
-    projectId,
-    issueId,
-    commentId,
-    activityId,
+  return { ...input, senderId: input.sender?.id || null, reason: input.reason ?? 'update', reasonFor };
+}
+
+/** Creates in-app notifications and mails the recipients who opted into email alerts. */
+export async function notifyUsersAndEmail(
+  env: Env,
+  ctx: BackgroundContext,
+  input: NotifyAndEmailInput
+): Promise<NotificationEmailOutcome[]> {
+  const recipients = await notifyUsers(env.DB, notificationTargets(input));
+  return emailNotifiedUsers(env, ctx, input, recipients);
+}
+
+/** Send mail only for recipients whose in-app notifications have already committed. */
+export async function emailNotifiedUsers(
+  env: Env,
+  ctx: BackgroundContext,
+  input: NotifyAndEmailInput,
+  recipients: number[]
+): Promise<NotificationEmailOutcome[]> {
+  const {
+    sender,
+    origin,
+    issueKey = '',
+    summary = '',
+    description = '',
+    commentText = '',
+    changes = [],
     reason,
     reasonFor,
-    excludeGuests,
-  });
+  } = notificationTargets(input);
   const mailRecipients = recipients.filter((id) => id !== sender?.id);
   if (mailRecipients.length === 0) return [];
 

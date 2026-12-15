@@ -54,13 +54,43 @@ export const POST = defineHandler(async (c) => {
   const current = isReaction(comment.emoji) ? comment.emoji : 'none';
   if (version !== undefined && comment.read_version !== version) return stale();
   if (expected !== undefined && current !== expected && (version !== undefined || current !== emoji)) return stale();
-  const target = `SELECT cm.id ${scope} AND cm.is_internal = ? ${version !== undefined ? 'AND n.read_version = ?' : ''} AND r.emoji IS ?`;
-  const original = [...args, comment.is_internal, ...(version !== undefined ? [version] : [])];
-  const bindings = [...original, comment.emoji];
-  const writes = [db.prepare(target).bind(...bindings)];
-  if (emoji === 'none') {
-    writes.push(db.prepare(`DELETE FROM comment_reactions WHERE user_id = ? AND comment_id IN (${target})`).bind(user.id, ...bindings));
-  } else if (!keep && emoji !== current) {
+  const changed = !keep && emoji !== current;
+  const target = `SELECT cm.id ${scope} AND cm.is_internal = ? AND r.emoji IS ? ${notificationId ? 'AND n.read_version = ?' : ''}`;
+  const bindings = [...args, comment.is_internal, comment.emoji, ...(notificationId ? [comment.read_version] : [])];
+  const writes: D1PreparedStatement[] = [];
+  let allowed = target;
+  let params = bindings;
+  if (notificationId) {
+    // Claim the card only if the original choice and version still match. A concurrent change
+    // to the same destination emoji must not let any part of a refused swipe through.
+    const action = crypto.randomUUID();
+    writes.push(
+      db
+        .prepare(
+          `UPDATE notifications SET is_read = ?, inbox_action = ?, read_version = read_version + ?
+        WHERE id = ? AND comment_id IN (${target}) RETURNING id`
+        )
+        .bind(Number(read), action, Number(changed), notificationId, ...bindings)
+    );
+    allowed = 'SELECT comment_id FROM notifications WHERE id = ? AND inbox_action = ?';
+    params = [notificationId, action];
+  } else {
+    writes.push(db.prepare(target).bind(...bindings));
+    if (changed) {
+      // A detail-page edit invalidates an earlier undo, even if the user later picks the same icon.
+      writes.push(
+        db
+          .prepare(
+            `UPDATE notifications SET read_version = read_version + 1
+        WHERE user_id = ? AND comment_id = ? AND EXISTS (${target})`
+          )
+          .bind(user.id, id, ...bindings)
+      );
+    }
+  }
+  if (changed && emoji === 'none') {
+    writes.push(db.prepare(`DELETE FROM comment_reactions WHERE user_id = ? AND comment_id IN (${allowed})`).bind(user.id, ...params));
+  } else if (changed) {
     const recipients = await notifiableUserIds(db, {
       userIds: [comment.created_by],
       senderId: user.id,
@@ -74,21 +104,15 @@ export const POST = defineHandler(async (c) => {
       db
         .prepare(
           `INSERT OR REPLACE INTO comment_reactions (comment_id, user_id, emoji, recipient_id, responded_at)
-         SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS (${target})`
+         SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS (${allowed})`
         )
-        .bind(id, user.id, emoji, recipients.at(0) ?? null, ...bindings)
+        .bind(id, user.id, emoji, recipients.at(0) ?? null, ...params)
     );
   }
-  if (notificationId) {
-    // The response is already in its final state. Change the read version last, inside the same batch.
-    const after = keep ? comment.emoji : emoji === 'none' ? null : emoji;
-    writes.push(
-      db
-        .prepare(`UPDATE notifications SET is_read = ? WHERE id = ? AND user_id = ? AND comment_id IN (${target})`)
-        .bind(Number(read), notificationId, user.id, ...original, after)
-    );
-  }
-  const [matched] = await db.batch(writes);
-  if (!matched.results.length) return stale();
-  return json({ ok: true });
+  // RETURNING precedes the read-version trigger. Read its final value inside the same batch.
+  if (notificationId)
+    writes.push(db.prepare('SELECT read_version FROM notifications WHERE id = ? AND user_id = ?').bind(notificationId, user.id));
+  const results = await db.batch<{ read_version: number }>(writes);
+  if (!results[0].results.length) return stale();
+  return json({ ok: true, read_version: notificationId ? results.at(-1)!.results[0].read_version : undefined });
 });

@@ -48,7 +48,8 @@ export const GET = defineHandler(async (c) => {
   const prefQuery = rawBatchItem(c.env.DB, orm(c.env.DB).select({ mode: prefs.mode }).from(prefs).where(eq(prefs.user_id, user.id)));
   const [listRes, unreadRes, snoozedRes, prefRes] = await c.env.DB.batch([
     c.env.DB.prepare(
-      `SELECT n.*, p.project_key, p.name as project_name, i.issue_key, i.summary as issue_summary,
+      `SELECT n.id, n.user_id, n.project_id, n.issue_id, n.comment_id, n.activity_id, n.reason, n.is_read, n.sender_id, n.created_at, n.read_version,
+                p.project_key, p.name as project_name, i.issue_key, i.summary as issue_summary,
                 s.name as sender_name, s.avatar_color as sender_color,
                 CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END AS via_connector,
                 ns.snoozed_until as snoozed_until,

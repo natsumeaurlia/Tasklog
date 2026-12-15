@@ -97,6 +97,7 @@ export const notifications = sqliteTable('notifications', {
   sender_id: integer(),
   created_at: text().notNull().default(now),
   read_version: integer().notNull().default(0),
+  inbox_action: text(),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {

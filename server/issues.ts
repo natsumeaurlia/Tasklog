@@ -36,14 +36,32 @@ import {
   parseBody,
   safeJsonParse,
 } from './http.ts';
-import { recordActivity, notifyUsersAndEmail, PRIORITIES, RESOLUTIONS } from './db.ts';
+import {
+  emailNotifiedUsers,
+  notifiableUserIds,
+  notificationTargets,
+  recordActivity,
+  notifyUsersAndEmail,
+  PRIORITIES,
+  RESOLUTIONS,
+} from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
 import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
-import { commentInboxReplies, customFields, issueComments, issueTypes, issues, notifications, projects, users } from './schema.ts';
+import {
+  activities,
+  commentInboxReplies,
+  customFields,
+  issueComments,
+  issueTypes,
+  issues,
+  notifications,
+  projects,
+  users,
+} from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
@@ -375,6 +393,7 @@ export type IssueUpdateResult =
       issue: HydratedIssue<IssueRow>;
       changeLog: ChangeLogEntry[];
       commentId: number | null;
+      readVersion?: number;
     };
 
 type LookupTable = 'statuses' | 'issue_types' | 'users' | 'categories' | 'milestones';
@@ -653,98 +672,18 @@ export async function applyIssueUpdate(
   let queued: QueuedEvent | undefined;
   let commentId: number | null = null;
   const hasComment = changeLog.length > 0 || Boolean(commentText);
-  if (written || hasComment) {
-    const db = orm(env.DB);
-    const where = and(
-      eq(issues.id, issue.id),
-      connectorWriteWhere(user, issue.project_id),
-      expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
-      inboxReply?.guard,
-      ...pairsAsRead
-    );
-    // The issue goes last. Lists, comment and deliveries all use the same precondition inside this batch.
-    const stillAsRead = exists(db.select({ id: issues.id }).from(issues).where(where));
-    const comment = db.insert(issueComments).select(sql`SELECT NULL,${issue.id},${commentText},${JSON.stringify(changeLog)},
-      ${user.id},${now},${now},${isInternal ? 1 : 0},'' WHERE ${stillAsRead}`);
-    const update = db
-      .update(issues)
-      .set({ ...set, updated_by: user.id, updated_at: now })
-      .where(where)
-      .returning();
-    // This batch inserts exactly one auto-numbered comment before it records the reply. A second
-    // request for the same card no longer matches the guard once the receipt has changed.
-    const receipt =
-      inboxReply && hasComment
-        ? [
-            db
-              .update(notifications)
-              .set({ is_read: 1 })
-              .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
-            db
-              .insert(commentInboxReplies)
-              .select(
-                sql`SELECT ${inboxReply.notificationId}, (SELECT MAX(id) FROM issue_comments WHERE issue_id = ${issue.id})
-          WHERE ${stillAsRead}`
-              )
-              .onConflictDoUpdate({ target: commentInboxReplies.notification_id, set: { reply_id: sql`excluded.reply_id` } }),
-          ]
-        : [];
-    const [first, ...rest] = [
-      ...(hasComment ? [comment] : []),
-      ...receipt,
-      ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
-      ...buildPeopleSyncStatements(
-        env.DB,
-        issue.id,
-        {
-          assigneeIds: assigneesChanged ? nextAssigneeIds : undefined,
-          reviewerIds: reviewersChanged ? nextReviewerIds : undefined,
-          ballHolderId: ballChanged ? nextBallHolderId : undefined,
-        },
-        now,
-        stillAsRead
-      ),
-      ...(written ? [update] : []),
-    ];
-    const savedBatch = await commitIssueChange(env, hasComment && !isInternal ? change : undefined, [first, ...rest], stillAsRead);
-    queued = savedBatch.queued;
-    const [saved] = written ? (savedBatch.results.at(-1) as [IssueRow?]) : [issue];
-    const commentMeta = hasComment ? (savedBatch.results[0] as D1Result).meta : undefined;
-    if (!saved || (commentMeta && !commentMeta.changes)) {
-      const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
-      return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
-    }
-    updated = saved;
-    commentId = commentMeta?.last_row_id ?? null;
-  }
-  if (body.description !== undefined) {
-    await claimInlineAttachments(env.DB, {
-      projectId: issue.project_id,
-      userId: user.id,
-      text: String(body.description),
-      issueId: issue.id,
-    });
-  }
+  let readVersion: number | undefined;
+  let inboxRecipients: number[] = [];
+  const activityContent: Record<string, unknown> = {
+    issue_key: issue.issue_key,
+    summary: body.summary || issue.summary,
+    comment: commentText.slice(0, 140),
+    change_log: changeLog,
+  };
+  if (isInternal) activityContent.is_internal = 1;
+  if (user.connector) activityContent.via_connector = true;
 
-  if (commentId !== null) {
-    const activityContent: Record<string, unknown> = {
-      issue_key: issue.issue_key,
-      summary: body.summary || issue.summary,
-      comment: commentText.slice(0, 140),
-      change_log: changeLog,
-    };
-    if (isInternal) activityContent.is_internal = 1;
-    if (user.connector) activityContent.via_connector = true;
-
-    const activityId = await recordActivity(env.DB, {
-      projectId: issue.project_id,
-      type: changeLog.length > 0 ? 2 : 3,
-      issueId: issue.id,
-      commentId,
-      content: activityContent,
-      userId: user.id,
-    });
-
+  const notificationInput = async () => {
     const descChanged = changeLog.some((c) => c.field === 'description');
     const prevDescHandles = descChanged ? new Set(extractMentions(issue.description).map((h) => h.toLowerCase())) : null;
     const newDescHandles = descChanged
@@ -769,7 +708,7 @@ export async function applyIssueUpdate(
     const newlyAssignedIds = assigneesChanged ? nextAssigneeIds.filter((id) => !currentPeople.assigneeIds.includes(id)) : [];
     const newlyReviewedIds = reviewersChanged ? nextReviewerIds.filter((id) => !currentPeople.reviewerIds.includes(id)) : [];
 
-    await notifyUsersAndEmail(env, ctx, {
+    return {
       userIds: notifyIds,
       sender: user,
       notifySenderInApp: Boolean(user.connector && commentText),
@@ -778,17 +717,137 @@ export async function applyIssueUpdate(
       issueId: issue.id,
       issueKey: issue.issue_key,
       summary: body.summary || issue.summary,
-      commentId,
       commentText,
       changes: changeLog,
-      activityId,
       reason: commentText ? 'comment' : 'update',
       mentionedIds: mentioned,
       assignedIds: newlyAssignedIds,
       reviewerIds: newlyReviewedIds,
       ballHolderId: ballChanged ? nextBallHolderId : null,
       excludeGuests: isInternal,
+    };
+  };
+  const inboxDelivery = inboxReply ? await notificationInput() : undefined;
+
+  if (written || hasComment) {
+    const db = orm(env.DB);
+    const where = and(
+      eq(issues.id, issue.id),
+      connectorWriteWhere(user, issue.project_id),
+      expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
+      inboxReply?.guard,
+      ...pairsAsRead
+    );
+    // The issue goes last. Lists, comment and deliveries all use the same precondition inside this batch.
+    const stillAsRead = exists(db.select({ id: issues.id }).from(issues).where(where));
+    const comment = db.insert(issueComments).select(sql`SELECT NULL,${issue.id},${commentText},${JSON.stringify(changeLog)},
+      ${user.id},${now},${now},${isInternal ? 1 : 0},'' WHERE ${stillAsRead}`);
+    const update = db
+      .update(issues)
+      .set({ ...set, updated_by: user.id, updated_at: now })
+      .where(where)
+      .returning();
+    const event = hasComment && !isInternal ? change : undefined;
+    let saved: IssueRow | undefined = issue;
+    let commentMeta: D1Result['meta'] | undefined;
+    if (inboxReply && inboxDelivery) {
+      const targets = notificationTargets(inboxDelivery);
+      const recipients = await notifiableUserIds(env.DB, targets);
+      const rows = recipients.map((id) => ({ id, reason: targets.reasonFor(id) ?? targets.reason }));
+      // There is one auto-numbered comment in this batch. Record its activity and bell entries
+      // before the receipt closes the guard, so a failure leaves the entire reply retryable.
+      const replyId = sql`(SELECT MAX(id) FROM issue_comments WHERE issue_id = ${issue.id})`;
+      const batch = await commitIssueChange(
+        env,
+        event,
+        [
+          comment,
+          db.insert(activities).select(sql`SELECT NULL, ${issue.project_id}, 3, ${issue.id}, NULL, ${replyId},
+          ${JSON.stringify(activityContent)}, ${user.id}, ${now} WHERE ${stillAsRead}`),
+          db
+            .insert(notifications)
+            .select(
+              sql`SELECT NULL, u.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
+          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL
+          FROM json_each(${JSON.stringify(rows)}) recipient
+          JOIN users u ON u.id = json_extract(recipient.value, '$.id')
+          JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
+          WHERE ${stillAsRead}`
+            )
+            .returning({ user_id: notifications.user_id }),
+          db
+            .update(notifications)
+            .set({ is_read: 1 })
+            .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
+          db
+            .insert(commentInboxReplies)
+            .select(sql`SELECT ${inboxReply.notificationId}, ${replyId} WHERE ${stillAsRead}`)
+            .onConflictDoUpdate({ target: commentInboxReplies.notification_id, set: { reply_id: sql`excluded.reply_id` } }),
+          db
+            .select({ read_version: notifications.read_version })
+            .from(notifications)
+            .where(eq(notifications.id, inboxReply.notificationId)),
+        ],
+        stillAsRead
+      );
+      const [posted, , delivered, , , cards] = batch.results;
+      commentMeta = posted.meta;
+      queued = batch.queued;
+      inboxRecipients = delivered.map((row) => row.user_id);
+      readVersion = cards.at(0)?.read_version;
+    } else {
+      const [first, ...rest] = [
+        ...(hasComment ? [comment] : []),
+        ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
+        ...buildPeopleSyncStatements(
+          env.DB,
+          issue.id,
+          {
+            assigneeIds: assigneesChanged ? nextAssigneeIds : undefined,
+            reviewerIds: reviewersChanged ? nextReviewerIds : undefined,
+            ballHolderId: ballChanged ? nextBallHolderId : undefined,
+          },
+          now,
+          stillAsRead
+        ),
+        ...(written ? [update] : []),
+      ];
+      const savedBatch = await commitIssueChange(env, event, [first, ...rest], stillAsRead);
+      queued = savedBatch.queued;
+      if (written) [saved] = savedBatch.results.at(-1) as [IssueRow?];
+      if (hasComment) commentMeta = (savedBatch.results[0] as D1Result).meta;
+    }
+    if (!saved || (commentMeta && !commentMeta.changes)) {
+      const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
+      return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
+    }
+    updated = saved;
+    commentId = commentMeta?.last_row_id ?? null;
+  }
+  if (body.description !== undefined) {
+    await claimInlineAttachments(env.DB, {
+      projectId: issue.project_id,
+      userId: user.id,
+      text: String(body.description),
+      issueId: issue.id,
     });
+  }
+
+  if (commentId !== null) {
+    if (inboxDelivery) {
+      await emailNotifiedUsers(env, ctx, inboxDelivery, inboxRecipients);
+    } else {
+      const activityId = await recordActivity(env.DB, {
+        projectId: issue.project_id,
+        type: changeLog.length > 0 ? 2 : 3,
+        issueId: issue.id,
+        commentId,
+        content: activityContent,
+        userId: user.id,
+      });
+
+      await notifyUsersAndEmail(env, ctx, { ...(await notificationInput()), commentId, activityId });
+    }
 
     if (!isInternal) {
       const statusName =
@@ -813,7 +872,7 @@ export async function applyIssueUpdate(
   }
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [updated]);
-  return { error: null, issue: hydrated, changeLog, commentId };
+  return { error: null, issue: hydrated, changeLog, commentId, readVersion };
 }
 
 /**

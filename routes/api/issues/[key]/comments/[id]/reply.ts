@@ -51,27 +51,47 @@ export const POST = defineHandler(async (c) => {
     );
   const original = await target.get();
   if (!original) return error('返信元のコメント通知が見つかりません', 404, 'NOT_FOUND');
+  const matchesReply = (replyId: number) =>
+    exists(
+      db
+        .select()
+        .from(target.as('card'))
+        .where(sql`coalesce(reply_id, 0) = ${replyId}`)
+    );
   if ((original.replyId ?? 0) !== previous) {
-    // A saved reply may have lost its HTTP response. Acknowledge that exact reply without sending it again.
-    const saved = await db
-      .select({ content: issueComments.content })
-      .from(issueComments)
-      .where(eq(issueComments.id, original.replyId ?? 0))
-      .get();
-    if (saved?.content === content.trim()) return json({ commentId: original.replyId });
+    // A receipt includes the activity and in-app notifications. A retry may still need to
+    // mark the card read again if another client made it unread after the first attempt.
+    const replyId = original.replyId ?? 0;
+    const sameReply = exists(
+      db
+        .select()
+        .from(issueComments)
+        .where(
+          and(
+            eq(issueComments.id, replyId),
+            eq(issueComments.issue_id, issue.id),
+            eq(issueComments.created_by, user.id),
+            eq(issueComments.is_internal, Number(internal)),
+            eq(issueComments.content, content.trim())
+          )
+        )
+    );
+    const [matched, [saved]] = await db.batch([
+      db
+        .update(notifications)
+        .set({ is_read: 1 })
+        .where(and(eq(notifications.id, id), matchesReply(replyId), sameReply))
+        .returning({ id: notifications.id }),
+      db.select({ read_version: notifications.read_version }).from(notifications).where(eq(notifications.id, id)),
+    ]);
+    if (matched.length) return json({ commentId: replyId, read_version: saved.read_version });
     return error('別の返信があります。再読み込みしてください', 409, 'CONFLICT');
   }
 
-  const guard = exists(
-    db
-      .select()
-      .from(target.as('card'))
-      .where(sql`coalesce(reply_id, 0) = ${previous}`)
-  );
   const result = await applyIssueUpdate(env, ctx, user, issue, { comment: content, is_internal: internal }, url.origin, role, {
     notificationId: id,
-    guard,
+    guard: matchesReply(previous),
   });
   if (result.error !== null) return error(result.error, result.conflict ? 409 : (result.status ?? 400), result.code ?? 'ERROR');
-  return json({ commentId: result.commentId });
+  return json({ commentId: result.commentId, read_version: result.readVersion });
 });

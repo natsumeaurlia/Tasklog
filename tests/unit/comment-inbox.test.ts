@@ -56,7 +56,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     await pending;
     if (failed.delete(path)) return Response.json({ error: '保存失敗' }, { status: 503 });
     if (!pending) bellCount += data?.is_read === false ? 1 : -1;
-    return Response.json({ ok: true, commentId: 52 });
+    return Response.json({ ok: true, commentId: 52, read_version: 7 });
   };
   const globals = { window, document, HTMLDialogElement, MutationObserver, fetch: send };
   const saved = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
@@ -91,7 +91,8 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.equal(document.querySelector('.inbox-reactions [aria-pressed="true"]'), null);
     await click('[aria-label="ありがとう"]');
     assert.equal(writes.length, 0);
-    assert.equal($('.inbox-card').dataset.right, `${EMOJI.thanks} ありがとう`);
+    assert.equal($('.inbox-card').dataset.right, EMOJI.thanks);
+    assert.equal($('[aria-label="ありがとう"]').textContent, EMOJI.thanks);
     key('ArrowRight');
     key('ArrowRight');
     await tick();
@@ -105,7 +106,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     const path = '/api/issues/TASK-2/comments/12/reaction';
     assert.deepEqual(writes, [
       { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none' } },
-      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 1 } },
+      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 7 } },
     ]);
     await click('[data-unread]');
     await click('[data-reply]');
@@ -120,7 +121,8 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.deepEqual(writes.slice(2), [reply, reply]);
     assert.match($('.inbox-empty').textContent, /未読のコメントが1件/);
     await click('[data-filter="responses"]');
-    assert.match($('.response-list').textContent, /要修正/);
+    assert.ok($('.response-list').textContent.includes(EMOJI.revise));
+    assert.doesNotMatch($('.response-list').textContent, /要修正/);
     assert.equal($('.response-list a').getAttribute('href'), '/view/TASK-1?comment=11');
     assert.equal($('.inbox-controls').hidden, true);
     assert.equal(writes.length, 4);
@@ -135,7 +137,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
       finish = resolve;
     });
     await click('[data-read]');
-    assert.deepEqual(writes.at(-1), { path: '/api/notifications/2/read', body: undefined });
+    assert.deepEqual(writes.at(-1), { path, body: { emoji: 'keep', notification_id: 2, is_read: true } });
     bellCount = 4;
     await click('#comment-inbox-trigger');
     assert.equal(state.unreadNotifications, 4);
