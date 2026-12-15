@@ -21,6 +21,14 @@ Cloudflare Workers + D1 + R2 のみで完結する軽量構成を採用し、**�
 
 ## クイックスタート
 
+### ブラウザから新規インストール
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/natsumeaurlia/Tasklog/tree/main/deploy/cloudflare)
+
+[R2 を有効にした Cloudflare アカウント](https://developers.cloudflare.com/r2/get-started/)と GitHub または GitLab のアカウントがあれば、ブラウザだけで導入できます。自分で生成したランダムな文字列を `SETUP_TOKEN` に設定し、公開後に同じ値で最初の管理者を登録します。[インストールと更新の手順](./deploy/cloudflare/README.md)
+
+### CLI からインストール・更新
+
 リポジトリの clone やビルドなしで、[`tasklog-cli`](https://www.npmjs.com/package/tasklog-cli) から Cloudflare へデプロイできます。Node.js 22 以降が必要です（macOS・Linux 対応、Windows は WSL）。
 
 ```bash

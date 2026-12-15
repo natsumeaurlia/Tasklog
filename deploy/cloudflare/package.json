@@ -1,0 +1,20 @@
+{
+  "name": "tasklog-cloudflare",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy"
+  },
+  "dependencies": {
+    "tasklog-cli": "3.2.1"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "SETUP_TOKEN": {
+        "description": "初回の管理者登録用です。パスワードマネージャーでランダムな文字列を生成し、Tasklog の登録画面で同じ値を入力してください。"
+      }
+    }
+  }
+}
