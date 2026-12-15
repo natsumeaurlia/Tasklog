@@ -1,4 +1,5 @@
 import { and, eq, sql } from 'drizzle-orm';
+import { mapValues } from 'es-toolkit';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
 import { RESOLUTIONS } from '#server/db.ts';
@@ -102,10 +103,7 @@ export const POST = defineHandler(async (c) => {
   if (rows.length < 2) return error('CSVにデータ行がありません', 400);
 
   const header = rows[0].map((h) => h.trim());
-  const col = Object.fromEntries(Object.entries(COLUMNS).map(([k, names]) => [k, header.findIndex((h) => names.includes(h))])) as Record<
-    keyof typeof COLUMNS,
-    number
-  >;
+  const col = mapValues(COLUMNS, (names) => header.findIndex((h) => names.includes(h)));
   if (col.summary === -1) return error('CSVに「件名」または「Summary」列が必要です', 400);
 
   const db = env.DB;

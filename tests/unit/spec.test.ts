@@ -33,6 +33,7 @@ const CATCH_ALL = ['api/[...path].ts', 'api/projects/[key]/[...].ts'];
 const UNDOCUMENTED = new Set(
   Object.entries({
     'api/health.ts': ['POST', 'PUT', 'PATCH', 'DELETE'],
+    'api/connector/mcp.ts': ['GET', 'DELETE'],
     'api/mcp.ts': ['GET', 'DELETE'],
     'api/projects/[key]/wikis/[...wiki].ts': ['POST', 'PUT'],
     'api/projects/[key]/wikis/index.ts': ['PUT', 'PATCH', 'DELETE'],
@@ -122,6 +123,14 @@ describe('API catalogue', () => {
     }
     for (const { id, name } of RESOLUTIONS) {
       assert.equal((await buildRequest(edit, { issue: 'TASK-1', resolution: name }, unused)).body?.resolution_id, id);
+    }
+  });
+
+  it('takes a whole list to reorder, past the limit on other lists', async () => {
+    const ids = Array.from({ length: 101 }, (_, i) => i + 1);
+    for (const id of ['categories.reorder', 'statuses.reorder']) {
+      const reorder = OPERATIONS.find((op) => op.id === id)!;
+      assert.deepEqual((await buildRequest(reorder, { project: 'TASK', ids: ids.join(',') }, unused)).body, { ids });
     }
   });
 

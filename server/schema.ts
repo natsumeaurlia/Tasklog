@@ -255,6 +255,10 @@ export const activities = sqliteTable('activities', {
   created_at: text().notNull().default(now),
 });
 
+export const pendingStorageDeletes = sqliteTable('pending_storage_deletes', {
+  r2_key: text().primaryKey(),
+});
+
 export const attachments = sqliteTable('attachments', {
   id: integer().primaryKey({ autoIncrement: true }),
   project_id: integer().notNull(),
@@ -651,3 +655,44 @@ export const updateJobs = sqliteTable('update_jobs', {
   created_at: integer().notNull().default(epoch),
   updated_at: integer().notNull().default(epoch),
 });
+
+export const mcpGrants = sqliteTable('mcp_grants', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  user_id: integer().notNull(),
+  client_id: text().notNull(),
+  client_name: text().notNull(),
+  redirect_uri: text().notNull(),
+  resource: text().notNull(),
+  project_ids: text().notNull(),
+  scope: text().notNull(),
+  auth_method: text().notNull(),
+  code_hash: text(),
+  challenge: text(),
+  access_hash: text(),
+  refresh_hash: text(),
+  access_until: integer().notNull(),
+  expires_at: integer().notNull(),
+});
+
+export const mcpSubscriptions = sqliteTable('mcp_subscriptions', {
+  id: text().primaryKey(),
+  grant_id: integer().notNull(),
+  project_id: integer().notNull(),
+  name: text().notNull(),
+  destination_hash: text().notNull(),
+  sealed: text().notNull(),
+  verified_at: integer().notNull(),
+  expires_at: integer().notNull(),
+});
+
+export const mcpDeliveries = sqliteTable(
+  'mcp_deliveries',
+  {
+    subscription_id: text().notNull(),
+    event_id: text().notNull(),
+    body: text().notNull(),
+    attempts: integer().notNull().default(0),
+    due_at: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.subscription_id, t.event_id] })]
+);

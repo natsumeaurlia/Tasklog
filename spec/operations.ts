@@ -285,6 +285,41 @@ const SECTIONS = [
     get('space.health', '/api/health', '稼働状況を確認する', { access: 'public' }),
     get('space.openapi', '/api/openapi.json', 'この API の OpenAPI 3.1 ドキュメントを取得する', { access: 'public' }),
     get('space.docs', '/api/docs', 'API リファレンス（HTML）を表示する', { access: 'public', produces: 'text/html' }),
+    post('connector.register', '/api/connector/register', 'AI 連携の OAuth クライアントを登録する', {
+      access: 'public',
+      body: { redirect_uris: list('リダイレクト先', { required: true }), token_endpoint_auth_method: str('none') },
+    }),
+    post('connector.token', '/api/connector/token', '認可コードまたは更新トークンを交換する', {
+      access: 'public',
+      description: 'OAuth 2.1 のトークンエンドポイント。application/x-www-form-urlencoded で送信する。',
+    }),
+    get('connector.grants', '/api/connector/grants', 'AI 連携の一覧または認可内容を確認する', { access: 'session' }),
+    post('connector.authorize', '/api/connector/grants', 'プロジェクトを選んで AI 連携を許可または拒否する', {
+      access: 'session',
+      body: {
+        action: reqStr('allow または deny'),
+        userId: reqInt('確認画面のユーザー ID'),
+        projects: f('integer[]', 'プロジェクト ID'),
+        write: bool('課題と公開コメントの書き込み'),
+        content: bool('Wiki、ドキュメント、共有ファイルの閲覧'),
+        contentWrite: bool('資料の作成・更新'),
+        delete: bool('書き込みを許可した対象の削除'),
+        events: bool('イベント購読'),
+      },
+    }),
+    patch('connector.projects', '/api/connector/grants/{grant}', 'AI 連携で共有するプロジェクトを変更する', {
+      access: 'session',
+      params: { grant: id('接続') },
+      body: { userId: reqInt('確認画面のユーザー ID'), projects: f('integer[]', 'プロジェクト ID', { required: true }) },
+    }),
+    del('connector.revoke', '/api/connector/grants/{grant}', 'AI 連携と購読を解除する', {
+      access: 'session',
+      params: { grant: id('接続') },
+    }),
+    post('connector.mcp', '/api/connector/mcp', '選択したプロジェクトの課題・資料ツールと MCP Events', {
+      access: 'token',
+      description: 'OAuth で許可した AI 連携専用。JSON-RPC 2.0 のリクエストを受け取る。',
+    }),
     post('space.mcp', '/api/mcp', 'MCP（Model Context Protocol）の Streamable HTTP エンドポイント', {
       description:
         'JSON-RPC 2.0 のメッセージを受け取り、application/json で応答する。ステートレスで、サーバーからの通知ストリームは提供しない。',
@@ -515,9 +550,21 @@ const SECTIONS = [
       cli: 'member remove',
     }),
     pj('POST', 'categories.create', '/categories', 'カテゴリーを追加する', {
-      body: { name: reqStr('カテゴリー名') },
+      body: { name: reqStr('カテゴリー名'), color: str('色（#RRGGBB）。省略時は色なし') },
       cli: 'category add',
       tool: 'add_category',
+    }),
+    pj('PATCH', 'categories.update', '/categories/{category}', 'カテゴリーを編集する', {
+      description: '送った項目だけを変える。',
+      params: { project, category: id('カテゴリー', 'category') },
+      body: { name: str('カテゴリー名'), color: str('色（#RRGGBB）。空文字で色なし') },
+      cli: 'category edit',
+    }),
+    pj('PUT', 'categories.reorder', '/categories/order', 'カテゴリーを並べ替える', {
+      description:
+        'プロジェクトの全部のカテゴリーを、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。そのときの一覧は current に入る。ids が空、または同じ ID を 2 度含むときは 400。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部のカテゴリー', 'category', 'ids', { required: true, whole: true }) },
+      cli: 'category reorder',
     }),
     pj('DELETE', 'categories.delete', '/categories/{category}', 'カテゴリーを削除する', {
       params: { project, category: id('カテゴリー', 'category') },
@@ -538,8 +585,30 @@ const SECTIONS = [
       cli: 'milestone remove',
     }),
     pj('POST', 'statuses.create', '/statuses', '状態を追加する', {
-      body: { name: reqStr('状態名'), color: str('色（#RRGGBB）'), is_closed: bool('完了として扱う') },
+      body: {
+        name: reqStr('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+      },
       cli: 'status add',
+    }),
+    pj('PATCH', 'statuses.update', '/statuses/{status}', '状態を編集する', {
+      description: '送った項目だけを変える。完了扱いを変えると、期限切れの表示と未完了の件数が変わる。',
+      params: { project, status: id('状態', 'status') },
+      body: {
+        name: str('状態名'),
+        color: str('色（#RRGGBB）'),
+        is_closed: bool('完了として扱う'),
+        hidden_on_board: bool('ボードに列を出さない'),
+      },
+      cli: 'status edit',
+    }),
+    pj('PUT', 'statuses.reorder', '/statuses/order', '状態を並べ替える', {
+      description:
+        'プロジェクトの全部の状態を、上から順に 1 回で並べ替える。一覧と合わなければ 409 で、何も変えない。そのときの一覧は current に入る。ids が空、または同じ ID を 2 度含むときは 400。',
+      body: { ids: lk('integer[]', '上から順に並べた、全部の状態', 'status', 'ids', { required: true, whole: true }) },
+      cli: 'status reorder',
     }),
     pj('DELETE', 'statuses.delete', '/statuses/{status}', '状態を削除する', {
       params: { project, status: id('状態', 'status') },

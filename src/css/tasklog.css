@@ -1410,6 +1410,7 @@ textarea:focus-visible {
 }
 .pill-type,
 .pill-type-board,
+.pill-cat-board,
 .pill-status,
 .pill-status-lg,
 .status-stat-pill {
@@ -1434,6 +1435,22 @@ textarea:focus-visible {
   border-radius: 3px;
   font-size: 10px;
   line-height: 16px;
+}
+.pill-cat-board {
+  gap: 4px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 18px;
+}
+.pill-cat-board::before {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--pill);
 }
 .pill-status,
 .pill-status-lg {
@@ -3412,6 +3429,30 @@ textarea.form-control {
   margin-right: -1px;
   z-index: 2;
 }
+[data-list] [data-grip] {
+  margin: 0 6px 0 -5px;
+  vertical-align: middle;
+  color: #707780;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+[data-list] [data-grip]:hover {
+  color: var(--brand-primary);
+}
+[data-list]:has(.list-dragging) {
+  cursor: grabbing;
+}
+[data-list] .list-dragging {
+  opacity: 0.4;
+}
+[data-list] [data-insert='before'] td {
+  box-shadow: inset 0 2px var(--brand-primary);
+}
+[data-list] [data-insert='after'] td {
+  box-shadow: inset 0 -2px var(--brand-primary);
+}
+
 .settings-content-pane {
   flex: 1;
   min-width: 0;
@@ -4152,11 +4193,24 @@ dialog.lightbox-dialog::backdrop {
 
 /* A share link session sees one project: no space navigation, no personal tools, and nothing it may not call. */
 body[data-share-link] .topbar-left > :not(.space-logo-btn),
-body[data-share-link] .topbar-right > :not(#link-exit-btn),
+body[data-share-link] .topbar-right > :not(#link-exit-btn, #nav-cmd-palette-btn, #global-search-form),
 body[data-share-link] .sidebar-footer,
 body[data-share-link] .sidebar-item[href$='/git'],
 body[data-share-link] [data-needs='member'] {
   display: none !important;
+}
+
+body[data-share-link] .topbar-left {
+  flex-shrink: 0;
+}
+body[data-share-link] .topbar-right,
+body[data-share-link] .global-search,
+body[data-share-link] .global-search input {
+  min-width: 0;
+  flex-shrink: 1;
+}
+body[data-share-link] .global-search input {
+  padding-right: 12px;
 }
 
 /* CLI sign-in approval */

@@ -1,3 +1,4 @@
+import { fromKeys } from 'remeda';
 import {
   api,
   asText,
@@ -234,29 +235,25 @@ const COLUMNS: Record<ColumnKey, Column> = {
 let panelOpen = true;
 let activeTab: 'basic' | 'date' = 'basic';
 
-function emptyConditions(): Conditions {
+function readConditions(sp = new URLSearchParams()): Conditions {
   return {
-    lists: Object.fromEntries(LIST_KEYS.map((k) => [k, []])) as unknown as Record<ListKey, string[]>,
-    flags: Object.fromEntries(FLAG_KEYS.map((k) => [k, false])) as Record<FlagKey, boolean>,
-    texts: Object.fromEntries(TEXT_KEYS.map((k) => [k, ''])) as Record<TextKey, string>,
+    lists: fromKeys(LIST_KEYS, (k) => sp.getAll(k).filter(Boolean)),
+    flags: fromKeys(FLAG_KEYS, (k) => sp.get(k) === 'true'),
+    texts: fromKeys(TEXT_KEYS, (k) => sp.get(k) || ''),
   };
 }
 
 function cloneConditions(c: Conditions): Conditions {
   return {
-    lists: Object.fromEntries(LIST_KEYS.map((k) => [k, [...c.lists[k]]])) as unknown as Record<ListKey, string[]>,
+    lists: fromKeys(LIST_KEYS, (k) => [...c.lists[k]]),
     flags: { ...c.flags },
     texts: { ...c.texts },
   };
 }
 
 function readApplied(sp: URLSearchParams): Applied {
-  const c = emptyConditions();
-  for (const k of LIST_KEYS) c.lists[k] = sp.getAll(k).filter(Boolean);
-  for (const k of FLAG_KEYS) c.flags[k] = sp.get(k) === 'true';
-  for (const k of TEXT_KEYS) c.texts[k] = sp.get(k) || '';
   return {
-    ...c,
+    ...readConditions(sp),
     sort: sp.get('sort') || 'updated',
     order: sp.get('order') === 'asc' ? 'asc' : 'desc',
     offset: Math.max(0, Number(sp.get('offset')) || 0),
@@ -371,7 +368,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
   let defaultChoices: Awaited<ReturnType<typeof projectChoices>> | null = null;
   if (!hasQuery) {
     defaultChoices = await projectChoices([], projects);
-    const defaults = emptyConditions();
+    const defaults = readConditions();
     defaults.lists.status = defaultChoices.status.filter((s) => !s.closed).map((s) => s.value);
     history.replaceState({}, '', searchHref(defaults, 'updated', 'desc', 0));
   }
@@ -641,7 +638,7 @@ export async function renderIssueSearch(container: HTMLElement): Promise<void> {
 
   root.querySelector<HTMLElement>('#issue-search-submit')!.onclick = runSearch;
   root.querySelector<HTMLElement>('#issue-search-clear')!.onclick = () => {
-    Object.assign(form, emptyConditions());
+    Object.assign(form, readConditions());
     for (const key of LIST_KEYS) filterText[key] = '';
     redrawForm();
   };

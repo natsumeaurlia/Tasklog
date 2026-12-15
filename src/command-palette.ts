@@ -6,10 +6,8 @@ interface QuickIssueResult {
   id: number;
   issue_key: string;
   summary: string;
-  snippet: string;
+  snippet?: string;
   project_key: string;
-  project_name: string;
-  project_color: string;
   status_name: string | null;
   status_color: string | null;
 }
@@ -88,21 +86,43 @@ export function closeCommandPalette(): void {
   }
 }
 
+export function issueSearchHref(keyword: string): string {
+  const link = state.user?.link;
+  // A header search includes closed issues. The project list defaults to open ones when statusId is absent.
+  if (link) return `/projects/${encodeURIComponent(link.project_key)}/issues?${new URLSearchParams({ keyword, statusId: '' })}`;
+  return `/search?${new URLSearchParams({ keyword, sort: 'updated', order: 'desc', offset: '0' })}`;
+}
+
+async function quickSearch(q: string): Promise<QuickSearchResponse> {
+  const link = state.user?.link;
+  if (!link) return api(`/api/search/quick?q=${encodeURIComponent(q)}&limit=20`);
+
+  // The project endpoint applies link visibility, including the restrictions on searching comments.
+  const params = new URLSearchParams({ keyword: q, sort: 'updated', limit: '20' });
+  const { issues } = await api(`/api/projects/${encodeURIComponent(link.project_key)}/issues?${params}`);
+  return { issues, wikis: [], documents: [], projects: [] };
+}
+
 function buildDefaultGroups(): PaletteGroup[] {
+  const link = state.user?.link;
+  const base = link ? `/projects/${encodeURIComponent(link.project_key)}` : '';
   const groups: PaletteGroup[] = [];
   const actions: PaletteItem[] = [
     {
-      href: '/search',
+      href: link ? `${base}/issues` : '/search',
       iconHtml: `<span class="cmd-palette-item-icon">${ICONS.search}</span>`,
       title: '課題の詳細検索を開く',
-      snippet: 'プロジェクト横断でステータス・担当者・日付などの条件で絞り込み',
-    },
-    {
-      href: '/gantt',
-      iconHtml: `<span class="cmd-palette-item-icon">${ICONS.gantt}</span>`,
-      title: 'ガントチャートを開く',
+      snippet: link ? 'このプロジェクトの課題を絞り込み' : 'プロジェクト横断でステータス・担当者・日付などの条件で絞り込み',
     },
   ];
+  if (!link || state.currentProject?.chart_enabled) {
+    actions.push({
+      href: `${base}/gantt`,
+      iconHtml: `<span class="cmd-palette-item-icon">${ICONS.gantt}</span>`,
+      title: 'ガントチャートを開く',
+    });
+  }
+  if (link) return [{ label: 'クイック移動', items: actions }];
   if (state.currentProject) {
     actions.unshift({
       href: `/projects/${encodeURIComponent(state.currentProject.project_key)}/add`,
@@ -190,9 +210,10 @@ function buildResultGroups(query: string, data: QuickSearchResponse): PaletteGro
     label: '詳細検索',
     items: [
       {
-        href: `/search?${new URLSearchParams({ keyword: query, sort: 'updated', order: 'desc', offset: '0' }).toString()}`,
+        href: issueSearchHref(query),
         iconHtml: `<span class="cmd-palette-item-icon">${ICONS.search}</span>`,
         title: `「${query}」で課題の詳細検索を開く`,
+        snippet: groups.length ? undefined : '該当する項目が見つかりませんでした。条件を変えて検索できます。',
       },
     ],
   });
@@ -207,6 +228,8 @@ export function openCommandPalette(): void {
     return;
   }
 
+  const link = state.user.link;
+  const hint = link ? 'このプロジェクトの課題を検索' : '日本語・かな・全角半角対応';
   const dlg = document.createElement('dialog');
   dlg.className = 'cmd-palette-dialog';
   dlg.setAttribute('closedby', 'any');
@@ -222,7 +245,7 @@ export function openCommandPalette(): void {
         aria-expanded="true"
         aria-controls="cmd-palette-listbox"
         aria-autocomplete="list"
-        placeholder="課題・Wiki・ドキュメント・プロジェクトを検索..."
+        placeholder="${link ? 'このプロジェクトの課題を検索...' : '課題・Wiki・ドキュメント・プロジェクトを検索...'}"
         autocomplete="off"
         spellcheck="false"
       />
@@ -236,7 +259,7 @@ export function openCommandPalette(): void {
         <span class="cmd-palette-hint"><kbd class="cmd-palette-kbd">Enter</kbd> 開く</span>
         <span class="cmd-palette-hint"><kbd class="cmd-palette-kbd">Esc</kbd> 閉じる</span>
       </div>
-      <span id="cmd-palette-count">日本語・かな・全角半角対応</span>
+      <span id="cmd-palette-count"></span>
     </div>
   `;
 
@@ -333,46 +356,14 @@ export function openCommandPalette(): void {
     });
   };
 
-  const runSearch = async (rawQuery: string) => {
-    const q = rawQuery.trim();
-    clearBtn.hidden = q.length === 0;
-    const mySeq = ++reqSeq;
-
-    if (!q) {
-      renderGroups(buildDefaultGroups(), '日本語・かな・全角半角対応');
-      return;
-    }
-
-    listEl.innerHTML = '<div class="cmd-palette-status">検索中...</div>';
-    flatItems = [];
-    activeIndex = -1;
-
+  const runSearch = async (q: string, mySeq: number) => {
+    if (activeDialog !== dlg) return;
     try {
-      const data = (await api(`/api/search/quick?q=${encodeURIComponent(q)}&limit=20`)) as QuickSearchResponse;
+      const data = await quickSearch(q);
       if (mySeq !== reqSeq || activeDialog !== dlg) return;
 
       const total = data.issues.length + data.wikis.length + data.documents.length + data.projects.length;
-      if (total === 0) {
-        renderGroups(
-          [
-            {
-              label: '詳細検索',
-              items: [
-                {
-                  href: `/search?${new URLSearchParams({ keyword: q, sort: 'updated', order: 'desc', offset: '0' }).toString()}`,
-                  iconHtml: `<span class="cmd-palette-item-icon">${ICONS.search}</span>`,
-                  title: `「${q}」で課題の詳細検索を開く`,
-                  snippet: '該当する項目が見つかりませんでした。条件を変えて検索できます。',
-                },
-              ],
-            },
-          ],
-          '0件'
-        );
-        return;
-      }
-
-      renderGroups(buildResultGroups(q, data), `${total}件ヒット`);
+      renderGroups(buildResultGroups(q, data), total ? `${total}件ヒット` : '0件');
     } catch (err) {
       if (mySeq !== reqSeq || activeDialog !== dlg) return;
       const msg = (err as ApiError).message || '検索に失敗しました';
@@ -381,23 +372,29 @@ export function openCommandPalette(): void {
     }
   };
 
-  input.oninput = () => {
+  const updateSearch = () => {
     clearTimeout(debounceTimer);
-    const val = input.value;
-    clearBtn.hidden = val.trim().length === 0;
-    if (!val.trim()) {
-      void runSearch('');
+    const mySeq = ++reqSeq;
+    const q = input.value.trim();
+    clearBtn.hidden = !q;
+    if (!q) {
+      renderGroups(buildDefaultGroups(), hint);
       return;
     }
-    debounceTimer = setTimeout(() => {
-      void runSearch(val);
-    }, 150);
+    // Invalidate the old selection immediately, including during the debounce delay.
+    listEl.innerHTML = '<div class="cmd-palette-status">検索中...</div>';
+    countEl.textContent = '';
+    input.removeAttribute('aria-activedescendant');
+    flatItems = [];
+    activeIndex = -1;
+    debounceTimer = setTimeout(() => void runSearch(q, mySeq), 150);
   };
 
+  input.oninput = updateSearch;
   clearBtn.onclick = () => {
     input.value = '';
     input.focus();
-    void runSearch('');
+    updateSearch();
   };
 
   input.onkeydown = (e: KeyboardEvent) => {
@@ -412,6 +409,10 @@ export function openCommandPalette(): void {
     } else if (e.key === 'Enter') {
       e.preventDefault();
       if (activeIndex >= 0) openItem(activeIndex);
+      else if (input.value.trim()) {
+        closeCommandPalette();
+        navigate(issueSearchHref(input.value.trim()));
+      }
     } else if (e.key === 'Escape') {
       e.preventDefault();
       closeCommandPalette();
@@ -445,6 +446,6 @@ export function openCommandPalette(): void {
   }
 
   dlg.showModal();
-  renderGroups(buildDefaultGroups(), '日本語・かな・全角半角対応');
+  updateSearch();
   input.focus();
 }

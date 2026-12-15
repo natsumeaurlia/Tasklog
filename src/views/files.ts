@@ -295,7 +295,7 @@ export async function renderFiles(container: HTMLElement, projectKey: string) {
                   <div class="assignee-filter-wrap">
                     <select class="form-control" id="files-uploader-sel">
                       <option value=""></option>
-                      ${optionsHtml(meta?.members || [], uploaderId)}
+                      ${optionsHtml(meta?.filterPeople?.uploader ?? meta?.members ?? [], uploaderId)}
                     </select>
                     <button type="button" class="btn-circle ${String(uploaderId) === String(state.user?.id) ? 'active' : ''}" id="files-uploader-me" data-needs="member" title="自分が更新">${ICONS.me}</button>
                   </div>

@@ -105,6 +105,7 @@ const Settings = v.array(v.object({ id: Id, name: v.string() }));
 const ProjectSettings = v.object({ statuses: Settings, issueTypes: Settings, categories: Settings, milestones: Settings });
 const Users = v.object({ users: v.array(v.object({ id: Id, user_id: v.string(), name: v.string(), email: v.string() })) });
 const Me = v.object({ user: v.nullable(v.object({ id: Id })) });
+const IssueProject = v.object({ issue: v.object({ project_key: v.string(), project_id: v.optional(Id) }) });
 export const IssueRef = v.object({ issue: v.object({ id: Id, project_key: v.string() }) });
 
 const get = <T>(transport: Transport, path: string, schema: v.GenericSchema<unknown, T>) =>
@@ -150,8 +151,10 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
     if (issue === undefined) throw new UsageError('プロジェクトを特定できないため、名前では指定できません。ID を指定してください');
     const issueRef = argumentText(issue, 'issue').trim();
     const prefix = issueRef.match(/^(.+)-\d+$/);
-    if (prefix) return prefix[1];
-    return (await get(transport, `/api/issues/${encodeURIComponent(issueRef)}`, IssueRef)).issue.project_key;
+    if (prefix && !/^\d+$/.test(prefix[1])) return prefix[1];
+    // A numeric project key is also a potential ID of a different board.
+    const { issue: row } = await get(transport, `/api/issues/${encodeURIComponent(issueRef)}`, IssueProject);
+    return /^\d+$/.test(row.project_key) && row.project_id !== undefined ? String(row.project_id) : row.project_key;
   }
 
   function fromStaticNames(names: Record<string, number | undefined>, label: string, value: string): number {
@@ -184,10 +187,11 @@ function createResolver(transport: Transport, values: ReadonlyMap<string, unknow
       return user.id;
     }
     users ??= get(transport, '/api/users', Users);
-    const found = (await users).users.find((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
-    if (!found)
+    const matches = (await users).users.filter((user) => [user.user_id, user.name, user.email].some((name) => normalize(name) === wanted));
+    if (matches.length > 1) throw new UsageError(`「${value}」に複数のユーザーが一致します。対象を確認し、数値 ID を指定してください`);
+    if (!matches.length)
       throw new UsageError(`ユーザー「${value}」が見つかりません。ユーザーID・氏名・メールアドレス・me のいずれかで指定してください`);
-    return found.id;
+    return matches[0].id;
   }
 
   return async (lookup, value) => {
@@ -206,7 +210,7 @@ function argumentText(value: unknown, name: string): string {
   return String(value);
 }
 
-function splitList(value: unknown, name: string): unknown[] {
+function splitList(value: unknown, name: string, max = MAX_LIST_ITEMS): unknown[] {
   const items =
     typeof value === 'string'
       ? value
@@ -216,7 +220,7 @@ function splitList(value: unknown, name: string): unknown[] {
       : Array.isArray(value)
         ? value
         : [value];
-  if (items.length > MAX_LIST_ITEMS) throw new UsageError(`${name} に指定できるのは${MAX_LIST_ITEMS}件までです`);
+  if (items.length > max) throw new UsageError(`${name} に指定できるのは${max}件までです`);
   return items;
 }
 
@@ -276,7 +280,7 @@ async function lookUp(value: unknown, name: string, field: Field, lookup: Lookup
     if (field.keep?.includes(text)) return text;
     return /^\d+$/.test(text) ? toNumber(text, name, 'integer') : resolver(lookup, text);
   };
-  if (field.type === 'integer[]') return Promise.all(splitList(value, name).map(one));
+  if (field.type === 'integer[]') return Promise.all(splitList(value, name, field.whole ? Infinity : undefined).map(one));
   if (field.type === 'string') return (await Promise.all(splitList(value, name).map(one))).join(',');
   return one(value);
 }

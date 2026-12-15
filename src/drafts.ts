@@ -30,37 +30,6 @@ export interface StorageLike {
   removeItem(key: string): void;
 }
 
-export interface IndexedDbRequestLike<T = unknown> {
-  readonly result: T;
-  readonly error: unknown;
-  onsuccess: ((ev: unknown) => unknown) | null;
-  onerror: ((ev: unknown) => unknown) | null;
-}
-
-export interface IndexedDbOpenRequestLike extends IndexedDbRequestLike<IndexedDbDatabaseLike> {
-  onupgradeneeded: ((ev: unknown) => unknown) | null;
-  onblocked: ((ev: unknown) => unknown) | null;
-}
-
-export interface IndexedDbObjectStoreLike {
-  put(value: unknown): IndexedDbRequestLike<unknown>;
-  get(key: string): IndexedDbRequestLike<unknown>;
-  delete(key: string): IndexedDbRequestLike<unknown>;
-  getAll(): IndexedDbRequestLike<unknown[]>;
-}
-
-export interface IndexedDbDatabaseLike {
-  readonly objectStoreNames: { contains(name: string): boolean };
-  createObjectStore(name: string, options?: { keyPath?: string }): unknown;
-  transaction(storeName: string, mode: 'readonly' | 'readwrite'): { objectStore(name: string): IndexedDbObjectStoreLike };
-  close(): void;
-  onversionchange: ((ev: unknown) => unknown) | null;
-}
-
-export interface IndexedDbFactoryLike {
-  open(name: string, version?: number): IndexedDbOpenRequestLike;
-}
-
 export interface EventTargetLike {
   addEventListener(type: string, listener: () => void): void;
   removeEventListener(type: string, listener: () => void): void;
@@ -76,7 +45,7 @@ export interface DraftStatusTarget {
 }
 
 export interface DraftStoreOptions {
-  indexedDB?: IndexedDbFactoryLike | null;
+  indexedDB?: IDBFactory | null;
   localStorage?: StorageLike | null;
   now?: () => number;
   ttlMs?: number;
@@ -121,9 +90,9 @@ function defaultOnError(context: string, err: unknown): void {
   console.warn(`[tasklog:drafts] ${context}:`, err);
 }
 
-function resolveBrowserIndexedDB(onError: (context: string, err: unknown) => void): IndexedDbFactoryLike | null {
+function resolveBrowserIndexedDB(onError: (context: string, err: unknown) => void): IDBFactory | null {
   try {
-    const g = globalThis as { indexedDB?: IndexedDbFactoryLike };
+    const g: { indexedDB?: IDBFactory } = globalThis;
     return g.indexedDB ?? null;
   } catch (err) {
     onError('indexeddb-access', err);
@@ -141,7 +110,7 @@ function resolveBrowserLocalStorage(onError: (context: string, err: unknown) => 
   }
 }
 
-function idbRequest<T>(req: IndexedDbRequestLike<T>): Promise<T> {
+function idbRequest<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
@@ -177,13 +146,13 @@ export function createDraftStore(options: DraftStoreOptions = {}): DraftStore {
   const idbFactory = options.indexedDB !== undefined ? options.indexedDB : resolveBrowserIndexedDB(onError);
   const storage = options.localStorage !== undefined ? options.localStorage : resolveBrowserLocalStorage(onError);
 
-  let dbPromise: Promise<IndexedDbDatabaseLike | null> | null = null;
+  let dbPromise: Promise<IDBDatabase | null> | null = null;
   let idbUnavailable = !idbFactory;
 
-  function openDb(): Promise<IndexedDbDatabaseLike | null> {
+  function openDb(): Promise<IDBDatabase | null> {
     if (idbUnavailable || !idbFactory) return Promise.resolve(null);
     if (dbPromise) return dbPromise;
-    dbPromise = new Promise<IndexedDbDatabaseLike | null>((resolve) => {
+    dbPromise = new Promise<IDBDatabase | null>((resolve) => {
       try {
         const req = idbFactory.open(dbName, DB_VERSION);
         req.onupgradeneeded = () => {

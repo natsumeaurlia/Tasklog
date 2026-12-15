@@ -25,6 +25,7 @@ type IssueListItem = IssueRow & {
   assignee_color: string | null;
   creator_name: string | null;
   category_name: string | null;
+  category_color: string | null;
   categories_json?: string | null;
   milestone_name: string | null;
   child_count: number;
@@ -138,8 +139,8 @@ export const GET = defineHandler(async (c) => {
   const keyword = (sp.get('keyword') || sp.get('q') || '').trim();
   if (keyword) {
     const ftsQuery = buildFtsQuery(keyword, { prefix: true, prefixPhrase: false });
-    // The index holds every comment, so a link searches only what the fallback below reads.
-    if (ftsQuery !== null && !user.link) {
+    // The shared index includes internal comments. Links and connectors search only visible text.
+    if (ftsQuery !== null && !user.link && !user.connector) {
       await ensureSearchIndexBackfilled(env.DB);
       where.push(
         `i.id IN (
@@ -153,9 +154,15 @@ export const GET = defineHandler(async (c) => {
     } else {
       // A link is not shown the address inbound mail put in a description, so it finds no issue by that description either.
       const unmailed = user.link ? "AND i.description NOT LIKE '%送信元: %'" : '';
-      where.push(`(i.issue_key LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' OR (i.description LIKE ? ESCAPE '\\' ${unmailed}))`);
+      const comments = user.connector
+        ? `OR EXISTS (SELECT 1 FROM issue_comments cm WHERE cm.issue_id=i.id ${visibleCommentsSql(user, role)} AND cm.content LIKE ? ESCAPE '\\')`
+        : '';
+      where.push(
+        `(i.issue_key LIKE ? ESCAPE '\\' OR i.summary LIKE ? ESCAPE '\\' OR (i.description LIKE ? ESCAPE '\\' ${unmailed}) ${comments})`
+      );
       const like = containsLikePattern(keyword);
       params.push(like, like, like);
+      if (comments) params.push(like);
     }
   }
 
@@ -200,6 +207,7 @@ export const GET = defineHandler(async (c) => {
                 u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
                 cu.name as creator_name,
                 c.name as category_name,
+                c.color as category_color,
                 ${CATEGORIES_JSON_COLUMN},
                 m.name as milestone_name,
                 0 as child_count, 0 as child_closed_count, 0 as comment_count, 0 as attachment_count, 0 as star_count
@@ -297,6 +305,7 @@ export const GET = defineHandler(async (c) => {
               u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
               cu.name as creator_name,
               c.name as category_name,
+              c.color as category_color,
               ${CATEGORIES_JSON_COLUMN},
               m.name as milestone_name,
               COALESCE(chc.child_count, 0) as child_count,

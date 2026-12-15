@@ -42,10 +42,15 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
       total = page.issues.length === 0 ? data.issues.length : page.total;
     }
 
+    const columns: ApiData[] = meta.statuses.filter((s: ApiData) => !s.hidden_on_board);
+    const hiddenStatusIds = new Set(meta.statuses.filter((s: ApiData) => s.hidden_on_board).map((s: ApiData) => String(s.id)));
     const byStatus: Partial<Record<string, ApiData[]>> = {};
-    for (const s of meta.statuses) byStatus[s.id] = [];
+    for (const s of columns) byStatus[s.id] = [];
     // An issue whose status has no column goes to the first one.
-    for (const i of data.issues) (byStatus[i.status_id] || byStatus[meta.statuses[0]?.id])?.push(i);
+    for (const i of data.issues) {
+      if (hiddenStatusIds.has(String(i.status_id))) continue;
+      (byStatus[i.status_id] || byStatus[columns[0]?.id])?.push(i);
+    }
 
     container.innerHTML = `
       <div class="bl-section-head">
@@ -71,17 +76,19 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
         <div class="filter-field">
           <label for="b-assignee">担当者</label>
           <div class="assignee-filter-wrap">
-            <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.members, filter.assigneeId)}</select>
+            <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.filterPeople?.assignee ?? meta.members, filter.assigneeId)}</select>
             <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
           </div>
         </div>
       </div>
 
       <div class="board-columns">
-        ${meta.statuses
-          .map((s: ApiData) => {
-            const cards = byStatus[s.id] || [];
-            return `
+        ${
+          columns.length
+            ? columns
+                .map((s: ApiData) => {
+                  const cards = byStatus[s.id] || [];
+                  return `
               <div class="board-col" data-status-id="${s.id}">
                 <div class="board-col-header">
                   <div class="flex items-center gap-2">
@@ -117,7 +124,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                             </div>
                           </div>
                           <div style="font-size:13px;color:#222;margin-bottom:8px;line-height:1.45;">${esc(i.summary)}</div>
-                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : ''}
+                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : i.category_name ? `<div style="margin-bottom:6px;"><span class="pill pill-cat-board" style="--pill:${safeColor(i.category_color, '#687076')}">${esc(i.category_name)}</span></div>` : ''}
                           <div class="flex justify-between items-center">
                             <div class="flex items-center gap-2">
                               ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}
@@ -139,8 +146,10 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
                 </div>
               </div>
             `;
-          })
-          .join('')}
+                })
+                .join('')
+            : '<div class="card" style="width:100%;"><div class="empty-state">ボードに表示する状態がありません（プロジェクト設定 → 状態から変更できます）</div></div>'
+        }
       </div>
     `;
 

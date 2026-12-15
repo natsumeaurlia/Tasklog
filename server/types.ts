@@ -76,6 +76,7 @@ export interface UserRow {
 
 /** The user columns loaded for every authenticated request. */
 export type AuthUser = Pick<UserRow, 'id' | 'user_id' | 'email' | 'name' | 'role' | 'avatar_color' | 'avatar_url' | 'created_at'> & {
+  connector?: { grantId: number; name: string };
   link?: { id: number; project_id: number; project_key: string };
 };
 
@@ -159,12 +160,16 @@ export interface StatusRow {
   color: string;
   display_order: number;
   is_closed: number;
+  hidden_on_board: number;
 }
 
 export interface CategoryRow {
   id: number;
   project_id: number;
   name: string;
+  /** `#RRGGBB`, or empty for no colour. */
+  color: string;
+  display_order: number;
 }
 
 export interface IssueChecklistRow {

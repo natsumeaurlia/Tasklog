@@ -41,6 +41,7 @@
           {
             "guards": [
               "requireAuth",
+              "requireConnection",
               "requireSession",
               "requireAdmin",
               "requireNonGuest",
@@ -67,6 +68,8 @@
               "routes/api/bootstrap.ts",
               "routes/api/cli-auth/requests/index.ts",
               "routes/api/cli-auth/token.ts",
+              "routes/api/connector/register.ts",
+              "routes/api/connector/token.ts",
               "routes/api/docs.ts",
               "routes/api/health.ts",
               "routes/api/openapi.json.ts",

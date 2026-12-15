@@ -1,4 +1,6 @@
 import { and, desc, eq, lt, sql } from 'drizzle-orm';
+import { hmacSha256Hex } from './auth.ts';
+import { dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { asText, nowSql, safeJsonParse } from './http.ts';
 import { orm } from './orm.ts';
 import { DEFAULT_EVENTS, isValidHttpUrl } from './project-webhooks.ts';
@@ -27,13 +29,6 @@ export interface WebhookDeliveryResult {
   ok: boolean;
   response_excerpt: string;
   duration_ms: number;
-}
-
-async function hmacSha256Hex(secret: string, message: string): Promise<string> {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
-  return [...new Uint8Array(sig)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 const EVENT_LABELS: Record<string, string> = {
@@ -231,8 +226,10 @@ export function dispatchProjectWebhooks(
     event,
     actor = null,
     payload = {},
-  }: { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload }
+  }: { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload },
+  queued?: QueuedEvent
 ): void {
+  dispatchEvents(env, ctx, queued);
   const work = (async () => {
     try {
       const [project, hooksRes] = await Promise.all([

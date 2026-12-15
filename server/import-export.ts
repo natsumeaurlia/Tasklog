@@ -587,7 +587,11 @@ export function bundleListsError(bundle: unknown): string | null {
           if (['content', 'created_at'].some((key) => cm[key] !== undefined && !isScalar(cm[key])))
             return 'comments の項目に使えない値があります';
           if (cm.change_log !== undefined && !Array.isArray(cm.change_log)) return 'change_log は配列で指定してください';
-          if (Array.isArray(cm.change_log) && cm.change_log.some((ch) => !isRecord(ch))) {
+          if (
+            Array.isArray(cm.change_log) &&
+            cm.change_log.length &&
+            (!cm.change_log.some(isRecord) || cm.change_log.some((ch) => ch === null || Array.isArray(ch)))
+          ) {
             return 'change_log の項目に使えない値があります';
           }
         }
@@ -1047,22 +1051,30 @@ function* populateImportedProject(
       ]),
     (t) => String(t.name)
   );
+  const statusStart = setupStmts.length;
   const getStatusMap = stageGroup(
     statusesToCreate,
-    (s: { name: string; color?: string; is_closed?: unknown }, i) =>
-      bindSql(db, 'INSERT INTO statuses (project_id, name, color, display_order, is_closed) VALUES (?, ?, ?, ?, ?)', [
+    (s: { name: string; color?: string; is_closed?: unknown; hidden_on_board?: unknown }, i) =>
+      bindSql(db, 'INSERT INTO statuses (project_id, name, color, display_order, is_closed, hidden_on_board) VALUES (?, ?, ?, ?, ?, ?)', [
         projectId,
         s.name,
         isValidHexColor(s.color) ? s.color : '#3E63DD',
         i + 1,
         s.is_closed ? 1 : 0,
+        parseBoolFlag(s.hidden_on_board) ? 1 : 0,
       ]),
     (s) => String(s.name)
   );
   const catStart = setupStmts.length;
   const getCategoryMap = stageGroup(
     categoriesToCreate,
-    (c) => bindSql(db, 'INSERT INTO categories (project_id, name) VALUES (?, ?)', [projectId, c.name]),
+    (c) =>
+      bindSql(db, 'INSERT INTO categories (project_id,name,color,display_order) VALUES (?,?,?,?)', [
+        projectId,
+        c.name,
+        isValidHexColor(c.color) ? c.color : '',
+        Number.isSafeInteger(c.display_order) && c.display_order >= 0 ? c.display_order : 0,
+      ]),
     (c) => String(c.name)
   );
   const getMilestoneMap = stageGroup(
@@ -1100,6 +1112,10 @@ function* populateImportedProject(
   const setupRes = yield setupStmts;
   const typeMap = getTypeMap();
   const statusMap = getStatusMap();
+  const statusRefs = new Map<string, number>();
+  statusesToCreate.forEach((status: RequestBody, i: number) => {
+    if (status.ref != null) statusRefs.set(String(status.ref), setupRes[statusStart + i].meta.last_row_id);
+  });
   const categoryMap = getCategoryMap();
   const categoryByRef = new Map<string, number>();
   categoriesToCreate.forEach((c, i) => {
@@ -1138,11 +1154,14 @@ function* populateImportedProject(
     typeof name === 'string' || typeof name === 'number' ? (map.get(String(name)) ?? fallback) : fallback;
   const importedTime = (date: unknown, time: unknown) => (isIssueDate(date) && isTimeOfDay(time) ? time : '');
   const issueCategoryIds = issueItems.map((item) => {
+    const primary = item.category_ref != null ? categoryByRef.get(String(item.category_ref)) : undefined;
     const ids = Array.isArray(item.category_refs)
       ? item.category_refs.map((ref: unknown) => categoryByRef.get(String(ref)))
-      : [item.category_name, ...(Array.isArray(item.category_names) ? item.category_names : [])].map((name) =>
-          typeof name === 'string' || typeof name === 'number' ? categoryMap.get(String(name)) : undefined
-        );
+      : primary !== undefined
+        ? [primary]
+        : [item.category_name, ...(Array.isArray(item.category_names) ? item.category_names : [])].map((name) =>
+            typeof name === 'string' || typeof name === 'number' ? categoryMap.get(String(name)) : undefined
+          );
     return [...new Set<number>(ids.filter((id: number | undefined) => id !== undefined))];
   });
   const assignees = issueItems.map((item) => participants([item.assignee_ref, ...list(item.assignee_refs)]));
@@ -1157,7 +1176,7 @@ function* populateImportedProject(
       lookupName(typeMap, item.issue_type_name, defaultTypeId),
       String(item.summary || '(件名なし)'),
       String(item.description || ''),
-      lookupName(statusMap, item.status_name, defaultStatusId),
+      (item.status_ref != null && statusRefs.get(String(item.status_ref))) || lookupName(statusMap, item.status_name, defaultStatusId),
       Number(item.priority_id) || 3,
       issueCategoryIds[i].at(0) ?? null,
       lookupName(milestoneMap, item.milestone_name, null),
@@ -1268,13 +1287,25 @@ function* populateImportedProject(
       if (!isRecord(cm)) continue;
       const changeLog = Array.isArray(cm.change_log) ? cm.change_log : [];
       if (!cm.content && changeLog.length === 0) continue;
+      const mappedLog = changeLog.map((value: unknown) => {
+        if (!isRecord(value) || value.field !== 'status_id') return value;
+        const entry = { ...value };
+        for (const key of ['old_id', 'new_id']) {
+          const ref = entry[key];
+          if (ref == null) continue;
+          const id = typeof ref === 'string' || typeof ref === 'number' ? statusRefs.get(String(ref)) : undefined;
+          if (id === undefined) delete entry[key];
+          else entry[key] = id;
+        }
+        return entry;
+      });
       const hasAuthorRef = Object.hasOwn(cm, 'author_ref');
       const authorId = (hasAuthorRef ? author(cm.author_ref) : cm.author ? byName.get(String(cm.author)) : undefined) ?? userId;
       const createdAt = importedTimestamp(cm.created_at, now);
       commentRows.push([
         newIssueId,
         String(cm.content || ''),
-        JSON.stringify(changeLog),
+        JSON.stringify(mappedLog),
         parseBoolFlag(cm.is_internal) ? 1 : 0,
         authorId,
         createdAt,
