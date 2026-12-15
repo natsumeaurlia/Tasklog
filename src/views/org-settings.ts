@@ -356,7 +356,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         <form id="org-ai-form" class="card">
           <div class="card-header"><span style="display:inline-flex;align-items:center;gap:6px;">${ICONS.sparkle} AIアシスタント設定</span></div>
           <div class="card-body">
-            ${toggleSwitch('ai_enabled', org.ai_enabled, 'AIアシスタントを有効にする', '課題のAI要約、AIレビュー、AIチャットを使えるようにします。無効にすると画面からも消えます')}
+            ${toggleSwitch('ai_enabled', org.ai_enabled, 'AIアシスタントを有効にする', '課題のAI要約、AIレビュー、AIチャット、作図ボードのAI作図を使えるようにします。無効にすると画面からも消えます')}
             <div class="auth-hint mt-3">現在の状態: <strong>${orgRes.ai_available ? '利用できます' : '利用できません'}</strong>${
               orgRes.ai_available || !org.ai_enabled
                 ? ''

@@ -59,6 +59,12 @@ export interface AiRagContext {
   hiddenStorageKeys: string[];
 }
 
+interface AiOptions {
+  rag?: AiRagContext;
+  json?: boolean;
+  maxTokens?: number;
+}
+
 function chunkPath(chunk: AiSearchChunk): string {
   return (asText(chunk.filename) || asText(chunk.file) || asText(chunk.key) || asText(chunk.source)).trim();
 }
@@ -72,7 +78,13 @@ function chunkProjectKey(chunk: AiSearchChunk): string {
   return '';
 }
 
-async function callWorkersAi(ai: Env['AI'], env: AiEnv, systemPrompt: string, userPrompt: string, rag?: AiRagContext): Promise<LlmOutcome> {
+async function callWorkersAi(
+  ai: Env['AI'],
+  env: AiEnv,
+  systemPrompt: string,
+  userPrompt: string,
+  { rag, json, maxTokens }: AiOptions
+): Promise<LlmOutcome> {
   const model = env.WORKERS_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
   let ragSnippets = '';
   const query = rag ? rag.query.trim() : '';
@@ -100,18 +112,28 @@ async function callWorkersAi(ai: Env['AI'], env: AiEnv, systemPrompt: string, us
   }
 
   const aiRes = (await (ai.run as (m: string, input: Record<string, unknown>) => Promise<unknown>)(model, {
+    ...(maxTokens ? { max_tokens: maxTokens } : {}),
+    ...(json ? { response_format: { type: 'json_object' }, temperature: 0.2 } : {}),
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt + ragSnippets },
     ],
   })) as AiTextResponse | null | undefined;
-  const text = asText(aiRes?.response) || asText(aiRes?.choices?.[0]?.message?.content);
+  const text =
+    json && aiRes?.response && typeof aiRes.response === 'object'
+      ? JSON.stringify(aiRes.response)
+      : asText(aiRes?.response) || asText(aiRes?.choices?.[0]?.message?.content);
   if (text) return { text: text.trim(), provider: 'cloudflare-workers-ai' };
   return { error: 'Cloudflare Workers AI から有効な応答を取得できませんでした。' };
 }
 
 /** One request in the OpenAI Chat Completions format, which OpenAI and the compatible endpoints of other services accept. */
-async function callChatCompletions(org: OrgSettingsRow, systemPrompt: string, userPrompt: string): Promise<LlmOutcome> {
+async function callChatCompletions(
+  org: OrgSettingsRow,
+  systemPrompt: string,
+  userPrompt: string,
+  { maxTokens }: AiOptions
+): Promise<LlmOutcome> {
   const res = await fetch((org.ai_api_url || OPENAI_CHAT_COMPLETIONS_URL).trim(), {
     method: 'POST',
     headers: {
@@ -125,6 +147,7 @@ async function callChatCompletions(org: OrgSettingsRow, systemPrompt: string, us
         { role: 'user', content: userPrompt },
       ],
       temperature: 0.3,
+      ...(maxTokens ? { max_tokens: maxTokens } : {}),
     }),
   });
 
@@ -145,12 +168,12 @@ export async function callCloudflareOrExternalLLM(
   org: OrgSettingsRow | null,
   systemPrompt: string,
   userPrompt: string,
-  rag?: AiRagContext
+  options: AiOptions = {}
 ): Promise<LlmOutcome | null> {
   const backend = aiBackend(env, org);
   if (backend === 'disabled') return { disabled: true };
-  if (backend === 'cloudflare' && env.AI) return callWorkersAi(env.AI, env, systemPrompt, userPrompt, rag);
-  if (backend === 'openai' && org) return callChatCompletions(org, systemPrompt, userPrompt);
+  if (backend === 'cloudflare' && env.AI) return callWorkersAi(env.AI, env, systemPrompt, userPrompt, options);
+  if (backend === 'openai' && org) return callChatCompletions(org, systemPrompt, userPrompt, options);
   return null;
 }
 

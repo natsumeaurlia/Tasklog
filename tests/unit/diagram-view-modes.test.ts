@@ -751,3 +751,107 @@ describe('diagram view modes through renderDiagrams', () => {
     assert.equal(result.summary, '追加 1・削除 1・位置 1・文言 1・スタイル 1');
   });
 });
+
+describe('diagram generation from the board', () => {
+  const board = {
+    items: [{ id: 'd_existing', kind: 'personal', format: 'scene', title: '既存の図', head: 0, updated_at: '2026-02-03 04:05:06' }],
+  };
+  const endpoint = '/api/ai/diagram';
+  const plan = {
+    title: '申請 <img src=x>',
+    kind: 'flow',
+    nodes: [
+      { id: 'a', label: '申請' },
+      { id: 'b', label: '確認' },
+    ],
+    edges: [{ from: 'a', to: 'b' }],
+  };
+
+  it('requires an explicit request, previews without creating a diagram and disables stale results', async () => {
+    let attempt = 0;
+    await withViewer(
+      ({ path }) => {
+        if (path !== endpoint) return board;
+        if (++attempt === 1) return Response.json({ error: { message: 'もう一度生成してください。' } }, { status: 502 });
+        return { plan };
+      },
+      async ({ window, show, get, click, calls }) => {
+        const doc = window.document;
+        doc.body.dataset.ai = 'on';
+        await show('?ai=1', 7, '');
+        assert.equal(get('[data-ai-diagram]').textContent?.trim(), 'AIで作図');
+        assert.equal(get('.diagram-connect').getAttribute('href'), '/connect');
+        assert.ok(get('.generator-preview [data-use]').hasAttribute('disabled'));
+        assert.equal(get('.generator-preview header span').textContent, '見本');
+        click('dialog [data-example=flow]');
+        const input = doc.querySelector('dialog textarea')!;
+        assert.ok(input.value.includes('上司'));
+        input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true }));
+        assert.ok(calls.every((r) => r.method === 'GET'));
+        const submit = 'dialog [type=submit]';
+        click(submit);
+        await until(() => !get('dialog [role=alert]').hidden);
+        assert.match(get('dialog [role=alert]').textContent ?? '', /もう一度生成/);
+        assert.ok(get('dialog [data-use]').hasAttribute('disabled'));
+        click(submit);
+        await until(() => doc.querySelector('dialog [data-use]:enabled'));
+        assert.equal(get('.generator-preview header strong').textContent, plan.title);
+        assert.equal(doc.querySelector('dialog img'), null);
+        assert.match(get('dialog canvas').getAttribute('aria-label') ?? '', /申請、確認/);
+        const post = { path: endpoint, method: 'POST', body: { kind: 'flow', prompt: input.value } };
+        input.value += '修正';
+        input.dispatchEvent(new window.Event('input'));
+        assert.ok(get('dialog [data-use]').hasAttribute('disabled'));
+        assert.match(get('.generator-preview [role=status]').textContent ?? '', /変わりました/);
+        click('#modal-close-btn');
+        assert.deepEqual(
+          calls.filter((call) => call.method !== 'GET'),
+          [post, post]
+        );
+        assert.ok(!doc.querySelector('dialog[open]'));
+      }
+    );
+  });
+
+  it('keeps literal text conversion local when the assistant is unavailable', async () => {
+    await withViewer(
+      () => board,
+      async ({ window, show, get, click, calls }) => {
+        window.document.body.dataset.ai = 'off';
+        await show('', 7, '');
+        assert.equal(get('[data-ai-diagram]').textContent?.trim(), 'テキストから作図');
+        click('[data-ai-diagram]');
+        click('dialog [data-example=flow]');
+        click('dialog [type=submit]');
+        await until(() => window.document.querySelector('dialog [data-use]:enabled'));
+        assert.match(get('dialog canvas').getAttribute('aria-label') ?? '', /内容を確認する/);
+        assert.ok(calls.every((request) => request.method === 'GET'));
+      }
+    );
+  });
+
+  it('discards the result when the user leaves a pending generation', async () => {
+    let finish!: (value: unknown) => void;
+    const response = new Promise((resolve) => {
+      finish = resolve;
+    });
+    await withViewer(
+      ({ path }) => (path === endpoint ? response : board),
+      async ({ window, show, get, click, calls }) => {
+        window.document.body.dataset.ai = 'on';
+        await show('?ai=1', 7, '');
+        click('dialog [data-example=flow]');
+        click('dialog [type=submit]');
+        await until(() => calls.some((call) => call.path === endpoint));
+        assert.equal(get('.generator-preview').getAttribute('aria-busy'), 'true');
+        click('#modal-close-btn');
+        click('[data-ai-diagram]');
+        finish({ plan });
+        await pause();
+        assert.equal(get('.generator-preview header span').textContent, '見本');
+        assert.ok(get('dialog [data-use]').hasAttribute('disabled'));
+        assert.equal(calls.filter((call) => call.method === 'POST').length, 1);
+      }
+    );
+  });
+});

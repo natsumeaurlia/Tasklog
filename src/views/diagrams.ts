@@ -26,6 +26,7 @@ import { icon } from '../icons.ts';
 import { isImeComposing } from '../ime.ts';
 import { confirmDiagramRemoval, diagramBoard, diagramRow, diagramScope, dismissDiagramMenus } from '../diagrams/board.ts';
 import { diagramTemplates, templateById, type TemplateName } from '../../spec/diagrams/templates.ts';
+import { openDiagramGenerator } from '../diagrams/ai-dialog.ts';
 import { openTemplateLibrary } from '../diagrams/template-library.ts';
 import { paintTemplates } from '../diagrams/template-previews.ts';
 import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
@@ -328,6 +329,20 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       void mountEditor(createBlankScene(), undefined).catch(displayError);
     };
     host.querySelector<HTMLButtonElement>('button[name="new"]')!.onclick = createBlank;
+    const generator = host.querySelector<HTMLButtonElement>('[data-ai-diagram]')!;
+    const destinationName = () => options.project?.name ?? state.projects.find((p) => p.id === saveProjectId)?.name ?? '個人用（自分のみ）';
+    function generateDiagram() {
+      if (!stillHere() || host.querySelector('.diagram-create[hidden]')) return;
+      openDiagramGenerator(signal, {
+        destinations: destination,
+        destination: destinationName(),
+        onUse(scene, title, projectId) {
+          saveProjectId = options.project?.id ?? projectId;
+          void mountEditor(scene, undefined, title, true).catch(displayError);
+        },
+      });
+    }
+    generator.onclick = generateDiagram;
     function library(start?: TemplateName, premiumOnly = false) {
       openTemplateLibrary(host, {
         start,
@@ -335,7 +350,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         onBlank: createBlank,
         premiumOnly,
         destinations: destination,
-        destination: options.project?.name ?? state.projects.find((p) => p.id === saveProjectId)?.name ?? '個人用（自分のみ）',
+        destination: destinationName(),
         onUse(scene, title, projectId) {
           saveProjectId = options.project?.id ?? projectId;
           void mountEditor(scene, undefined, title ?? scene.pages[0].name).catch(displayError);
@@ -351,7 +366,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       paintTemplates(host);
       const params = new URLSearchParams(location.search);
       const template = templateById(params.get('template') ?? '');
-      if (template || params.has('templates')) library(template?.[0], params.get('templates') === 'premium');
+      if (params.get('ai') === '1') generateDiagram();
+      else if (template || params.has('templates')) library(template?.[0], params.get('templates') === 'premium');
     }
     const picker = host.querySelector<HTMLInputElement>('#diagram-open-file')!;
     host.querySelector<HTMLButtonElement>('[data-import]')!.onclick = () => picker.click();
@@ -727,12 +743,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     });
   }
 
-  async function mountEditor(
-    initial: Scene,
-    detail?: DiagramDetail,
-    defaultTitle = '無題の図',
-    assets = new Map<string, Blob>()
-  ): Promise<void> {
+  async function mountEditor(initial: Scene, detail?: DiagramDetail, defaultTitle = '無題の図', createNow = false): Promise<void> {
     disposeEditor?.();
     const { mountDiagramEditor } = await import('../diagrams/editor.ts');
     if (!stillHere()) return;
@@ -740,7 +751,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let base = info?.head ?? 0;
     let local = initial;
     const userId = Number(state.user?.id);
-    let key = draftKey(userId, info?.id ?? 'new:' + (saveProjectId ?? 'personal'));
+    // Creating an approved preview must never recover or clear another unsaved drawing.
+    const newDraft = createNow ? initial.pages[0].id : (saveProjectId ?? 'personal');
+    let key = draftKey(userId, info?.id ?? 'new:' + newDraft);
     let pending: import('../diagrams/drafts.ts').DiagramDraft['pending'];
     let createKey: string = crypto.randomUUID();
     let lastSaveTitle = info?.title ?? defaultTitle;
@@ -755,7 +768,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let activeEditor = true;
     let recoveredTitle: string | undefined;
     const roomMode = info?.write_mode === 'room';
-    const memories = assets;
+    const memories = new Map<string, Blob>();
     if (!roomMode) {
       try {
         const draft = await readDiagramDraft(key);
@@ -1324,7 +1337,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
       }
     }
-    if (recoveredTitle !== undefined) queue();
+    if (createNow) await saveExplicitly();
+    else if (recoveredTitle !== undefined) queue();
   }
 
   void start().catch(displayError);

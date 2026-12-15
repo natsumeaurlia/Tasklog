@@ -1,0 +1,211 @@
+dialog.tasklog-dialog.diagram-generator {
+  max-width: 1050px;
+  max-height: min(93dvh, 910px);
+}
+.diagram-generator .modal-body {
+  display: grid;
+  grid-template-columns: minmax(325px, 39%) minmax(0, 1fr);
+  padding: 0;
+}
+.diagram-generator fieldset {
+  padding: 0;
+  min-width: 0;
+  border: 0;
+  margin: 0;
+}
+.diagram-generator :is(form, .generator-preview) {
+  min-width: 0;
+  padding: 22px 24px;
+}
+.diagram-generator label {
+  display: block;
+  font-size: 14px;
+  font-weight: 600;
+}
+.diagram-generator .form-control {
+  margin-top: 7px;
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  font-size: 14px;
+  font-weight: 400;
+}
+.diagram-generator textarea.form-control {
+  display: block;
+  height: 144px;
+  min-height: 110px;
+  resize: vertical;
+  padding: 11px 12px;
+  line-height: 1.7;
+}
+.generator-count {
+  text-align: right;
+  color: var(--text-secondary);
+  margin: 3px 0 8px;
+  font-variant-numeric: tabular-nums;
+}
+.generator-examples {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 22px;
+  font-size: 12px;
+}
+.generator-examples span {
+  margin-right: 4px;
+  color: var(--text-secondary);
+}
+.generator-examples button {
+  background: var(--surface);
+  color: var(--brand-primary);
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  padding: 4px 9px;
+  font: inherit;
+  cursor: pointer;
+}
+.generator-examples button:hover {
+  background: var(--brand-tint);
+  border-color: var(--brand-primary);
+}
+.diagram-generator .btn {
+  min-height: 40px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.diagram-generator [type='submit'] {
+  margin-top: 20px;
+  width: 100%;
+}
+.diagram-generator p {
+  margin: 10px 0 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.diagram-generator .generator-privacy {
+  font-size: 12px;
+}
+.generator-preview {
+  display: flex;
+  flex-direction: column;
+  background: #f6f8fc;
+  border-left: 1px solid var(--border-light);
+}
+.generator-preview header,
+.generator-preview footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.generator-preview header {
+  margin-bottom: 13px;
+}
+.generator-preview header strong {
+  font-size: 16px;
+  margin-right: auto;
+  line-height: 1.45;
+}
+.generator-preview [data-zoom] {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 6px 9px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.generator-preview [data-zoom]:hover {
+  border-color: var(--brand-primary);
+  color: var(--brand-primary);
+}
+.diagram-generator .btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.generator-preview header span {
+  flex: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--brand-primary);
+  background: var(--brand-tint);
+  border-radius: 5px;
+  padding: 2px 8px;
+}
+.generator-canvas {
+  position: relative;
+  flex: 1;
+  min-height: 285px;
+  overflow: hidden;
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  background: radial-gradient(circle, #dfe5f0 0.8px, transparent 1px) center / 17px 17px #fff;
+}
+.generator-viewport {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.generator-viewport canvas {
+  display: block;
+  max-width: none;
+}
+.generator-loading {
+  position: absolute;
+  inset: 0;
+  background: rgb(255 255 255 / 92%);
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 16px;
+  font-size: 16px;
+}
+.generator-preview footer {
+  align-items: end;
+  margin-top: 18px;
+}
+.generator-preview footer label {
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+}
+.generator-preview [data-destination] {
+  display: block;
+  margin-top: 5px;
+  font-weight: 400;
+}
+@media (max-width: 790px) {
+  .diagram-generator .modal-body {
+    display: block;
+  }
+  .diagram-generator :is(form, .generator-preview) {
+    padding: 16px;
+  }
+  .generator-preview {
+    border: 0;
+    border-top: 1px solid var(--border-light);
+  }
+  .generator-canvas {
+    min-height: clamp(220px, 38dvh, 350px);
+  }
+  .diagram-generator textarea.form-control {
+    height: 115px;
+    font-size: 16px;
+  }
+  .generator-examples {
+    margin-bottom: 14px;
+  }
+}
+@media (max-width: 520px) {
+  .generator-preview footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

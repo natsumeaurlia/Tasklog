@@ -1466,7 +1466,12 @@ const SECTIONS = [
     }),
   ]),
 
-  section('ai', 'AI アシスタント', 'チャット、課題の要約、文章レビュー。', [
+  section('ai', 'AI アシスタント', 'チャット、課題の要約、文章レビュー、作図。', [
+    post('ai.diagram', '/api/ai/diagram', '入力した説明から編集用の図案を生成する', {
+      access: 'session',
+      description: '図や保存先は作成されません。AIアシスタントと作図ボードの有効化が必要です。',
+      body: { prompt: reqStr('図の説明（2,000文字以内）'), kind: str('auto、flow、mindmap、organization、architecture のいずれか') },
+    }),
     post('ai.chat', '/api/ai/chat', 'AI アシスタントに質問する', {
       body: { message: reqStr('質問'), projectKey: str('文脈にするプロジェクトのキー') },
     }),

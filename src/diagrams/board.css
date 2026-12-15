@@ -399,7 +399,7 @@ span.diagram-destination {
     padding-inline: 6px;
   }
   .diagram-destination,
-  .diagram-create:has([data-new-room]:not([hidden])) [name='new'] {
+  .diagram-create:has([data-new-room][hidden]) [data-import] {
     grid-column: 1/-1;
   }
   .diagram-destination {
@@ -456,4 +456,13 @@ span.diagram-destination {
   margin-top: 4px;
   color: var(--link);
   grid-column: 1/-1;
+}
+
+.diagram-create [data-ai-diagram] {
+  color: var(--brand-primary);
+  background: var(--brand-tint);
+  border-color: color-mix(in srgb, var(--brand-primary) 26%, var(--border-light));
+}
+.diagram-create [data-ai-diagram]:hover {
+  border-color: var(--brand-primary);
 }

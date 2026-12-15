@@ -14,16 +14,30 @@ function paintTemplate(canvas: HTMLCanvasElement) {
   canvas.dataset.ready = 'true';
 }
 
-export function drawTemplate(canvas: HTMLCanvasElement, page: Page, active?: Shape) {
+type PreviewFrame = { width: number; height: number; zoom: boolean };
+
+export function drawTemplate(canvas: HTMLCanvasElement, page: Page, active?: Shape, frame?: PreviewFrame) {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  ctx.resetTransform();
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const large = canvas.width > 600;
   const index = new PageIndex(page);
   const [x, y, w, h] = index.bounds();
+  if (frame) {
+    const width = Math.max(frame.width, frame.zoom ? Math.ceil(w * 1.25) : 1);
+    const height = Math.max(frame.height, frame.zoom ? Math.ceil(h * 1.25) : 1);
+    // A long flow can be taller than the canvas backing-store limit.
+    const density = Math.min(2, 4096 / Math.max(width, height));
+    canvas.width = Math.max(1, Math.round(width * density));
+    canvas.height = Math.max(1, Math.round(height * density));
+    canvas.style.width = width + 'px';
+    canvas.style.height = height + 'px';
+  }
+  ctx.resetTransform();
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  const large = !!frame || canvas.width > 600;
   const badge = !large && canvas.parentElement?.querySelector('.template-badge') ? canvas.height * 0.17 : 0;
-  const scale = Math.min((canvas.width * 0.86) / w, (canvas.height * 0.81 - badge) / h);
+  const scale = frame
+    ? Math.min((canvas.width * 0.93) / w, (canvas.height * 0.91) / h)
+    : Math.min((canvas.width * 0.86) / w, (canvas.height * 0.81 - badge) / h);
   ctx.setTransform(scale, 0, 0, scale, (canvas.width - w * scale) / 2 - x * scale, (canvas.height + badge - h * scale) / 2 - y * scale);
   for (const shape of page.elements) {
     const visible =

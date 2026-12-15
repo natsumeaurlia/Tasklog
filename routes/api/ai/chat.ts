@@ -144,7 +144,7 @@ export const POST = defineHandler(async (c) => {
     ]
       .filter(Boolean)
       .join('\n\n'),
-    { query: message, allowedProjectKeys, hiddenStorageKeys }
+    { rag: { query: message, allowedProjectKeys, hiddenStorageKeys } }
   );
   const failed = handleLlmFailure(llm);
   if (failed) return failed;

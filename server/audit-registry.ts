@@ -332,6 +332,7 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   },
 
   'POST /api/users': { category: 'user', action: 'ユーザーを追加', target: (s) => text(s.result?.user?.email) },
+  'POST /api/ai/diagram': { category: 'ai', action: 'AIで図案を生成', target: () => '作図ボード' },
   'POST /api/ai/review': {
     category: 'ai',
     action: 'AI文章レビューを実行',

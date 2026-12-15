@@ -142,3 +142,18 @@
   color: var(--link);
   margin-top: 6px;
 }
+
+.connector-create-diagram {
+  padding: 16px;
+  margin-block: 16px 24px;
+  background: var(--brand-tint);
+  border-radius: 10px;
+}
+.connector-create-diagram h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.connector-create-diagram .btn {
+  margin-top: 4px;
+  text-decoration: none;
+}

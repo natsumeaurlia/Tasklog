@@ -201,6 +201,16 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
       <p>Web 版の <a href="https://chatgpt.com/plugins" target="_blank" rel="noopener noreferrer">ChatGPT Plugins ${ICONS.externalLink}</a> で「＋ → Add custom MCP server」を開きます。名前を Tasklog にして URL を貼り付け、OAuth の動的登録（DCR）を選んでください。</p>
       <p>追加後、Tasklog にログインし、共有するプロジェクトと許可する操作を選びます。Claude のカスタムコネクタにも同じ URL を使えます。</p>`;
     panel.innerHTML = `<h1>AI 連携</h1>
+      ${
+        state.diagramsEnabled && state.user?.role !== 'guest' && !state.user?.link
+          ? `<section class="connector-create-diagram">
+        <h2>Tasklogで図を作る</h2>
+        <p>${document.body.dataset.ai === 'on' ? '作りたい図を文章で説明すると、編集できる図案を生成します。' : '手順を矢印や改行で区切ると、編集できる図になります。'}外部アプリとの接続は不要です。</p>
+        <a class="btn btn-primary" href="/diagrams?ai=1">${document.body.dataset.ai === 'on' ? ICONS.sparkle + ' AIで作図' : ICONS.diagram + ' テキストから作図'}${ICONS.arrowRight}</a>
+      </section>`
+          : ''
+      }
+      <h2>外部AIを接続（MCP）</h2>
       <p>ChatGPT や Dots から、タスクの受け渡しや資料の確認ができます。</p>
       ${data.enabled ? (connected ? '' : setup) : '<p class="auth-notice">AI 連携は未設定です。スペースの運用者が MCP_CONNECTOR_SECRET を設定すると接続できます。</p>'}
       ${
@@ -212,7 +222,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
       ${data.enabled && connected ? `<details class="mt-3"><summary>別のアプリを接続する</summary>${setup}</details>` : ''}
       ${
         data.enabled && state.diagramsEnabled
-          ? `<details class="mt-3"><summary>AI で図を作るには</summary>
+          ? `<details class="mt-3"><summary>外部AIから図を作るには</summary>
         <p>接続時に保存先のプロジェクトを選び、「図とテンプレートの閲覧」と「図の作成と編集」を許可します。以前の接続に権限を加えるには再接続してください。</p>
         <p>依頼例　「次の四半期の目標」という図を OKR 計画のテンプレートから作って。目標は「初回登録を簡単にする」。編集リンクも教えて。</p>
         <p>共同編集中の図は確定版を読めます。個人用の図は共有されません。</p></details>`

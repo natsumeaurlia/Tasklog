@@ -17,7 +17,7 @@ export function diagramScope(diagram: DiagramInfo): string {
 
 export function diagramBoard(project?: { id: number; name: string }): string {
   const choices = state.projects.filter((item) => item.my_role !== 'guest' && !item.archived);
-  const canCreate = state.user?.role !== 'guest' && (!project || choices.some((item) => item.id === project.id));
+  const canCreate = !state.user?.link && state.user?.role !== 'guest' && (!project || choices.some((item) => item.id === project.id));
   const destination = project
     ? `<span class="diagram-destination">${icon('users')}${esc(project.name)} に保存</span>`
     : `<label class="diagram-destination">新しい図の保存先<select class="form-control" name="destination">
@@ -30,9 +30,10 @@ export function diagramBoard(project?: { id: number; name: string }): string {
       <section class="diagram-create" aria-label="新しい図を作成" ${canCreate ? '' : 'hidden'}>
         ${destination}
         <button type="button" class="btn btn-primary" name="new">${icon('plus')}新しい図を作成</button>
+        <button type="button" class="btn" data-ai-diagram>${document.body.dataset.ai === 'on' ? icon('sparkle') + 'AIで作図' : icon('diagram') + 'テキストから作図'}</button>
         <button type="button" class="btn" data-new-room hidden>${icon('users')}共同編集で作成</button>
         <button type="button" class="btn" data-import title="JSON・draw.io・Mermaid に対応">${icon('upload')}ファイルを開く</button>
-        <a class="diagram-connect" href="/connect" data-nav="/connect">${icon('sparkle', 15)}AI で作図する（MCP）</a>
+        <a class="diagram-connect" href="/connect" data-nav="/connect">${icon('link', 15)}外部AIを接続（MCP）</a>
         <input type="file" id="diagram-open-file" hidden accept=".json,.drawio,.xml,.mmd,.mermaid">
       </section>
       <nav aria-label="図の絞り込み">
