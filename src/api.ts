@@ -129,6 +129,21 @@ export async function api(path: string, options: ApiOptions = {}): Promise<ApiDa
   return data;
 }
 
+export function setUnreadNotifications(count: number): void {
+  state.unreadNotifications = Math.max(0, count);
+  const button = document.getElementById('nav-notif-btn');
+  if (!button) return;
+  const badge = button.querySelector<HTMLElement>('.badge-dot');
+  if (!state.unreadNotifications) {
+    badge?.remove();
+    return;
+  }
+  const dot = badge ?? document.createElement('span');
+  dot.className = 'badge-dot';
+  dot.textContent = String(state.unreadNotifications);
+  if (!badge) button.appendChild(dot);
+}
+
 export function toast(message: string, type = 'success'): void {
   const root = document.getElementById('toast-root');
   if (!root) return;

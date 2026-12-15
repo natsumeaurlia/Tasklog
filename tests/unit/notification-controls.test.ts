@@ -10,9 +10,11 @@ import * as muteRoute from '../../routes/api/issues/[key]/mute.ts';
 import * as watchRoute from '../../routes/api/issues/[key]/watch.ts';
 import * as notifReadRoute from '../../routes/api/notifications/[id]/read.ts';
 import * as notifSnoozeRoute from '../../routes/api/notifications/[id]/snooze.ts';
+import * as notifUnreadRoute from '../../routes/api/notifications/[id]/unread.ts';
 import * as notificationsRoute from '../../routes/api/notifications/index.ts';
 import * as notifPrefsRoute from '../../routes/api/notifications/preferences.ts';
 import * as readAllRoute from '../../routes/api/notifications/read-all.ts';
+import * as commentNotificationsRoute from '../../routes/api/projects/[key]/comment-notifications.ts';
 import * as projectIssuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import { resolveSnoozeTarget } from '../../server/notification-prefs.ts';
 import type { Env } from '../../server/types.ts';
@@ -32,6 +34,7 @@ async function setup() {
     {
       '/api/bootstrap': bootstrapRoute,
       '/api/projects/:key/issues': projectIssuesRoute,
+      '/api/projects/:key/comment-notifications': commentNotificationsRoute,
       '/api/issues/:key': issueRoute,
       '/api/issues/:key/comments': commentsRoute,
       '/api/issues/:key/watch': watchRoute,
@@ -40,6 +43,7 @@ async function setup() {
       '/api/notifications/read-all': readAllRoute,
       '/api/notifications/preferences': notifPrefsRoute,
       '/api/notifications/:id/read': notifReadRoute,
+      '/api/notifications/:id/unread': notifUnreadRoute,
       '/api/notifications/:id/snooze': notifSnoozeRoute,
     },
     { origin: ORIGIN }
@@ -58,6 +62,87 @@ describe('smart notification controls', () => {
     inbox = createEmailTestHarness();
   });
   afterEach(() => inbox.dispose());
+
+  it('pages through personal comment notifications without skipping unread cards after a swipe', async () => {
+    const { app, as, idOf } = await setup();
+    const headers = as('admin');
+    const inboxPath = '/api/projects/TASK/comment-notifications';
+    const send = (key: string, content: string, fields: object = {}) =>
+      app.request(`/api/issues/${key}/comments`, { method: 'POST', headers: as('sato'), body: { content, ...fields } });
+    await send('TASK-1', '最初の報告');
+    await send('TASK-2', '@admin 確認をお願いします');
+    await send('TASK-3', 'どちらにしますか？', { ball_holder_id: idOf('admin') });
+    await send('TASK-4', 'レビューをお願いします', { reviewer_ids: [idOf('admin')] });
+    await send('TASK-4', '', { priority_id: 4 });
+    await send('WEB-1', '別のプロジェクト');
+    const counts = await app.request(`${inboxPath}?limit=0`, { headers });
+    assert.deepEqual(counts.data, { unreadCount: 4, attentionCount: 3 });
+    const first = await app.request(`${inboxPath}?filter=attention&limit=2`, { headers });
+    const [review, ball] = first.data.notifications;
+    assert.equal(review.reason, 'review');
+    assert.equal(ball.has_ball, 1);
+    assert.equal(ball.content, 'どちらにしますか？');
+    assert.equal(first.data.nextBefore, ball.id);
+    assert.equal((await app.request(inboxPath, { headers: as('sato') })).data.unreadCount, 0);
+    const post = (id: number, action: string, who = 'admin', body?: object) =>
+      app.request(`/api/notifications/${id}/${action}`, { method: 'POST', headers: as(who), body });
+    assert.equal((await post(review.id, 'read')).status, 200);
+    await send('TASK-3', '新着');
+    const next = await app.request(`${inboxPath}?before=${ball.id}`, { headers });
+    assert.deepEqual(
+      next.data.notifications.map((n: { content: string }) => n.content),
+      ['@admin 確認をお願いします', '最初の報告']
+    );
+    assert.equal(next.data.nextBefore, null);
+    assert.equal((await post(review.id, 'unread', 'sato')).status, 404);
+    assert.equal((await post(999999, 'unread')).status, 404);
+    const read = await app.request(`${inboxPath}?filter=read`, { headers });
+    assert.deepEqual(
+      read.data.notifications.map((n: { id: number }) => n.id),
+      [review.id]
+    );
+    assert.equal((await post(review.id, 'unread')).status, 200);
+    assert.equal((await post(review.id, 'unread')).status, 200);
+    assert.equal((await post(ball.id, 'snooze', 'admin', { preset: '1h' })).status, 200);
+    const active = await app.request(inboxPath, { headers });
+    assert.equal(active.data.unreadCount, 4);
+    assert.equal(
+      active.data.notifications.some((n: { id: number }) => n.id === ball.id),
+      false
+    );
+    assert.equal(active.data.notifications.find((n: { id: number }) => n.id === review.id).is_read, 0);
+    assert.equal((await app.request(`/api/notifications/${review.id}/unread`, { method: 'POST' })).status, 401);
+    for (const query of ['filter=any', 'before=0', 'before=1.5', 'limit=21', 'limit=-1']) {
+      assert.equal((await app.request(`${inboxPath}?${query}`, { headers })).status, 400);
+    }
+  });
+
+  it('rechecks project and internal note access when reading the inbox, including the counts', async () => {
+    const { app, as, sqlite, idOf } = await setup();
+    const path = '/api/projects/TASK/comment-notifications';
+    const headers = as('sato');
+    assert.equal((await app.request(path)).status, 401);
+    assert.equal((await app.request('/api/projects/WEB/comment-notifications', { headers: as('suzuki') })).status, 404);
+    for (const is_internal of [false, true]) {
+      await app.request('/api/issues/TASK-1/comments', {
+        method: 'POST',
+        headers: as('admin'),
+        body: { content: is_internal ? '@sato 社内メモ' : '@sato 公開コメント', is_internal },
+      });
+    }
+    assert.equal((await app.request(path, { headers })).data.notifications[0].is_internal, 1);
+    const member = idOf('sato');
+    sqlite.prepare("UPDATE project_members SET role = 'guest' WHERE user_id = ?").run(member);
+    const guest = await app.request(path, { headers });
+    assert.equal(guest.data.unreadCount, 1);
+    assert.equal(guest.data.attentionCount, 1);
+    assert.deepEqual(
+      guest.data.notifications.map((n: { content: string }) => n.content),
+      ['@sato 公開コメント']
+    );
+    sqlite.prepare('DELETE FROM project_members WHERE user_id = ?').run(member);
+    assert.equal((await app.request(path, { headers })).status, 404);
+  });
 
   it('automatically notifies creator, assignee, watchers, and prior commenters without manual notify_user_ids', async () => {
     const { app, as, idOf } = await setup();

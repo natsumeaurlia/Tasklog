@@ -1,6 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createEmailTestHarness } from 'void/email/testing';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { createSession } from '../../server/auth.ts';
 import { retryEvents } from '../../server/connector/events.ts';
@@ -486,6 +487,38 @@ describe('Tasklog AI connections', () => {
     assert.equal((await tool('get_file', target)).filename, '最新.txt');
     await tool('delete_file', { ...target, confirm: '最新.txt' });
     await rejected('get_file', target);
+  });
+
+  it('delivers an assistant comment to the person who authorized it, without echoing their own reply', async () => {
+    const h = await setup();
+    const { tool } = await h.connect();
+    const created = await h.post('/api/projects/TASK/issues', { summary: '公開日を決める' }, h.headers);
+    const issue = created.data.issue.issue_key;
+    const inbox = () => h.app.request('/api/projects/TASK/comment-notifications?filter=attention', { headers: h.headers });
+    const email = createEmailTestHarness();
+    try {
+      await tool('update_issue', {
+        issue,
+        expected_updated_at: created.data.issue.updated_at,
+        ball_holder: 'me',
+        comment: '金曜日に公開してよいですか？',
+      });
+      assert.equal(email.messages.length, 0);
+    } finally {
+      email.dispose();
+    }
+    const question = (await inbox()).data;
+    assert.equal(question.unreadCount, 1);
+    assert.equal(question.notifications[0].content, '金曜日に公開してよいですか？');
+    assert.equal(question.notifications[0].via_connector, 1);
+    const answered = await h.post('/api/issues/' + issue + '/comments', { content: '金曜日でお願いします。' }, h.headers);
+    assert.equal(answered.status, 200);
+    assert.equal((await inbox()).data.unreadCount, 1);
+    await tool('add_comment', { issue, body: '金曜日に公開します' });
+    assert.equal((await inbox()).data.unreadCount, 2);
+    await h.post('/api/issues/' + issue + '/mute', {}, h.headers);
+    await tool('add_comment', { issue, body: '準備中です' });
+    assert.equal((await inbox()).data.unreadCount, 2);
   });
 
   it('lets a subscribed assistant read a task created by a human and return a public comment to the board', async () => {

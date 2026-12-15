@@ -3,6 +3,7 @@ import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
   state,
+  setUnreadNotifications,
   esc,
   safeColor,
   toast,
@@ -657,7 +658,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 <form class="subheader-quick-search" id="proj-quick-search-form" style="display:none;">
                   <input id="proj-quick-search-input" placeholder="このプロジェクトの課題を検索..." />
                 </form>
-                <button type="button" class="btn-circle" id="proj-quick-search-toggle" title="プロジェクト内を検索" aria-label="プロジェクト内を検索">${ICONS.search}</button>
+                <button type="button" class="btn-circle" id="proj-quick-search-toggle" aria-expanded="false" title="プロジェクト内を検索" aria-label="プロジェクト内を検索">${ICONS.search}</button>
               </div>
             </div>
           `
@@ -693,8 +694,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   const collapseBtn = appEl.querySelector<HTMLElement>('#sidebar-collapse-btn');
   if (collapseBtn) {
     collapseBtn.onclick = () => {
-      state.sidebarCollapsed = !state.sidebarCollapsed;
-      appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed', state.sidebarCollapsed);
+      state.sidebarCollapsed = appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed');
       if (!state.sidebarCollapsed && versionRow?.querySelector('.update-expand') && !versionRow.querySelector('.update-patch'))
         showUpdates(versionRow);
     };
@@ -708,6 +708,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     qToggle.onclick = () => {
       const open = qForm.style.display !== 'none';
       qForm.style.display = open ? 'none' : 'inline-flex';
+      qToggle.setAttribute('aria-expanded', String(!open));
       if (!open) qInput!.focus();
     };
     qForm.onsubmit = (e: SubmitEvent) => {
@@ -1049,24 +1050,6 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   };
 
   // Dropdown: Notifications
-  const syncNotifBadge = () => {
-    const btn = appEl.querySelector<HTMLElement>('#nav-notif-btn');
-    if (!btn) return;
-    const existing = btn.querySelector('.badge-dot');
-    if (state.unreadNotifications > 0) {
-      if (existing) {
-        existing.textContent = String(state.unreadNotifications);
-      } else {
-        const dot = document.createElement('span');
-        dot.className = 'badge-dot';
-        dot.textContent = String(state.unreadNotifications);
-        btn.appendChild(dot);
-      }
-    } else if (existing) {
-      existing.remove();
-    }
-  };
-
   const notifReasonLabel = (reason: string): string => {
     if (reason === 'mention') return 'メンション';
     if (reason === 'assign') return '担当';
@@ -1192,8 +1175,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           api(`/api/notifications/${item.dataset.unreadNotif}/read`, { method: 'POST' }).catch((err: ApiError) =>
             toast(err.message, 'error')
           );
-          state.unreadNotifications = Math.max(0, state.unreadNotifications - 1);
-          syncNotifBadge();
+          setUnreadNotifications(state.unreadNotifications - 1);
         });
       });
 
@@ -1312,8 +1294,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         if (openDropdownId !== 'notif' || !menu.isConnected) return;
         latestData = data;
         currentMode = data.mode === 'mentions_only' ? 'mentions_only' : 'all';
-        state.unreadNotifications = Number(data.unreadCount || 0);
-        syncNotifBadge();
+        setUnreadNotifications(Number(data.unreadCount || 0));
+        refreshCommentCount();
         renderPanel();
       } catch (err) {
         toast((err as ApiError).message, 'error');
@@ -1774,6 +1756,13 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 
+function refreshCommentCount() {
+  if (!document.querySelector('dialog.comment-inbox[open]')) {
+    document.getElementById('comment-inbox-trigger')?.dispatchEvent(new Event('refresh'));
+  }
+}
+
+window.addEventListener('focus', refreshCommentCount);
 window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
 window.addEventListener('tasklog:navigate', route);

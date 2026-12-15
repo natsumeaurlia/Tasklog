@@ -329,6 +329,7 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'POST /api/issues/:key/mute': 'personal bookkeeping: mutes notifications for an issue',
   'DELETE /api/issues/:key/mute': 'personal bookkeeping: unmutes notifications for an issue',
   'POST /api/notifications/:id/read': 'personal bookkeeping: marks a notification read',
+  'POST /api/notifications/:id/unread': 'personal bookkeeping: marks a notification unread',
   'POST /api/notifications/:id/snooze': 'personal bookkeeping: snoozes or unsnoozes a notification',
   'POST /api/notifications/read-all': 'personal bookkeeping: marks notifications read',
   'PATCH /api/notifications/preferences': 'personal bookkeeping: updates notification mode',

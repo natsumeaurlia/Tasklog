@@ -713,6 +713,7 @@ export async function applyIssueUpdate(
       change_log: changeLog,
     };
     if (isInternal) activityContent.is_internal = 1;
+    if (user.connector) activityContent.via_connector = true;
 
     const activityId = await recordActivity(env.DB, {
       projectId: issue.project_id,
@@ -750,6 +751,7 @@ export async function applyIssueUpdate(
     await notifyUsersAndEmail(env, ctx, {
       userIds: notifyIds,
       sender: user,
+      notifySenderInApp: Boolean(user.connector && commentText),
       origin,
       projectId: issue.project_id,
       issueId: issue.id,

@@ -21,6 +21,8 @@ export interface ActivityInput {
 export interface NotifyInput {
   userIds?: (number | null | undefined)[];
   senderId?: number | null;
+  /** A connected assistant writes as its owner. The owner can still have an in-app notification. */
+  notifySenderInApp?: boolean;
   projectId?: number | null;
   issueId?: number | null;
   commentId?: number | null;
@@ -180,6 +182,7 @@ async function notifyUsers(
   {
     userIds = [],
     senderId = null,
+    notifySenderInApp = false,
     projectId = null,
     issueId = null,
     commentId = null,
@@ -189,7 +192,7 @@ async function notifyUsers(
     excludeGuests = false,
   }: NotifyInput
 ): Promise<number[]> {
-  const named = [...new Set(userIds.filter((id) => id && id !== senderId))] as number[];
+  const named = [...new Set(userIds.filter((id) => id && (notifySenderInApp || id !== senderId)))] as number[];
   if (named.length === 0) return [];
   // A notification shows the issue's key and summary, so someone who cannot open the project is not told.
   // Internal notes additionally exclude guest users at both the space and project levels.
@@ -270,6 +273,7 @@ export async function notifyUsersAndEmail(
   {
     userIds = [],
     sender = null,
+    notifySenderInApp = false,
     origin,
     projectId = null,
     issueId = null,
@@ -302,6 +306,7 @@ export async function notifyUsersAndEmail(
   const recipients = await notifyUsers(env.DB, {
     userIds,
     senderId: sender?.id || null,
+    notifySenderInApp,
     projectId,
     issueId,
     commentId,
@@ -310,14 +315,15 @@ export async function notifyUsersAndEmail(
     reasonFor,
     excludeGuests,
   });
-  if (recipients.length === 0) return [];
+  const mailRecipients = recipients.filter((id) => id !== sender?.id);
+  if (mailRecipients.length === 0) return [];
 
   const sendJob = (async () => {
     const [{ results: activeRecipients }, org] = await env.DB.batch([
       env.DB.prepare(
         `SELECT id, email, email_notifications FROM users
          WHERE id IN (SELECT value FROM json_each(?)) AND status = 'active'`
-      ).bind(JSON.stringify(recipients)),
+      ).bind(JSON.stringify(mailRecipients)),
       env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
     ]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
