@@ -1,5 +1,6 @@
 import { afterAll, describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -469,6 +470,26 @@ describe('tasklog import jooto: sending', () => {
         /メールアドレス、ユーザー ID（数値）、null のどれか/
       );
     }
+  });
+
+  it('uses an exact display name in a name: override, including trailing spaces', async () => {
+    const api = jootoApiFixture();
+    const server = await tasklog({
+      jootoFetch: async (url, init) => {
+        const result = await api.fetch(url, init);
+        if (!url.pathname.endsWith('/users')) return result;
+        const data = await result.json<{ users: { display_name: string }[] }>();
+        data.users[0].display_name = 'Alice ';
+        return Response.json(data);
+      },
+    });
+    const map = path.join(server.home, 'map.json');
+    fs.writeFileSync(map, JSON.stringify({ 'name:Alice': 1, 'name:Alice ': null }));
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'EXACT', '--user-map', map];
+    assert.match((await server.run([...cmd, '--dry-run'])).out, /結び付けなし/);
+    await server.run(cmd);
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM users WHERE email='sample@example.com'"), 0);
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM issues WHERE issue_key='EXACT-102' AND assignee_id IS NULL"), 1);
   });
 
   it('protects email matches against changes after preflight and distinguishes undisclosed accounts', async () => {
@@ -1333,6 +1354,33 @@ describe('tasklog import jooto: attachments', () => {
     assert.equal(again.code, 0, again.err);
     assert.match(again.err, /取り込み済みのため飛ばしました（BOTH。/);
     assert.deepEqual(locks(), []);
+  });
+
+  it('recovers an abandoned reclamation claim while protecting a live one', async () => {
+    const home = fs.mkdtempSync(path.join(scratch, 'old-claim-'));
+    const open = () =>
+      ImportRecord.open(
+        { TASKLOG_CONFIG: path.join(home, 'config.json') },
+        'https://example.test',
+        { kind: 'jooto:old_csv', fingerprint: 'reap' },
+        { lock: true }
+      );
+    const first = open();
+    const lock = `${first.file}.lock`;
+    first.release();
+    const ended = Bun.spawn(['true']);
+    await ended.exited;
+    const owner = `${ended.pid} ${'0'.repeat(24)}\n`;
+    fs.writeFileSync(lock, owner);
+    const claim = `${lock}.reap-${createHash('sha256').update(owner).digest('hex').slice(0, 24)}`;
+    fs.writeFileSync(claim, `${process.pid} ${'1'.repeat(24)}\n`);
+    assert.throws(open, /別の実行/);
+    assert.equal(fs.readFileSync(lock, 'utf8'), owner);
+    fs.writeFileSync(claim, `${ended.pid} ${'1'.repeat(24)}\n`);
+    const next = open();
+    assert.throws(open, /別の実行/);
+    next.release();
+    assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
   });
 
   it('takes a lock that cannot be read as held, and lets go only of the lock it took', async () => {

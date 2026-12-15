@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, readdir, readFile, realpath, rm, stat, statfs } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -41,6 +41,7 @@ const CENTRAL = 0x02014b50;
 const LOCAL = 0x04034b50;
 const MAX16 = 0xffff;
 const MAX32 = 0xffffffff;
+const MAX_TEMP_DB_BYTES = 4 * 1024 ** 3;
 
 interface ZipEntry extends ExportEntry {
   crc: number;
@@ -340,6 +341,11 @@ class ZipArchive implements ExportArchive {
     this.extracted ??= (async () => {
       const entry = findByName(this.list, ['export.sqlite']);
       if (!entry) throw new ZipError('ZIP に export.sqlite がありません。Jooto の「組織情報のエクスポート」の ZIP か確かめてください');
+      if (entry.size > MAX_TEMP_DB_BYTES)
+        throw new ZipError('export.sqlite が 4 GiB を超えています。ZIP を展開してフォルダを指定してください');
+      const { bavail, bsize } = await statfs(tmpdir());
+      if (entry.size > bavail * bsize * 0.9)
+        throw new ZipError('一時領域の空き容量が不足しています。別の場所に ZIP を展開してフォルダを指定してください');
       this.tempDir = await mkdtemp(path.join(tmpdir(), 'tasklog-jooto-'));
       // The file gets a fixed name: a path from inside the ZIP never decides where anything is written.
       const target = path.join(this.tempDir, 'export.sqlite');

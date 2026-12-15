@@ -476,6 +476,8 @@ export async function openExportSource(input: string, options: { timeZone: strin
     const file = await archive.sqlitePath();
     const db = new sqlite.DatabaseSync(file, { readOnly: true });
     try {
+      // The preflight and send passes must see the same data even if another connection writes to the export.
+      db.exec('BEGIN');
       const schema = readSchema(db);
       const profile = matchProfile(schema);
       if (!profile) throw new ExportError(mismatchMessage(schema, input));

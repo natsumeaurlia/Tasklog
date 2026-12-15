@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { importJooto } from '../../cli/src/import-jooto.ts';
 import { shapeOf } from '../../cli/src/jooto/inspect.ts';
 import { ExportError, openExportSource, sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
@@ -32,6 +33,30 @@ async function firstBoard(input: string, timeZone?: string): Promise<{ board: JB
 }
 
 describe('openExportSource', () => {
+  it('reads one snapshot while a separate WAL connection updates a project after preflight', async () => {
+    const file = path.join(scratch, 'concurrent.sqlite');
+    fs.writeFileSync(file, buildExportSqlite());
+    const writer = new DatabaseSync(file);
+    try {
+      writer.exec("PRAGMA journal_mode=WAL; UPDATE tasks SET description='initial' WHERE board_id=2");
+      const source = await open(file);
+      try {
+        const before = await source.readBoard('b2');
+        assert.equal(before.tasks[0].description, 'initial');
+        writer.exec("UPDATE tasks SET description='updated after preflight' WHERE board_id=2");
+        assert.equal(
+          writer.prepare('SELECT description FROM tasks WHERE board_id=2 LIMIT 1').get()?.description,
+          'updated after preflight'
+        );
+        assert.deepEqual(await source.readBoard('b2'), before);
+      } finally {
+        await source.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
   it('reads the organisation, its people and its projects', async () => {
     const source = await open(zipFile());
     assert.equal(source.label, '組織情報のエクスポート ZIP');

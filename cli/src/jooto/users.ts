@@ -59,8 +59,8 @@ export function readUserMap(file: string | undefined): UserMap {
       (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) ||
       (typeof value === 'string' && EMAIL.test(value.trim().toLowerCase()));
     if (!valid) throw new UsageError(`--user-map の「${key}」の値は、メールアドレス、ユーザー ID（数値）、null のどれかにしてください`);
-    const trimmed = key.trim();
-    const name = trimmed.startsWith('name:') ? trimmed : trimmed.toLowerCase();
+    // Display names are exact identifiers. Only email addresses ignore case and surrounding spaces.
+    const name = key.startsWith('name:') ? key : key.trim().toLowerCase();
     if (Object.hasOwn(normalized, name)) throw new UsageError(`--user-map のキーが重複しています: ${key}`);
     normalized[name] = value;
   }

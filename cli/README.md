@@ -64,7 +64,7 @@ tasklog import jooto --api -p "サイト改修" --target-key SITE
 
 ### 組織情報の SQLite・ZIP（実験的対応）
 
-[公式の組織情報エクスポート](https://tayori.com/q/jooto-closed/detail/1430350/)の ZIP、展開したフォルダ、または `export.sqlite` を指定できます。SQLite の読み取りには Node.js 22.13 以降が必要です。添付も移す場合は、`export.sqlite` と同じ場所に `attachment/` を残してください。プロジェクトの選び方は API と同じです。
+[公式の組織情報エクスポート](https://tayori.com/q/jooto-closed/detail/1430350/)の ZIP、展開したフォルダ、または `export.sqlite` を指定できます。SQLite の読み取りには Node.js 22.13 以降が必要です。ZIP 内の `export.sqlite` が 4 GiB または一時領域の空き容量の 90% を超える場合は、空き容量のある場所に展開してフォルダを指定してください。添付も移す場合は、`export.sqlite` と同じ場所に `attachment/` を残してください。プロジェクトの選び方は API と同じです。
 
 ```bash
 tasklog import jooto export.sqlite --inspect

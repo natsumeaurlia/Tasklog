@@ -66,6 +66,21 @@ describe('openExport: ZIP', () => {
     }
   });
 
+  it('refuses an oversized temporary database before opening an extraction stream', async () => {
+    const name = 'export.sqlite';
+    const raw = Buffer.from(buildZip([{ name, data: TEXT }], { zip64: true }));
+    const at = raw.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    raw.writeBigUInt64LE(4n * 1024n ** 3n + 1n, at + 46 + name.length + 4);
+    const file = path.join(scratch, 'oversized-db.zip');
+    fs.writeFileSync(file, raw);
+    const archive = await openExport(file);
+    try {
+      await assert.rejects(archive.sqlitePath(), /4 GiB.*展開/);
+    } finally {
+      await archive.close();
+    }
+  });
+
   it('stops extracting SQLite if its expanded length or checksum differs from the directory', async () => {
     for (const field of [16, 24]) {
       const raw = Buffer.from(buildZip([{ name: 'export.sqlite', data: TEXT }]));
