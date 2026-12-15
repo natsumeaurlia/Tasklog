@@ -28,6 +28,7 @@
     "db",
     "scripts",
     "lint",
+    "importers",
     "tests",
     "env.ts",
     "void.config.ts",

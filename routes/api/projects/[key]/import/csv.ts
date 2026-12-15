@@ -10,51 +10,7 @@ import { requireProject } from '#server/projects.ts';
 import { customFields, issues, issueTypes, milestones, projectMembers, projects, users } from '#server/schema.ts';
 import { isIssueDate, isTimeOfDay } from '#server/time-of-day.ts';
 import type { CategoryRow, StatusRow } from '#server/types.ts';
-
-function parseCsvRows(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = '';
-  let inQuotes = false;
-  const clean = text.replace(/^\uFEFF/, '');
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    if (inQuotes) {
-      if (ch === '"' && clean[i + 1] === '"') {
-        field += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        field += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      row.push(field);
-      field = '';
-    } else if (ch === '\r' && clean[i + 1] === '\n') {
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = '';
-      i++;
-    } else if (ch === '\n') {
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = '';
-    } else {
-      field += ch;
-    }
-  }
-  if (field.length > 0 || row.length > 0) {
-    row.push(field);
-    rows.push(row);
-  }
-  // A Tasklog export puts `'` before text that starts like a formula.
-  return rows.map((cells) => cells.map(csvUnguard));
-}
+import { parseCsvRows } from '../../../../../importers/csv.ts';
 
 /** Accepted header names for each issue column (Japanese and English). */
 const COLUMNS = {
@@ -98,7 +54,8 @@ export const POST = defineHandler(async (c) => {
   const csvText = String(body.csv || '');
   if (!csvText.trim()) return error('CSVデータを入力してください', 400);
 
-  const rows = parseCsvRows(csvText);
+  // A Tasklog export puts `'` before text that starts like a formula.
+  const rows = parseCsvRows(csvText).map((cells) => cells.map(csvUnguard));
   if (rows.length < 2) return error('CSVにデータ行がありません', 400);
 
   const header = rows[0].map((h) => h.trim());
