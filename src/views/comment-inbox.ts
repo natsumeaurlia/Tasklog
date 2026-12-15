@@ -10,6 +10,7 @@ import {
   openModal,
   safeColor,
   setUnreadNotifications,
+  unreadRevision,
   state,
 } from '../api.ts';
 import { isImeComposing } from '../ime.ts';
@@ -74,8 +75,9 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
   let onCounts: ((counts: Counts) => void) | undefined;
   async function fetchPage(query: string): Promise<Page> {
     const current = ++revision;
+    const prior = unreadRevision;
     const page: Page = await api(`${project}/comment-notifications?${query}`);
-    if (current === revision && button.isConnected) {
+    if (current === revision && prior === unreadRevision && button.isConnected) {
       button.removeAttribute('title');
       badge.hidden = page.unreadCount === 0;
       badge.textContent = String(page.unreadCount);
@@ -374,7 +376,6 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     message();
     result.textContent = '';
     const changed = Boolean(card.is_read) !== read;
-    let allowUndo = true;
     const sent = changed && read && !content && selected !== card.my_reaction ? selected : undefined;
     try {
       if (content) {
@@ -389,11 +390,20 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
             last_reply_id: card.reply_id ?? 0,
           },
         });
-        allowUndo = saved.undoable !== false;
         card.reply_id = saved.commentId;
         card.read_version = saved.read_version;
         text.value = '';
         form.hidden = true;
+        if (saved.undoable === false) {
+          if (!dialog.open || !dialog.isConnected) {
+            await refresh();
+            return;
+          }
+          busy = false;
+          await load();
+          result.textContent = '返信済みです';
+          return;
+        }
         await refresh();
       } else if (changed) {
         card.swipeRequestId ??= operationId();
@@ -416,7 +426,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           { duration: 160, easing: 'ease-in', fill: 'forwards' }
         ).finished;
       }
-      last = allowUndo ? { card, changed, sent } : null;
+      last = { card, changed, sent };
       if (content) result.textContent = '返信しました';
       else if (sent) result.textContent = `${card.issue_key} に ${sent} を送信`;
       else if (changed) result.textContent = read ? '既読にしました' : '未読に戻しました';

@@ -774,7 +774,7 @@ export async function applyIssueUpdate(
           ${JSON.stringify(activityContent)}, ${user.id}, ${now} WHERE ${stillAsRead}`),
           db.insert(notifications).select(
             sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
-          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL, 1
+          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL, 1, NULL
           FROM json_each(${JSON.stringify(rows)}) recipient
           JOIN users ON users.id = json_extract(recipient.value, '$.id')
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
@@ -792,7 +792,7 @@ export async function applyIssueUpdate(
           db
             .insert(commentReplyRequests)
             .select(
-              sql`SELECT ${inboxReply.notificationId}, ${inboxReply.requestId}, ${inboxReply.fingerprint}, ${replyId} WHERE ${claimed}`
+              sql`SELECT id, ${inboxReply.requestId}, ${inboxReply.fingerprint}, ${replyId}, read_version FROM notifications WHERE id = ${inboxReply.notificationId} AND inbox_action = ${action}`
             ),
           db
             .insert(commentInboxReplies)

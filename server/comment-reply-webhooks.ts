@@ -13,7 +13,7 @@ const subscribed = `h.active = 1 AND EXISTS (
 /** Capture just the subscriptions active when the public reply commits. */
 export function queueReplyWebhooks(db: D1Database, projectId: number, replyId: SQL, guard: SQL) {
   return orm(db).insert(pendingReplyWebhooks).select(sql`
-    SELECT ${replyId}, h.id, 0, lower(hex(randomblob(16))), 0 FROM project_webhooks h
+    SELECT ${replyId}, h.id, 0, lower(hex(randomblob(16))), 0, NULL FROM project_webhooks h
     WHERE h.project_id = ${projectId} AND ${sql.raw(subscribed)} AND ${guard}`);
 }
 

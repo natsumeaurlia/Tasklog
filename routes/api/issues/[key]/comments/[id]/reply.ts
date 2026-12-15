@@ -2,15 +2,15 @@ import { and, eq, exists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { sha256Hex } from '#server/auth.ts';
-import { emailNotifiedUsers } from '#server/db.ts';
+import { emailNotifiedUsers, recipientAccess } from '#server/db.ts';
 import { dispatchReplyWebhooks } from '#server/comment-reply-webhooks.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { applyIssueUpdate, requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
-import { visibleInternalWhere, visibleProjectsWhere } from '#server/projects.ts';
-import { commentInboxReplies, commentReplyRequests, issueComments, notifications } from '#server/schema.ts';
+import { visibleProjectsWhere } from '#server/projects.ts';
+import { commentInboxReplies, commentReplyRequests, issueComments, notifications, users } from '#server/schema.ts';
 
 export const POST = defineHandler(async (c) => {
   const { denied, user, issue, role } = await requireIssue(c);
@@ -49,7 +49,7 @@ export const POST = defineHandler(async (c) => {
       replyId: sql<number | null>`${commentInboxReplies.reply_id}`.as('last_reply_id'),
       savedId: sql<number | null>`${commentReplyRequests.reply_id}`.as('saved_request'),
       readVersion: notifications.read_version,
-      wasRead: notifications.is_read,
+      committedVersion: sql<number | null>`${commentReplyRequests.read_version}`.as('committed_version'),
       fingerprint: commentReplyRequests.fingerprint,
     })
     .from(notifications)
@@ -68,7 +68,12 @@ export const POST = defineHandler(async (c) => {
         eq(issueComments.issue_id, issue.id),
         eq(issueComments.id, commentId),
         eq(issueComments.is_internal, Number(internal)),
-        visibleInternalWhere(user, notifications.project_id, issueComments.is_internal),
+        exists(
+          db
+            .select({ id: users.id })
+            .from(users)
+            .where(and(eq(users.id, user.id), eq(users.status, 'active'), recipientAccess(issue.project_id, internal)))
+        ),
         visibleProjectsWhere(user, notifications.project_id),
         sql`trim(${issueComments.content}) != '' AND ${notifications.reason} != 'reaction'
         AND NOT EXISTS (SELECT 1 FROM notification_snoozes ns WHERE ns.notification_id = ${notifications.id}
@@ -107,13 +112,12 @@ export const POST = defineHandler(async (c) => {
       { replyId }
     );
     if (!internal) await dispatchReplyWebhooks(env, ctx, replyId);
-    // A confirmed retry may arrive after another device has read the card again.
-    const superseded = version !== undefined && original.wasRead === 1 && readVersion !== version + 1;
+    const superseded = original.savedId !== null && original.committedVersion !== readVersion;
     return json({ commentId: replyId, read_version: readVersion, undoable: superseded ? false : undefined });
   };
   const conflict = () => error('返信が変更または削除されています。再読み込みしてください', 409, 'CONFLICT');
   if (original.savedId !== null) {
-    // The request survives deletion. Only a retry of the same, still-current reply can mark this card read.
+    // A retry can resume delivery but must preserve any later read or unread operation.
     const replyId = original.savedId;
     if (original.fingerprint !== fingerprint || original.replyId !== replyId) return conflict();
     const sameReply = exists(
@@ -130,15 +134,12 @@ export const POST = defineHandler(async (c) => {
           )
         )
     );
-    const [matched, [saved]] = await db.batch([
-      db
-        .update(notifications)
-        .set({ is_read: 1 })
-        .where(and(eq(notifications.id, id), matchesReply(replyId), sameReply))
-        .returning({ id: notifications.id }),
-      db.select({ read_version: notifications.read_version }).from(notifications).where(eq(notifications.id, id)),
-    ]);
-    if (matched.length) {
+    const saved = await db
+      .select({ read_version: notifications.read_version })
+      .from(notifications)
+      .where(and(eq(notifications.id, id), matchesReply(replyId), sameReply))
+      .get();
+    if (saved) {
       await reindexIssue(env.DB, issue.id);
       return finish(replyId, saved.read_version);
     }

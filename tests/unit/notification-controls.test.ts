@@ -277,7 +277,11 @@ describe('smart notification controls', () => {
       if (!raced && query.includes('insert into "comment_reply_requests"')) {
         raced = true;
         // After deletion only the immutable receipt and the notification's new version remain.
-        sqlite.prepare("INSERT INTO comment_reply_requests VALUES (?, 'request-1', 'already-posted', 99999)").run(card.id);
+        sqlite
+          .prepare(
+            "INSERT INTO comment_reply_requests (notification_id, request_id, fingerprint, reply_id) VALUES (?, 'request-1', 'already-posted', 99999)"
+          )
+          .run(card.id);
         sqlite.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(card.id);
       }
       return prepare(query);
@@ -391,8 +395,11 @@ describe('smart notification controls', () => {
     assert.equal(retried.status, 200);
     assert.equal(retried.data.commentId, first.data.commentId);
     assert.ok(retried.data.read_version > first.data.read_version);
-    const [read] = (await app.request(deck + '?filter=read', { headers })).data.notifications;
-    assert.equal(read.read_version, retried.data.read_version);
+    assert.equal(retried.data.undoable, false);
+    const [unread] = (await app.request(deck, { headers })).data.notifications;
+    assert.equal(unread.id, card.id);
+    assert.equal(unread.read_version, first.data.read_version + 1);
+    assert.equal(unread.read_version, retried.data.read_version);
     assert.equal(comments().length, 1);
     assert.equal(sqlite.prepare('SELECT id FROM activities WHERE comment_id = ?').all(first.data.commentId).length, 1);
     const sent = sqlite
@@ -527,6 +534,44 @@ describe('smart notification controls', () => {
     assert.ok(retries.every((r) => r.status === 200));
     assert.equal((await reply()).status, 200);
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
+  });
+
+  it('retries only mail explicitly rejected by the provider and leaves uncertain deliveries alone', async () => {
+    const { card, post, sqlite } = await commentCard();
+    sqlite.exec("UPDATE org_settings SET email_provider='resend', resend_api_key='test', resend_from='demo@tasklog.example'");
+    const reply = () =>
+      post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '@sato @suzuki @tanaka 確認',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'retry-mail',
+        is_internal: false,
+      });
+    const actualFetch = globalThis.fetch;
+    const recipients: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      if (typeof init.body !== 'string') throw new Error('expected mail');
+      const to = JSON.parse(init.body).to[0];
+      const retried = recipients.includes(to);
+      recipients.push(to);
+      if (to.startsWith('sato@') && !retried) return new Response(null, { status: 429 });
+      if (to.startsWith('suzuki@')) throw new Error('unknown outcome');
+      return new Response(null, { status: 200 });
+    }) as typeof fetch;
+    try {
+      assert.equal((await reply()).status, 200);
+      assert.equal((await reply()).status, 200);
+      assert.equal((await reply()).status, 200);
+      assert.deepEqual(recipients.sort(), [
+        'sato@tasklog.example',
+        'sato@tasklog.example',
+        'suzuki@tasklog.example',
+        'tanaka@tasklog.example',
+      ]);
+      assert.equal(sqlite.prepare('SELECT id FROM issue_comments WHERE content = ?').all('@sato @suzuki @tanaka 確認').length, 1);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
   });
 
   it('rechecks pending mail against current mutes and mentions-only preferences while still sending explicit mentions', async () => {
@@ -769,6 +814,35 @@ describe('smart notification controls', () => {
     assert.deepEqual(list.data.notifications, []);
     assert.equal(list.data.unreadCount, 0);
     assert.equal((await app.request('/api/bootstrap', { headers })).data.unreadNotifications, 0);
+  });
+
+  it('rechecks the author’s current space role when committing an internal reply', async () => {
+    const { app, as, DB, sqlite } = await setup();
+    const headers = as('sato');
+    await app.request('/api/issues/TASK-1/comments', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { content: '@sato 内部確認', is_internal: true },
+    });
+    const [card] = (await app.request('/api/projects/TASK/comment-notifications', { headers })).data.notifications;
+    const prepare = DB.prepare.bind(DB);
+    let demoted = false;
+    DB.prepare = (query) => {
+      if (!demoted && query.includes('insert into "comment_reply_requests"')) {
+        demoted = true;
+        sqlite.exec("UPDATE users SET role = 'guest' WHERE user_id = 'sato'");
+      }
+      return prepare(query);
+    };
+    const reply = await app.request(`/api/issues/TASK-1/comments/${card.comment_id}/reply`, {
+      method: 'POST',
+      headers,
+      body: { content: '社内向けの回答', notification_id: card.id, last_reply_id: 0, request_id: 'private-reply', is_internal: true },
+    });
+    assert.ok(demoted);
+    assert.equal(reply.status, 409);
+    assert.equal(sqlite.prepare("SELECT id FROM issue_comments WHERE content = '社内向けの回答'").get(), undefined);
+    assert.equal(sqlite.prepare('SELECT is_read FROM notifications WHERE id = ?').get(card.id)?.is_read, 0);
   });
 
   it('keeps incoming responses visible independently of mutes and mention preferences and omits self responses', async () => {

@@ -4,6 +4,7 @@ import {
   api,
   state,
   setUnreadNotifications,
+  unreadRevision,
   esc,
   safeColor,
   toast,
@@ -1175,10 +1176,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
 
       menu.querySelectorAll<HTMLElement>('[data-unread-notif]').forEach((item) => {
         item.addEventListener('click', () => {
-          api(`/api/notifications/${item.dataset.unreadNotif}/read`, { method: 'POST' }).catch((err: ApiError) =>
-            toast(err.message, 'error')
-          );
-          setUnreadNotifications(state.unreadNotifications - 1);
+          const id = item.dataset.unreadNotif;
+          if (id) void markNotificationRead(id).catch((err: ApiError) => toast(err.message, 'error'));
         });
       });
 
@@ -1187,7 +1186,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         readAllBtn.onclick = async (ev: MouseEvent) => {
           ev.stopPropagation();
           try {
-            await api('/api/notifications/read-all', { method: 'POST' });
+            await markNotificationRead();
             toast('すべて既読にしました');
             await fetchTab(activeTab);
           } catch (err) {
@@ -1292,12 +1291,13 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
 
     const fetchTab = async (tab: 'active' | 'mentions' | 'snoozed') => {
       activeTab = tab;
+      const prior = unreadRevision;
       try {
         const data = await api(`/api/notifications?tab=${encodeURIComponent(tab)}`);
         if (openDropdownId !== 'notif' || !menu.isConnected) return;
         latestData = data;
         currentMode = data.mode === 'mentions_only' ? 'mentions_only' : 'all';
-        setUnreadNotifications(Number(data.unreadCount || 0));
+        if (prior === unreadRevision) setUnreadNotifications(Number(data.unreadCount || 0));
         refreshCommentCount();
         renderPanel();
       } catch (err) {
@@ -1758,6 +1758,22 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
     openHelpShortcutsModal();
   }
 });
+
+async function markNotificationRead(id?: string) {
+  setUnreadNotifications(id ? state.unreadNotifications - 1 : 0);
+  try {
+    await api(id ? `/api/notifications/${id}/read` : '/api/notifications/read-all', { method: 'POST' });
+  } finally {
+    // Navigation may replace the inbox trigger before the acknowledgement arrives.
+    const trigger = document.getElementById('comment-inbox-trigger');
+    if (trigger) trigger.dispatchEvent(new Event('refresh'));
+    else {
+      const prior = unreadRevision;
+      const data = await api('/api/notifications?tab=active');
+      if (prior === unreadRevision) setUnreadNotifications(Number(data.unreadCount || 0));
+    }
+  }
+}
 
 function refreshCommentCount() {
   if (!document.querySelector('dialog.comment-inbox[open]')) {

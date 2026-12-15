@@ -300,7 +300,7 @@ export async function notifyUsersAndEmail(
 
 // Keep the pending flag through template and transport preparation. At the provider boundary,
 // only one sender can consume it, and a mute or access change also retires the pending mail.
-async function claimReplyMail(d1: D1Database, input: NotifyAndEmailInput, replyId: number, userId: number, email: string) {
+async function claimReplyMail(d1: D1Database, input: NotifyAndEmailInput, replyId: number, userId: number, email: string, claim: string) {
   if (input.issueId == null || !input.commentText) return false;
   const db = orm(d1);
   const eligible = db
@@ -328,7 +328,7 @@ async function claimReplyMail(d1: D1Database, input: NotifyAndEmailInput, replyI
     );
   const rows = await db
     .update(notifications)
-    .set({ reply_email_pending: 0 })
+    .set({ reply_email_pending: 0, reply_email_claim: claim })
     .where(and(eq(notifications.comment_id, replyId), eq(notifications.user_id, userId), eq(notifications.reply_email_pending, 1)))
     .returning({
       reason: notifications.reason,
@@ -398,9 +398,9 @@ export async function emailNotifiedUsers(
       active
         .rows(activeRecipients)
         .filter((u) => u.email && u.email_notifications !== 0 && u.id !== sender?.id && (pending === null || pendingReasons.has(u.id)))
-        .map(async (u) => ({
-          userId: u.id,
-          ...(await sendNotificationEmail(
+        .map(async (u) => {
+          const claim = pending === null ? null : crypto.randomUUID();
+          const outcome = await sendNotificationEmail(
             env,
             env.DB,
             {
@@ -415,9 +415,20 @@ export async function emailNotifiedUsers(
               reason: pendingReasons.get(u.id) ?? reasonFor(u.id) ?? reason,
             },
             mailOrg,
-            pending === null ? undefined : () => claimReplyMail(env.DB, input, pending, u.id, u.email)
-          )),
-        }))
+            pending === null || !claim ? undefined : () => claimReplyMail(env.DB, input, pending, u.id, u.email, claim)
+          );
+          if (claim && pending !== null) {
+            // Only a definite rejection may reopen this recipient. A timeout might have delivered the mail.
+            const retry = 'sent' in outcome && outcome.rejected === true;
+            await orm(env.DB)
+              .update(notifications)
+              .set({ reply_email_pending: Number(retry), reply_email_claim: null })
+              .where(
+                and(eq(notifications.comment_id, pending), eq(notifications.user_id, u.id), eq(notifications.reply_email_claim, claim))
+              );
+          }
+          return { userId: u.id, ...outcome };
+        })
     );
   })();
 

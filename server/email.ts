@@ -17,7 +17,7 @@ export type MailSkipReason = 'not_pending' | 'missing_recipient' | 'domain_block
 
 /** A skipped mail was never handed to a provider; `detail` says why, in words an admin can act on. */
 export type EmailSendResult =
-  { skipped: true; reason: MailSkipReason; detail: string } | { sent: boolean; provider: MailProvider; error?: string };
+  { skipped: true; reason: MailSkipReason; detail: string } | { sent: boolean; provider: MailProvider; error?: string; rejected?: boolean };
 
 type MailEnv = Pick<Env, 'RESEND_API_KEY' | 'SEND_EMAIL'>;
 type MailOrgSettings = Pick<OrgSettingsRow, 'email_provider' | 'resend_api_key' | 'resend_from'>;
@@ -162,7 +162,12 @@ export async function sendMail(
     return { skipped: true, reason: 'no_provider_configured', detail: `メール送信が設定されていません。${VOID_EMAIL_SETUP_STEPS}` };
   }
   console.error(`sendEmail failed for ${toEmail}: ${failure.code} ${failure.message}`);
-  return { sent: false, provider: transport.provider, error: `${VOID_ERROR_HINTS[failure.code]} (${failure.code}: ${failure.message})` };
+  return {
+    sent: false,
+    provider: transport.provider,
+    rejected: failure.code === 'QUOTA_EXCEEDED',
+    error: `${VOID_ERROR_HINTS[failure.code]} (${failure.code}: ${failure.message})`,
+  };
 }
 
 function firstFailure(result: Exclude<SendEmailResult, { ok: true }>): SendEmailError {
@@ -198,7 +203,12 @@ async function sendViaResend(
     });
     if (res.ok) return { sent: true, provider: 'resend' };
     const detail = await res.text().catch(() => '');
-    return { sent: false, provider: 'resend', error: `Resend が送信を受け付けませんでした (HTTP ${res.status}): ${detail.slice(0, 180)}` };
+    return {
+      sent: false,
+      provider: 'resend',
+      rejected: [400, 401, 403, 422, 429].includes(res.status),
+      error: `Resend が送信を受け付けませんでした (HTTP ${res.status}): ${detail.slice(0, 180)}`,
+    };
   } catch (err) {
     return { sent: false, provider: 'resend', error: `Resend に接続できませんでした: ${(err as Error).message}` };
   }

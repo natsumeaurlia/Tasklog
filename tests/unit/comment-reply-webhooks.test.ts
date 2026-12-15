@@ -87,6 +87,47 @@ describe('queued comment reply webhooks', () => {
     }
   });
 
+  it('accepts success after expiry while the original worker still owns the claim', async () => {
+    const { run, pending, deliveries, status } = await queuedReply();
+    const actualFetch = globalThis.fetch;
+    const now = Date.now;
+    globalThis.fetch = (async (_url: string) => {
+      Date.now = () => now() + 61_000;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      await run();
+      assert.equal(status()?.last_status, 204);
+      assert.equal(deliveries().length, 1);
+      assert.equal(pending().length, 0);
+    } finally {
+      Date.now = now;
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('sends identical bytes for the same delivery after an edit and an interrupted result write', async () => {
+    const { sqlite, run, reply, pending } = await queuedReply();
+    const actualFetch = globalThis.fetch;
+    const bodies: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      if (typeof init.body === 'string') bodies.push(init.body);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      sqlite.exec("CREATE TRIGGER stop_result BEFORE INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT, 'interrupted'); END;");
+      await run();
+      sqlite.exec('DROP TRIGGER stop_result; UPDATE pending_reply_webhooks SET lease_until = 0');
+      sqlite.prepare("UPDATE issue_comments SET content='編集後' WHERE id=?").run(reply.id);
+      await run();
+      assert.equal(bodies.length, 2);
+      assert.equal(bodies[1], bodies[0]);
+      assert.equal(pending().length, 0);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
   it('keeps a successor’s successful delivery when the old sender finishes later', async () => {
     const { sqlite, run, pending, deliveries, status } = await queuedReply();
     const actualFetch = globalThis.fetch;

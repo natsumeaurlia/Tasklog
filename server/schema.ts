@@ -99,6 +99,7 @@ export const notifications = sqliteTable('notifications', {
   read_version: integer().notNull().default(0),
   inbox_action: text(),
   reply_email_pending: integer().notNull().default(0),
+  reply_email_claim: text(),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {
@@ -586,6 +587,7 @@ export const commentReplyRequests = sqliteTable(
     request_id: text().notNull(),
     fingerprint: text().notNull(),
     reply_id: integer().notNull(),
+    read_version: integer(),
   },
   (t) => [primaryKey({ columns: [t.notification_id, t.request_id] })]
 );
@@ -598,6 +600,7 @@ export const pendingReplyWebhooks = sqliteTable(
     lease_until: integer().notNull().default(0),
     delivery_id: text(),
     attempts: integer().notNull().default(0),
+    request_body: text(),
   },
   (t) => [primaryKey({ columns: [t.reply_id, t.webhook_id] })]
 );

@@ -61,7 +61,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
   const globals = { window, document, HTMLDialogElement, MutationObserver, fetch: send };
   const saved = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
   const sanitize = Object.getOwnPropertyDescriptor(DOMPurify, 'sanitize');
-  const { state } = await import(apiPath);
+  const { state, setUnreadNotifications } = await import(apiPath);
   await import(markdownPath);
   const previous = state.unreadNotifications;
   try {
@@ -168,6 +168,16 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     finishSecond();
     await tick();
     assert.equal(state.unreadNotifications, 3);
+
+    // A bell read invalidates even a count response already on its way to the connected trigger.
+    $('#comment-inbox-trigger').dispatchEvent(new window.Event('refresh'));
+    setUnreadNotifications(2);
+    await tick();
+    assert.equal(state.unreadNotifications, 2);
+    bellCount = 2;
+    $('#comment-inbox-trigger').dispatchEvent(new window.Event('refresh'));
+    await tick();
+    assert.equal(state.unreadNotifications, 2);
   } finally {
     state.unreadNotifications = previous;
     for (const [name, descriptor] of saved) {

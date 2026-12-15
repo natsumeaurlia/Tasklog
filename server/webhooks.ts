@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, gt, gte, lt, lte, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, gte, lt, lte, sql } from 'drizzle-orm';
 import { hmacSha256Hex } from './auth.ts';
 import { dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { asText, nowSql, safeJsonParse } from './http.ts';
@@ -134,9 +134,7 @@ function pendingDelivery(webhookId: number, delivery: ReplyDelivery, exhausted =
     eq(pendingReplyWebhooks.webhook_id, webhookId),
     eq(pendingReplyWebhooks.delivery_id, delivery.id),
     eq(pendingReplyWebhooks.lease_until, delivery.lease),
-    exhausted
-      ? and(gte(pendingReplyWebhooks.attempts, 3), lte(pendingReplyWebhooks.lease_until, Date.now()))
-      : gt(pendingReplyWebhooks.lease_until, Date.now())
+    exhausted ? and(gte(pendingReplyWebhooks.attempts, 3), lte(pendingReplyWebhooks.lease_until, Date.now())) : undefined
   );
 }
 
@@ -154,7 +152,19 @@ export async function deliverSingleWebhook(
     payload,
     appUrl: env.APP_URL || '',
   });
-  const bodyStr = JSON.stringify(bodyObj);
+  let bodyStr = JSON.stringify(bodyObj);
+  const expired = { webhook_id: webhook.id, status_code: 0, ok: false, response_excerpt: '配信の確保が失効しました', duration_ms: 0 };
+  if (delivery) {
+    // Pin the complete signed message (including the timestamp) to this delivery ID before its first POST.
+    const rows = await orm(env.DB)
+      .update(pendingReplyWebhooks)
+      .set({ request_body: sql`coalesce(${pendingReplyWebhooks.request_body}, ${bodyStr})` })
+      .where(pendingDelivery(webhook.id, delivery))
+      .returning({ body: pendingReplyWebhooks.request_body });
+    const prepared = rows.at(0);
+    if (!prepared?.body) return expired;
+    bodyStr = prepared.body;
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'User-Agent': 'Tasklog-Webhook/2.0',
@@ -179,8 +189,7 @@ export async function deliverSingleWebhook(
         .from(pendingReplyWebhooks)
         .where(pendingDelivery(webhook.id, delivery))
         .get();
-      if (!owned || Date.now() >= delivery.lease)
-        return { webhook_id: webhook.id, status_code: 0, ok: false, response_excerpt: '配信の確保が失効しました', duration_ms: 0 };
+      if (!owned || Date.now() >= delivery.lease) return expired;
     }
     try {
       const res = await fetch(webhook.url, {

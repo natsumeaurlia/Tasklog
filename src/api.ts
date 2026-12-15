@@ -129,7 +129,11 @@ export async function api(path: string, options: ApiOptions = {}): Promise<ApiDa
   return data;
 }
 
+// In-flight count requests from the inbox and the bell share one generation.
+export let unreadRevision = 0;
+
 export function setUnreadNotifications(count: number): void {
+  unreadRevision++;
   state.unreadNotifications = Math.max(0, count);
   const button = document.getElementById('nav-notif-btn');
   if (!button) return;
