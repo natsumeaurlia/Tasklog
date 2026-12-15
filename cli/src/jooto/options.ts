@@ -21,6 +21,7 @@ export const HELP = [
   '  組織情報の ZIP、展開したフォルダ、または export.sqlite（実験的対応。実際の DB は未検証）。',
   '  SQLite の読み取りには Node.js 22.13 以降が必要です。未対応のテーブル構成では取り込みを中止します。',
   '  --api は環境変数 JOOTO_API_KEY で Jooto 公開 API v1 を読み取ります（一覧・事前確認・保存も通信します）。',
+  '  API の移行先キーは既定で JT_<プロジェクト ID> です。CSV の担当者を割り当てるには --user-map を指定してください。',
   '',
   '  -p, --project <名前>          組織情報または API から取り込むプロジェクト（繰り返し可）',
   '      --all-projects            組織情報または API の全プロジェクト（--include-archived でアーカイブ済みも含む）',

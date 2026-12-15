@@ -240,8 +240,21 @@ async function prepare(run: Run, index: number, measureBytes = true): Promise<Pr
 }
 
 /** The keys each chosen project asks for, decided before any is read in full. */
-const askedKeys = (boards: readonly BoardSummary[], options: Options): string[] =>
-  uniqueKeys(boards.map((board) => projectKeyFor(board.title, options.targetKey ?? options.mapping.projectKeys.get(board.title))));
+function askedKeys(boards: readonly BoardSummary[], options: Options): string[] {
+  const keys = boards.map(({ key, title }) => {
+    const given = options.targetKey ?? options.mapping.projectKeys.get(title);
+    // API board keys are b<id>. The title and the order of boards can change between retries.
+    return options.api && given === undefined ? `JT_${key.slice(1)}` : projectKeyFor(title, given);
+  });
+  if (!options.api) return uniqueKeys(keys);
+  const titles = new Set(boards.map((board) => board.title));
+  for (const title of options.mapping.projectKeys.keys()) {
+    if (!titles.has(title))
+      throw new UsageError(`--project-key の「${title}」が対象にありません。--list-projects で名前を確認してください`);
+  }
+  if (new Set(keys).size !== keys.length) throw new UsageError('移行先キーが重複しています。--project-key で異なるキーを指定してください');
+  return keys;
+}
 
 /** Every Jooto user of the input, named as the bundles name them. */
 const sourceUsers = (source: JootoSource) =>
@@ -492,8 +505,9 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
   let record: ImportRecord | undefined;
   try {
     const boards = selectBoards(source, options);
+    const keys = askedKeys(boards, options);
     await source.loadSelected?.(boards.map((board) => board.key));
-    const plan = await planImport({ io, deps, source, options, boards, keys: askedKeys(boards, options), server });
+    const plan = await planImport({ io, deps, source, options, boards, keys, server });
     if (await writeOut(plan)) return 0;
     const { kind, fingerprint } = source.meta.source;
     record =

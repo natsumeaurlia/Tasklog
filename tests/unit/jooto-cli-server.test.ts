@@ -190,6 +190,43 @@ describe('tasklog import jooto: public API v1', () => {
     for (const path of server.recordFiles()) assert.doesNotMatch(fs.readFileSync(path, 'utf8'), /jooto-test-only|sample@example/);
   });
 
+  it('keeps the API destination stable when a board is renamed between --all-projects runs', async () => {
+    const api = jootoApiFixture();
+    let renamed = false;
+    const server = await tasklog({
+      jootoFetch: async (url, init) => {
+        const res = await api.fetch(url, init);
+        if (!renamed || url.pathname !== '/v1/boards') return res;
+        const data = await res.json<{ boards: { title: string }[] }>();
+        data.boards[0].title = 'Renamed board';
+        return Response.json(data);
+      },
+    });
+    const args = ['--api', '--all-projects', '--json'];
+    const first = JSON.parse((await server.run(args)).out).imported.projects[0];
+    renamed = true;
+    const again = JSON.parse((await server.run(args)).out).imported.projects[0];
+    assert.equal(again.state, 'skipped');
+    assert.deepEqual(again.project, first.project);
+    assert.equal(first.project.project_key, 'JT_7');
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    await assert.rejects(server.run([...args, '--project-key', '公開 API=CHOSEN']), /--project-key.*対象にありません/);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    const override = await server.run([...args, '--project-key', 'Renamed board=CHOSEN', '--dry-run']);
+    assert.equal(JSON.parse(override.out).exported[0].project_key, 'CHOSEN');
+  });
+
+  it('checks API destination key collisions before loading any tasks', async () => {
+    const api = jootoApiFixture();
+    const server = await tasklog({ jootoFetch: api.fetch });
+    await assert.rejects(
+      server.run(['--api', '--all-projects', '--include-archived', '--project-key', '公開 API=JT_8']),
+      /移行先キーが重複/
+    );
+    assert.ok(api.seen.every((url) => url.pathname === '/v1/boards'));
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+  });
+
   it('uses the unchanged snapshot for retries when the optional organization ID is absent', async () => {
     const api = jootoApiFixture((url) => (url.pathname === '/v1/organization' ? Response.json({ name: '名称のみ' }) : undefined));
     const server = await tasklog({ jootoFetch: api.fetch });
@@ -328,7 +365,7 @@ describe('tasklog import jooto: public API v1', () => {
 });
 
 describe('tasklog import jooto: sending', () => {
-  it('imports an old CSV in one request, links an author by name for an administrator, and keeps a private record', async () => {
+  it('imports an old CSV in one request, preserves names without assuming identity, and keeps a private record', async () => {
     const { run, count, seen, sqlite, recordFiles } = await tasklog();
     const csv = writeCsv('2026-12-08_120000_合成ボード.csv', BOARD);
     const result = await run([csv, '--target-key', 'SYNTH']);
@@ -337,7 +374,7 @@ describe('tasklog import jooto: sending', () => {
       seen.filter((request) => request.method !== 'GET').map((request) => `${request.method} ${request.path} ${request.status}`),
       ['POST /api/migration/json/import 201']
     );
-    assert.match(result.out, /取り込みました: SYNTH \(合成ボード\) \[課題 2件 \/ コメント 2件 \/ 紐付け 1名/);
+    assert.match(result.out, /取り込みました: SYNTH \(合成ボード\) \[課題 2件 \/ コメント 2件 \/ 紐付け 0名/);
     assert.equal(issuesOf(count, 'SYNTH'), 2);
     const comments = sqlite
       .prepare(
@@ -348,7 +385,7 @@ describe('tasklog import jooto: sending', () => {
     assert.deepEqual(
       comments.map((comment) => ({ ...comment })),
       [
-        { author: 'admin', content: '了解' },
+        { author: 'admin', content: '**山田 太郎**（Jooto での投稿者）\n\n了解' },
         { author: 'admin', content: '**利用者B**（Jooto での投稿者）\n\n確認します' },
       ]
     );
@@ -368,6 +405,29 @@ describe('tasklog import jooto: sending', () => {
     } finally {
       fs.closeSync(fd);
     }
+  });
+
+  it('never grants membership to a namesake unless the importer explicitly maps them', async () => {
+    const { run, sqlite, home, count } = await tasklog();
+    const person = sqlite.prepare("SELECT id,name FROM users WHERE user_id='sato'").get() as { id: number; name: string };
+    const csv = writeCsv(
+      'name-only.csv',
+      BOARD.map((row) => row.map((cell) => cell.replace('山田 太郎', person.name)))
+    );
+    const membership = (key: string) =>
+      count(
+        'SELECT count(*) AS n FROM project_members pm JOIN projects p ON p.id=pm.project_id WHERE p.project_key=? AND pm.user_id=?',
+        key,
+        person.id
+      );
+    await run([csv, '--target-key', 'UNMAPPED']);
+    assert.equal(membership('UNMAPPED'), 0);
+    assert.equal(count("SELECT count(*) AS n FROM issues WHERE issue_key='UNMAPPED-1' AND assignee_id IS NULL"), 1);
+    const map = path.join(home, 'user-map.json');
+    fs.writeFileSync(map, JSON.stringify({ [`name:${person.name}`]: person.id }));
+    await run([csv, '--target-key', 'EXPLICIT', '--user-map', map]);
+    assert.equal(membership('EXPLICIT'), 1);
+    assert.equal(count("SELECT count(*) AS n FROM issues WHERE issue_key='EXPLICIT-1' AND assignee_id=?", person.id), 1);
   });
 
   it('stops before sending if the server returns an invalid user list or a different project', async () => {
@@ -1537,7 +1597,7 @@ describe('tasklog import jooto: attachments', () => {
     assert.match(second.err, /営業チーム: 取り込み済みのため飛ばしました（MTWO/);
   });
 
-  it('bounds reads to maxBytes + 1 for unknown-size attachments and skips shared display names in decideUsers', async () => {
+  it('bounds reads to maxBytes + 1 for unknown-size attachments', async () => {
     const readArgs: [string, number | undefined, number | undefined][] = [];
     const recHome = path.join(scratch, 'bounded-rec');
     fs.mkdirSync(recHome, { recursive: true });
@@ -1598,7 +1658,9 @@ describe('tasklog import jooto: attachments', () => {
     );
     assert.deepEqual(readArgs, [['att/huge.bin', 0, 17]]);
     assert.deepEqual({ ...sent, tooLarge: sent.tooLarge.map((file) => file.filename) }, { sent: 0, found: 0, tooLarge: ['huge.bin'] });
+  });
 
+  it('does not infer accounts from unique or shared names', () => {
     const decisions = decideUsers(
       [
         { ref: 'u1', name: '一意 太郎', email: '' },
@@ -1616,7 +1678,7 @@ describe('tasklog import jooto: attachments', () => {
     assert.deepEqual(
       decisions.map((d) => [d.ref, d.result, d.user_id]),
       [
-        ['u1', 'existing', 10],
+        ['u1', 'none', null],
         ['u2', 'none', null],
       ]
     );

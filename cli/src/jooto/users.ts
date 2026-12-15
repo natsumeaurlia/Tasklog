@@ -24,8 +24,8 @@ export interface UserDecision {
   name: string;
   /** `unconfirmed`: an ID or email only the server can verify. */
   result: 'existing' | 'invite' | 'none' | 'unconfirmed';
-  /** What decided it: the user map, the email address or the display name. */
-  by: 'map' | 'email' | 'name' | null;
+  /** What decided it: the user map or the email address. */
+  by: 'map' | 'email' | null;
   user_id: number | null;
   /** What `user_links` tells the server; absent, the server links by the email address. */
   link?: number | null;
@@ -84,10 +84,8 @@ export function withMappedEmails(users: readonly BundleUser[], map: UserMap): Bu
 }
 
 /**
- * Decides each Jooto user the way the server will, from the active users: the map's null or id, then the email address
- * (an invite for an administrator when no one has it), then for an administrator a display name exactly one active
- * user has. The server links by email itself; only the map and the display name go to it as `user_links`. `known`
- * holds the id of every user in any status when the importer can list them, and is null when they cannot.
+ * Explicit mappings take precedence over email matches. A name alone cannot establish identity.
+ * `known` holds ids in every status when the importer can list them, and is null otherwise.
  */
 export function decideUsers(
   users: readonly Pick<BundleUser, 'ref' | 'name' | 'email'>[],
@@ -99,14 +97,6 @@ export function decideUsers(
 ): UserDecision[] {
   const byEmail = new Map([...inactive, ...active].map((user) => [user.email.trim().toLowerCase(), user]));
   const activeIds = new Set(active.map((user) => user.id));
-  // Unique trimmed display name -> user; null marks a shared name so display-name linking stays unambiguous.
-  const byUniqueName = new Map<string, TasklogUser | null>();
-  if (importer.isAdmin) {
-    for (const candidate of active) {
-      const name = candidate.name.trim();
-      byUniqueName.set(name, byUniqueName.has(name) ? null : candidate);
-    }
-  }
   return users.map((user) => {
     const decision = (result: UserDecision['result'], by: UserDecision['by'], userId: number | null, link?: number | null) => ({
       ref: user.ref,
@@ -131,11 +121,7 @@ export function decideUsers(
       if (found) return decision('existing', by, found.id);
       return decision(importer.isAdmin ? 'invite' : 'unconfirmed', by, null);
     }
-    if (importer.isAdmin) {
-      const unique = byUniqueName.get(user.name.trim());
-      if (unique) return decision('existing', 'name', unique.id, unique.id);
-    }
-    return decision('none', null, null);
+    return decision('none', null, null, null);
   });
 }
 
@@ -157,7 +143,7 @@ export function linksFor(users: readonly Pick<BundleUser, 'ref'>[], decisions: R
 }
 
 const RESULTS = { existing: '既存のユーザー', invite: '招待', none: '結び付けなし', unconfirmed: '確かめられない ID' } as const;
-const BASES = { map: '対応表', email: 'メールアドレス', name: '表示名' } as const;
+const BASES = { map: '対応表', email: 'メールアドレス' } as const;
 
 /** The ids of the user map that are not among `ids`. */
 export function mappedIdsOutside(map: UserMap, ids: ReadonlySet<number>): [key: string, id: number][] {
