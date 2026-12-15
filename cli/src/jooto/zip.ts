@@ -42,6 +42,8 @@ const LOCAL = 0x04034b50;
 const MAX16 = 0xffff;
 const MAX32 = 0xffffffff;
 const MAX_TEMP_DB_BYTES = 4 * 1024 ** 3;
+const MAX_DIRECTORY_BYTES = 64 * 1024 ** 2;
+const MAX_DIRECTORY_ENTRIES = 250_000;
 
 interface ZipEntry extends ExportEntry {
   crc: number;
@@ -122,6 +124,8 @@ async function centralDirectory(handle: FileHandle, fileSize: number): Promise<{
   }
   if (![offset, size, count].every(Number.isSafeInteger) || offset + size > end || count > Math.floor(size / 46))
     throw new ZipError('ZIP の中央ディレクトリの範囲が壊れています');
+  if (size > MAX_DIRECTORY_BYTES || count > MAX_DIRECTORY_ENTRIES)
+    throw new ZipError('ZIP の中央ディレクトリが 64 MiB または 25 万件を超えています。ZIP を展開してフォルダを指定してください');
   return { offset, size, count };
 }
 

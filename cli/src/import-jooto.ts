@@ -424,12 +424,9 @@ async function sendAll(
   { connection, transport, importer }: Server,
   record: ImportRecord,
   { actions, problems }: Awaited<ReturnType<typeof decide>>
-): Promise<ProjectOutcome[]> {
+): Promise<ProjectOutcome[] | null> {
   const { io, options } = plan;
-  if (problems.length > 0 || !actions.every(isGo)) {
-    if (options.json) io.out(JSON.stringify(jsonReport(plan, actions, problems, false, null), null, 2));
-    throw new UsageError(['何も送らずに止めました:', ...problems.map((problem) => `  - ${problem}`)].join('\n'));
-  }
+  if (problems.length > 0 || !actions.every(isGo)) return null;
   for (const warning of plan.warnings) io.err(`警告: ${warning}`);
   userSummary(shownDecisions(plan), importer).forEach((line) => io.err(line));
   const push = { io, connection, transport, record, files: plan.source.files, maxBytes: options.limits.attachment, resend: options.resend };
@@ -457,13 +454,14 @@ async function listProjects(parsed: Parsed, io: Io, deps: JootoImportDeps): Prom
   const source = api
     ? await openApiSource(jootoApi(io, deps.jootoFetch, deps.now), { timeZone: DEFAULT_TIMEZONE, comments: false, attachments: false })
     : await openSource(parsed.positionals, DEFAULT_TIMEZONE, deps);
+  let projects;
   try {
-    const projects = source.boards.map((board) => ({ name: board.title, archived: board.archived }));
-    io.out(flagOn(parsed, 'json') ? JSON.stringify({ projects }, null, 2) : renderTable(projects, ['name', 'archived']));
-    return 0;
+    projects = source.boards.map((board) => ({ name: board.title, archived: board.archived }));
   } finally {
     await source.close();
   }
+  io.out(flagOn(parsed, 'json') ? JSON.stringify({ projects }, null, 2) : renderTable(projects, ['name', 'archived']));
+  return 0;
 }
 
 /** `--inspect`: the outline of an export for a report, without its values and without the network. */
@@ -503,23 +501,36 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
     : await openSource(options.inputs, options.timeZone, deps);
   const sends = options.mode === 'push' || options.mode === 'file+push';
   let record: ImportRecord | undefined;
+  let plan: Plan;
+  let decided: Awaited<ReturnType<typeof decide>>;
+  let imported: ProjectOutcome[] | null;
   try {
     const boards = selectBoards(source, options);
     const keys = askedKeys(boards, options);
     await source.loadSelected?.(boards.map((board) => board.key));
-    const plan = await planImport({ io, deps, source, options, boards, keys, server });
-    if (await writeOut(plan)) return 0;
+    plan = await planImport({ io, deps, source, options, boards, keys, server });
+    if (options.mode === 'file+push') await writeOut(plan);
     const { kind, fingerprint } = source.meta.source;
     record =
       server && ImportRecord.open(io.env, new URL(server.connection.url).origin, { kind: `jooto:${kind}`, fingerprint }, { lock: sends });
-    const decided = await decide(plan, record);
-    const imported = server && record && sends ? await sendAll(plan, server, record, decided) : null;
-    printResult(plan, decided.actions, decided.problems, imported);
-    return 0;
+    decided = await decide(plan, record);
+    imported = server && record && sends ? await sendAll(plan, server, record, decided) : null;
   } finally {
-    record?.release();
-    await source.close();
+    try {
+      record?.release();
+    } finally {
+      await source.close();
+    }
   }
+  // A downstream reader can close stdout at any time. Release the extracted database before writing.
+  if (sends && imported === null) {
+    const { actions, problems } = decided;
+    if (options.json) io.out(JSON.stringify(jsonReport(plan, actions, problems, false, null), null, 2));
+    throw new UsageError(['何も送らずに止めました:', ...problems.map((problem) => `  - ${problem}`)].join('\n'));
+  }
+  if (options.mode === 'file' && (await writeOut(plan))) return 0;
+  printResult(plan, decided.actions, decided.problems, imported);
+  return 0;
 }
 
 /** Runs `tasklog import jooto`. Returns 0 on success, or throws UsageError/ApiError/ConnectionError. */

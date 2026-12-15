@@ -23,6 +23,27 @@ const TEXT = 'あいうえお 0123456789 abcdefghij '.repeat(40);
 const SHIFT_JIS_NAME = new Uint8Array([0x93, 0x59, 0x95, 0x74, 0x2e, 0x74, 0x78, 0x74]);
 
 describe('openExport: ZIP', () => {
+  it('bounds both the directory size and entry count before reading a ZIP64 directory', async () => {
+    for (const [size, count] of [
+      [64 * 1024 ** 2 + 1, 1],
+      [250001 * 46, 250001],
+    ]) {
+      const file = path.join(scratch, `directory-${count}.zip`);
+      const tail = Buffer.from(buildZip([], { zip64: true }));
+      tail.writeBigUInt64LE(BigInt(count), 24);
+      tail.writeBigUInt64LE(BigInt(count), 32);
+      tail.writeBigUInt64LE(BigInt(size), 40);
+      tail.writeBigUInt64LE(BigInt(size), 56 + 8);
+      const fd = fs.openSync(file, 'w');
+      try {
+        fs.writeSync(fd, tail, 0, tail.length, size);
+      } finally {
+        fs.closeSync(fd);
+      }
+      await assert.rejects(openExport(file), /中央ディレクトリ.*展開/);
+    }
+  });
+
   it('reads a ZIP containing the end signature in its comment and rejects out-of-file directory bounds', async () => {
     const raw = Buffer.from(buildZip([{ name: 'note.txt', data: TEXT }]));
     const comment = Buffer.alloc(38, 65);

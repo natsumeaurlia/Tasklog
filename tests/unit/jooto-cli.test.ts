@@ -8,6 +8,7 @@ import { importJooto } from '../../cli/src/import-jooto.ts';
 import type { Io } from '../../cli/src/io.ts';
 import { withImportId } from '../../cli/src/jooto/push.ts';
 import { sqliteLoader } from '../../cli/src/jooto/sqlite-source.ts';
+import type { LoadSqlite } from '../../cli/src/jooto/sqlite-source.ts';
 import { UsageError } from '../../spec/client.ts';
 import { buildJootoExportZip, exportFiles, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
 
@@ -28,13 +29,14 @@ const zipFile = path.join(scratch, 'jooto-export.zip');
 fs.writeFileSync(zipFile, buildJootoExportZip());
 
 /** Runs `tasklog import jooto` with no Tasklog connection configured. */
-async function run(argv: string[], env: Io['env'] = {}) {
+async function run(argv: string[], env: Io['env'] = {}, options: { loadSqlite?: LoadSqlite; writeLine?: Io['writeLine'] } = {}) {
   const out: string[] = [];
   const err: string[] = [];
   const io: Io = {
     env: { TASKLOG_CONFIG: path.join(scratch, 'none.json'), ...env },
     out: (text) => void out.push(text),
     err: (text) => void err.push(text),
+    writeLine: options.writeLine,
     interactive: false,
     readInput: () => Promise.resolve(''),
     inputLines: async function* () {},
@@ -50,7 +52,10 @@ async function run(argv: string[], env: Io['env'] = {}) {
     sleep: () => Promise.resolve(),
     now: () => 0,
   };
-  const code = await importJooto(argv, io, { loadSqlite: sqliteLoader(), now: () => Date.parse('2026-12-09T00:00:00Z') });
+  const code = await importJooto(argv, io, {
+    loadSqlite: options.loadSqlite ?? sqliteLoader(),
+    now: () => Date.parse('2026-12-09T00:00:00Z'),
+  });
   return { code, out: out.join('\n'), err: err.join('\n') };
 }
 
@@ -88,6 +93,34 @@ describe('tasklog import jooto: options', () => {
     await usage([zipFile, '--list-projects', '-p', '開発 Alpha'], /--list-projects には/);
     await usage([zipFile, '--inspect', '--dry-run'], /--inspect には --json 以外/);
     await usage([csvFile, '--bogus'], /不明なオプション/);
+  });
+
+  it('removes the extracted SQLite database before a stdout reader can stop the command', async () => {
+    const { DatabaseSync } = await import('node:sqlite');
+    let extracted = '';
+    const tracked = new Proxy(DatabaseSync, {
+      construct(target, args) {
+        extracted = String(args[0]);
+        assert.ok(fs.existsSync(extracted));
+        return Reflect.construct(target, args);
+      },
+    });
+    const unavailable = new Error('reader closed');
+    await assert.rejects(
+      run(
+        [zipFile, '-p', '開発 Alpha', '-o', '-'],
+        {},
+        {
+          loadSqlite: async () => ({ DatabaseSync: tracked }),
+          writeLine: async () => {
+            assert.equal(path.basename(extracted), 'export.sqlite');
+            assert.equal(fs.existsSync(extracted), false);
+            throw unavailable;
+          },
+        }
+      ),
+      unavailable
+    );
   });
 
   it('reports missing SQLite input before resolving the output path', async () => {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { isCalendarDate, statusFromName, utcSql, zonedDate } from '../../../importers/jooto/model.ts';
 import type {
   JAttachment,
@@ -159,6 +159,8 @@ class SqliteSource implements JootoSource {
   readonly files: JootoSource['files'];
   readonly notes = ZIP_NOTES;
   private readonly db: DatabaseSync;
+  // On Node 22.13 the iterator alone does not keep its statement alive during garbage collection.
+  private readonly statements = new Map<string, StatementSync>();
   private readonly archive: ExportArchive;
   private readonly profile: SqliteProfile;
   private readonly timeZone: string;
@@ -232,7 +234,12 @@ class SqliteSource implements JootoSource {
   }
 
   private iterate(sql: string, ...params: SQLInputValue[]): IterableIterator<Row> {
-    return this.db.prepare(sql).iterate(...params) as IterableIterator<Row>;
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement.iterate(...params) as IterableIterator<Row>;
   }
 
   private date(value: SQLOutputValue, problems: Problems): JDate {
@@ -463,8 +470,12 @@ class SqliteSource implements JootoSource {
   }
 
   async close(): Promise<void> {
-    this.db.close();
-    await this.archive.close();
+    try {
+      this.db.close();
+    } finally {
+      this.statements.clear();
+      await this.archive.close();
+    }
   }
 }
 
