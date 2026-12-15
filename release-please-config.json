@@ -1,5 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "pull-request-header": "リリース前に差分を確認し、実行承認待ちなら「Approve workflows to run」を選択してください。最新のコミットで CI と CodeQL が通ってからマージしてください。",
   "packages": {
     ".": {
       "release-type": "node",
