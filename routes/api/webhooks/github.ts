@@ -1,3 +1,4 @@
+import { eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { verifyHmacSha256 } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
@@ -5,7 +6,7 @@ import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
 import type { ChangeLogEntry } from '#server/issues.ts';
 import { orm } from '#server/orm.ts';
-import { issueComments } from '#server/schema.ts';
+import { activities, issueComments, issues } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
@@ -122,44 +123,46 @@ export const POST = defineHandler(async (c) => {
 
         const safeUrl = safeGithubUrl(urlLink);
         const commentBody = `**GitHub ${eventLabel}**: ${safeUrl ? `[詳細を見る](${safeUrl})` : ''}\n> ${text.slice(0, 300)}`;
-        const changeLog: ChangeLogEntry[] = [];
-        if (shouldClose && issue.status_id !== closedStatus.id) {
-          await env.DB.prepare('UPDATE issues SET status_id = ?, updated_at = ? WHERE id = ?')
-            .bind(closedStatus.id, nowSql(), issue.id)
-            .run();
-          changeLog.push({
-            field: 'status_id',
-            label: '状態',
-            old: issue.status_name || '未設定',
-            new: closedStatus.name,
-            old_id: issue.status_id,
-            new_id: closedStatus.id,
-          });
-        }
-        const comment = await orm(env.DB)
-          .insert(issueComments)
-          .values({
+        const db = orm(env.DB);
+        const now = nowSql();
+        const insertComment = (changeLog: ChangeLogEntry[]) =>
+          db.insert(issueComments).values({
             issue_id: issue.id,
             content: commentBody,
             change_log_json: JSON.stringify(changeLog),
-            created_at: nowSql(),
-            updated_at: nowSql(),
-          })
-          .run();
-        if (changeLog.length > 0) {
-          await recordActivity(env.DB, {
-            projectId: repoRow.project_id,
-            type: 2,
-            issueId: issue.id,
-            commentId: comment.meta.last_row_id,
-            content: {
-              issue_key: issue.issue_key,
-              summary: issue.summary,
-              comment: commentBody.slice(0, 140),
-              change_log: changeLog,
-              via: 'github',
-            },
+            created_at: now,
+            updated_at: now,
           });
+        if (shouldClose && issue.status_id !== closedStatus.id) {
+          const changeLog: ChangeLogEntry[] = [
+            {
+              field: 'status_id',
+              label: '状態',
+              old: issue.status_name || '未設定',
+              new: closedStatus.name,
+              old_id: issue.status_id,
+              new_id: closedStatus.id,
+            },
+          ];
+          await db.batch([
+            db.update(issues).set({ status_id: closedStatus.id, updated_at: now }).where(eq(issues.id, issue.id)),
+            insertComment(changeLog),
+            db.insert(activities).values({
+              project_id: repoRow.project_id,
+              type: 2,
+              issue_id: issue.id,
+              // The preceding insert in this D1 batch created the comment.
+              comment_id: sql`last_insert_rowid()`,
+              content_json: JSON.stringify({
+                issue_key: issue.issue_key,
+                summary: issue.summary,
+                comment: commentBody.slice(0, 140),
+                change_log: changeLog,
+                via: 'github',
+              }),
+              created_at: now,
+            }),
+          ]);
           dispatchProjectWebhooks(env, ctx, {
             projectId: repoRow.project_id,
             event: 'issue.updated',
@@ -167,11 +170,13 @@ export const POST = defineHandler(async (c) => {
               issue_id: issue.id,
               issue_key: issue.issue_key,
               summary: issue.summary,
-              status_name: String(changeLog[0].new),
+              status_name: closedStatus.name,
               comment: commentBody,
               change_log: changeLog,
             },
           });
+        } else {
+          await insertComment([]);
         }
       }
       return linked;
