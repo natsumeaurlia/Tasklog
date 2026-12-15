@@ -5,6 +5,7 @@ import { JSDOM } from 'jsdom';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
 import type { Env } from '../../server/types.ts';
+import { EMOJI } from '../../spec/comment-reactions.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -199,6 +200,34 @@ async function setupDetailDom(data: unknown, projectMeta: Record<string, unknown
 }
 
 describe('the issue detail view', () => {
+  it('groups reactions on their comment and can add, change or remove only the viewer’s reaction', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec("INSERT INTO issue_comments (issue_id, content) SELECT id, '確認お願いします' FROM issues WHERE issue_key = 'TASK-1'");
+        sqlite.prepare("INSERT INTO comment_reactions SELECT last_insert_rowid(), id, ? FROM users WHERE user_id = 'sato'").run(EMOJI.eyes);
+      },
+      async (main) => {
+        const bar = main.querySelector('.comment-reactions')!;
+        const click = async (selector: string) => {
+          bar.querySelector('button' + selector)!.click();
+          await settle();
+        };
+        const count = () => bar.querySelector('.reaction-badge span')!.textContent;
+        assert.equal(count(), '1');
+        await click('.reaction-badge');
+        assert.equal(count(), '2');
+        assert.equal(bar.querySelector('.reaction-badge')!.getAttribute('aria-pressed'), 'true');
+        await click('.reaction-add');
+        await click('[aria-label="ありがとう"]');
+        assert.equal(bar.querySelectorAll('.reaction-badge').length, 2);
+        await click('[aria-pressed="true"]');
+        assert.equal(bar.querySelectorAll('.reaction-badge').length, 1);
+        assert.equal(count(), '1');
+        assert.equal(bar.querySelector('.reaction-badge')!.getAttribute('aria-pressed'), 'false');
+      }
+    );
+  });
+
   it('shows hours stored as text as text', async () => {
     await onDetailPage(
       (sqlite) =>

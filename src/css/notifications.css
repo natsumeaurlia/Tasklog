@@ -10,6 +10,15 @@
   overflow: hidden;
 }
 
+@media (max-width: 620px) {
+  .dropdown-menu.notif-dropdown.align-right {
+    position: fixed;
+    top: var(--global-header-h);
+    right: 12px;
+    max-height: min(540px, calc(100dvh - var(--global-header-h) - 12px));
+  }
+}
+
 .notif-panel-header {
   flex-shrink: 0;
   background: var(--surface);
@@ -200,6 +209,13 @@
   color: var(--text-secondary);
   font-size: 10px;
   font-weight: 600;
+}
+
+.notif-reason-badge.reason-reaction {
+  font-size: 12px;
+  color: var(--link);
+  background: var(--brand-tint);
+  border-color: transparent;
 }
 
 .notif-reason-badge.reason-mention {

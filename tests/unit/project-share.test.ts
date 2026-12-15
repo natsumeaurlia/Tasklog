@@ -5,6 +5,7 @@ import inboundHandler from '../../email/_default.ts';
 import { sha256Hex } from '../../server/auth.ts';
 import { reindexIssue } from '../../server/jp-search.ts';
 import { LINK_ROUTES } from '../../server/project-share.ts';
+import { EMOJI } from '../../spec/comment-reactions.ts';
 import { createMemoryBucket, seededApiKey } from '../helpers/memory-db.ts';
 import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
 import { METHODS, createRouteApp, loadApiRoutes, routeFilePattern } from '../helpers/route-app.ts';
@@ -247,7 +248,8 @@ describe('project share links', () => {
         FROM issues i, users u WHERE i.issue_key = 'TASK-1' AND u.user_id = 'admin';
     `);
     const task1 = w.one<{ id: number }>("SELECT id FROM issues WHERE issue_key = 'TASK-1'").id;
-    await w.adminCall('POST', '/api/issues/TASK-1/comments', { content: 'a public comment' });
+    const posted = await w.adminCall('POST', '/api/issues/TASK-1/comments', { content: 'a public comment' });
+    await w.adminCall('POST', `/api/issues/TASK-1/comments/${posted.data.commentId}/reaction`, { emoji: EMOJI.eyes });
     await w.adminCall('POST', '/api/projects/TASK/files/upload', { filename: 'spec.txt', content_base64: 'eA==', issue_id: task1 });
     await w.adminCall('POST', '/api/projects/TASK/templates', { name: 'Bug', description_template: 'template-only steps' });
     await w.adminCall('POST', '/api/issues/TASK-1/watch');
@@ -292,6 +294,10 @@ describe('project share links', () => {
     assert.deepEqual([full.githubRepos.length, full.templates.length, full.project.pinned], [1, 1, 1]);
     assert.ok(full.members.length > 1);
     const watched = [await view.call('GET', '/api/issues/TASK-1'), await w.adminCall('GET', '/api/issues/TASK-1')];
+    assert.deepEqual(
+      watched.map((res) => res.data.comments.find((c: { id: number }) => c.id === posted.data.commentId).reactions.length),
+      [0, 1]
+    );
     assert.deepEqual(
       watched.map((res) => res.data.watchers.length),
       [0, 1]

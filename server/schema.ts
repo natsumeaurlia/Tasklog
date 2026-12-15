@@ -558,6 +558,16 @@ export const issueComments = sqliteTable('issue_comments', {
   guest_author_name: text().notNull().default(''),
 });
 
+export const commentReactions = sqliteTable(
+  'comment_reactions',
+  {
+    comment_id: integer().notNull(),
+    user_id: integer().notNull(),
+    emoji: text().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.comment_id, t.user_id] })]
+);
+
 export const issueNotificationMutes = sqliteTable(
   'issue_notification_mutes',
   {

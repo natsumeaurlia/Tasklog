@@ -1,4 +1,5 @@
 import '../css/share.css';
+import '../css/issue-layout.css';
 import '../css/drafts-conflict.css';
 import {
   api,
@@ -48,6 +49,7 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
+import { bindCommentReactions } from './comment-reactions.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
 import { mountIssueChecklists } from './issue-checklists.ts';
 
@@ -118,7 +120,8 @@ function isCommentDraftDirty(cur: CommentDraftData, base: CommentDraftData): boo
   );
 }
 
-export async function renderIssueDetail(container: HTMLElement, issueKey: string) {
+export async function renderIssueDetail(container: HTMLElement, issueKey: string, commentId = 0) {
+  if (window.innerWidth <= 820) document.getElementById('project-sidebar')?.classList.add('collapsed');
   const userId = state.user?.id;
   let commentFilter = 'all'; // all | comments_only
   let commentAsc = true;
@@ -408,7 +411,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     .join('')}</div>`
                 : ''
             }
-            ${c.content ? `<div class="md-body" style="margin:8px 0 0 50px;">${renderMarkdown(c.content)}</div>` : ''}
+            ${c.content ? `<div class="md-body">${renderMarkdown(c.content)}</div>` : ''}
+            ${c.content?.trim() && !isShareLink() ? '<div class="comment-reactions"></div>' : ''}
           </div>
         `;
           })
@@ -577,7 +581,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         <div id="issue-checklists-host"></div>
 
         <div class="mb-3">
-          <div class="flex items-center gap-2 mb-2">
+          <div class="flex items-center gap-2 mb-2 issue-subtask-actions">
             <button type="button" class="issue-subtasks-toggle" id="toggle-subtasks-btn">
               ${ICONS.subtask}
               <span>親子課題</span>
@@ -1385,7 +1389,13 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     };
 
     bindStarButtons(container);
+    if (!isShareLink()) bindCommentReactions(container, i.issue_key, orderedComments);
   }
 
   await load();
+  if (Number.isSafeInteger(commentId) && commentId > 0) {
+    const target = container.querySelector<HTMLElement>(`.comment-item[data-comment-id="${commentId}"]`);
+    target?.classList.add('comment-highlight');
+    target?.scrollIntoView({ block: 'center' });
+  }
 }

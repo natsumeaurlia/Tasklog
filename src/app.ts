@@ -1,4 +1,5 @@
 import './css/notifications.css';
+import { isReaction, REACTIONS } from '../spec/comment-reactions.ts';
 import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
@@ -1050,7 +1051,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   };
 
   // Dropdown: Notifications
-  const notifReasonLabel = (reason: string): string => {
+  const notifReasonLabel = (reason: string, reaction?: string): string => {
+    if (reason === 'reaction') return isReaction(reaction) ? `${reaction} ${REACTIONS[reaction]}` : 'リアクション';
     if (reason === 'mention') return 'メンション';
     if (reason === 'assign') return '担当';
     if (reason === 'comment') return 'コメント';
@@ -1118,9 +1120,10 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
             list.length
               ? list
                   .map((n: ApiData) => {
-                    const href = n.issue_key ? `/view/${encodeURIComponent(n.issue_key)}` : '/';
+                    const focus = n.reason === 'reaction' && n.comment_id ? `?comment=${Number(n.comment_id)}` : '';
+                    const href = n.issue_key ? `/view/${encodeURIComponent(n.issue_key)}${focus}` : '/';
                     const snoozeOpen = openSnoozeId === n.id;
-                    const reasonCls = n.reason === 'mention' ? 'reason-mention' : n.reason === 'assign' ? 'reason-assign' : '';
+                    const reasonCls = ['mention', 'assign', 'reaction'].includes(n.reason) ? `reason-${n.reason}` : '';
                     return `
                       <div class="notif-item ${n.is_read ? '' : 'unread'}">
                         <a href="${href}" data-nav="${href}" ${n.is_read ? '' : `data-unread-notif="${n.id}"`} class="notif-item-link">
@@ -1128,7 +1131,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                           <div class="notif-item-body">
                             <div class="notif-item-meta">
                               <span class="notif-sender">${esc(n.sender_name || 'System')}</span>
-                              <span class="notif-reason-badge ${reasonCls}">${esc(notifReasonLabel(String(n.reason || 'update')))}</span>
+                              <span class="notif-reason-badge ${reasonCls}">${esc(notifReasonLabel(String(n.reason || 'update'), n.reaction))}</span>
                               <span class="notif-time">${esc(formatRelativeTimeJa(n.created_at))}</span>
                             </div>
                             <div class="notif-issue-line">
@@ -1585,7 +1588,7 @@ async function route() {
       state.projectMeta = meta;
       state.currentProject = meta.project;
       const content = buildShell(meta, 'issues');
-      await renderIssueDetail(content, issueKey);
+      await renderIssueDetail(content, issueKey, Number(sp.get('comment')));
       return;
     }
 

@@ -311,7 +311,9 @@ export function scopedTransport(db: D1Database, grant: Connection, send: Transpo
     if (Array.isArray(data.issues))
       return { status: 200, data: { ...pick(data, ['total', 'offset', 'limit']), issues: data.issues.map((row) => task(row, origin)) } };
     const comments = Array.isArray(data.comments)
-      ? data.comments.filter((row) => !row.is_internal && row.content).map((row) => pick(row, ['id', 'user_name', 'created_at', 'content']))
+      ? data.comments
+          .filter((row) => !row.is_internal && row.content)
+          .map((row) => pick(row, ['id', 'user_name', 'created_at', 'content', 'reactions']))
       : undefined;
     return { status: result.status, data: { issue: task(data.issue as Row, origin, read), comments, commentId: data.commentId } };
   };

@@ -8,7 +8,7 @@ import { PRIORITIES, RESOLUTIONS } from './db.ts';
 import { resolveMailTransport } from './email.ts';
 import { json } from './http.ts';
 import { orm, rawBatchItem } from './orm.ts';
-import { visibleProjects } from './projects.ts';
+import { visibleInternalSql, visibleProjects } from './projects.ts';
 import { orgSettings, projects, spaceSettings, users } from './schema.ts';
 import { ssoReady } from './sso.ts';
 import { DEFAULT_THEME } from './themes.ts';
@@ -31,20 +31,33 @@ export async function deleteUserRow(db: D1Database, userId: number): Promise<voi
   await orm(db).delete(users).where(eq(users.id, userId));
 }
 
+/** A reaction can outlive access to an internal note. Use the same scope for the bell list and its counts. */
+export function notificationScope(user: AuthUser) {
+  const visible = visibleProjects(user, 'n.project_id');
+  const internal = visibleInternalSql(user, 'n.project_id', 'cm.is_internal');
+  return {
+    sql: `n.user_id = ? AND (n.project_id IS NULL OR ${visible.sql})
+      AND (n.reason != 'reaction' OR EXISTS (
+        SELECT 1 FROM issue_comments cm JOIN comment_reactions cr ON cr.comment_id = cm.id
+        WHERE cm.id = n.comment_id AND cm.issue_id = n.issue_id AND cr.user_id = n.sender_id AND ${internal.sql}
+      ))`,
+    params: [user.id, ...visible.params, ...internal.params],
+  };
+}
+
 /** The bell counts active notifications across all projects the caller can open. */
 export function unreadNotificationsStatement(db: D1Database, user: AuthUser): D1PreparedStatement {
-  const visible = visibleProjects(user, 'n.project_id');
+  const scope = notificationScope(user);
   return db
     .prepare(
       `SELECT COUNT(*) as cnt
      FROM notifications n
      LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
-     WHERE n.user_id = ?
+     WHERE ${scope.sql}
        AND n.is_read = 0
-       AND (n.project_id IS NULL OR ${visible.sql})
        AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
     )
-    .bind(user.id, ...visible.params);
+    .bind(...scope.params);
 }
 
 /** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */

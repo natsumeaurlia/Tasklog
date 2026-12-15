@@ -1,3 +1,4 @@
+import { REACTIONS } from './comment-reactions.ts';
 import type { Field, FieldType, Fields, Group, Lookup, Method, Operation } from './types.ts';
 
 const f = (type: FieldType, description: string, extra?: Partial<Field>): Field =>
@@ -846,6 +847,15 @@ const SECTIONS = [
       tool: 'update_comment',
     }),
     del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),
+    post('comments.react', `${ISS}/comments/{comment}/reaction`, 'コメントへの自分のリアクションを設定・解除する', {
+      params: P_COMMENT,
+      body: {
+        emoji: reqStr('絵文字。none で解除', { enum: [...Object.keys(REACTIONS), 'none'] }),
+        notification_id: int('同時に既読・未読を変更する自分のコメント通知ID'),
+        is_read: bool('通知ID指定時の既読状態'),
+        if_emoji: str('現在のリアクションがこの絵文字の場合だけ変更する', { enum: Object.keys(REACTIONS) }),
+      },
+    }),
     post('relations.create', `${ISS}/relations`, '関連課題を追加する', {
       params: IS,
       body: {

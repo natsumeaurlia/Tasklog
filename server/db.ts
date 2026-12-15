@@ -177,7 +177,7 @@ export async function recordActivity(
   return res.meta.last_row_id || null;
 }
 
-async function notifyUsers(
+export async function notifiableUserIds(
   db: D1Database,
   {
     userIds = [],
@@ -185,8 +185,6 @@ async function notifyUsers(
     notifySenderInApp = false,
     projectId = null,
     issueId = null,
-    commentId = null,
-    activityId = null,
     reason = 'mention',
     reasonFor,
     excludeGuests = false,
@@ -219,8 +217,13 @@ async function notifyUsers(
         .all<{ id: number }>()
     ).results.map((row) => row.id);
   }
-  const unique = await filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
+  return filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
+}
+
+async function notifyUsers(db: D1Database, input: NotifyInput): Promise<number[]> {
+  const unique = await notifiableUserIds(db, input);
   if (unique.length === 0) return [];
+  const { senderId = null, projectId = null, issueId = null, commentId = null, activityId = null, reason = 'mention', reasonFor } = input;
   const now = nowSql();
   const res = await db.batch(
     unique.map((uid) =>

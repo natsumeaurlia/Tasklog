@@ -25,7 +25,7 @@ export const GET = defineHandler(async (c) => {
     JOIN issue_comments cm ON cm.id = n.comment_id AND cm.issue_id = i.id
     LEFT JOIN issue_ball_holders b ON b.issue_id = i.id
     LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id`;
-  const scope = `n.user_id = ? AND n.project_id = ? AND TRIM(cm.content) != ''
+  const scope = `n.user_id = ? AND n.project_id = ? AND n.reason != 'reaction' AND TRIM(cm.content) != ''
     AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))
     ${visibleCommentsSql(user, role)}`;
   const attention = "(n.reason IN ('mention', 'review') OR b.user_id = n.user_id)";
@@ -38,12 +38,13 @@ export const GET = defineHandler(async (c) => {
   // Advancing changes the read set. A cursor keeps skipped and newly arrived cards out of the next page.
   const list = c.env.DB.prepare(
     `SELECT n.id, n.reason, n.is_read, n.comment_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
-            u.name AS sender_name, u.avatar_color AS sender_color,
+            u.name AS sender_name, u.avatar_color AS sender_color, r.emoji AS my_reaction,
             CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END AS via_connector,
             i.issue_key, i.summary AS issue_summary, st.name AS status_name, st.color AS status_color,
             CASE WHEN b.user_id = n.user_id THEN 1 ELSE 0 END AS has_ball
        ${from}
        LEFT JOIN users u ON u.id = cm.created_by
+       LEFT JOIN comment_reactions r ON r.comment_id = cm.id AND r.user_id = n.user_id
        LEFT JOIN activities a ON a.id = n.activity_id AND a.comment_id = cm.id
        LEFT JOIN statuses st ON st.id = i.status_id
        WHERE ${scope} AND n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}

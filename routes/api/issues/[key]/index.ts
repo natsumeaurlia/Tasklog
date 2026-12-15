@@ -44,7 +44,12 @@ type IssueCommentItem = IssueCommentRow & {
   user_handle: string | null;
   user_color: string | null;
   star_count: number;
+  reactions_json: string;
 };
+
+function withReactions({ reactions_json, ...comment }: IssueCommentItem) {
+  return { ...comment, reactions: safeJsonParse(reactions_json, []) };
+}
 
 type ChildIssueItem = IssueRow &
   StatusAndTypeColumns & {
@@ -88,7 +93,11 @@ export const GET = defineHandler(async (c) => {
     ).bind(issue.id),
     env.DB.prepare(
       `SELECT cm.*, u.name as user_name, u.user_id as user_handle, u.avatar_color as user_color,
-              COALESCE(sc.star_count, 0) as star_count
+              COALESCE(sc.star_count, 0) as star_count,
+              CASE WHEN ? THEN '[]' ELSE (
+                SELECT json_group_array(json_object('emoji', r.emoji, 'user_name', ru.name, 'mine', r.user_id = ?))
+                FROM comment_reactions r JOIN users ru ON ru.id = r.user_id WHERE r.comment_id = cm.id
+              ) END AS reactions_json
        FROM issue_comments cm
        LEFT JOIN users u ON u.id = cm.created_by
        LEFT JOIN (
@@ -99,7 +108,7 @@ export const GET = defineHandler(async (c) => {
        ) sc ON sc.target_id = cm.id
        WHERE cm.issue_id = ? ${visibleCommentsSql(user, role)}
        ORDER BY cm.created_at ASC, cm.id ASC`
-    ).bind(issue.id, issue.id),
+    ).bind(Number(Boolean(user.link)), user.id, issue.id, issue.id),
   ];
   const [people, ball, categories] = peopleHydrationStatements(env.DB, JSON.stringify([issue.id]));
   if (user.connector) {
@@ -107,7 +116,7 @@ export const GET = defineHandler(async (c) => {
     const detail = row.results[0] as IssueDetail | undefined;
     if (!detail) return apiNotFound(c);
     const [item] = await applyPeopleHydration(env.DB, [detail], [roles, holders, null]);
-    return json({ issue: item, comments: comments.results });
+    return json({ issue: item, comments: (comments.results as IssueCommentItem[]).map(withReactions) });
   }
 
   // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
@@ -238,7 +247,7 @@ export const GET = defineHandler(async (c) => {
       is_muted: isMuted,
     },
     comments: comments.map((cm) => ({
-      ...cm,
+      ...withReactions(cm),
       change_log: safeJsonParse(cm.change_log_json, []),
     })),
     children: hydratedChildren,
