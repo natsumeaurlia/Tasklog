@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "seed": "node scripts/seed.ts",
     "cli": "node cli/tasklog.ts",
-    "check": "void prepare && bun check --no-script && bun check --no-script -p src",
+    "check": "void prepare && bun check --no-script && bun check --no-script -p src && bun check --no-script -p tests/unit/browser",
     "lint": "oxlint",
     "quality": "bun fmt --check && bun lint && bun check",
     "db:migrate:local": "void db migrate",
@@ -56,6 +56,7 @@
   "devDependencies": {
     "@types/bun": "^1.4.5",
     "@types/node": "^24.19.4",
+    "fake-indexeddb": "^6.2.9",
     "fast-check": "^4.11.0",
     "jsdom": "^31.0.1",
     "oxlint": "^1.96.0",

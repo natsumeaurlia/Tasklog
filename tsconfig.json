@@ -16,6 +16,7 @@
     "skipLibCheck": true,
     "types": ["void/env", "vite/client", "node", "bun"]
   },
+  "exclude": ["tests/unit/browser"],
   "include": [
     "server",
     "routes",

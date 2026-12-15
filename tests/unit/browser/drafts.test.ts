@@ -1,24 +1,9 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
-
-// Computed paths keep the root type check out of client modules, which have their own tsconfig with DOM types.
-const draftsModulePath = '../../src/drafts.ts';
-const conflictModulePath = '../../src/conflict-modal.ts';
-
-interface StorageLike {
-  readonly length: number;
-  key(index: number): string | null;
-  getItem(key: string): string | null;
-  setItem(key: string, value: string): void;
-  removeItem(key: string): void;
-}
-
-interface FakeIdbRequest<T = unknown> {
-  result: T;
-  error: unknown;
-  onsuccess: ((ev: unknown) => unknown) | null;
-  onerror: ((ev: unknown) => unknown) | null;
-}
+import { getEventListeners } from 'node:events';
+import { IDBFactory as TestIDBFactory } from 'fake-indexeddb';
+import { buildDraftKey, createDraftSession, createDraftStore, DRAFT_TTL_MS, type StorageLike } from '../../../src/drafts.ts';
+import { diffLines, isConflictError } from '../../../src/conflict-modal.ts';
 
 function createMemoryStorage(opts: { failSet?: boolean; failGet?: boolean } = {}): StorageLike & { raw: Map<string, string> } {
   const raw = new Map<string, string>();
@@ -48,134 +33,44 @@ function createMemoryStorage(opts: { failSet?: boolean; failGet?: boolean } = {}
   };
 }
 
-function createFakeIndexedDB(opts: { failOpen?: boolean; failPut?: boolean } = {}) {
-  const records = new Map<string, unknown>();
-
-  function makeRequest<T>(executor: () => T): FakeIdbRequest<T> {
-    const req: FakeIdbRequest<T> = {
-      result: undefined as T,
-      error: null,
-      onsuccess: null,
-      onerror: null,
-    };
-    queueMicrotask(() => {
-      try {
-        req.result = executor();
-        req.onsuccess?.({});
-      } catch (err) {
-        req.error = err;
-        req.onerror?.({});
-      }
-    });
-    return req;
-  }
-
-  const fakeStore = {
-    put(value: unknown) {
-      return makeRequest(() => {
-        if (opts.failPut) {
-          const err = new Error('QuotaExceededError');
-          err.name = 'QuotaExceededError';
-          throw err;
-        }
-        const entry = value as { key: string };
-        records.set(entry.key, structuredClone(value));
-        return entry.key;
-      });
-    },
-    get(key: string) {
-      return makeRequest(() => {
-        const found = records.get(key);
-        return found === undefined ? undefined : structuredClone(found);
-      });
-    },
-    delete(key: string) {
-      return makeRequest(() => {
-        records.delete(key);
-        return undefined;
-      });
-    },
-    getAll() {
-      return makeRequest(() => [...records.values()].map((item) => structuredClone(item)));
-    },
-  };
-
-  const fakeDb = {
-    objectStoreNames: {
-      contains: () => true,
-    },
-    createObjectStore: () => fakeStore,
-    transaction: () => ({
-      objectStore: () => fakeStore,
-    }),
-    close: () => {},
-    onversionchange: null,
-  };
-
-  const factory = {
-    open() {
-      const req = {
-        result: fakeDb,
-        error: null as unknown,
-        onupgradeneeded: null as ((ev: unknown) => unknown) | null,
-        onsuccess: null as ((ev: unknown) => unknown) | null,
-        onerror: null as ((ev: unknown) => unknown) | null,
-        onblocked: null as ((ev: unknown) => unknown) | null,
-      };
-      queueMicrotask(() => {
-        if (opts.failOpen) {
-          req.error = new Error('IndexedDB unavailable');
-          req.onerror?.({});
-          return;
-        }
-        req.onupgradeneeded?.({});
-        req.onsuccess?.({});
-      });
-      return req;
-    },
-  };
-
-  return { factory, records };
+function resultOf<T>(request: IDBRequest<T>) {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
 }
 
-function createFakeEventTarget() {
-  const listeners = new Map<string, Set<() => void>>();
-  return {
-    addEventListener(type: string, listener: () => void) {
-      let set = listeners.get(type);
-      if (!set) {
-        set = new Set();
-        listeners.set(type, set);
-      }
-      set.add(listener);
-    },
-    removeEventListener(type: string, listener: () => void) {
-      listeners.get(type)?.delete(listener);
-    },
-    dispatch(type: string) {
-      for (const listener of listeners.get(type) ?? []) {
-        listener();
-      }
-    },
-    count(type: string) {
-      return listeners.get(type)?.size ?? 0;
-    },
+function openDraftDb(factory: IDBFactory, options: { version?: number; uniqueUser?: string } = {}) {
+  const request = factory.open('tasklog_drafts', options.version ?? 1);
+  request.onupgradeneeded = () => {
+    const store = request.result.createObjectStore('drafts', { keyPath: 'key' });
+    if (options.uniqueUser) {
+      store.createIndex('byUser', 'userId', { unique: true });
+      store.put({ key: 'other', userId: options.uniqueUser });
+    }
   };
+  return resultOf(request);
+}
+
+async function draftKeys(factory: IDBFactory) {
+  const db = await openDraftDb(factory);
+  const keys = resultOf(db.transaction('drafts').objectStore('drafts').getAllKeys());
+  db.close();
+  return keys;
 }
 
 describe('draft store persistence', () => {
   it('saves, loads, isolates by userId and scope, and clears drafts in IndexedDB', async () => {
-    const { buildDraftKey, createDraftStore } = await import(draftsModulePath);
-    const idb = createFakeIndexedDB();
+    const idb = new TestIDBFactory();
     const local = createMemoryStorage();
     let clock = 1_700_000_000_000;
     const errors: string[] = [];
 
     const store = createDraftStore({
-      indexedDB: idb.factory,
+      indexedDB: idb,
       localStorage: local,
       now: () => clock,
-      onError: (ctx: string) => errors.push(ctx),
+      onError: (ctx) => errors.push(ctx),
     });
 
     const saved = await store.save(
@@ -186,7 +81,7 @@ describe('draft store persistence', () => {
     );
     assert.ok(saved);
     assert.equal(saved.key, buildDraftKey(1, 'issue-edit:TASK-1'));
-    assert.equal(idb.records.size, 1);
+    assert.deepEqual(await draftKeys(idb), [saved.key]);
     assert.equal(local.raw.size, 0);
 
     const loaded = await store.load(1, 'issue-edit:TASK-1');
@@ -201,26 +96,26 @@ describe('draft store persistence', () => {
     // Sync fallback writes a newer draft to localStorage, and load() returns the fresher one.
     clock += 500;
     store.saveSyncFallback(1, 'issue-edit:TASK-1', { summary: '終了直前の編集', description: '最新本文' });
-    const latest = await store.load(1, 'issue-edit:TASK-1');
-    assert.equal(latest.data.summary, '終了直前の編集');
+    const latest = await store.load<{ summary: string }>(1, 'issue-edit:TASK-1');
+    assert.equal(latest?.data.summary, '終了直前の編集');
 
     await store.clear(1, 'issue-edit:TASK-1');
     assert.equal(await store.load(1, 'issue-edit:TASK-1'), null);
-    assert.equal(idb.records.size, 0);
+    assert.deepEqual(await draftKeys(idb), []);
     assert.equal(local.raw.size, 0);
     assert.deepEqual(errors, []);
   });
 
-  it('falls back to localStorage automatically when IndexedDB is unavailable or fails', async () => {
-    const { createDraftStore } = await import(draftsModulePath);
-    const failingIdb = createFakeIndexedDB({ failOpen: true });
+  it('falls back to localStorage when a newer IndexedDB version prevents opening', async () => {
+    const failingIdb = new TestIDBFactory();
+    (await openDraftDb(failingIdb, { version: 2 })).close();
     const local = createMemoryStorage();
     const errors: string[] = [];
 
     const store = createDraftStore({
-      indexedDB: failingIdb.factory,
+      indexedDB: failingIdb,
       localStorage: local,
-      onError: (ctx: string) => errors.push(ctx),
+      onError: (ctx) => errors.push(ctx),
     });
 
     const saved = await store.save('u1', 'wiki-edit:42', { name: '設計', content: '# 見出し' }, { baseVersion: 3 });
@@ -232,31 +127,33 @@ describe('draft store persistence', () => {
     assert.ok(loaded);
     assert.deepEqual(loaded.data, { name: '設計', content: '# 見出し' });
     assert.equal(loaded.baseVersion, 3);
+  });
 
-    // Also test write-time fallback when IDB opens fine but put fails (e.g. quota exceeded).
-    const quotaIdb = createFakeIndexedDB({ failPut: true });
-    const local2 = createMemoryStorage();
-    const errors2: string[] = [];
-    const store2 = createDraftStore({
-      indexedDB: quotaIdb.factory,
-      localStorage: local2,
-      onError: (ctx: string) => errors2.push(ctx),
+  it('falls back to localStorage when IndexedDB rejects a write', async () => {
+    const idb = new TestIDBFactory();
+    (await openDraftDb(idb, { uniqueUser: 'u2' })).close();
+    const local = createMemoryStorage();
+    const errors: string[] = [];
+    const store = createDraftStore({
+      indexedDB: idb,
+      localStorage: local,
+      onError: (ctx) => errors.push(ctx),
     });
 
-    const saved2 = await store2.save('u2', 'doc-edit:7', { title: '仕様書', content: 'メモ' });
-    assert.ok(saved2);
-    assert.ok(errors2.includes('idb-write'));
-    assert.equal((await store2.load('u2', 'doc-edit:7')).data.title, '仕様書');
+    const saved = await store.save('u2', 'doc-edit:7', { title: '仕様書', content: 'メモ' });
+    assert.ok(saved);
+    assert.ok(errors.includes('idb-write'));
+    assert.equal(local.raw.size, 1);
+    assert.equal((await store.load<{ title: string }>('u2', 'doc-edit:7'))?.data.title, '仕様書');
   });
 
   it('degrades to safe no-op and logs errors when storage is unavailable or quota is exceeded', async () => {
-    const { createDraftStore } = await import(draftsModulePath);
     const quotaStorage = createMemoryStorage({ failSet: true });
     const errors: string[] = [];
     const store = createDraftStore({
       indexedDB: null,
       localStorage: quotaStorage,
-      onError: (ctx: string) => errors.push(ctx),
+      onError: (ctx) => errors.push(ctx),
     });
 
     const saved = await store.save(1, 'issue-new:TASK', { summary: '保存不可テスト' });
@@ -273,14 +170,13 @@ describe('draft store persistence', () => {
   });
 
   it('recovers cleanly from corrupt JSON or malformed records in storage', async () => {
-    const { buildDraftKey, createDraftStore } = await import(draftsModulePath);
     const local = createMemoryStorage();
-    const idb = createFakeIndexedDB();
+    const idb = new TestIDBFactory();
     const errors: string[] = [];
     const store = createDraftStore({
-      indexedDB: idb.factory,
+      indexedDB: idb,
       localStorage: local,
-      onError: (ctx: string) => errors.push(ctx),
+      onError: (ctx) => errors.push(ctx),
     });
 
     const badJsonKey = buildDraftKey(1, 'issue-comment:TASK-9');
@@ -296,19 +192,23 @@ describe('draft store persistence', () => {
     assert.ok(errors.includes('localstorage-invalid-record'));
 
     const badIdbKey = buildDraftKey(1, 'doc-edit:99');
-    idb.records.set(badIdbKey, { key: badIdbKey, data: 'not-an-object', savedAt: NaN });
+    const db = await openDraftDb(idb);
+    await resultOf(
+      db.transaction('drafts', 'readwrite').objectStore('drafts').put({ key: badIdbKey, data: 'not-an-object', savedAt: NaN })
+    );
+    db.close();
+    assert.deepEqual(await draftKeys(idb), [badIdbKey]);
     assert.equal(await store.load(1, 'doc-edit:99'), null);
-    assert.equal(idb.records.has(badIdbKey), false);
+    assert.deepEqual(await draftKeys(idb), []);
     assert.ok(errors.includes('idb-invalid-record'));
   });
 
   it('expires stale drafts after 14 days on load and via pruneExpired', async () => {
-    const { buildDraftKey, createDraftStore, DRAFT_TTL_MS } = await import(draftsModulePath);
-    const idb = createFakeIndexedDB();
+    const idb = new TestIDBFactory();
     const local = createMemoryStorage();
     let clock = 1_700_000_000_000;
     const store = createDraftStore({
-      indexedDB: idb.factory,
+      indexedDB: idb,
       localStorage: local,
       now: () => clock,
       ttlMs: DRAFT_TTL_MS,
@@ -329,7 +229,7 @@ describe('draft store persistence', () => {
 
     // Just before 14 days: still valid.
     clock += DRAFT_TTL_MS - 1000;
-    assert.equal((await store.load(1, 'issue-new:TASK')).data.summary, '古い下書き');
+    assert.equal((await store.load<{ summary: string }>(1, 'issue-new:TASK'))?.data.summary, '古い下書き');
 
     // Save a fresh draft before advancing past 14 days for the old ones.
     await store.save(1, 'wiki-new:TASK', { name: '新しい下書き' });
@@ -337,23 +237,23 @@ describe('draft store persistence', () => {
     // Cross the 14-day TTL boundary for the first two drafts.
     clock += 2000;
     assert.equal(await store.load(1, 'issue-new:TASK'), null);
-    assert.equal(idb.records.has(buildDraftKey(1, 'issue-new:TASK')), false);
+    assert.deepEqual(await draftKeys(idb), [buildDraftKey(1, 'wiki-new:TASK')]);
 
     const pruned = await store.pruneExpired();
     assert.equal(pruned, 1);
     assert.equal(local.raw.has(buildDraftKey(1, 'doc-edit:3')), false);
     assert.equal(local.raw.get('unrelated_key'), 'keep-me');
-    assert.equal((await store.load(1, 'wiki-new:TASK')).data.name, '新しい下書き');
+    assert.equal((await store.load<{ name: string }>(1, 'wiki-new:TASK'))?.data.name, '新しい下書き');
   });
 });
 
 describe('draft auto-save session', () => {
   it('debounces saves, flushes on beforeunload and hidden visibilitychange, clears when clean, and disposes listeners', async () => {
-    const { createDraftSession, createDraftStore } = await import(draftsModulePath);
     const local = createMemoryStorage();
     const store = createDraftStore({ indexedDB: null, localStorage: local });
-    const win = createFakeEventTarget();
-    const doc = Object.assign(createFakeEventTarget(), { visibilityState: 'visible' });
+    const loadContent = async () => (await store.load<{ content: string }>(5, 'issue-comment:TASK-2'))?.data.content;
+    const win = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
 
     let value = '';
     let savedCalls = 0;
@@ -365,7 +265,7 @@ describe('draft auto-save session', () => {
       store,
       debounceMs: 25,
       getData: () => ({ content: value }),
-      isDirty: (d: { content: string }) => d.content.trim().length > 0,
+      isDirty: (d) => d.content.trim().length > 0,
       onSaved: () => {
         savedCalls++;
       },
@@ -376,8 +276,8 @@ describe('draft auto-save session', () => {
       documentTarget: doc,
     });
 
-    assert.equal(win.count('beforeunload'), 1);
-    assert.equal(doc.count('visibilitychange'), 1);
+    assert.equal(getEventListeners(win, 'beforeunload').length, 1);
+    assert.equal(getEventListeners(doc, 'visibilitychange').length, 1);
 
     // Rapid typing coalesces into one debounced save.
     value = '一文字';
@@ -388,24 +288,24 @@ describe('draft auto-save session', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 60));
     assert.equal(savedCalls, 1);
-    assert.equal((await store.load(5, 'issue-comment:TASK-2')).data.content, '下書きのテスト');
+    assert.equal(await loadContent(), '下書きのテスト');
 
     // visibilitychange to visible does not flush, hidden flushes immediately.
     value = 'タブ切替前のテキスト';
     doc.visibilityState = 'visible';
-    doc.dispatch('visibilitychange');
+    doc.dispatchEvent(new Event('visibilitychange'));
     assert.equal(savedCalls, 1);
 
     doc.visibilityState = 'hidden';
-    doc.dispatch('visibilitychange');
+    doc.dispatchEvent(new Event('visibilitychange'));
     assert.equal(savedCalls, 2);
-    assert.equal((await store.load(5, 'issue-comment:TASK-2')).data.content, 'タブ切替前のテキスト');
+    assert.equal(await loadContent(), 'タブ切替前のテキスト');
 
     // beforeunload flushes synchronously.
     value = '閉じる直前のテキスト';
-    win.dispatch('beforeunload');
+    win.dispatchEvent(new Event('beforeunload'));
     assert.equal(savedCalls, 3);
-    assert.equal((await store.load(5, 'issue-comment:TASK-2')).data.content, '閉じる直前のテキスト');
+    assert.equal(await loadContent(), '閉じる直前のテキスト');
 
     // Clearing text removes draft on flush.
     value = '   ';
@@ -414,14 +314,13 @@ describe('draft auto-save session', () => {
     assert.equal(await store.load(5, 'issue-comment:TASK-2'), null);
 
     session.dispose();
-    assert.equal(win.count('beforeunload'), 0);
-    assert.equal(doc.count('visibilitychange'), 0);
+    assert.equal(getEventListeners(win, 'beforeunload').length, 0);
+    assert.equal(getEventListeners(doc, 'visibilitychange').length, 0);
   });
 });
 
 describe('conflict detection and diff helpers', () => {
-  it('identifies structured 409 CONFLICT errors distinctly from other errors', async () => {
-    const { isConflictError } = await import(conflictModulePath);
+  it('identifies structured 409 CONFLICT errors distinctly from other errors', () => {
     const conflictErr = Object.assign(new Error('conflict'), {
       status: 409,
       code: 'CONFLICT',
@@ -444,8 +343,7 @@ describe('conflict detection and diff helpers', () => {
     assert.equal(isConflictError('not an error'), false);
   });
 
-  it('aligns identical and changed lines side-by-side', async () => {
-    const { diffLines } = await import(conflictModulePath);
+  it('aligns identical and changed lines side-by-side', () => {
     const rows = diffLines('line 1\nlocal line\nline 3', 'line 1\nserver line\nserver extra\nline 3');
     assert.deepEqual(rows[0], { localText: 'line 1', serverText: 'line 1', localKind: 'same', serverKind: 'same' });
     assert.deepEqual(rows[1], { localText: 'local line', serverText: 'server line', localKind: 'changed', serverKind: 'changed' });
