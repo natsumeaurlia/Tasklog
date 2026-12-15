@@ -74,7 +74,6 @@ const isExportInput = (inputs: readonly string[]): boolean =>
   inputs.length === 1 && (isDirectory(inputs[0]) || isSqlitePath(inputs[0]) || /\.zip$/i.test(inputs[0]) || startsLikeZip(inputs[0]));
 
 function openSource(inputs: readonly string[], timeZone: string, deps: JootoImportDeps): Promise<JootoSource> {
-  requireInputs(inputs);
   if (isExportInput(inputs)) return openExportSource(inputs[0], { timeZone, loadSqlite: deps.loadSqlite });
   if (inputs.some(isDirectory))
     throw new UsageError('フォルダを指定できるのは、組織情報のエクスポートを展開したものを 1 つだけ指定するときです');
@@ -132,7 +131,7 @@ export interface Prepared {
   skipped: { attachment: AttachmentToSend; reason: SkipReason }[];
   /** What the server is told about the people, when there is a server. */
   links: LinkFields | undefined;
-  /** Made for this send of the project; the Home page sent ends with it (`withImportId`). */
+  /** A fresh UUID for a direct import request. */
   importId: string;
   /** The size of the JSON the import API is sent, or of the bundle written with `-o` alone. */
   bytes: number;
@@ -441,6 +440,7 @@ async function listProjects(parsed: Parsed, io: Io, deps: JootoImportDeps): Prom
   const api = flagOn(parsed, 'api');
   if (api && parsed.positionals.length > 0) throw new UsageError('--api とファイルは同時に指定できません');
   if (!api && parsed.positionals.length === 0) throw new UsageError('一覧を表示する CSV、ZIP、SQLite または --api を指定してください');
+  requireInputs(parsed.positionals);
   const source = api
     ? await openApiSource(jootoApi(io, deps.jootoFetch, deps.now), { timeZone: DEFAULT_TIMEZONE, comments: false, attachments: false })
     : await openSource(parsed.positionals, DEFAULT_TIMEZONE, deps);
@@ -477,6 +477,7 @@ async function connect(options: Options, io: Io): Promise<Server | undefined> {
 
 async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<number> {
   const options = readOptions(parsed, deps.limits);
+  requireInputs(options.inputs);
   if (options.out !== undefined && options.out !== '-') await checkOut(options.out, parsed);
   const server = await connect(options, io);
   const source = options.api

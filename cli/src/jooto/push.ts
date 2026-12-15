@@ -1,6 +1,7 @@
 import { ApiError, UsageError, send } from '../../../spec/client.ts';
 import type { Transport } from '../../../spec/client.ts';
 import type { TasklogBundle } from '../../../importers/bundle.ts';
+import { importReceipt } from '../../../importers/receipt.ts';
 import type { ImportRecord } from './record.ts';
 import type { Importer, LinkFields, TasklogUser } from './users.ts';
 
@@ -51,17 +52,9 @@ async function projectAt(transport: Transport, key: string): Promise<FoundProjec
   return { id: project.id, project_key: key };
 }
 
-/** The last line of the Home page a direct import sends. */
-export const importIdLine = (importId: string): string => `移行 ID: ${importId}`;
-
-/** `bundle` as a direct import sends it: its Home page ends with the import ID. The JSON written with `-o` has none. */
-export function withImportId(bundle: TasklogBundle, importId: string): TasklogBundle {
-  return {
-    ...bundle,
-    wikis: (bundle.wikis ?? []).map((wiki) =>
-      wiki.name === 'Home' ? { ...wiki, content: `${wiki.content}\n\n---\n\n${importIdLine(importId)}` } : wiki
-    ),
-  };
+// Only send the UUID to the server. It is never part of the portable JSON written by -o.
+export function withImportId(bundle: TasklogBundle, importId: string) {
+  return { ...bundle, import_request_id: importId };
 }
 
 /** How many keys a send without an answer is looked for under. */
@@ -78,7 +71,7 @@ export function serverKeys(key: string, count = KEYS_LOOKED_AT): string[] {
 }
 
 /** A project's Home page, or null when it has none or the Wiki is off. */
-async function homePage(transport: Transport, key: string): Promise<{ content: string; whole: boolean } | null> {
+async function homePage(transport: Transport, key: string): Promise<string | null> {
   let data: unknown;
   try {
     data = await get(transport, `/api/projects/${encodeURIComponent(key)}/wikis/Home`);
@@ -86,44 +79,25 @@ async function homePage(transport: Transport, key: string): Promise<{ content: s
     if (err instanceof ApiError && (err.status === 404 || err.status === 403)) return null;
     throw err;
   }
-  if (!isRecord(data) || !isRecord(data.wiki) || typeof data.wiki.content !== 'string' || !Array.isArray(data.revisions))
-    throw invalidResponse();
-  // The import writes version 1 of each page in its last write, so the project is whole once it is there.
-  return { content: data.wiki.content, whole: data.revisions.some((revision: unknown) => isRecord(revision) && revision.version === 1) };
+  if (!isRecord(data) || !isRecord(data.wiki) || typeof data.wiki.content !== 'string') throw invalidResponse();
+  return data.wiki.content;
 }
 
 const stop = (reason: string) => ({ action: 'stop', reason }) as const;
 
-/**
- * What to do with a project whose send got no answer, or null to send it again. Its project is the one whose
- * Home page holds the send's import ID on a line of its own, under one of the keys the server may have given it. When
- * none does, nothing tells that the send made nothing: it may still be running, or have made a project under a key past
- * those, so it is sent again only with `resend`.
- */
+// The server exposes a project only after publication. Home history is limited and may no longer
+// include the first revision. A receipt matching this request and this project ID suffices.
 async function afterCutOff(transport: Transport, importId: unknown, askedKey: string, resend: boolean): Promise<ProjectAction | null> {
-  const ours: { project: FoundProject; whole: boolean }[] = [];
   const unreadable: string[] = [];
-  const keys = serverKeys(askedKey);
   if (typeof importId === 'string') {
-    for (const key of keys) {
+    for (const key of serverKeys(askedKey)) {
       const project = await projectAt(transport, key);
       if (project === null) continue;
       const home = await homePage(transport, project.project_key);
       if (home === null) unreadable.push(project.project_key);
-      else if (home.content.split(/\r?\n/).includes(importIdLine(importId))) ours.push({ project, whole: home.whole });
+      else if (home.split(/\r?\n/).includes(await importReceipt(importId, project.id)))
+        return { action: 'resume', project, confirmed: true };
     }
-  }
-  if (ours.length > 1)
-    return stop(
-      `前回の送信の移行 ID を持つプロジェクトが複数あります（${ours.map(({ project }) => project.project_key).join('、')}）。Tasklog で要らないものを削除してから同じコマンドを実行してください`
-    );
-  if (ours.length === 1) {
-    const [{ project, whole }] = ours;
-    if (!whole)
-      return stop(
-        `前回の送信で作られたプロジェクト ${project.project_key} は取り込みが最後まで終わっていません（Wiki の Home に最初の版がありません）。Tasklog で ${project.project_key} を削除してから、--resend を付けて同じコマンドを実行してください`
-      );
-    return { action: 'resume', project, confirmed: true };
   }
   if (resend) return null;
   const why =
@@ -133,7 +107,7 @@ async function afterCutOff(transport: Transport, importId: unknown, askedKey: st
         ? `${unreadable.join('、')} は Wiki の Home を読めないため、前回の送信で作られたものか分かりません`
         : `${askedKey} から ${KEYS_LOOKED_AT} 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません`;
   return stop(
-    `前回の送信の結果を確かめられません（${why}）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${askedKey} で始まるキーのプロジェクト（${KEYS_LOOKED_AT} 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください`
+    `前回の送信の結果を確かめられません（${why}）。前回の送信がまだ処理中でないことを確かめ、Tasklog で ${askedKey} で始まるキーのプロジェクト（${KEYS_LOOKED_AT} 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られていない場合のみ、--resend を付けて同じコマンドを実行してください`
   );
 }
 

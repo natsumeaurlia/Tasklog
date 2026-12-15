@@ -11,7 +11,7 @@ import type { Io } from '../io.ts';
  */
 export interface ProjectRecord {
   status: 'sending' | 'imported' | 'done';
-  /** Made for one send and written as the last line of the Home page it sends, so a later run can tell its project. */
+  /** A UUID for one send, used with the project ID to verify the receipt on Home. */
   import_id: string;
   project?: { id: number; project_key: string };
   /** The attachments sent, by their key in the export, with the id Tasklog gave them. */

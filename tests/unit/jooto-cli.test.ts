@@ -90,6 +90,12 @@ describe('tasklog import jooto: options', () => {
     await usage([csvFile, '--bogus'], /不明なオプション/);
   });
 
+  it('reports missing SQLite input before resolving the output path', async () => {
+    const out = path.join(scratch, 'missing-dir', 'out.json');
+    await usage([path.join(scratch, 'missing.sqlite'), '-o', out], /ファイルが見つかりません.*missing\.sqlite/);
+    assert.ok(!fs.existsSync(path.dirname(out)));
+  });
+
   it('asks which projects to take from an export with several, and names a project it lacks', async () => {
     await usage([zipFile, '--dry-run'], /プロジェクトが 3 個あります/);
     await usage([zipFile, '-p', 'ありません', '--dry-run'], /-p のプロジェクトがありません: ありません/);
@@ -367,7 +373,7 @@ describe('tasklog import jooto: without a connection', () => {
 
     const dry = await run([manyCsv, '--target-key', 'MANY', '--dry-run', '--json']);
     const report = JSON.parse(dry.out) as { exported: { bytes: number }[] };
-    // A dry run measures what a direct import sends: the bundle with the import ID on its Home page.
+    // A dry run measures what a direct import sends: the bundle with the import_request_id field.
     const sent = withImportId(parsed, '00000000-0000-4000-8000-000000000000');
     assert.equal(report.exported[0].bytes, Buffer.byteLength(JSON.stringify(sent), 'utf8'));
   });

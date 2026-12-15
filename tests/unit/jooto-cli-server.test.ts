@@ -13,6 +13,7 @@ import { ImportRecord } from '../../cli/src/jooto/record.ts';
 import { sendAttachments } from '../../cli/src/jooto/upload.ts';
 import { decideUsers } from '../../cli/src/jooto/users.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import { importReceipt } from '../../importers/receipt.ts';
 import * as downloadRoute from '../../routes/api/attachments/[id]/download.ts';
 import * as meRoute from '../../routes/api/auth/me.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
@@ -626,10 +627,12 @@ describe('tasklog import jooto: when a send was cut off', () => {
     return argv;
   }
 
-  it('takes the project it made as imported when its Home page ends with the import ID of the send', async () => {
+  it('resumes from a receipt bound to the assigned project ID without publishing the request UUID', async () => {
     const { run, csv, count, seen, sqlite, status, importId } = await cutOff('CUT');
     assert.match(importId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-    assert.ok(homeContent(sqlite, 'CUT').endsWith(`\n\n---\n\n移行 ID: ${importId}`));
+    const receipt = await importReceipt(importId, count("SELECT id AS n FROM projects WHERE project_key = 'CUT'"));
+    assert.ok(homeContent(sqlite, 'CUT').endsWith(`\n\n---\n\n${receipt}`));
+    assert.ok(!homeContent(sqlite, 'CUT').includes(importId));
     const result = await run([csv, '--target-key', 'CUT']);
     assert.equal(result.code, 0, result.err);
     assert.match(result.err, /CUT: 前回の送信で作られていたプロジェクトを使います/);
@@ -656,24 +659,54 @@ describe('tasklog import jooto: when a send was cut off', () => {
     assert.equal(status(), 'done');
   });
 
-  it('refuses to resume when the matching Home has no first revision, even with --resend', async () => {
-    const { run, csv, count, seen, sqlite } = await cutOff('NOREV');
-    sqlite.exec(
-      "DELETE FROM wiki_revisions WHERE wiki_id IN (SELECT w.id FROM wikis w JOIN projects p ON p.id = w.project_id WHERE p.project_key = 'NOREV')"
-    );
-
-    await assert.rejects(
-      run([csv, '--target-key', 'NOREV']),
-      /前回の送信で作られたプロジェクト NOREV は取り込みが最後まで終わっていません（Wiki の Home に最初の版がありません）。Tasklog で NOREV を削除してから、--resend を付けて/
-    );
-    assert.ok(seen.every((request) => request.method === 'GET'));
-    await assert.rejects(run([csv, '--target-key', 'NOREV', '--resend']), /最後まで終わっていません/);
-    assert.ok(seen.every((request) => request.method === 'GET'));
-
-    sqlite.prepare("DELETE FROM projects WHERE project_key = 'NOREV'").run();
-    const again = await run([csv, '--target-key', 'NOREV', '--resend']);
+  it('resumes after the first revision has fallen outside the 30 most recent Home revisions', async () => {
+    const { run, csv, seen, sqlite, url, status } = await cutOff('NOREV');
+    const home = homeContent(sqlite, 'NOREV');
+    const endpoint = new URL('/api/projects/NOREV/wikis/Home', url);
+    const headers = { 'X-API-Key': seededApiKey(sqlite, 'admin'), 'Content-Type': 'application/json' };
+    for (let i = 0; i < 30; i++) {
+      const saved = await fetch(endpoint, { method: 'PATCH', headers, body: JSON.stringify({ content: `${home}\n編集 ${i}` }) });
+      assert.equal(saved.status, 200, await saved.text());
+    }
+    const { revisions } = await (await fetch(endpoint, { headers })).json<{ revisions: { version: number }[] }>();
+    assert.equal(revisions.length, 30);
+    assert.ok(revisions.every(({ version }) => version > 1));
+    const again = await run([csv, '--target-key', 'NOREV']);
     assert.equal(again.code, 0, again.err);
-    assert.equal(issuesOf(count, 'NOREV'), 2);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(status(), 'done');
+  });
+
+  it('does not claim a copy of the imported Home under the original key', async () => {
+    const { run, csv, seen, sqlite, url, status } = await cutOff('COPY');
+    const content = homeContent(sqlite, 'COPY');
+    sqlite.prepare("UPDATE projects SET project_key = 'ORIGINAL' WHERE project_key = 'COPY'").run();
+    const copy = await fetch(new URL('/api/migration/json/import', url), {
+      method: 'POST',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        format: 'tasklog-export-v1',
+        project: { project_key: 'COPY', name: '複製' },
+        wikis: [{ name: 'Home', content }],
+      }),
+    });
+    assert.equal(copy.status, 201, await copy.text());
+    assert.equal(homeContent(sqlite, 'COPY'), content);
+    await assert.rejects(run([csv, '--target-key', 'COPY']), /前回の送信の結果を確かめられません.*--resend/);
+    assert.ok(seen.every((request) => request.method === 'GET'));
+    assert.equal(status(), 'sending');
+  });
+
+  it('rejects malformed request IDs before making a project', async () => {
+    const { sqlite, url, count } = await tasklog();
+    const response = await fetch(new URL('/api/migration/json/import', url), {
+      method: 'POST',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin'), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: { project_key: 'BADID' }, import_request_id: 'invalid' }),
+    });
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /import_request_id/);
+    assert.equal(count("SELECT COUNT(*) AS n FROM projects WHERE project_key = 'BADID'"), 0);
   });
 
   it('does not mark a rolled-back Wiki write as done and allows an explicit retry', async () => {
@@ -709,7 +742,7 @@ describe('tasklog import jooto: when a send was cut off', () => {
     sqlite.prepare("DELETE FROM projects WHERE project_key = 'GONE'").run();
     await assert.rejects(
       run([csv, '--target-key', 'GONE']),
-      /前回の送信の結果を確かめられません（GONE から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）。前回の送信がまだ処理中でないことを確かめ、Tasklog で GONE で始まるキーのプロジェクト（20 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られたものがあれば削除してから、--resend を付けて同じコマンドを実行してください/
+      /前回の送信の結果を確かめられません（GONE から 20 個のキーのどのプロジェクトにも、前回の送信の移行 ID がありません）。前回の送信がまだ処理中でないことを確かめ、Tasklog で GONE で始まるキーのプロジェクト（20 個より後のキーや、取り込む人に見えないものも含みます）を確かめ、前回の送信で作られていない場合のみ、--resend を付けて同じコマンドを実行してください/
     );
     assert.ok(seen.every((request) => request.method === 'GET'));
     assert.equal((await run([csv, '--target-key', 'GONE', '--resend'])).code, 0);
@@ -870,7 +903,7 @@ describe('tasklog import jooto: when a send was cut off', () => {
     }
   });
 
-  it('counts the import ID line against the body limit, and leaves it out of the JSON written with -o', async () => {
+  it('counts the import request ID against the body limit, and leaves it out of the JSON written with -o', async () => {
     const csv = writeCsv('2026-12-08_120000_上限.csv', BOARD);
     const probe = await tasklog();
     const dry = await probe.run([csv, '--target-key', 'LIMIT', '--dry-run', '--json']);
@@ -888,7 +921,9 @@ describe('tasklog import jooto: when a send was cut off', () => {
     const [record] = exact.recordFiles().filter((name) => name.endsWith('.json'));
     const importId = (Object.values(JSON.parse(fs.readFileSync(record, 'utf8')).imports)[0] as { import_id: string }).import_id;
     assert.doesNotMatch(written.wikis[0].content, /移行 ID/);
-    assert.equal(homeContent(exact.sqlite, 'LIMIT'), `${written.wikis[0].content}\n\n---\n\n移行 ID: ${importId}`);
+    assert.ok(!Object.hasOwn(written, 'import_request_id'));
+    const receipt = await importReceipt(importId, exact.count("SELECT id AS n FROM projects WHERE project_key = 'LIMIT'"));
+    assert.equal(homeContent(exact.sqlite, 'LIMIT'), `${written.wikis[0].content}\n\n---\n\n${receipt}`);
   });
 });
 

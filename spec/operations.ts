@@ -1202,6 +1202,9 @@ const SECTIONS = [
       body: {
         format: str('バンドル形式（tasklog-export-v1 または tasklog-space-export-v1）'),
         project: obj('単体インポート時のプロジェクト定義'),
+        import_request_id: str(
+          '任意の UUID v4。送信結果を照合するため、新しいプロジェクトの ID と組み合わせたハッシュを Wiki の Home に追記する（一括の場合は projects の各要素に指定）'
+        ),
         projects: f('object[]', '複数プロジェクト一括インポート時のバンドル配列'),
         users: f('object[]', 'エクスポート元ユーザーの一覧'),
         space_admins: f('object[]', 'プロジェクトメンバー外のスペース管理者の一覧（一括インポートでは projects の各要素に置く）'),
