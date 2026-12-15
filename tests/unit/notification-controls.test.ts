@@ -6,6 +6,8 @@ import { EMOJI } from '../../spec/comment-reactions.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as bootstrapRoute from '../../routes/api/bootstrap.ts';
 import * as reactionRoute from '../../routes/api/issues/[key]/comments/[id]/reaction.ts';
+import * as replyRoute from '../../routes/api/issues/[key]/comments/[id]/reply.ts';
+import * as responsesRoute from '../../routes/api/projects/[key]/comment-reactions.ts';
 import * as commentsRoute from '../../routes/api/issues/[key]/comments/index.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
 import * as muteRoute from '../../routes/api/issues/[key]/mute.ts';
@@ -40,6 +42,8 @@ async function setup() {
       '/api/issues/:key': issueRoute,
       '/api/issues/:key/comments': commentsRoute,
       '/api/issues/:key/comments/:id/reaction': reactionRoute,
+      '/api/issues/:key/comments/:id/reply': replyRoute,
+      '/api/projects/:key/comment-reactions': responsesRoute,
       '/api/issues/:key/watch': watchRoute,
       '/api/issues/:key/mute': muteRoute,
       '/api/notifications': notificationsRoute,
@@ -121,8 +125,8 @@ describe('smart notification controls', () => {
     }
   });
 
-  it('reacts and reads together, keeps one author alert out of the swipe deck, and undoes both', async () => {
-    const { app, as } = await setup();
+  it('reads a comment and shows the response only on the comment and in the author’s responses', async () => {
+    const { app, as, sqlite } = await setup();
     const headers = as('admin');
     const author = as('sato');
     const deck = '/api/projects/TASK/comment-notifications';
@@ -132,32 +136,97 @@ describe('smart notification controls', () => {
     const [card] = (await app.request(deck, { headers })).data.notifications;
     const path = `${issue}/comments/${card.comment_id}/reaction`;
     const react = (body: object) => app.request(path, { method: 'POST', headers, body });
-    const bell = async () => (await app.request('/api/notifications', { headers: author })).data.notifications;
-    const swipe = { emoji: EMOJI.eyes, notification_id: card.id, is_read: true };
-    const undo = { emoji: 'none', notification_id: card.id, is_read: false, if_emoji: EMOJI.eyes };
-    assert.deepEqual((await react(swipe)).data, { ok: true, previous: null });
+    const responses = async () => (await app.request('/api/projects/TASK/comment-reactions', { headers: author })).data.reactions;
+    const swipe = { emoji: EMOJI.checking, notification_id: card.id, is_read: true, if_emoji: 'none' };
+    const undo = { emoji: 'none', notification_id: card.id, is_read: false, if_emoji: EMOJI.checking };
+    assert.equal((await react(swipe)).status, 200);
     assert.equal((await react(swipe)).status, 200);
     assert.equal((await app.request(deck, { headers })).data.unreadCount, 0);
-    assert.equal((await app.request(deck + '?filter=read', { headers })).data.notifications[0].my_reaction, EMOJI.eyes);
-    const alerts = await bell();
-    assert.equal(alerts.length, 1);
-    assert.equal(alerts[0].reason, 'reaction');
-    assert.equal(alerts[0].reaction, EMOJI.eyes);
-    assert.equal(alerts[0].comment_id, card.comment_id);
+    assert.equal((await app.request(deck + '?filter=read', { headers })).data.notifications[0].my_reaction, EMOJI.checking);
+    const received = await responses();
+    assert.equal(received.length, 1);
+    assert.equal(received[0].label, '確認中');
+    assert.equal(received[0].comment_id, card.comment_id);
     assert.deepEqual((await app.request(deck, { headers: author })).data.notifications, []);
     const comment = (await app.request(issue, { headers: author })).data.comments.at(-1);
     assert.equal(comment.id, card.comment_id);
-    assert.deepEqual(comment.reactions, [{ emoji: EMOJI.eyes, user_name: alerts[0].sender_name, mine: 0 }]);
+    assert.deepEqual(comment.reactions, [{ emoji: EMOJI.checking, label: '確認中', user_name: received[0].sender_name, mine: 0 }]);
+    assert.equal((await app.request('/api/notifications', { headers: author })).data.unreadCount, 0);
+    assert.equal((await app.request('/api/bootstrap', { headers: author })).data.unreadNotifications, 0);
+    assert.equal(sqlite.prepare("SELECT * FROM notifications WHERE reason = 'reaction'").get(), undefined);
+    assert.equal((await react({ ...undo, if_read_version: card.read_version + 1 })).status, 200);
+    assert.deepEqual(await responses(), []);
+    await react(swipe);
     assert.equal((await react({ emoji: EMOJI.thanks })).status, 200);
     assert.equal((await react(undo)).status, 409);
+    assert.equal((await react(swipe)).status, 409);
     assert.equal((await app.request(deck, { headers })).data.unreadCount, 0);
-    assert.equal((await bell()).length, 1);
-    assert.equal((await bell())[0].reaction, EMOJI.thanks);
-    assert.equal((await react(swipe)).data.previous, EMOJI.thanks);
-    assert.equal((await react(undo)).status, 200);
-    assert.deepEqual(await bell(), []);
-    assert.equal((await app.request(deck, { headers })).data.notifications[0].my_reaction, null);
+    assert.deepEqual(
+      (await responses()).map((r: { label: string }) => r.label),
+      ['ありがとう']
+    );
     assert.equal(inbox.messages.length, 0);
+  });
+
+  it('refuses to undo over a later unread and read-all cycle even when the read flag looks unchanged', async () => {
+    const { app, as } = await setup();
+    const headers = as('admin');
+    const deck = '/api/projects/TASK/comment-notifications';
+    await app.request('/api/issues/TASK-1/comments', { method: 'POST', headers: as('sato'), body: { content: '@admin 確認してください' } });
+    const [card] = (await app.request(deck, { headers })).data.notifications;
+    const path = `/api/issues/TASK-1/comments/${card.comment_id}/reaction`;
+    const post = (url: string, body = {}) => app.request(url, { method: 'POST', headers, body });
+    const action = { notification_id: card.id, is_read: true, emoji: EMOJI.done };
+    assert.equal((await post(path, action)).status, 200);
+    await post(`/api/notifications/${card.id}/unread`);
+    await post('/api/notifications/read-all');
+    const undo = { notification_id: card.id, is_read: false, emoji: 'none', if_emoji: EMOJI.done, if_read_version: card.read_version + 1 };
+    assert.equal((await post(path, undo)).status, 409);
+    const [saved] = (await app.request(deck + '?filter=read', { headers })).data.notifications;
+    assert.equal(saved.my_reaction, EMOJI.done);
+    assert.equal((await post(path, { ...undo, emoji: 'keep', if_read_version: saved.read_version })).status, 200);
+    assert.equal((await app.request(deck, { headers })).data.notifications[0].my_reaction, EMOJI.done);
+  });
+
+  it('ties each reply to its recipient, source comment, issue and visibility, including retries', async () => {
+    const { app, as, sqlite } = await setup();
+    const headers = as('sato');
+    const deck = '/api/projects/TASK/comment-notifications';
+    const content = 'ここを修正します';
+    await app.request('/api/issues/TASK-1/comments', {
+      method: 'POST',
+      headers: as('admin'),
+      body: { content: '@sato 社内メモ', is_internal: true },
+    });
+    const [card] = (await app.request(deck, { headers })).data.notifications;
+    const path = `/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`;
+    const body = { content, notification_id: card.id, last_reply_id: 0, is_internal: true };
+    const reply = (changes = {}, who = 'sato', url = path) =>
+      app.request(url, { method: 'POST', headers: as(who), body: { ...body, ...changes } });
+    const replies = () => sqlite.prepare('SELECT id, is_internal FROM issue_comments WHERE content = ?').all(content);
+    assert.equal((await reply({}, 'admin')).status, 404);
+    assert.equal((await reply({}, 'sato', `/api/issues/TASK-2/comments/${card.comment_id}/reply`)).status, 404);
+    assert.equal((await reply({ is_internal: false })).status, 404);
+    assert.equal((await reply({ notification_id: -1 })).status, 400);
+    assert.equal((await reply({ content: '   ' })).status, 400);
+    assert.equal(replies().length, 0);
+    sqlite.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON comment_inbox_replies BEGIN SELECT RAISE(ABORT,'interrupted'); END;");
+    assert.equal((await reply()).status, 500);
+    assert.equal(replies().length, 0);
+    assert.equal((await app.request(deck, { headers })).data.unreadCount, 1);
+    sqlite.exec('DROP TRIGGER fail_receipt');
+    const first = await reply();
+    assert.equal(first.status, 200, JSON.stringify(first.data));
+    assert.deepEqual((await reply()).data, first.data);
+    assert.equal((await reply({ content: '別の返信' })).status, 409);
+    assert.equal(replies().length, 1);
+    assert.equal(replies()[0].is_internal, 1);
+    const read = (await app.request(deck + '?filter=read', { headers })).data;
+    assert.equal(read.unreadCount, 0);
+    assert.equal(read.notifications[0].reply_id, first.data.commentId);
+    assert.equal((await reply({ content: '次の返信', last_reply_id: first.data.commentId })).status, 200);
+    sqlite.prepare('DELETE FROM issue_comments WHERE id = ?').run(card.comment_id);
+    assert.equal((await reply()).status, 404);
   });
 
   it('rejects invalid or mismatched swipes without changing a notification or sending an emoji', async () => {
@@ -174,9 +243,10 @@ describe('smart notification controls', () => {
     await send('@sato 次のメモ');
     const [a, b] = (await app.request(deck, { headers })).data.notifications;
     const path = `/api/issues/TASK-1/comments/${a.comment_id}/reaction`;
-    const body = { emoji: EMOJI.eyes, notification_id: a.id, is_read: true };
+    const body = { emoji: EMOJI.checking, notification_id: a.id, is_read: true };
     const react = (changes = {}) => app.request(path, { method: 'POST', headers, body: { ...body, ...changes } });
     assert.equal((await react({ emoji: 'yes' })).status, 400);
+    assert.equal((await react({ if_read_version: -1 })).status, 400);
     assert.equal((await react({ is_read: 'false' })).status, 400);
     assert.equal((await react({ notification_id: b.id })).status, 404);
     assert.equal((await app.request(path.replace('TASK-1', 'TASK-2'), { method: 'POST', headers, body })).status, 404);
@@ -185,12 +255,12 @@ describe('smart notification controls', () => {
     await app.request(`/api/notifications/${a.id}/snooze`, { method: 'POST', headers, body: { preset: '1h' } });
     assert.equal((await react()).status, 404);
     sqlite.prepare("UPDATE project_members SET role = 'guest' WHERE user_id = ?").run(idOf('sato'));
-    assert.equal((await app.request(path, { method: 'POST', headers, body: { emoji: EMOJI.eyes } })).status, 404);
+    assert.equal((await app.request(path, { method: 'POST', headers, body: { emoji: EMOJI.checking } })).status, 404);
     assert.equal(sqlite.prepare('SELECT * FROM comment_reactions').get(), undefined);
     assert.equal(sqlite.prepare("SELECT * FROM notifications WHERE reason = 'reaction'").get(), undefined);
   });
 
-  it('rolls back the read and author alert if the reaction cannot be stored', async () => {
+  it('rolls back the read if the reaction cannot be stored', async () => {
     const { app, as, sqlite } = await setup();
     const headers = as('admin');
     const deck = '/api/projects/TASK/comment-notifications';
@@ -200,7 +270,7 @@ describe('smart notification controls', () => {
     const result = await app.request(`/api/issues/TASK-1/comments/${card.comment_id}/reaction`, {
       method: 'POST',
       headers,
-      body: { notification_id: card.id, is_read: true, emoji: EMOJI.eyes },
+      body: { notification_id: card.id, is_read: true, emoji: EMOJI.checking },
     });
     assert.equal(result.status, 500);
     assert.equal((await app.request(deck, { headers })).data.unreadCount, 1);
@@ -208,7 +278,7 @@ describe('smart notification controls', () => {
     assert.equal(sqlite.prepare("SELECT * FROM notifications WHERE reason = 'reaction'").get(), undefined);
   });
 
-  it('hides existing reaction alerts and counts after the author loses access to internal notes', async () => {
+  it('hides responses after the author loses access to internal notes', async () => {
     const { app, as, sqlite, idOf } = await setup();
     const headers = as('sato');
     const { data } = await app.request('/api/issues/TASK-1/comments', {
@@ -217,9 +287,11 @@ describe('smart notification controls', () => {
       body: { content: '社内メモ', is_internal: true },
     });
     const path = `/api/issues/TASK-1/comments/${data.commentId}/reaction`;
-    assert.equal((await app.request(path, { method: 'POST', headers: as('admin'), body: { emoji: EMOJI.eyes } })).status, 200);
-    assert.equal((await app.request('/api/notifications', { headers })).data.unreadCount, 1);
+    assert.equal((await app.request(path, { method: 'POST', headers: as('admin'), body: { emoji: EMOJI.checking } })).status, 200);
+    const pathToResponses = '/api/projects/TASK/comment-reactions';
+    assert.equal((await app.request(pathToResponses, { headers })).data.reactions.length, 1);
     sqlite.prepare("UPDATE project_members SET role = 'guest' WHERE user_id = ?").run(idOf('sato'));
+    assert.deepEqual((await app.request(pathToResponses, { headers })).data.reactions, []);
     const list = await app.request('/api/notifications', { headers });
     assert.deepEqual(list.data.notifications, []);
     assert.equal(list.data.unreadCount, 0);
@@ -233,17 +305,18 @@ describe('smart notification controls', () => {
     const { data } = await app.request(issue + '/comments', { method: 'POST', headers, body: { content: '確認をお願いします' } });
     const path = `${issue}/comments/${data.commentId}/reaction`;
     const react = (handle: string, emoji: string) => app.request(path, { method: 'POST', headers: as(handle), body: { emoji } });
-    await react('sato', EMOJI.heart);
+    await react('sato', EMOJI.done);
     await app.request(issue + '/mute', { method: 'POST', headers });
-    await react('admin', EMOJI.celebration);
+    await react('admin', EMOJI.revise);
     await app.request(issue + '/mute', { method: 'DELETE', headers });
     await app.request('/api/notifications/preferences', { method: 'PATCH', headers, body: { mode: 'mentions_only' } });
     await react('suzuki', EMOJI.thumbsUp);
     assert.deepEqual((await app.request('/api/notifications', { headers })).data.notifications, []);
+    assert.deepEqual((await app.request('/api/projects/TASK/comment-reactions', { headers })).data.reactions, []);
     await react('admin', 'none');
     const { reactions } = (await app.request(issue, { headers })).data.comments.at(-1);
     assert.equal(reactions.length, 2);
-    assert.equal(reactions.find((r: { mine: number }) => r.mine).emoji, EMOJI.heart);
+    assert.equal(reactions.find((r: { mine: number }) => r.mine).emoji, EMOJI.done);
     assert.equal(reactions.find((r: { mine: number }) => !r.mine).emoji, EMOJI.thumbsUp);
   });
 

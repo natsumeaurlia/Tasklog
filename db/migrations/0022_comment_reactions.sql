@@ -4,7 +4,3 @@ CREATE TABLE IF NOT EXISTS comment_reactions (
   emoji TEXT NOT NULL,
   PRIMARY KEY (comment_id, user_id)
 );
---> statement-breakpoint
--- Changing a reaction updates the same bell entry, even on a retried swipe.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_notifications_reaction
-  ON notifications(comment_id, sender_id) WHERE reason = 'reaction';

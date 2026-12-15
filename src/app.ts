@@ -1,5 +1,4 @@
 import './css/notifications.css';
-import { isReaction, REACTIONS } from '../spec/comment-reactions.ts';
 import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
@@ -1051,11 +1050,12 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   };
 
   // Dropdown: Notifications
-  const notifReasonLabel = (reason: string, reaction?: string): string => {
-    if (reason === 'reaction') return isReaction(reaction) ? `${reaction} ${REACTIONS[reaction]}` : 'リアクション';
+  const notifReasonLabel = (reason: string): string => {
     if (reason === 'mention') return 'メンション';
     if (reason === 'assign') return '担当';
     if (reason === 'comment') return 'コメント';
+    if (reason === 'review') return '確認依頼';
+    if (reason === 'ball') return 'ボール持ち';
     if (reason === 'create') return '新規作成';
     return '更新';
   };
@@ -1120,18 +1120,18 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
             list.length
               ? list
                   .map((n: ApiData) => {
-                    const focus = n.reason === 'reaction' && n.comment_id ? `?comment=${Number(n.comment_id)}` : '';
+                    const focus = n.comment_id ? `?comment=${Number(n.comment_id)}` : '';
                     const href = n.issue_key ? `/view/${encodeURIComponent(n.issue_key)}${focus}` : '/';
                     const snoozeOpen = openSnoozeId === n.id;
-                    const reasonCls = ['mention', 'assign', 'reaction'].includes(n.reason) ? `reason-${n.reason}` : '';
+                    const reasonCls = ['mention', 'assign'].includes(n.reason) ? `reason-${n.reason}` : '';
                     return `
                       <div class="notif-item ${n.is_read ? '' : 'unread'}">
                         <a href="${href}" data-nav="${href}" ${n.is_read ? '' : `data-unread-notif="${n.id}"`} class="notif-item-link">
                           ${avatarHtml(n.sender_name || 'S', n.sender_color || '#4655C4', 'avatar-sm')}
                           <div class="notif-item-body">
                             <div class="notif-item-meta">
-                              <span class="notif-sender">${esc(n.sender_name || 'System')}</span>
-                              <span class="notif-reason-badge ${reasonCls}">${esc(notifReasonLabel(String(n.reason || 'update'), n.reaction))}</span>
+                              <span class="notif-sender">${n.via_connector ? 'AI連携 · ' : ''}${esc(n.sender_name || 'System')}</span>
+                              <span class="notif-reason-badge ${reasonCls}">${esc(notifReasonLabel(String(n.reason || 'update')))}</span>
                               <span class="notif-time">${esc(formatRelativeTimeJa(n.created_at))}</span>
                             </div>
                             <div class="notif-issue-line">

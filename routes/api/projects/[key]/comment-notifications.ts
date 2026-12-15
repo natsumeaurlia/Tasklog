@@ -3,6 +3,7 @@ import { error, json } from '#server/http.ts';
 import { visibleCommentsSql } from '#server/issues.ts';
 import { requireProject } from '#server/projects.ts';
 import { unreadNotificationsStatement } from '#server/users.ts';
+import { isReaction } from '../../../../spec/comment-reactions.ts';
 
 export const GET = defineHandler(async (c) => {
   const { denied, user, project, role } = await requireProject(c);
@@ -37,7 +38,7 @@ export const GET = defineHandler(async (c) => {
 
   // Advancing changes the read set. A cursor keeps skipped and newly arrived cards out of the next page.
   const list = c.env.DB.prepare(
-    `SELECT n.id, n.reason, n.is_read, n.comment_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
+    `SELECT n.id, n.issue_id, n.reason, n.is_read, n.read_version, n.comment_id, rr.reply_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
             u.name AS sender_name, u.avatar_color AS sender_color, r.emoji AS my_reaction,
             CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END AS via_connector,
             i.issue_key, i.summary AS issue_summary, st.name AS status_name, st.color AS status_color,
@@ -45,6 +46,7 @@ export const GET = defineHandler(async (c) => {
        ${from}
        LEFT JOIN users u ON u.id = cm.created_by
        LEFT JOIN comment_reactions r ON r.comment_id = cm.id AND r.user_id = n.user_id
+       LEFT JOIN comment_inbox_replies rr ON rr.notification_id = n.id
        LEFT JOIN activities a ON a.id = n.activity_id AND a.comment_id = cm.id
        LEFT JOIN statuses st ON st.id = i.status_id
        WHERE ${scope} AND n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}
@@ -58,5 +60,6 @@ export const GET = defineHandler(async (c) => {
   const counters = { ...totals.results[0], unreadNotifications: bell.results[0].cnt };
   if (!size) return json(counters);
   const notifications = rows.results.slice(0, size);
+  for (const row of notifications) if (!isReaction(row.my_reaction)) row.my_reaction = null;
   return json({ ...counters, notifications, nextBefore: rows.results.length > size ? notifications[size - 1].id : null });
 });

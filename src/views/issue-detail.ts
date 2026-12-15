@@ -49,7 +49,7 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
-import { bindCommentReactions } from './comment-reactions.ts';
+import { bindCommentReactions, type ResponseSaves } from './comment-reactions.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
 import { mountIssueChecklists } from './issue-checklists.ts';
 
@@ -138,6 +138,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   let descDraftSession: DraftSession | null = null;
   let checklistSection: ReturnType<typeof mountIssueChecklists> | undefined;
   let loadSeq = 0;
+  const responseSaves: ResponseSaves = new Map();
 
   function cleanupScroll() {
     if (scrollHandler) {
@@ -163,6 +164,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
 
   async function load() {
     const seq = ++loadSeq;
+    // Only a fetch started after the save can supersede its result.
+    for (const [id, save] of responseSaves) if (!save.pending) responseSaves.delete(id);
     const clVersion = checklistSection?.version ?? 0;
     const isGuest = state.user?.role === 'guest' || state.projectMeta?.project?.my_role === 'guest';
     if (isGuest) commentIsInternal = false;
@@ -382,7 +385,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 ${avatarHtml(authorLabel, authorColor, 'avatar-lg')}
                 <div>
                   <div class="flex items-center gap-2" style="flex-wrap:wrap;">
-                    <span style="font-weight:700;font-size:13px;color:#222;">${esc(authorLabel)}</span>
+                    <span style="font-weight:700;font-size:13px;color:#222;">${c.via_connector ? 'AI連携 · ' : ''}${esc(authorLabel)}</span>
                     ${isInternal ? `<span class="internal-note-badge">${ICONS.lock} 社内メモ (社内限定)</span>` : ''}
                     ${isClient ? '<span class="client-author-badge">外部クライアント</span>' : ''}
                   </div>
@@ -607,7 +610,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           </div>
         </div>
 
-        <div class="card">${commentsHtml}</div>
+        <div class="card issue-comments">${commentsHtml}</div>
       </div>
 
       <!-- Sticky Bottom Comment Dock -->
@@ -1389,12 +1392,14 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     };
 
     bindStarButtons(container);
-    if (!isShareLink()) bindCommentReactions(container, i.issue_key, orderedComments);
+    if (!isShareLink()) bindCommentReactions(container, i.issue_key, orderedComments, responseSaves);
   }
 
   await load();
   if (Number.isSafeInteger(commentId) && commentId > 0) {
-    const target = container.querySelector<HTMLElement>(`.comment-item[data-comment-id="${commentId}"]`);
+    const target = container.querySelector<HTMLElement>(
+      `:scope > .issue-detail-container > .issue-comments > .comment-item[data-comment-id="${commentId}"]`
+    );
     target?.classList.add('comment-highlight');
     target?.scrollIntoView({ block: 'center' });
   }

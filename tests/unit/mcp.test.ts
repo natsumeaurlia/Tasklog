@@ -34,13 +34,13 @@ function fakeServer(): { transport: Transport; requests: ApiRequest[] } {
     const route = `${request.method} ${request.path}`;
     if (route === 'GET /api/projects/TASK') return Promise.resolve({ status: 200, data: PROJECT });
     if (route === 'GET /api/users') return Promise.resolve({ status: 200, data: { users: USERS } });
-    if (route === 'GET /api/notifications')
+    if (route === 'GET /api/projects/TASK/comment-reactions')
       return Promise.resolve({
         status: 200,
-        data: { notifications: [{ id: 10, comment_id: 7, reason: 'reaction', reaction: EMOJI.eyes }] },
+        data: { reactions: [{ id: 10, comment_id: 7, emoji: EMOJI.checking, label: '確認中' }] },
       });
     if (route === 'GET /api/projects/TASK/comment-notifications')
-      return Promise.resolve({ status: 200, data: { notifications: [{ id: 9, comment_id: 7, is_read: 1, my_reaction: EMOJI.eyes }] } });
+      return Promise.resolve({ status: 200, data: { notifications: [{ id: 9, comment_id: 7, is_read: 1, my_reaction: EMOJI.checking }] } });
     if (route === 'GET /api/auth/me') return Promise.resolve({ status: 200, data: { user: { ...USERS[0], api_key: 'pk_secret' } } });
     if (route === 'GET /api/projects/TASK/issues') {
       const issues = [
@@ -217,12 +217,12 @@ describe('MCP server', () => {
     assert.equal(everything.issues[0].id, 5);
   });
 
-  it('includes the original comment and emoji in default notification results', async () => {
+  it('keeps received responses separate from personal comment notifications', async () => {
     const { call } = connect({ toolsets: ['notification'] });
-    const [alert] = JSON.parse((await call('list_notifications', {})).text).notifications;
+    const [alert] = JSON.parse((await call('list_comment_responses', { project: 'TASK' })).text).reactions;
     const [card] = JSON.parse((await call('list_comment_notifications', { project: 'TASK', filter: 'read' })).text).notifications;
-    assert.deepEqual([alert.comment_id, alert.reaction], [7, EMOJI.eyes]);
-    assert.deepEqual([card.comment_id, card.my_reaction], [7, EMOJI.eyes]);
+    assert.deepEqual([alert.comment_id, alert.emoji, alert.label], [7, EMOJI.checking, '確認中']);
+    assert.deepEqual([card.comment_id, card.my_reaction], [7, EMOJI.checking]);
   });
 
   it('never hands the API key of the caller to the model', async () => {

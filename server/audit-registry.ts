@@ -141,6 +141,7 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/issues/:key/comments': issueEntry('コメントを追加', (s) => `${issueOf(s)} / ${numbered('コメント', s.result?.commentId)}`),
   'PATCH /api/issues/:key/comments/:id': issueEntry('コメントを編集', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
   'DELETE /api/issues/:key/comments/:id': issueEntry('コメントを削除', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
+  'POST /api/issues/:key/comments/:id/reply': issueEntry('コメントに返信', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
   'POST /api/issues/:key/comments/:id/reaction': issueEntry(
     'コメントのリアクションを変更',
     (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`

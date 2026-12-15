@@ -1,5 +1,5 @@
 import '../css/comment-inbox.css';
-import { EMOJI, REACTIONS, isReaction, type Reaction } from '../../spec/comment-reactions.ts';
+import { REACTIONS, isReaction, type Reaction } from '../../spec/comment-reactions.ts';
 import {
   api,
   avatarHtml,
@@ -15,13 +15,27 @@ import {
 import { isImeComposing } from '../ime.ts';
 import { reactionChoices, saveReaction } from './comment-reactions.ts';
 
-type Filter = 'unread' | 'attention' | 'read';
+type Filter = 'unread' | 'attention' | 'read' | 'responses';
+type ReceivedResponse = {
+  comment_id: number;
+  issue_key: string;
+  issue_summary: string;
+  content: string;
+  is_internal: number;
+  sender_name: string;
+  sender_color: string;
+  responded_at: string;
+  emoji: Reaction;
+};
 type Card = {
   id: number;
+  issue_id: number;
+  reply_id: number | null;
   comment_id: number;
   my_reaction: Reaction | null;
   reason: string;
   is_read: number;
+  read_version: number;
   content: string;
   is_internal: number;
   guest_author_name: string;
@@ -35,7 +49,8 @@ type Card = {
   status_color: string | null;
   has_ball: number;
 };
-type Page = { notifications: Card[]; nextBefore: number | null; unreadCount: number; attentionCount: number; unreadNotifications: number };
+type Counts = { unreadCount: number; attentionCount: number; unreadNotifications: number };
+type Page = Counts & { notifications: Card[]; nextBefore: number | null };
 
 function reasonLabel(card: Card) {
   if (card.reason === 'mention') return 'メンション';
@@ -45,7 +60,7 @@ function reasonLabel(card: Card) {
 }
 
 export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
-  const path = `/api/projects/${encodeURIComponent(projectKey)}/comment-notifications`;
+  const project = `/api/projects/${encodeURIComponent(projectKey)}`;
   const button = document.createElement('button');
   button.type = 'button';
   button.id = 'comment-inbox-trigger';
@@ -55,21 +70,29 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
   actions.prepend(button);
   const badge = button.querySelector('span')!;
   let revision = 0;
-  function showCount(count: number) {
-    revision++;
-    button.removeAttribute('title');
-    badge.hidden = count === 0;
-    badge.textContent = String(count);
-    button.setAttribute('aria-label', `コメント通知、未読${count}件`);
-  }
-  async function refresh() {
+  let onCounts: ((counts: Counts) => void) | undefined;
+  async function fetchPage(query: string): Promise<Page> {
     const current = ++revision;
+    const page: Page = await api(`${project}/comment-notifications?${query}`);
+    if (current === revision && button.isConnected) {
+      button.removeAttribute('title');
+      badge.hidden = page.unreadCount === 0;
+      badge.textContent = String(page.unreadCount);
+      button.setAttribute('aria-label', `コメント通知、未読${page.unreadCount}件`);
+      setUnreadNotifications(page.unreadNotifications);
+      onCounts?.(page);
+    }
+    return page;
+  }
+
+  async function refresh() {
+    if (!button.isConnected) {
+      document.getElementById('comment-inbox-trigger')?.dispatchEvent(new window.Event('refresh'));
+      return;
+    }
+    const current = revision + 1;
     try {
-      const counts = await api(`${path}?limit=0`);
-      if (current === revision && button.isConnected) {
-        showCount(counts.unreadCount);
-        setUnreadNotifications(counts.unreadNotifications);
-      }
+      await fetchPage('limit=0');
     } catch (err) {
       if (current !== revision) return;
       badge.hidden = true;
@@ -87,20 +110,21 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
       <button type="button" class="notif-tab" data-filter="unread">未読 <span class="notif-tab-badge"></span></button>
       <button type="button" class="notif-tab" data-filter="attention">要確認 <span class="notif-tab-badge"></span></button>
       <button type="button" class="notif-tab" data-filter="read">既読</button>
+      <button type="button" class="notif-tab" data-filter="responses">応答</button>
     </div>
     <div class="inbox-stage">
       <div class="inbox-toolbar">
-        <span class="inbox-project">${esc(state.currentProject?.name || projectKey)}</span>
+        <span class="inbox-project">${esc(state.currentProject?.name || projectKey)} · ベルと既読を共有</span>
         <span class="inbox-scope" hidden>メンション・確認依頼・自分のボール</span>
         <span class="inbox-result" role="status"></span>
-        <button type="button" class="inbox-back" title="既読・未読とリアクションを戻します。送信した返信は残ります" disabled>${icon('undo', 15)} ひとつ戻る</button>
+        <button type="button" class="inbox-back" title="既読・未読と応答を戻します。送信した返信は残ります" disabled>${icon('undo', 15)} ひとつ戻る</button>
       </div>
+      <div class="inbox-responses" hidden></div>
       <div class="inbox-stack" aria-live="polite" aria-atomic="true"></div>
       <div class="inbox-error" role="alert" hidden></div>
       <div class="inbox-controls" hidden>
-        <div class="inbox-reactions reaction-options" role="group" aria-label="右スワイプで送るリアクション">
+        <div class="inbox-reactions" role="group" aria-label="右スワイプで送る応答">
           ${reactionChoices()}
-          <button type="button" class="reaction-option" data-emoji="none">既読のみ</button>
         </div>
         <div class="inbox-actions">
           <button type="button" class="btn" data-unread>${icon('chevronLeft')} <span></span></button>
@@ -118,11 +142,18 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
         </div>
       </form>
     </div>`,
-      (dialog) => bindInbox(dialog, path, showCount)
+      (dialog) => {
+        const update = bindInbox(dialog, project, fetchPage, refresh);
+        onCounts = update;
+        dialog.addEventListener('close', () => {
+          if (onCounts === update) onCounts = undefined;
+        });
+      }
     );
 }
 
-function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: number) => void) {
+function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query: string) => Promise<Page>, refresh: () => Promise<void>) {
+  const responses = dialog.querySelector<HTMLElement>('.inbox-responses')!;
   dialog.classList.add('comment-inbox');
   dialog.dataset.projectTheme = state.currentProject?.theme || 'indigo';
   const stack = dialog.querySelector<HTMLElement>('.inbox-stack')!;
@@ -147,8 +178,9 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
   let busy = false;
   let renderMarkdown: typeof import('../markdown.ts').renderMarkdown;
 
-  function updateCounts() {
-    showCount(unread);
+  function updateCounts(counts: Counts) {
+    unread = counts.unreadCount;
+    attention = counts.attentionCount;
     dialog.querySelector('[data-filter="unread"] span')!.textContent = String(unread);
     dialog.querySelector('[data-filter="attention"] span')!.textContent = String(attention);
   }
@@ -156,6 +188,11 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
   function updateControls() {
     dialog.querySelector<HTMLElement>('.inbox-project')!.hidden = filter === 'attention';
     dialog.querySelector<HTMLElement>('.inbox-scope')!.hidden = filter !== 'attention';
+    const showingResponses = filter === 'responses';
+    dialog.querySelector<HTMLElement>('.inbox-toolbar')!.hidden = showingResponses;
+    stack.hidden = showingResponses;
+    responses.hidden = !showingResponses;
+    responses.inert = busy;
     back.disabled = busy || !last || !form.hidden;
     tabs.forEach((tab) => {
       tab.disabled = busy || !form.hidden;
@@ -178,9 +215,9 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
   function selectReaction(emoji?: Reaction) {
     const card = cards[0];
     selected = emoji;
-    choices.hidden = Boolean(card.is_read) || reply.disabled;
+    choices.hidden = Boolean(card.is_read);
     for (const option of choices.querySelectorAll('button')) {
-      option.setAttribute('aria-pressed', String(option.dataset.emoji === (emoji ?? 'none')));
+      option.setAttribute('aria-pressed', String(option.dataset.emoji === emoji));
     }
     const send = emoji && emoji !== card.my_reaction;
     const action = send ? `${emoji} ${REACTIONS[emoji]}` : card.is_read ? '次へ' : '既読';
@@ -189,15 +226,15 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     controls.querySelector('.inbox-hint')!.textContent = card.is_read
       ? '左右にスワイプ、または ← → キーで操作'
       : send
-        ? `右スワイプ（→）で「${action}」を送信`
-        : '右スワイプ（→）で既読のみ';
+        ? `右へ送ると「${action}」で応答。ベル通知なし`
+        : '右へスワイプで既読のみ。応答はアイコンで選択';
   }
 
   choices.onclick = (event) => {
     const option = (event.target as Element).closest('button');
     if (!option || busy) return;
     const emoji = option.dataset.emoji;
-    selectReaction(isReaction(emoji) ? emoji : undefined);
+    selectReaction(isReaction(emoji) && emoji !== selected ? emoji : undefined);
   };
 
   function draw() {
@@ -234,7 +271,8 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
           ${card.guest_author_name ? '<span>外部共有</span>' : ''}
           ${reason ? `<span class="notif-count-pill">${reason}</span>` : ''}
         </div>
-        <div class="md-body">${renderMarkdown(card.content, { allowExternalImages: !card.via_connector })}</div>
+        <div class="md-body">${renderMarkdown(card.content, { allowExternalImages: false })}</div>
+        ${card.reply_id ? `<a class="inbox-reacted" href="/view/${encodeURIComponent(card.issue_key)}?comment=${card.reply_id}">返信済み ${icon('externalLink', 13)}</a>` : ''}
         ${isReaction(card.my_reaction) ? `<div class="inbox-reacted">「${card.my_reaction} ${REACTIONS[card.my_reaction]}」を送信済み</div>` : ''}
       </article>`;
     const article = stack.querySelector('article')!;
@@ -244,13 +282,53 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
       a.rel = 'noopener noreferrer';
     });
     controls.querySelector('[data-unread] span')!.textContent = card.is_read ? '未読に戻す' : '未読のまま';
-    reply.disabled = false;
-    selectReaction(card.is_read || card.my_reaction ? undefined : EMOJI.eyes);
+    selectReaction();
     bindSwipe(
       article,
       () => !busy && form.hidden === true,
       (read) => advance(read)
     );
+  }
+
+  async function loadResponses(cursor: number | null) {
+    if (!cursor) {
+      responses.innerHTML = '<h2>自分のコメントへの応答</h2><p>応答はお知らせの未読数に含まれません。</p><div class="response-list"></div>';
+    }
+    const list = responses.querySelector<HTMLElement>('.response-list')!;
+    const more = responses.querySelector('button') ?? document.createElement('button');
+    more.type = 'button';
+    more.className = 'btn';
+    more.textContent = '読み込み中…';
+    responses.append(more);
+    try {
+      const page: { reactions: ReceivedResponse[]; nextBefore: number | null } = await api(
+        `${project}/comment-reactions${cursor ? `?before=${cursor}` : ''}`
+      );
+      for (const row of page.reactions) {
+        if (!isReaction(row.emoji)) continue;
+        list.insertAdjacentHTML(
+          'beforeend',
+          `
+          <a href="/view/${encodeURIComponent(row.issue_key)}?comment=${Number(row.comment_id)}" target="_blank" rel="noopener">
+            <div>${avatarHtml(row.sender_name, safeColor(row.sender_color))}
+              <strong>${esc(row.sender_name)}</strong><span>${row.emoji} ${REACTIONS[row.emoji]}</span>
+              <time title="${esc(formatDateTime(row.responded_at))}">${esc(formatRelativeTimeJa(row.responded_at))}</time>
+            </div>
+            <strong>${esc(row.issue_key)}　${esc(row.issue_summary)} ${icon('externalLink', 12)}</strong>
+            <p>${row.is_internal ? '社内メモ · ' : ''}${esc(row.content)}</p>
+          </a>`
+        );
+      }
+      if (!list.children.length) list.textContent = '届いた応答はありません';
+      if (page.nextBefore) {
+        more.textContent = 'さらに表示';
+        more.onclick = () => load(page.nextBefore);
+      } else more.remove();
+    } catch (err) {
+      more.textContent = '再試行';
+      more.onclick = () => load(cursor);
+      message((err as Error).message);
+    }
   }
 
   async function load(cursor: number | null = null) {
@@ -267,18 +345,18 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     stack.classList.remove('has-more');
     stack.innerHTML = '<div class="inbox-empty">読み込み中...</div>';
     try {
-      const [page, markdown]: [Page, typeof import('../markdown.ts')] = await Promise.all([
-        api(`${path}?filter=${filter}${cursor ? `&before=${cursor}` : ''}`),
+      if (filter === 'responses') {
+        await loadResponses(cursor);
+        return;
+      }
+      const [page, markdown] = await Promise.all([
+        fetchPage(`filter=${filter}${cursor ? `&before=${cursor}` : ''}`),
         import('../markdown.ts'),
       ]);
       if (!dialog.open || !dialog.isConnected) return;
       renderMarkdown = markdown.renderMarkdown;
       cards = page.notifications;
       before = page.nextBefore;
-      unread = page.unreadCount;
-      attention = page.attentionCount;
-      setUnreadNotifications(page.unreadNotifications);
-      updateCounts();
       draw();
     } catch (err) {
       stack.innerHTML = '<div class="inbox-empty"><button type="button" class="btn">再試行</button></div>';
@@ -290,26 +368,17 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     }
   }
 
-  async function mark(card: Card, read: boolean, emoji?: Reaction | 'none', undo?: Reaction) {
+  async function mark(card: Card, read: boolean, emoji?: Reaction) {
     if (emoji) {
-      const saved = await saveReaction(card.issue_key, card.comment_id, emoji, {
+      await saveReaction(card.issue_key, card.comment_id, emoji, {
         notification_id: card.id,
         is_read: read,
-        if_emoji: undo,
+        if_emoji: card.my_reaction ?? 'none',
       });
-      if (!undo) card.my_reaction = saved.previous;
     } else {
       await api(`/api/notifications/${card.id}/${read ? 'read' : 'unread'}`, { method: 'POST' });
     }
-    if (!dialog.open || !dialog.isConnected) {
-      document.getElementById('comment-inbox-trigger')?.dispatchEvent(new window.Event('refresh'));
-      return;
-    }
-    const delta = read ? -1 : 1;
-    unread += delta;
-    if (reasonLabel(card)) attention += delta;
-    setUnreadNotifications(state.unreadNotifications + delta);
-    updateCounts();
+    await refresh();
   }
 
   async function advance(read: boolean, content?: string) {
@@ -323,16 +392,15 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     const sent = changed && read && !content && selected !== card.my_reaction ? selected : undefined;
     try {
       if (content) {
-        await api(`/api/issues/${encodeURIComponent(card.issue_key)}/comments`, {
+        const saved = await api(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
           method: 'POST',
-          body: { content, is_internal: Boolean(card.is_internal) },
+          body: { content, is_internal: Boolean(card.is_internal), notification_id: card.id, last_reply_id: card.reply_id ?? 0 },
         });
+        card.reply_id = saved.commentId;
         text.value = '';
         form.hidden = true;
-        reply.disabled = true;
-        selectReaction();
-      }
-      if (changed) await mark(card, read, sent);
+        await refresh();
+      } else if (changed) await mark(card, read, sent);
       if (!dialog.open || !dialog.isConnected) return;
       const article = stack.querySelector('article')!;
       if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -341,13 +409,15 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
           { duration: 160, easing: 'ease-in', fill: 'forwards' }
         ).finished;
       }
+      if (changed) card.read_version++;
       last = { card, changed, sent };
-      if (sent) result.textContent = `${card.issue_key} に ${sent} を送信・既読`;
+      if (content) result.textContent = '返信しました';
+      else if (sent) result.textContent = `${card.issue_key} に ${sent} ${REACTIONS[sent]} を送信`;
       else if (changed) result.textContent = read ? '既読にしました' : '未読に戻しました';
       cards.shift();
       draw();
     } catch (err) {
-      message(`${reply.disabled ? '返信は送信済みです。既読にできませんでした。' : ''}${(err as Error).message}`);
+      message((err as Error).message);
       return;
     } finally {
       busy = false;
@@ -364,7 +434,14 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     try {
       if (last.changed) {
         const { card, sent } = last;
-        await mark(card, Boolean(card.is_read), sent ? (card.my_reaction ?? 'none') : undefined, sent);
+        await saveReaction(card.issue_key, card.comment_id, sent ? (card.my_reaction ?? 'none') : 'keep', {
+          notification_id: card.id,
+          is_read: Boolean(card.is_read),
+          if_emoji: sent,
+          if_read_version: card.read_version,
+        });
+        card.read_version++;
+        await refresh();
       }
       if (!dialog.open || !dialog.isConnected) return;
       result.textContent = '';
@@ -420,6 +497,7 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
     }
   };
   void load();
+  return updateCounts;
 }
 
 function bindSwipe(card: HTMLElement, enabled: () => boolean, onSwipe: (read: boolean) => Promise<void>) {

@@ -289,9 +289,10 @@ describe('Tasklog AI connections', () => {
     assert.equal(read.issue.ball_holder_id, read.issue.reviewers[0].id);
     assert.equal(read.issue.assignee_id, h.userId);
     assert.equal(read.comments[0].content, '校正をお願いします');
-    const response = await h.post(`/api/issues/${key}/comments/${next.commentId}/reaction`, { emoji: EMOJI.eyes }, h.headers);
+    const response = await h.post(`/api/issues/${key}/comments/${next.commentId}/reaction`, { emoji: EMOJI.checking }, h.headers);
     assert.equal(response.status, 200);
-    assert.equal((await tool('get_issue', { issue: key })).comments[0].reactions[0].emoji, EMOJI.eyes);
+    const [reaction] = (await tool('get_issue', { issue: key })).comments[0].reactions;
+    assert.deepEqual([reaction.emoji, reaction.label], [EMOJI.checking, '確認中']);
     const { issues } = await tool('list_issues', { project: 'TASK', ball_holder: 'sato', reviewer: 'sato', keyword: '原稿' });
     assert.equal(issues.find((i: { issue_key: string }) => i.issue_key === key).ball_holder_name, read.issue.ball_holder_name);
     const cleared = await tool('update_issue', {
@@ -515,6 +516,10 @@ describe('Tasklog AI connections', () => {
     assert.equal(question.unreadCount, 1);
     assert.equal(question.notifications[0].content, '金曜日に公開してよいですか？');
     assert.equal(question.notifications[0].via_connector, 1);
+    const bell = (await h.app.request('/api/notifications', { headers: h.headers })).data;
+    assert.equal(bell.unreadCount, 1);
+    assert.equal(bell.notifications[0].id, question.notifications[0].id);
+    assert.equal(bell.notifications[0].via_connector, 1);
     const answered = await h.post('/api/issues/' + issue + '/comments', { content: '金曜日でお願いします。' }, h.headers);
     assert.equal(answered.status, 200);
     assert.equal((await inbox()).data.unreadCount, 1);

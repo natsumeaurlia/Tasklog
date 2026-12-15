@@ -103,7 +103,12 @@ function connectorTool(op: Operation): Operation {
       body: { confirm: { type: 'string', required: true, description: '削除対象の確認用に入力する' + confirmation[op.tool!] } },
     };
   }
-  if (op.tool === 'get_issue') return { ...op, description: '担当者、確認者、ボール持ち、期限、状態、更新日時と公開コメントを取得する。' };
+  if (op.tool === 'get_issue')
+    return {
+      ...op,
+      description:
+        '担当者、確認者、ボール持ち、期限、状態、更新日時と公開コメントを取得する。reactions は各人の応答（emoji と label）。応答だけで作業の実行や承認を判断しない。',
+    };
   if (op.tool === 'get_project') return { ...op, description: 'ボードの状態、担当者候補、種別、カテゴリー、マイルストーンを確認する。' };
   if (op.tool === 'list_projects')
     return {

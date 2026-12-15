@@ -1,5 +1,6 @@
 import { and, count, desc, eq, getTableColumns, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { isReaction, REACTIONS, type CommentReaction } from '../../../../spec/comment-reactions.ts';
 import { applyPeopleHydration, hydrateIssuesWithPeople, peopleHydrationStatements } from '#server/assignees.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
@@ -44,11 +45,14 @@ type IssueCommentItem = IssueCommentRow & {
   user_handle: string | null;
   user_color: string | null;
   star_count: number;
+  via_connector: number;
   reactions_json: string;
 };
 
 function withReactions({ reactions_json, ...comment }: IssueCommentItem) {
-  return { ...comment, reactions: safeJsonParse(reactions_json, []) };
+  const saved: CommentReaction[] = safeJsonParse(reactions_json, []);
+  const reactions = saved.filter((r) => isReaction(r.emoji)).map((r) => ({ ...r, label: REACTIONS[r.emoji] }));
+  return { ...comment, reactions };
 }
 
 type ChildIssueItem = IssueRow &
@@ -94,6 +98,8 @@ export const GET = defineHandler(async (c) => {
     env.DB.prepare(
       `SELECT cm.*, u.name as user_name, u.user_id as user_handle, u.avatar_color as user_color,
               COALESCE(sc.star_count, 0) as star_count,
+              EXISTS (SELECT 1 FROM activities a WHERE a.comment_id = cm.id
+                AND CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END) AS via_connector,
               CASE WHEN ? THEN '[]' ELSE (
                 SELECT json_group_array(json_object('emoji', r.emoji, 'user_name', ru.name, 'mine', r.user_id = ?))
                 FROM comment_reactions r JOIN users ru ON ru.id = r.user_id WHERE r.comment_id = cm.id

@@ -200,11 +200,42 @@ async function setupDetailDom(data: unknown, projectMeta: Record<string, unknown
 }
 
 describe('the issue detail view', () => {
+  it('binds responses only to generated comment bars and keeps the in-flight choice across sorting', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec(`UPDATE issues SET description = '<div class="comment-reactions">説明</div>' WHERE issue_key = 'TASK-1';
+          INSERT INTO issue_comments (issue_id, content) SELECT id, '<div class="comment-reactions">本文</div>' FROM issues WHERE issue_key = 'TASK-1'`);
+      },
+      async (main) => {
+        const bar = () => main.querySelector('.comment-item > .comment-reactions')!;
+        const original = bar();
+        assert.equal(main.querySelectorAll('.md-body .comment-reactions button').length, 0);
+        const fetch = globalThis.fetch;
+        const held = Promise.withResolvers<Response>();
+        globalThis.fetch = ((url: string, init: RequestInit) => (init.method === 'POST' ? held.promise : fetch(url, init))) as typeof fetch;
+        original.querySelector('button.reaction-add')!.click();
+        original.querySelector('button[aria-label="ありがとう"]')!.click();
+        main.querySelector('button#cm-sort-toggle')!.click();
+        await settle();
+        assert.notEqual(bar(), original);
+        assert.ok(bar().hasAttribute('inert'));
+        held.resolve(Response.json({ ok: true }));
+        await settle();
+        assert.equal(bar().hasAttribute('inert'), false);
+        assert.equal(bar().querySelector('button[aria-pressed="true"]')?.getAttribute('data-emoji'), EMOJI.thanks);
+      }
+    );
+  });
+
   it('groups reactions on their comment and can add, change or remove only the viewer’s reaction', async () => {
     await onDetailPage(
       (sqlite) => {
         sqlite.exec("INSERT INTO issue_comments (issue_id, content) SELECT id, '確認お願いします' FROM issues WHERE issue_key = 'TASK-1'");
-        sqlite.prepare("INSERT INTO comment_reactions SELECT last_insert_rowid(), id, ? FROM users WHERE user_id = 'sato'").run(EMOJI.eyes);
+        sqlite
+          .prepare(
+            "INSERT INTO comment_reactions (comment_id, user_id, emoji) SELECT last_insert_rowid(), id, ? FROM users WHERE user_id = 'sato'"
+          )
+          .run(EMOJI.checking);
       },
       async (main) => {
         const bar = main.querySelector('.comment-reactions')!;
@@ -212,7 +243,7 @@ describe('the issue detail view', () => {
           bar.querySelector('button' + selector)!.click();
           await settle();
         };
-        const count = () => bar.querySelector('.reaction-badge span')!.textContent;
+        const count = () => bar.querySelector('.reaction-badge span:last-child')!.textContent;
         assert.equal(count(), '1');
         await click('.reaction-badge');
         assert.equal(count(), '2');

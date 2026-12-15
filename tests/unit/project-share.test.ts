@@ -249,7 +249,7 @@ describe('project share links', () => {
     `);
     const task1 = w.one<{ id: number }>("SELECT id FROM issues WHERE issue_key = 'TASK-1'").id;
     const posted = await w.adminCall('POST', '/api/issues/TASK-1/comments', { content: 'a public comment' });
-    await w.adminCall('POST', `/api/issues/TASK-1/comments/${posted.data.commentId}/reaction`, { emoji: EMOJI.eyes });
+    await w.adminCall('POST', `/api/issues/TASK-1/comments/${posted.data.commentId}/reaction`, { emoji: EMOJI.checking });
     await w.adminCall('POST', '/api/projects/TASK/files/upload', { filename: 'spec.txt', content_base64: 'eA==', issue_id: task1 });
     await w.adminCall('POST', '/api/projects/TASK/templates', { name: 'Bug', description_template: 'template-only steps' });
     await w.adminCall('POST', '/api/issues/TASK-1/watch');

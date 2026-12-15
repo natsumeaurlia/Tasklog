@@ -456,18 +456,7 @@ const SECTIONS = [
       },
       cli: 'notification list',
       tool: 'list_notifications',
-      list: ls(
-        'notifications',
-        'id',
-        'is_read',
-        'reason',
-        'issue_key',
-        'issue_summary',
-        'comment_id',
-        'reaction',
-        'sender_name',
-        'created_at'
-      ),
+      list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'comment_id', 'sender_name', 'created_at'),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
       params: { notification: id('お知らせ') },
@@ -481,7 +470,7 @@ const SECTIONS = [
     }),
     pj('GET', 'notifications.comments', '/comment-notifications', 'プロジェクト内の自分宛てのコメント通知を取得する', {
       description:
-        'スヌーズ中、本文のない変更履歴、リアクション通知は除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
+        'お知らせと既読状態を共有。スヌーズ中と本文のない変更履歴を除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
       query: {
         filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read'] }),
         before: int('前のページの nextBefore を指定すると、その通知IDより古いものを返す'),
@@ -501,6 +490,13 @@ const SECTIONS = [
         'content',
         'created_at'
       ),
+    }),
+    pj('GET', 'notifications.responses', '/comment-reactions', '自分のコメントに届いた応答を取得する', {
+      description: '各人の最新の応答を新しい順に20件まで返す。通常のお知らせの未読数には含まれない。',
+      query: { before: int('前のページの nextBefore を指定すると、その応答IDより古いものを返す') },
+      cli: 'notification responses',
+      tool: 'list_comment_responses',
+      list: ls('reactions', 'id', 'issue_key', 'comment_id', 'sender_name', 'emoji', 'label', 'content', 'responded_at'),
     }),
     post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
       cli: 'notification read-all',
@@ -869,13 +865,28 @@ const SECTIONS = [
       tool: 'update_comment',
     }),
     del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),
+    post('comments.reply', `${ISS}/comments/{comment}/reply`, '自分宛てのコメント通知に返信し、既読にする', {
+      params: P_COMMENT,
+      body: {
+        notification_id: reqInt('自分の通知ID'),
+        last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
+        content: reqStr('返信本文'),
+        is_internal: bool('元コメントと同じ公開範囲', { required: true }),
+      },
+    }),
     post('comments.react', `${ISS}/comments/{comment}/reaction`, 'コメントへの自分のリアクションを設定・解除する', {
       params: P_COMMENT,
       body: {
-        emoji: reqStr('絵文字。none で解除', { enum: [...Object.keys(REACTIONS), 'none'] }),
+        emoji: reqStr(
+          Object.entries(REACTIONS)
+            .map(([emoji, label]) => emoji + label)
+            .join('、') + '。none で解除、keep で応答を維持して既読状態だけ変更',
+          { enum: [...Object.keys(REACTIONS), 'none', 'keep'] }
+        ),
         notification_id: int('同時に既読・未読を変更する自分のコメント通知ID'),
+        if_read_version: int('通知の read_version が一致するときだけ変更する'),
         is_read: bool('通知ID指定時の既読状態'),
-        if_emoji: str('現在のリアクションがこの絵文字の場合だけ変更する', { enum: Object.keys(REACTIONS) }),
+        if_emoji: str('変更前の応答。未設定なら none', { enum: [...Object.keys(REACTIONS), 'none'] }),
       },
     }),
     post('relations.create', `${ISS}/relations`, '関連課題を追加する', {

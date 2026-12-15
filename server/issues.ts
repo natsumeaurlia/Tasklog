@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, sql } from 'drizzle-orm';
+import { and, asc, eq, exists, sql, type SQL } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import {
   buildPeopleSyncStatements,
@@ -43,7 +43,7 @@ import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
 import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
-import { customFields, issueComments, issueTypes, issues, projects, users } from './schema.ts';
+import { commentInboxReplies, customFields, issueComments, issueTypes, issues, notifications, projects, users } from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
@@ -415,7 +415,8 @@ export async function applyIssueUpdate(
   body: RequestBody,
   /** The site origin that links in notification mail point to. */
   origin: string,
-  role?: UserRole
+  role?: UserRole,
+  inboxReply?: { notificationId: number; guard: SQL }
 ): Promise<IssueUpdateResult> {
   const isInternal = parseBoolFlag(body.is_internal);
   if (isInternal) {
@@ -658,6 +659,7 @@ export async function applyIssueUpdate(
       eq(issues.id, issue.id),
       connectorWriteWhere(user, issue.project_id),
       expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
+      inboxReply?.guard,
       ...pairsAsRead
     );
     // The issue goes last. Lists, comment and deliveries all use the same precondition inside this batch.
@@ -669,8 +671,27 @@ export async function applyIssueUpdate(
       .set({ ...set, updated_by: user.id, updated_at: now })
       .where(where)
       .returning();
+    // This batch inserts exactly one auto-numbered comment before it records the reply. A second
+    // request for the same card no longer matches the guard once the receipt has changed.
+    const receipt =
+      inboxReply && hasComment
+        ? [
+            db
+              .update(notifications)
+              .set({ is_read: 1 })
+              .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
+            db
+              .insert(commentInboxReplies)
+              .select(
+                sql`SELECT ${inboxReply.notificationId}, (SELECT MAX(id) FROM issue_comments WHERE issue_id = ${issue.id})
+          WHERE ${stillAsRead}`
+              )
+              .onConflictDoUpdate({ target: commentInboxReplies.notification_id, set: { reply_id: sql`excluded.reply_id` } }),
+          ]
+        : [];
     const [first, ...rest] = [
       ...(hasComment ? [comment] : []),
+      ...receipt,
       ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
       ...buildPeopleSyncStatements(
         env.DB,

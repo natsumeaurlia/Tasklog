@@ -47,10 +47,15 @@
   font-weight: 600;
 }
 .reaction-option {
-  width: 36px;
   height: 36px;
-  font-size: 20px;
-  padding: 0;
+  font-size: 17px;
+  padding: 0 8px;
+}
+.response-label,
+.reaction-add {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .reaction-badge:hover,
 .reaction-add:hover,

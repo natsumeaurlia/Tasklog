@@ -10,13 +10,16 @@ const markdownPath = '../../src/markdown.ts';
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const card = (id: number) => ({
   id,
+  issue_id: id + 100,
+  reply_id: null,
   comment_id: id + 10,
   my_reaction: null,
   issue_key: `TASK-${id}`,
   issue_summary: `課題${id}`,
   is_read: 0,
+  read_version: 0,
   is_internal: Number(id === 1),
-  content: '**確認**をお願いします',
+  content: '**確認**をお願いします ![remote](https://example.com/test.png)',
   sender_name: '佐藤',
   created_at: '2026-01-01 00:00:00',
   reason: 'mention',
@@ -30,21 +33,30 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     this.open = true;
   };
   const writes: { path: string; body: unknown }[] = [];
-  const failed = new Set(['/api/issues/TASK-1/comments', '/api/notifications/1/read']);
+  const replyPath = '/api/issues/101/comments/11/reply';
+  const failed = new Set([replyPath]);
   let pending: Promise<void> | undefined;
   let bellCount = 5;
   const send = async (path: string, { method, body }: RequestInit) => {
+    if (path.endsWith('/comment-reactions'))
+      return Response.json({
+        reactions: [{ ...card(1), emoji: EMOJI.revise, responded_at: card(1).created_at }],
+        nextBefore: null,
+      });
     if (method === 'GET')
       return Response.json({
-        unreadCount: 2,
-        attentionCount: 2,
+        unreadCount: bellCount - 3,
+        attentionCount: bellCount - 3,
         unreadNotifications: bellCount,
         nextBefore: null,
         notifications: [{ ...card(2), via_connector: 1, content: '**確認** ![remote](https://example.com/test.png)' }, card(1)],
       });
-    writes.push({ path, body: typeof body === 'string' ? JSON.parse(body) : undefined });
+    const data = typeof body === 'string' ? JSON.parse(body) : undefined;
+    writes.push({ path, body: data });
     await pending;
-    return failed.delete(path) ? Response.json({ error: '保存失敗' }, { status: 503 }) : Response.json({ ok: true, previous: null });
+    if (failed.delete(path)) return Response.json({ error: '保存失敗' }, { status: 503 });
+    if (!pending) bellCount += data?.is_read === false ? 1 : -1;
+    return Response.json({ ok: true, commentId: 52 });
   };
   const globals = { window, document, HTMLDialogElement, MutationObserver, fetch: send };
   const saved = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
@@ -72,9 +84,11 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     key('ArrowLeft');
     await tick();
     assert.equal($('.inbox-meta a').textContent.trim(), 'TASK-1');
+    assert.equal(document.querySelector('.md-body img'), null);
     assert.equal(writes.length, 0);
     await click('.inbox-back');
-    assert.equal($('.inbox-card').dataset.right, `${EMOJI.eyes} 見ました`);
+    assert.equal($('.inbox-card').dataset.right, '既読');
+    assert.equal(document.querySelector('.inbox-reactions [aria-pressed="true"]'), null);
     await click('[aria-label="ありがとう"]');
     assert.equal(writes.length, 0);
     assert.equal($('.inbox-card').dataset.right, `${EMOJI.thanks} ありがとう`);
@@ -84,13 +98,14 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.equal($('#nav-notif-btn .badge-dot').textContent, '4');
     assert.equal($('#comment-inbox-trigger span').textContent, '1');
     assert.ok($('.inbox-result').textContent.includes(EMOJI.thanks));
-    assert.equal($('.inbox-card').dataset.right, `${EMOJI.eyes} 見ました`);
+    assert.equal($('.inbox-card').dataset.right, '既読');
+    assert.equal(document.querySelector('.inbox-reactions [aria-pressed="true"]'), null);
     await click('.inbox-back');
     assert.equal($('#nav-notif-btn .badge-dot').textContent, '5');
     const path = '/api/issues/TASK-2/comments/12/reaction';
     assert.deepEqual(writes, [
-      { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true } },
-      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks } },
+      { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none' } },
+      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 1 } },
     ]);
     await click('[data-unread]');
     await click('[data-reply]');
@@ -101,17 +116,19 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.equal($('#inbox-text').value, '確認しました');
     assert.equal($('.inbox-error').textContent, '保存失敗');
     await click('.inbox-reply [type="submit"]');
-    assert.equal($('[data-reply]').disabled, true);
-    assert.match($('.inbox-error').textContent, /送信済み/);
-    await click('[data-read]');
-    const reply = { path: '/api/issues/TASK-1/comments', body: { content: '確認しました', is_internal: true } };
-    const mark = { path: '/api/notifications/1/read', body: undefined };
-    assert.deepEqual(writes.slice(2), [reply, reply, mark, mark]);
+    const reply = { path: replyPath, body: { content: '確認しました', is_internal: true, notification_id: 1, last_reply_id: 0 } };
+    assert.deepEqual(writes.slice(2), [reply, reply]);
     assert.match($('.inbox-empty').textContent, /未読のコメントが1件/);
+    await click('[data-filter="responses"]');
+    assert.match($('.response-list').textContent, /要修正/);
+    assert.equal($('.response-list a').getAttribute('href'), '/view/TASK-1?comment=11');
+    assert.equal($('.inbox-controls').hidden, true);
+    assert.equal(writes.length, 4);
 
     // A delayed POST can finish after a newly opened dialog has already loaded the updated bell count.
     await click('#comment-inbox-trigger');
-    await click('[data-emoji="none"]');
+    await click('[aria-label="確認中"]');
+    await click('[aria-label="確認中"]');
     assert.equal($('.inbox-card').dataset.right, '既読');
     let finish!: () => void;
     pending = new Promise<void>((resolve) => {
@@ -122,9 +139,18 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     bellCount = 4;
     await click('#comment-inbox-trigger');
     assert.equal(state.unreadNotifications, 4);
+    let finishSecond!: () => void;
+    pending = new Promise<void>((resolve) => {
+      finishSecond = resolve;
+    });
+    await click('[data-read]');
+    bellCount = 3;
     finish();
     await tick();
-    assert.equal(state.unreadNotifications, 4);
+    assert.equal(state.unreadNotifications, 3);
+    finishSecond();
+    await tick();
+    assert.equal(state.unreadNotifications, 3);
   } finally {
     state.unreadNotifications = previous;
     for (const [name, descriptor] of saved) {

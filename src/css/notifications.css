@@ -211,13 +211,6 @@
   font-weight: 600;
 }
 
-.notif-reason-badge.reason-reaction {
-  font-size: 12px;
-  color: var(--link);
-  background: var(--brand-tint);
-  border-color: transparent;
-}
-
 .notif-reason-badge.reason-mention {
   background: var(--brand-tint);
   color: var(--link);

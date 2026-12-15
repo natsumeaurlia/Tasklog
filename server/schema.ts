@@ -96,6 +96,7 @@ export const notifications = sqliteTable('notifications', {
   is_read: integer().notNull().default(0),
   sender_id: integer(),
   created_at: text().notNull().default(now),
+  read_version: integer().notNull().default(0),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {
@@ -564,9 +565,16 @@ export const commentReactions = sqliteTable(
     comment_id: integer().notNull(),
     user_id: integer().notNull(),
     emoji: text().notNull(),
+    recipient_id: integer(),
+    responded_at: text(),
   },
   (t) => [primaryKey({ columns: [t.comment_id, t.user_id] })]
 );
+
+export const commentInboxReplies = sqliteTable('comment_inbox_replies', {
+  notification_id: integer().primaryKey(),
+  reply_id: integer().notNull(),
+});
 
 export const issueNotificationMutes = sqliteTable(
   'issue_notification_mutes',
