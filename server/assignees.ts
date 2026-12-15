@@ -3,6 +3,7 @@ import type { SQL } from 'drizzle-orm';
 import type { BatchItem } from 'drizzle-orm/batch';
 import { attachCategories, categoryHydrationStatement } from './categories.ts';
 import type { CategoryHydrationRow, IssueCategoryHydration } from './categories.ts';
+import { commitIssueChange } from './connector/events.ts';
 import { recordActivity, notifyUsersAndEmail } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { nextUpdatedAt } from './http.ts';
@@ -432,7 +433,22 @@ export async function passIssueBall(
   );
   const db = orm(env.DB);
   const noHolder = { ball_holder_id: null, ball_holder_name: null, ball_holder_color: null };
-  const [, [updated = issue], [{ id: commentId }], [ball = noHolder]] = await db.batch([
+  const change = {
+    projectId: issue.project_id,
+    event: 'issue.updated',
+    actor: user,
+    payload: {
+      issue_id: issue.id,
+      issue_key: issue.issue_key,
+      summary: issue.summary,
+      comment: '',
+      change_log: changeLog,
+    },
+  };
+  const {
+    results: [, [updated = issue], [{ id: commentId }], [ball = noHolder]],
+    queued,
+  } = await commitIssueChange(env, change, [
     ballUpsert,
     db.update(issues).set({ updated_by: user.id, updated_at: now }).where(eq(issues.id, issue.id)).returning(),
     db
@@ -485,18 +501,7 @@ export async function passIssueBall(
     });
   }
 
-  dispatchProjectWebhooks(env, ctx, {
-    projectId: issue.project_id,
-    event: 'issue.updated',
-    actor: user,
-    payload: {
-      issue_id: issue.id,
-      issue_key: issue.issue_key,
-      summary: issue.summary,
-      comment: '',
-      change_log: changeLog,
-    },
-  });
+  dispatchProjectWebhooks(env, ctx, change, queued);
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [updated]);
   return { error: null, issue: { ...hydrated, ...ball }, changeLog, commentId };

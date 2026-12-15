@@ -255,6 +255,10 @@ export const activities = sqliteTable('activities', {
   created_at: text().notNull().default(now),
 });
 
+export const pendingStorageDeletes = sqliteTable('pending_storage_deletes', {
+  r2_key: text().primaryKey(),
+});
+
 export const attachments = sqliteTable('attachments', {
   id: integer().primaryKey({ autoIncrement: true }),
   project_id: integer().notNull(),

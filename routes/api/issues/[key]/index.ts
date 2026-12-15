@@ -5,13 +5,13 @@ import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
 import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
-import { deleteStoredFiles } from '#server/files.ts';
-import { json, nowSql, safeJsonParse } from '#server/http.ts';
+import { deleteWithFiles } from '#server/files.ts';
+import { error, json, nowSql, safeJsonParse } from '#server/http.ts';
 import { requireIssue, updateIssue, visibleCommentsSql } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
-import { visibleProjects } from '#server/projects.ts';
+import { connectorWriteWhere, visibleProjects } from '#server/projects.ts';
 import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
 import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -265,15 +265,16 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, user, issue } = await requireIssue(c);
   if (denied) return denied;
 
+  const target = and(eq(issues.issue_key, issue.issue_key), connectorWriteWhere(user, issue.project_id));
+  if (!(await deleteWithFiles(env, 'issue_id', issue.id, target)))
+    return error('課題が変更されました。再度確認してください。', 409, 'CONFLICT');
+  await deleteSearchIndex(env.DB, 'issue', issue.id);
   await recordActivity(env.DB, {
     projectId: issue.project_id,
     type: 4,
     content: { issue_key: issue.issue_key, summary: issue.summary },
     userId: user.id,
   });
-  await deleteStoredFiles(env, 'issue_id', issue.id);
-  await deleteSearchIndex(env.DB, 'issue', issue.id);
-  await orm(env.DB).delete(issues).where(eq(issues.id, issue.id));
   dispatchProjectWebhooks(env, ctx, {
     projectId: issue.project_id,
     event: 'issue.deleted',

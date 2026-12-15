@@ -4,8 +4,10 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { createSession } from '../../server/auth.ts';
 import { retryEvents } from '../../server/connector/events.ts';
+import { flushStorageDeletes } from '../../server/files.ts';
+import { handleInboundEmail } from '../../server/inbound-email.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createBackgroundContext, createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp, loadApiRoutes } from '../helpers/route-app.ts';
 
 const origin = 'https://tasklog.example';
@@ -81,6 +83,18 @@ async function setup(handle = 'admin', redirect_uri = redirect) {
   return { app, env, post, headers, userId, sqlite, consent, approve, redeem, refresh, rpc, connect };
 }
 
+// Commit a concurrent change after the route's lookup, before the write reaches SQLite.
+function beforeWrite(db: D1Database, pattern: RegExp, change: () => void) {
+  const prepare = db.prepare.bind(db);
+  db.prepare = (query) => {
+    if (pattern.test(query)) {
+      db.prepare = prepare;
+      change();
+    }
+    return prepare(query);
+  };
+}
+
 describe('Tasklog AI connections', () => {
   it('discovers the server, limits clients and requires explicit browser consent and a matching PKCE exchange', async () => {
     const h = await setup();
@@ -120,14 +134,7 @@ describe('Tasklog AI connections', () => {
     const h = await setup();
     const { tool, rejected } = await h.connect();
     const { issue } = await tool('create_issue', { project: 'TASK', summary: '原稿', ball_holder: 'me' });
-    const batch = h.env.DB.batch.bind(h.env.DB);
-    h.env.DB.batch = (statements) => {
-      if (statements.length > 2) {
-        h.env.DB.batch = batch;
-        h.sqlite.exec("UPDATE mcp_grants SET project_ids='[2]'");
-      }
-      return batch(statements);
-    };
+    beforeWrite(h.env.DB, /^update "issues"/i, () => h.sqlite.exec("UPDATE mcp_grants SET project_ids='[2]'"));
     await rejected('update_issue', {
       issue: issue.issue_key,
       summary: '変更',
@@ -138,6 +145,21 @@ describe('Tasklog AI connections', () => {
     const read = await h.app.request('/api/issues/' + issue.issue_key, { headers: h.headers });
     assert.equal(read.data.issue.summary, '原稿');
     assert.equal(read.data.issue.ball_holder_id, h.userId);
+  });
+
+  it('does not delete a document after a rename or a sharing change', async () => {
+    const h = await setup();
+    const { tool, rejected } = await h.connect(true, true, fullAccess);
+    const project = 'TASK';
+    const { document } = await tool('create_document', { project, title: '原稿' });
+    beforeWrite(h.env.DB, /^delete from "documents"/i, () =>
+      h.sqlite.prepare("UPDATE documents SET title='改訂版' WHERE id=?").run(document.id)
+    );
+    await rejected('delete_document', { project, document: document.id, confirm: '原稿' });
+    assert.equal((await tool('get_document', { project, document: document.id })).document.title, '改訂版');
+    beforeWrite(h.env.DB, /^delete from "documents"/i, () => h.sqlite.exec("UPDATE mcp_grants SET project_ids='[2]'"));
+    await rejected('delete_document', { project, document: document.id, confirm: '改訂版' });
+    assert.ok(h.sqlite.prepare('SELECT 1 FROM documents WHERE id=?').get(document.id));
   });
 
   it('does not grant unrequested offline access, write tools or subscriptions', async () => {
@@ -356,6 +378,21 @@ describe('Tasklog AI connections', () => {
     assert.equal(h.sqlite.prepare('SELECT is_internal FROM wikis WHERE id=?').get(wiki.id)?.is_internal, 1);
     assert.ok(h.sqlite.prepare('SELECT 1 FROM attachments WHERE wiki_id=?').get(wiki.id));
     assert.ok(await h.env.STORAGE.get(key));
+    await flushStorageDeletes(h.env);
+    assert.ok(await h.env.STORAGE.get(key));
+
+    h.sqlite.prepare('UPDATE wikis SET is_internal=0 WHERE id=?').run(wiki.id);
+    const remove = h.env.STORAGE.delete.bind(h.env.STORAGE);
+    h.env.STORAGE.delete = async () => {
+      throw new Error('unavailable');
+    };
+    await tool('delete_wiki', { project, wiki: wiki.id, confirm: wiki.name });
+    assert.ok(!h.sqlite.prepare('SELECT 1 FROM wikis WHERE id=?').get(wiki.id));
+    assert.ok(await h.env.STORAGE.get(key));
+    h.env.STORAGE.delete = remove;
+    await flushStorageDeletes(h.env);
+    assert.equal(await h.env.STORAGE.get(key), null);
+    assert.equal(h.sqlite.prepare('SELECT count(*) n FROM pending_storage_deletes').get()!.n, 0);
   });
 
   it('edits public wikis and documents with version checks and never removes an entire document tree', async () => {
@@ -441,7 +478,13 @@ describe('Tasklog AI connections', () => {
     await rejected('get_file', outsider);
     await rejected('update_file', { ...outsider, filename: 'no' });
     await rejected('delete_file', { ...outsider, confirm: 'other.txt' });
-    await tool('delete_file', { ...target, confirm: '改訂.txt' });
+    beforeWrite(h.env.DB, /^delete from "attachments"/i, () =>
+      h.sqlite.prepare("UPDATE attachments SET filename='最新.txt' WHERE id=?").run(target.attachment)
+    );
+    await rejected('delete_file', { ...target, confirm: '改訂.txt' });
+    await flushStorageDeletes(h.env);
+    assert.equal((await tool('get_file', target)).filename, '最新.txt');
+    await tool('delete_file', { ...target, confirm: '最新.txt' });
     await rejected('get_file', target);
   });
 
@@ -504,6 +547,10 @@ describe('Tasklog AI connections', () => {
         ['issue.created', 'issue.updated', 'issue.commented']
       );
       assert.ok(incoming[1].data.changed.includes('ball_holder_id'));
+      beforeWrite(h.env.DB, /^insert into "issue_comments"/i, () => h.sqlite.exec('DELETE FROM mcp_grants WHERE id=2'));
+      await other.rejected('add_comment', { issue: task.issue_key, body: '取り消した投稿' });
+      assert.ok(!h.sqlite.prepare("SELECT 1 FROM issue_comments WHERE content='取り消した投稿'").get());
+      assert.ok(!h.sqlite.prepare('SELECT 1 FROM mcp_deliveries').get());
       // Stop after the issue commit, before the ordinary webhook dispatcher can run.
       h.sqlite.exec("CREATE TEMP TRIGGER stop_activity BEFORE INSERT ON activities BEGIN SELECT RAISE(ABORT, 'interrupted'); END;");
       const interrupted = await h.post('/api/projects/TASK/issues', { summary: '保存後に中断' }, human);
@@ -517,6 +564,74 @@ describe('Tasklog AI connections', () => {
       assert.equal((await h.app.request(grants + '/1', { method: 'DELETE', headers: h.headers })).status, 200);
       await h.post('/api/projects/TASK/issues', { summary: '解除後' }, human);
       assert.equal(incoming.length, 4);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('delivers mail, handoffs, recurring issues and GitHub comments through the same subscriptions', async () => {
+    const h = await setup();
+    const { call } = await h.connect();
+    const received: string[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      assert.ok(typeof init?.body === 'string');
+      const { challenge, name } = JSON.parse(init.body);
+      if (challenge) return Response.json({ challenge });
+      received.push(name);
+      return new Response(null, { status: 204 });
+    }, original);
+    try {
+      const delivery = { mode: 'webhook', url: callback, secret: secret() };
+      for (const name of ['issue.created', 'issue.updated', 'issue.commented']) {
+        assert.ok((await call('events/subscribe', { name, arguments: { project: 'TASK' }, delivery })).data.result.id);
+      }
+      const ctx = createBackgroundContext();
+      const mail = {
+        from: 'sato@tasklog.example',
+        headerFrom: 'sato@tasklog.example',
+        authResults: [],
+        to: 'issues+TASK@example.net',
+        text: 'message',
+      };
+      const first = await handleInboundEmail({ ...mail, subject: '新規依頼' }, h.env, ctx);
+      assert.ok('issueKey' in first);
+      await ctx.flush();
+      await handleInboundEmail({ ...mail, subject: first.issueKey }, h.env, ctx);
+      await ctx.flush();
+      await h.app.request('/api/issues/' + first.issueKey + '/ball', {
+        method: 'PATCH',
+        headers: h.headers,
+        body: { ball_holder_id: h.userId },
+      });
+      const schedule = await h.post(
+        '/api/projects/TASK/recurring-issues',
+        { name: '定期', summary_template: '作業', frequency: 'daily', interval_value: 1, run_hour: 9, priority_id: 3 },
+        h.headers
+      );
+      await h.post('/api/projects/TASK/recurring-issues/' + schedule.data.rule.id + '/run', {}, h.headers);
+      const key = randomBytes(32).toString('hex');
+      Object.assign(h.env, { GITHUB_WEBHOOK_SECRET: key });
+      for (const message of [first.issueKey, 'fixes ' + first.issueKey]) {
+        const body = {
+          ref: 'refs/heads/main',
+          repository: { full_name: 'tasklog-demo/tasklog' },
+          commits: [{ id: randomBytes(20).toString('hex'), message }],
+        };
+        const signature = 'sha256=' + createHmac('sha256', key).update(JSON.stringify(body)).digest('hex');
+        assert.equal(
+          (await h.post('/api/webhooks/github', body, { 'X-GitHub-Event': 'push', 'X-Hub-Signature-256': signature })).status,
+          200
+        );
+      }
+      assert.deepEqual(received, [
+        'issue.created',
+        'issue.commented',
+        'issue.updated',
+        'issue.created',
+        'issue.commented',
+        'issue.updated',
+      ]);
     } finally {
       globalThis.fetch = original;
     }

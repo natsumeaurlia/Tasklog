@@ -248,16 +248,6 @@ export function scopedTransport(db: D1Database, grant: Connection, send: Transpo
       const project = sharedProject(grant.projects, projectRoute[1]);
       if (!project || (!read && !suffix)) return missing;
       path = '/api/projects/' + project.id + suffix;
-      if (remove) {
-        const sql = suffix.startsWith('/wikis/')
-          ? 'SELECT name AS label FROM wikis WHERE project_id=? AND id=? AND is_internal=0'
-          : 'SELECT title AS label FROM documents WHERE project_id=? AND id=?';
-        const row = await db
-          .prepare(sql)
-          .bind(project.id, Number(suffix.split('/')[2]))
-          .first<{ label: string }>();
-        confirmDelete(body.confirm, row?.label);
-      }
       if (suffix === '/documents' && read) req.query.summary = '1';
       if (suffix === '/files/upload') {
         if ((body.text !== undefined) === (body.content_base64 !== undefined))
@@ -276,11 +266,10 @@ export function scopedTransport(db: D1Database, grant: Connection, send: Transpo
       path = '/api/issues/' + issue.id + (issueRoute[2] || '');
     } else if (attachment) {
       const row = await db
-        .prepare('SELECT project_id,filename,is_folder FROM attachments WHERE id=? AND is_shared_file=1')
+        .prepare('SELECT project_id,is_folder FROM attachments WHERE id=? AND is_shared_file=1')
         .bind(Number(attachment[1]))
-        .first<{ project_id: number; filename: string; is_folder: number }>();
+        .first<{ project_id: number; is_folder: number }>();
       if (!row || !ids.includes(row.project_id) || row.is_folder) return missing;
-      if (remove) confirmDelete(body.confirm, row.filename);
       path = req.path;
     } else return missing;
     if (

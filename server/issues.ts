@@ -22,7 +22,7 @@ import {
   readCategoryChange,
 } from './categories.ts';
 import type { IssueCategoryHydration } from './categories.ts';
-import { prepareEvent, type QueuedEvent } from './connector/events.ts';
+import { commitIssueChange, type QueuedEvent } from './connector/events.ts';
 import { apiContext, rawParam } from './context.ts';
 import {
   asText,
@@ -631,7 +631,9 @@ export async function applyIssueUpdate(
     payload: { issue_key: issue.issue_key, summary: body.summary || issue.summary, change_log: changeLog },
   };
   let queued: QueuedEvent | undefined;
-  if (written) {
+  let commentId: number | null = null;
+  const hasComment = changeLog.length > 0 || Boolean(commentText);
+  if (written || hasComment) {
     const db = orm(env.DB);
     const where = and(
       eq(issues.id, issue.id),
@@ -639,12 +641,17 @@ export async function applyIssueUpdate(
       expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
       ...pairsAsRead
     );
-    // The lists go first, each under the condition the row is updated on, and the row last: in one batch they all
-    // apply, or none do when the issue changed in the meantime or a statement fails.
+    // The issue goes last. Lists, comment and deliveries all use the same precondition inside this batch.
     const stillAsRead = exists(db.select({ id: issues.id }).from(issues).where(where));
-    const plan = !isInternal && (changeLog.length || commentText) ? prepareEvent(env, change, stillAsRead) : undefined;
+    const comment = db.insert(issueComments).select(sql`SELECT NULL,${issue.id},${commentText},${JSON.stringify(changeLog)},
+      ${user.id},${now},${now},${isInternal ? 1 : 0},'' WHERE ${stillAsRead}`);
+    const update = db
+      .update(issues)
+      .set({ ...set, updated_by: user.id, updated_at: now })
+      .where(where)
+      .returning();
     const [first, ...rest] = [
-      ...(plan ? [plan.insert] : []),
+      ...(hasComment ? [comment] : []),
       ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
       ...buildPeopleSyncStatements(
         env.DB,
@@ -657,20 +664,18 @@ export async function applyIssueUpdate(
         now,
         stillAsRead
       ),
-      db
-        .update(issues)
-        .set({ ...set, updated_by: user.id, updated_at: now })
-        .where(where)
-        .returning(),
+      ...(written ? [update] : []),
     ];
-    const results = await db.batch([first, ...rest]);
-    const [saved] = results.at(-1) as [IssueRow?];
-    if (plan) queued = plan.queued(results[0] as D1Result);
-    if (!saved) {
+    const savedBatch = await commitIssueChange(env, hasComment && !isInternal ? change : undefined, [first, ...rest], stillAsRead);
+    queued = savedBatch.queued;
+    const [saved] = written ? (savedBatch.results.at(-1) as [IssueRow?]) : [issue];
+    const commentMeta = hasComment ? (savedBatch.results[0] as D1Result).meta : undefined;
+    if (!saved || (commentMeta && !commentMeta.changes)) {
       const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
       return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
     }
     updated = saved;
+    commentId = commentMeta?.last_row_id ?? null;
   }
   if (body.description !== undefined) {
     await claimInlineAttachments(env.DB, {
@@ -681,24 +686,7 @@ export async function applyIssueUpdate(
     });
   }
 
-  let commentId: number | null = null;
-  if (changeLog.length > 0 || commentText) {
-    const storeInternal = isInternal ? 1 : 0;
-    const db = orm(env.DB);
-    const comment = db.insert(issueComments).values({
-      issue_id: issue.id,
-      content: commentText,
-      change_log_json: JSON.stringify(changeLog),
-      is_internal: storeInternal,
-      created_by: user.id,
-      created_at: now,
-      updated_at: now,
-    });
-    const plan = !written && !isInternal ? prepareEvent(env, change) : undefined;
-    const [cmRes, deliveries] = plan ? await db.batch([comment, plan.insert]) : [await comment];
-    if (plan && deliveries) queued = plan.queued(deliveries);
-    commentId = cmRes.meta.last_row_id;
-
+  if (commentId !== null) {
     const activityContent: Record<string, unknown> = {
       issue_key: issue.issue_key,
       summary: body.summary || issue.summary,
@@ -874,10 +862,10 @@ export async function createIssue(
     })
     .returning();
   const change = { projectId: project.id, event: 'issue.created', actor: user, payload: { issue_key: issueKey, summary } };
-  const plan = prepareEvent(env, change);
-  const [[created], , deliveries] = await db
-    // The categories go in with the issue, so no request finds the issue without them and changes them in between.
-    .batch([insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1)), ...(plan ? [plan.insert] : [])])
+  const {
+    results: [[created]],
+    queued,
+  } = await commitIssueChange(env, change, [insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1))])
     // A category deleted since the input was checked fails on its foreign key, and no row is written. The check then says which.
     .catch(async (err: unknown) => {
       const again = await checkIssueInput(env.DB, project.id, body);
@@ -950,7 +938,7 @@ export async function createIssue(
       ...change,
       payload: { ...change.payload, issue_id: issueId, description: description.slice(0, 500) },
     },
-    plan?.queued(deliveries)
+    queued
   );
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [created]);

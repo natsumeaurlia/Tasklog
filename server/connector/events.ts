@@ -1,7 +1,9 @@
 import { sql, type SQL } from 'drizzle-orm';
+import type { BatchItem, BatchResponse } from 'drizzle-orm/batch';
 import { RpcError } from '../../spec/mcp.ts';
 import { recordAuditLog } from '../audit.ts';
 import { randomHex } from '../auth.ts';
+import type { BackgroundContext } from '../db.ts';
 import { orm } from '../orm.ts';
 import { mcpDeliveries } from '../schema.ts';
 import { consumeRateLimit } from '../rate-limit.ts';
@@ -130,7 +132,7 @@ interface Change {
   projectId: number;
   event: string;
   actor?: { name?: string | null; connector?: AuthUser['connector'] } | null;
-  payload?: Record<string, unknown>;
+  payload: { issue_key: string; summary: unknown; change_log?: readonly { field: string }[] };
 }
 
 export interface QueuedEvent {
@@ -138,39 +140,45 @@ export interface QueuedEvent {
   count: number;
 }
 
-// The same INSERT can join an issue write's transaction or run on its own for other webhook sources.
-export function prepareEvent(env: EventEnv, change: Change, guard: SQL = sql`1`) {
+// Select recipients in the very same transaction as the change, under the same write condition.
+export async function commitIssueChange<const T extends readonly [BatchItem<'sqlite'>, ...BatchItem<'sqlite'>[]]>(
+  env: EventEnv,
+  change: Change | undefined,
+  writes: T,
+  guard: SQL = sql`1`
+): Promise<{ results: BatchResponse<T>; queued?: QueuedEvent }> {
+  const db = orm(env.DB);
+  if (!change || !configured(env) || !eventOrigins(env).length) return { results: await db.batch(writes) };
   const { projectId, event, actor, payload } = change;
-  if (!configured(env) || !eventOrigins(env).length || !names.has(event) || !payload || typeof payload.issue_key !== 'string') return;
   // Creation can wake the originating assistant. Only suppress its own replies and edits.
   const skipGrant = event === 'issue.created' ? null : actor?.connector?.grantId;
   const timestamp = new Date();
   const issue = payload.issue_key;
   const eventId = 'evt_' + randomHex(16);
-  const changes: unknown[] = Array.isArray(payload.change_log) ? payload.change_log : [];
   const data = {
     issue_key: issue,
     summary: (typeof payload.summary === 'string' ? payload.summary : '').slice(0, 240),
     actor: actor?.name ?? '',
-    changed: changes.flatMap((c) => (record(c) && typeof c.field === 'string' ? [c.field] : [])),
+    changed: payload.change_log?.map((c) => c.field) ?? [],
   };
   const body = JSON.stringify({ eventId, name: event, timestamp: timestamp.toISOString(), data, cursor: null });
-  const insert = orm(env.DB).insert(mcpDeliveries).select(sql`
+  const insert = db.insert(mcpDeliveries).select(sql`
     SELECT s.id,${eventId},json_set(${body},'$.data.project',p.project_key,'$.data.url',
       replace(g.resource,${RESOURCE_PATH},${'/view/' + encodeURIComponent(issue)})),0,${timestamp.getTime()}
     FROM mcp_subscriptions s JOIN projects p ON p.id=s.project_id JOIN mcp_grants g ON g.id=s.grant_id
     WHERE s.project_id=${projectId} AND s.name=${event} AND s.expires_at>${timestamp.getTime()}
       AND s.grant_id IS NOT ${skipGrant ?? null} AND ${guard}`);
-  return { insert, queued: (result: D1Result): QueuedEvent => ({ eventId, count: result.meta.changes }) };
+  const [deliveries, ...results] = await db.batch([insert, ...writes]);
+  return { results, queued: { eventId, count: deliveries.meta.changes } };
 }
 
-export async function enqueueEvents(env: EventEnv, change: Change, queued?: QueuedEvent) {
-  if (!queued) {
-    const plan = prepareEvent(env, change);
-    if (!plan) return;
-    queued = plan.queued(await plan.insert);
-  }
-  for (let i = 0; i < queued.count; i += DELIVERY_BATCH) await deliverPending(env, queued.eventId);
+export function dispatchEvents(env: EventEnv, ctx: BackgroundContext, queued?: QueuedEvent) {
+  if (!queued?.count) return;
+  const send = async () => {
+    for (let i = 0; i < queued.count; i += DELIVERY_BATCH) await deliverPending(env, queued.eventId);
+  };
+  const work = send().catch((err: unknown) => console.error('Tasklog MCP event failed:', err instanceof Error ? err.name : 'Error'));
+  ctx?.waitUntil(work);
 }
 
 // Take a short lease per delivery. Check current membership and the grant again, including on a scheduled retry.

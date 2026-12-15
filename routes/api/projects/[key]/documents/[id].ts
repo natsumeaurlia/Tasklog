@@ -2,10 +2,10 @@ import { and, eq, getTableColumns, notExists } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { deleteAsGuest, parentProblem } from '#server/documents.ts';
-import { conflict, error, json, nextUpdatedAt, parseBody } from '#server/http.ts';
+import { asText, conflict, error, json, nextUpdatedAt, parseBody } from '#server/http.ts';
 import { pruneProjectDocumentSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
-import { projectFallback, requireProject } from '#server/projects.ts';
+import { connectorWriteWhere, projectFallback, requireProject } from '#server/projects.ts';
 import { documents, users } from '#server/schema.ts';
 import type { DocumentRow } from '#server/types.ts';
 
@@ -78,7 +78,13 @@ export const PATCH = defineHandler(async (c) => {
       updated_by: user.id,
       updated_at: now,
     })
-    .where(and(eq(documents.id, docId), expectedUpdatedAt !== null ? eq(documents.updated_at, expectedUpdatedAt) : undefined))
+    .where(
+      and(
+        eq(documents.id, docId),
+        connectorWriteWhere(user, project.id),
+        expectedUpdatedAt !== null ? eq(documents.updated_at, expectedUpdatedAt) : undefined
+      )
+    )
     .returning();
   if (!updated) {
     return conflict(await loadDocumentConflictSnapshot(env.DB, docId, existing));
@@ -104,7 +110,12 @@ export const DELETE = defineHandler(async (c) => {
   if (!docId) return apiNotFound(c);
 
   const db = orm(env.DB);
-  const target = and(eq(documents.id, docId), eq(documents.project_id, project.id));
+  const target = and(
+    eq(documents.id, docId),
+    eq(documents.project_id, project.id),
+    user.connector ? eq(documents.title, asText((await parseBody(c.req.raw)).confirm)) : undefined,
+    connectorWriteWhere(user, project.id)
+  );
   const existing = await db.select({ id: documents.id, created_by: documents.created_by }).from(documents).where(target).get();
   if (!existing) return error('ドキュメントが見つかりません', 404);
   if (user.role === 'guest' && existing.created_by !== user.id) {
@@ -117,7 +128,7 @@ export const DELETE = defineHandler(async (c) => {
       .delete(documents)
       .where(and(target, notExists(children)))
       .run();
-    if (!meta.changes) return error('子ドキュメントがある場合は削除できません。', 409);
+    if (!meta.changes) return error('ドキュメントが変更されたか、子ドキュメントがあるため削除できません。', 409);
   } else if (user.role !== 'guest') {
     await db.delete(documents).where(target);
   } else if (!(await deleteAsGuest(env.DB, docId, user.id))) {
