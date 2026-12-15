@@ -10,7 +10,7 @@ import {
 } from '../../spec/diagrams/collaboration.ts';
 import { evaluateIpRestriction } from '../ip-guard.ts';
 import { EDITABLE_SPACES, roomAccess } from './access.ts';
-import { commitRoomCheckpoint, roomSource } from './revisions.ts';
+import { commitRoomCheckpoint, revisionScene } from './revisions.ts';
 import { validateSceneAssets } from './storage.ts';
 import { RoomLog, InvalidOperation } from './room-log.ts';
 
@@ -93,7 +93,7 @@ export class DiagramRoom {
     this.state = state;
     this.env = env;
     this.log = new RoomLog(state.storage, {
-      readSource: (id, head) => roomSource(env.DB, env.STORAGE, id, head),
+      readSource: (id, head) => revisionScene(env.DB, env.STORAGE, id, head),
       readBinary: async (key) => {
         const result = await env.STORAGE.get(key);
         if (!result) throw new Error('Missing room snapshot');

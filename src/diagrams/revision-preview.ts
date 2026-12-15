@@ -4,8 +4,8 @@ import { blobPath, diagramsPath, loadOriginal, readDiagram, uploadDiagramBlob, u
 import { PageIndex } from './editor-geometry.ts';
 import { renderPreview } from './editor-paint.ts';
 
-/** Render the committed scene for this specific sequence, never the live draft. */
-export async function finishRoomPreview(id: string, rev: number, seq: number, signal: AbortSignal): Promise<void> {
+/** Render only the committed scene. A null sequence denotes a server-composed revision. */
+export async function finishRevisionPreview(id: string, rev: number, seq: number | null, signal: AbortSignal): Promise<void> {
   const current = await readDiagram(id, rev);
   const revision = current.revision;
   if (!revision?.preview_pending || !current.capabilities.can_edit) return;

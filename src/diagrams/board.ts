@@ -1,7 +1,7 @@
 import { esc, formatDateTime, state } from '../api.ts';
 import { icon } from '../icons.ts';
 import type { DiagramInfo } from './client.ts';
-import { diagramTemplates } from './templates.ts';
+import { diagramTemplates } from '../../spec/diagrams/templates.ts';
 import { templateCard } from './template-library.ts';
 import './board.css';
 
@@ -31,6 +31,7 @@ export function diagramBoard(project?: { id: number; name: string }): string {
         <button type="button" class="btn btn-primary" name="new">${icon('plus')}新しい図を作成</button>
         <button type="button" class="btn" data-new-room hidden>${icon('users')}共同編集で作成</button>
         <button type="button" class="btn" data-import title="JSON・draw.io・Mermaid に対応">${icon('upload')}ファイルを開く</button>
+        <a class="diagram-connect" href="/connect" data-nav="/connect">${icon('sparkle', 15)}AI で作図する（MCP）</a>
         <input type="file" id="diagram-open-file" hidden accept=".json,.drawio,.xml,.mmd,.mermaid">
       </section>
       <nav aria-label="図の絞り込み">
@@ -51,7 +52,7 @@ export function diagramBoard(project?: { id: number; name: string }): string {
     </aside>
     <div class="diagram-board-main">
       <section class="diagram-featured" ${canCreate ? '' : 'hidden'}>
-        <header><h2>テンプレートから作成</h2><button type="button" data-templates>すべて見る ${icon('chevronRight', 14)}</button></header>
+        <header><h2>テンプレートから作成</h2><button type="button" data-templates>すべて見る<span>（${diagramTemplates.length}）</span>${icon('chevronRight', 14)}</button></header>
         <div class="diagram-templates">${diagramTemplates.slice(0, 5).map(templateCard).join('')}</div>
       </section>
       <section aria-label="保存した図">

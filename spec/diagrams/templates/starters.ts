@@ -1,6 +1,6 @@
-import { createBlankScene, createId, type Box, type Port, type Scene } from '../../spec/diagrams/scene.ts';
+import { createBlankScene, createId, type Box, type Port, type Scene } from '../scene.ts';
 
-export const diagramTemplates = [
+export const starters = [
   ['flow', '業務フロー', '業務と計画', '受付から承認、差し戻しまでの手順を図にします。'],
   ['mind', 'マインドマップ', '会議・発想', 'テーマから課題と解決策を枝分かれさせて考えます。'],
   ['kpt', 'KPT ふりかえり', '会議・発想', '続けたいこと、課題、次に試すことをチームで整理します。'],
@@ -15,8 +15,8 @@ export const diagramTemplates = [
   ['timeline', 'リリース計画', '業務と計画', '準備、開発、公開の節目と作業内容を時系列で整理します。'],
 ] as const;
 
-export type DiagramTemplate = (typeof diagramTemplates)[number];
-export type TemplateName = DiagramTemplate[0];
+type DiagramTemplate = (typeof starters)[number];
+type TemplateName = DiagramTemplate[0];
 
 const blue = '#c7dcff',
   pink = '#ffd1dc',
@@ -25,8 +25,8 @@ const blue = '#c7dcff',
   violet = '#dfd4ff',
   gray = '#e4ebf3';
 
-export function diagramFromTemplate(name: TemplateName): Scene {
-  const scene = createBlankScene(diagramTemplates.find(([id]) => id === name)![1]);
+export function starterScene(name: TemplateName): Scene {
+  const scene = createBlankScene(starters.find(([id]) => id === name)![1]);
   const page = scene.pages[0];
   const shape = (text: string, box: Box, fill: string, kind: 'rect' | 'note' | 'ellipse' | 'diamond' = 'rect'): string => {
     const id = createId('e');

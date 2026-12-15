@@ -157,7 +157,16 @@ export async function setMember(ctx: DiagramContext) {
 
 export function insertDiagram(
   db: D1Database,
-  info: { id: string; space: string; title: string; format: string; mode: string; actor: number; copyFrom?: string }
+  info: {
+    id: string;
+    space: string;
+    title: string;
+    format: string;
+    mode: string;
+    actor: number;
+    copyFrom?: string;
+    initialRevision?: boolean;
+  }
 ) {
   const { id, space, title, format, mode, actor, copyFrom } = info;
   const guard = copyFrom
@@ -168,7 +177,18 @@ export function insertDiagram(
       `INSERT INTO diagrams(id,space_id,title,format,write_mode,created_by,head)
     SELECT ?,?,?,?,?,?,? WHERE ? IN (${EDITABLE_SPACES})${guard}`
     )
-    .bind(id, space, title, format, mode, actor, copyFrom ? 1 : 0, space, actor, ...(copyFrom ? [copyFrom, actor] : []));
+    .bind(
+      id,
+      space,
+      title,
+      format,
+      mode,
+      actor,
+      copyFrom || info.initialRevision ? 1 : 0,
+      space,
+      actor,
+      ...(copyFrom ? [copyFrom, actor] : [])
+    );
 }
 
 /** Ownership transfer never inherits the recipient's personal space or its grants.

@@ -64,7 +64,11 @@ function describe(op: Operation): Record<string, unknown> {
     tags: [group?.title ?? op.group],
     summary: op.summary,
     security: SECURITY_BY_ACCESS[op.access],
-    parameters: [...parametersOf(op.params, 'path'), ...parametersOf(op.query, 'query')],
+    parameters: [
+      ...parametersOf(op.params, 'path'),
+      ...parametersOf(op.query, 'query'),
+      ...(op.idempotencyKey ? [{ name: 'Idempotency-Key', in: 'header', required: true, schema: { type: 'string', format: 'uuid' } }] : []),
+    ],
     responses: {
       [op.method === 'POST' ? '2XX' : '200']: {
         description: '成功',

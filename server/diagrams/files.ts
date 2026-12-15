@@ -83,20 +83,20 @@ function pageGeometry(data: DiagramManifest) {
   return JSON.stringify(data.pages.map((p) => [p.pageId, p.name, p.worldBounds, p.elements.map((e) => [e.id, e.bounds])]));
 }
 
-export async function setRoomPreview(ctx: DiagramContext) {
+export async function setRevisionPreview(ctx: DiagramContext) {
   const { env, id, user, key } = ctx;
   const d = await editableDiagram(env.DB, id, user.id);
   if (d.format !== 'scene') return invalid();
   const body = await inputBody(ctx);
   const rev = numberParam(body.rev);
-  const seq = numberParam(body.through_seq, true);
+  const seq = body.through_seq === null ? null : numberParam(body.through_seq, true);
   const manifest = verifiedBlobId(body.manifest_blob, 'manifest');
   const token = await receipt(user.id, 'diagram.preview', key, [id, rev, seq, manifest, body.source_sha256]);
   const prior = await priorResult<{ rev: number }>(env.DB, token);
   if (prior) return json(prior);
   const revision = await requireRevision(env.DB, id, rev);
   if (!revision.preview_pending || revision.room_seq !== seq) throw new DiagramError('この版のプレビューは確定できません', 409, 'CONFLICT');
-  if (body.source_sha256 !== undefined && body.source_sha256 !== revision.sha256) return invalid();
+  if ((seq === null || body.source_sha256 !== undefined) && body.source_sha256 !== revision.sha256) return invalid();
   await validateGrants(env.DB, id, user.id, [manifest]);
   const before = await readManifest(env.STORAGE, revision);
   const next = manifestValue(await readBlob(env.STORAGE, id, manifest));
@@ -106,7 +106,7 @@ export async function setRoomPreview(ctx: DiagramContext) {
   const newKey = objectKey(id, manifest);
   const update = env.DB.prepare(
     `UPDATE diagram_revisions SET preview_pending=0,manifest_key=?
-     WHERE diagram_id=? AND rev=? AND room_seq=? AND sha256=? AND manifest_key=? AND preview_pending=1
+     WHERE diagram_id=? AND rev=? AND room_seq IS ? AND sha256=? AND manifest_key=? AND preview_pending=1
        AND diagram_id IN (SELECT id FROM diagrams WHERE archived_at IS NULL AND space_id IN (${EDITABLE_SPACES}))`
   ).bind(newKey, id, rev, seq, revision.sha256, revision.manifest_key, user.id);
   const guard = `EXISTS(SELECT 1 FROM diagram_revisions WHERE diagram_id=? AND rev=? AND manifest_key=? AND preview_pending=0)`;

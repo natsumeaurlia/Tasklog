@@ -162,8 +162,13 @@ const section = (id: string, title: string, description: string, ops: SectionOp[
 const DIAGRAM = '/api/diagrams/{diagram}';
 const DIAGRAM_PARAMS: Fields = { diagram: reqStr('図のID') };
 
+const diagramPage = obj(
+  '独自ページ {name, elements}。例 {"name":"開始","elements":[{"id":"e_start","kind":"rect","box":[0,0,160,64],"text":"開始"}]}。画像は追加できません'
+);
+const templateValues = obj('テンプレートの fields のキーを指定して文字を差し替える。例 {"t1":"今月の目標"}');
+
 const SECTIONS = [
-  section('diagram', '図', '閲覧権限のある図を一覧・詳細・履歴から確認する。', [
+  section('diagram', '作図・テンプレート', '図の閲覧、テンプレート検索、作成と編集。作成・更新時は Idempotency-Key に UUID を指定する。', [
     get('diagram.updates', '/api/diagrams/updates', '購読中の図の未読更新を確認する', { access: 'session' }),
     put('diagram.subscription', DIAGRAM + '/subscription', '図の更新購読を設定する', {
       access: 'session',
@@ -307,9 +312,14 @@ const SECTIONS = [
       description: '管理者が外部編集を許可した環境で、原本の取得権・編集権を持つ利用者だけが開ける専用画面。',
     }),
     get('diagram.room', DIAGRAM + '/room', '図の共同編集室へ WebSocket 接続する', { access: 'session', params: DIAGRAM_PARAMS }),
-    post('diagram.roomPreview', DIAGRAM + '/preview', '共同編集の確定版のプレビューを登録する', {
+    post('diagram.roomPreview', DIAGRAM + '/preview', '確定版のプレビューを登録する', {
       params: DIAGRAM_PARAMS,
-      body: { rev: reqInt('版'), through_seq: reqInt('確定更新番号'), manifest_blob: reqStr('表示情報ID') },
+      body: {
+        rev: reqInt('版'),
+        through_seq: reqInt('共同編集の確定更新番号。単独編集は null', { nullable: true }),
+        source_sha256: str('原本のハッシュ。単独編集では必須'),
+        manifest_blob: reqStr('表示情報ID'),
+      },
     }),
     get('diagram.crops', DIAGRAM + '/public-crops', '明示的に公開した図の切り抜きを確認する', {
       params: DIAGRAM_PARAMS,
@@ -348,12 +358,80 @@ const SECTIONS = [
         issue: obj('課題の内容。親課題は同じプロジェクトの parent_issue_key または parent_issue_id で指定'),
       },
     }),
+    get('diagram.templates', '/api/diagrams/templates', '作図テンプレートを用途やキーワードで検索する。プレミアムも全て利用可能', {
+      cli: 'diagram templates',
+      tool: 'tasklog_list_diagram_templates',
+      query: {
+        q: str('用途、名前、略称'),
+        category: str('categories のいずれか'),
+        premium: bool('プレミアムだけを検索'),
+        offset: int('先頭は 0。続きは next_offset'),
+        limit: int('件数上限。既定 30、最大 100'),
+      },
+      list: ls('items', 'id', 'name', 'category', 'premium', 'description'),
+    }),
+    get(
+      'diagram.template',
+      '/api/diagrams/templates/{template}',
+      'テンプレートの記入欄と初期値を確認する。fields の key を作成時の values に使う',
+      {
+        cli: 'diagram template',
+        tool: 'tasklog_get_diagram_template',
+        params: { template: reqStr('テンプレートID。例 okr、flow、kpt') },
+      }
+    ),
+    post('diagram.compose', '/api/diagrams/compose', 'テンプレートまたは独自ページから編集可能な図を作成する。保存先を1つ指定する', {
+      cli: 'diagram create',
+      tool: 'tasklog_create_diagram',
+      idempotencyKey: true,
+      body: {
+        title: reqStr('図の名前'),
+        project_id: int('保存先のプロジェクトID'),
+        space_id: str('保存先の共有スペースID'),
+        personal: bool('個人の図として保存'),
+        template_id: str('検索で取得したテンプレートID。page といずれか一方'),
+        values: templateValues,
+        page: diagramPage,
+      },
+    }),
+    get('diagram.content', DIAGRAM + '/content', '編集権限のある図のページ・図形・文字と更新用の版情報を読む。共同編集では確定版のみ', {
+      cli: 'diagram content',
+      tool: 'tasklog_get_diagram_content',
+      params: DIAGRAM_PARAMS,
+      query: {
+        page_id: str('対象ページID。省略時は先頭'),
+        offset: int('図形の開始位置。続きは next_offset'),
+        limit: int('件数上限。既定 30、最大 100'),
+      },
+    }),
+    post(
+      'diagram.update',
+      DIAGRAM + '/content',
+      '単独編集の図の名前・文字を変更、またはページを追加する。先に get_diagram_content で最新版を確認する',
+      {
+        cli: 'diagram update',
+        tool: 'tasklog_update_diagram',
+        idempotencyKey: true,
+        params: DIAGRAM_PARAMS,
+        body: {
+          base_rev: reqInt('取得した head'),
+          epoch: reqInt('取得した epoch'),
+          expected_updated_at: reqStr('取得した updated_at'),
+          title: str('新しい図の名前'),
+          changes: obj('図形ID と新しい文字の組。例 {"e_start":"受付"}'),
+          append_template: str('末尾に追加するテンプレートID。page とは併用不可'),
+          values: templateValues,
+          page: diagramPage,
+        },
+      }
+    ),
     get('diagram.list', '/api/diagrams', '自分に見える図を一覧する', {
       cli: 'diagram list',
       tool: 'tasklog_list_diagrams',
       query: {
         q: str('検索語'),
         owner_id: str('所有者ID、または me'),
+        project_id: int('プロジェクトID'),
         archived: str('アーカイブ済みだけ表示する場合は 1'),
         space_id: str('共有先のID'),
         format: str('形式', { enum: ['scene', 'drawio', 'mermaid'] }),

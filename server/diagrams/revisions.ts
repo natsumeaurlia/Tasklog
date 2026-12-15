@@ -44,6 +44,7 @@ type Commit = RequestIdentity &
     mode: Diagram['write_mode'];
     purpose: Revision['purpose'];
     roomSeq?: number;
+    expectedUpdatedAt?: string;
     title?: string;
   };
 
@@ -109,6 +110,7 @@ async function commit(db: D1Database, input: Commit): Promise<RevisionResult> {
   const previous = await priorRevision(db, input);
   if (previous) return previous;
   assertHead(current, baseRev, epoch, mode);
+  if (input.expectedUpdatedAt !== undefined && current.updated_at !== input.expectedUpdatedAt) return headConflict(current);
   const rev = baseRev + 1;
   const sha = source.slice(4);
   const where = `id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND archived_at IS NULL AND space_id IN (${EDITABLE_SPACES})`;
@@ -316,14 +318,14 @@ export async function restoreRevision(
   return d.write_mode === 'room' ? pause(run) : run({ rev: base });
 }
 
-export async function roomSource(db: D1Database, storage: R2Bucket, diagramId: string, head: number): Promise<Scene> {
+export async function revisionScene(db: D1Database, storage: R2Bucket, diagramId: string, head: number): Promise<Scene> {
   if (head === 0) return { schema: 1, pages: [{ id: `p_${diagramId.slice(2)}`, name: 'ページ 1', elements: [] }] };
   const revision = await requireRevision(db, diagramId, head);
   const scene = sourceScene(await readBlob(storage, diagramId, blobId('source', revision.sha256), head), 'scene');
   return scene ?? invalid();
 }
 
-function roomManifest(scene: Scene): DiagramManifest {
+function pendingManifest(scene: Scene): DiagramManifest {
   return parseManifest(
     {
       schema: 1,
@@ -343,6 +345,49 @@ function roomManifest(scene: Scene): DiagramManifest {
     },
     true
   );
+}
+
+/** The browser renders PNGs later, against the exact stored scene and its geometry. */
+export async function storePendingScene(
+  db: D1Database,
+  storage: R2Bucket,
+  id: string,
+  actor: number,
+  scene: Scene,
+  checkpoint?: { bytes: Uint8Array; source: string }
+): Promise<Snapshot> {
+  const bytes = checkpoint?.bytes ?? new TextEncoder().encode(JSON.stringify(scene));
+  const source = checkpoint?.source ?? blobId('source', await sha256(bytes));
+  const attachments = sceneAssets(scene);
+  await validateGrants(db, id, actor, attachments, !!checkpoint);
+  await checkAssets(storage, id, attachments);
+  const data = new TextEncoder().encode(JSON.stringify(pendingManifest(scene)));
+  const manifest = blobId('manifest', await sha256(data));
+  await storeBlob(storage, id, source, bytes);
+  await storeBlob(storage, id, manifest, data);
+  return { source, manifest, attachments, pending: true };
+}
+
+export async function editScene(
+  db: D1Database,
+  storage: R2Bucket,
+  d: DiagramAccess,
+  actor: number,
+  key: string,
+  input: { baseRev: number; epoch: number; expectedUpdatedAt: string; title?: string; hash: string },
+  change: (scene: Scene) => void
+) {
+  if (!d.canEdit || !d.canReadSource) return forbidden();
+  const request = { diagramId: d.id, actor, requestId: 'compose:' + key, hash: input.hash };
+  const prior = await priorRevision(db, request);
+  if (prior) return prior;
+  if (d.format !== 'scene' || d.write_mode !== 'single') return invalid('単独編集の作図データだけを更新できます');
+  assertHead(d, input.baseRev, input.epoch, 'single');
+  if (d.updated_at !== input.expectedUpdatedAt) return headConflict(d);
+  const scene = await revisionScene(db, storage, d.id, d.head);
+  change(scene);
+  const snapshot = await storePendingScene(db, storage, d.id, actor, sceneValue(scene));
+  return commit(db, { ...request, ...input, ...snapshot, mode: 'single', purpose: 'manual' });
 }
 
 type CheckpointInput = {
@@ -370,19 +415,10 @@ export async function commitRoomCheckpoint(db: D1Database, storage: R2Bucket, in
   const d = await editableDiagram(db, id, actor);
   assertHead(d, baseRev, epoch, 'room');
   if (d.format !== 'scene' || !Number.isSafeInteger(throughSeq) || throughSeq < 0) return invalid();
-  const attachments = sceneAssets(scene);
-  await validateGrants(db, id, actor, attachments, true);
-  await checkAssets(storage, id, attachments);
-  const data = new TextEncoder().encode(JSON.stringify(roomManifest(scene)));
-  const manifest = blobId('manifest', await sha256(data));
-  await storeBlob(storage, id, source, bytes);
-  await storeBlob(storage, id, manifest, data);
+  const snapshot = await storePendingScene(db, storage, id, actor, scene, { bytes, source });
   return commit(db, {
     ...request,
-    source,
-    manifest,
-    attachments,
-    pending: true,
+    ...snapshot,
     baseRev,
     epoch,
     mode: 'room',

@@ -11,13 +11,14 @@ import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
 import type { Scene } from '../../spec/diagrams/scene.ts';
+import { diagramTemplates, templateFields } from '../../spec/diagrams/templates.ts';
 import { diagramAccess, roomAccess, ownsDiagramSpace } from '../../server/diagrams/access.ts';
 import {
   commitRoomCheckpoint,
   editableDiagram,
   getRevision,
   restoreRevision,
-  roomSource,
+  revisionScene,
   saveRevision,
 } from '../../server/diagrams/revisions.ts';
 import { blobUrl, objectKey, readManifest, sha256, type DiagramManifest } from '../../server/diagrams/storage.ts';
@@ -141,6 +142,118 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.post(root, { personal: true, title: 'test' }, f.actor, '')).status).toBe(422);
     expect((await f.post(root, { personal: true, title: 'test', write_mode: 'room' })).status).toBe(422);
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+  });
+
+  test('template search and field keys work without creating diagrams, including across pages', async () => {
+    const f = await fixture();
+    const list = async (query: string) =>
+      (await f.get(root + '/templates?' + query)).json<{
+        items: { id: string; premium: boolean }[];
+        total: number;
+        next_offset: number | null;
+      }>();
+    const first = await list('limit=100');
+    const next = await list('limit=100&offset=' + first.next_offset);
+    expect(first.total).toBe(187);
+    expect(next.next_offset).toBeNull();
+    expect(new Set([...first.items, ...next.items].map((t) => t.id)).size).toBe(first.total);
+    const found = await list('premium=true&q=ＯＫＲ');
+    expect(found.items.map((t) => t.id)).toEqual(['okr']);
+    const info = await (await f.get(root + '/templates/okr')).json<{ fields: { key: string; text: string }[] }>();
+    expect(await (await f.get(root + '/templates/okr')).json()).toEqual(info);
+    expect(info.fields[0].key).toBe('t1');
+    expect((await f.get(root + '/templates/not-a-template')).status).toBe(404);
+    expect((await f.get(root + '/templates?offset=-1')).status).toBe(422);
+    expect((await f.get(root + '/templates', 0)).status).toBe(401);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+  });
+
+  test('every advertised template can be customized and read back as an editable scene', async () => {
+    const f = await fixture();
+    for (const [template_id, title] of diagramTemplates) {
+      const meta = await (await f.get(root + '/templates/' + template_id)).json<{ fields: { key: string; text: string }[] }>();
+      const key = meta.fields[0].key;
+      const response = await f.post(root + '/compose', { title, personal: true, template_id, values: { [key]: '変更済み' } });
+      assert.equal(response.status, 201, template_id);
+      const { diagram } = await response.json<CreateResult>();
+      const stored = await revisionScene(f.db, f.storage, diagram.id, 1);
+      assert.equal(stored.pages[0].name, title);
+      const fields = templateFields(stored.pages[0]);
+      assert.equal(fields[0].element.text, '変更済み', template_id);
+      assert.deepEqual(
+        fields.map((field) => field.key),
+        meta.fields.map((field) => field.key)
+      );
+      const manifest = await readManifest(f.storage, (await getRevision(f.db, diagram.id, 1))!);
+      assert.deepEqual(manifest.pages[0].elements, measurePage(stored.pages[0]).elements);
+    }
+  });
+
+  test('composes a private native diagram atomically, rejects invalid changes and publishes only its matching preview', async () => {
+    const f = await fixture();
+    const create = root + '/compose';
+    const settings = { title: '申し込み', personal: true };
+    const page = { name: '受付', elements: scene.pages[0].elements };
+    const body = { ...settings, page };
+    for (const bad of [
+      {},
+      { page, template_id: 'flow' },
+      { template_id: 'missing' },
+      { template_id: 'flow', values: { unknown: '無効' } },
+      { template_id: 'okr', values: { t1: false } },
+      { page, values: { t1: '無効' } },
+      { page: { name: '画像', elements: [{ id: 'e_img', kind: 'image', box: [0, 0, 1, 1], alt: '', assetId: 'b_a_example' }] } },
+      { page: { name: '重複', elements: [...page.elements, ...page.elements] } },
+    ])
+      expect((await f.post(create, { ...settings, ...bad })).status).toBe(422);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+    const key = crypto.randomUUID();
+    const made = await f.post(create, body, f.actor, key);
+    expect(made.status).toBe(201);
+    const { diagram } = await made.json<CreateResult>();
+    const { id } = diagram;
+    const path = root + '/' + id;
+    expect((await (await f.post(create, body, f.actor, key)).json<CreateResult>()).diagram.id).toBe(id);
+    expect(diagram.head).toBe(1);
+    expect((await f.get(path + '/content', f.other)).status).toBe(404);
+    expect((await f.get(path + '/content', f.admin)).status).toBe(404);
+    expect((await f.get(path + '/content?page_id=p_missing')).status).toBe(404);
+    expect(f.sqlite.prepare("SELECT created_rev FROM diagram_anchors WHERE diagram_id=? AND id='whole'").get(id)?.created_rev).toBe(1);
+    const scene1 = await revisionScene(f.db, f.storage, id, 1);
+    expect(scene1.pages[0].elements).toEqual(page.elements);
+    const r = await getRevision(f.db, id, 1);
+    expect(r?.preview_pending).toBe(1);
+    expect(r?.room_seq).toBeNull();
+    const { manifest } = await f.stage(id, scene1);
+    const preview = {
+      rev: 1,
+      through_seq: null,
+      manifest_blob: await f.upload(id, 'manifest', encode(manifest)),
+      source_sha256: r!.sha256,
+    };
+    expect((await f.post(path + '/preview', { ...preview, through_seq: 0 })).status).toBe(409);
+    expect((await f.post(path + '/preview', { ...preview, source_sha256: undefined })).status).toBe(422);
+    expect((await f.post(path + '/preview', preview)).status).toBe(200);
+    expect((await getRevision(f.db, id, 1))?.preview_pending).toBe(0);
+    const update = { base_rev: 1, epoch: diagram.epoch, expected_updated_at: diagram.updated_at };
+    for (const bad of [
+      {},
+      { changes: {} },
+      { changes: { e_1: 1 } },
+      { changes: { unknown: '名称' } },
+      { page },
+      { values: { t1: 'テスト' } },
+      { replace: true },
+    ])
+      expect((await f.post(path + '/content', { ...update, ...bad })).status).toBe(422);
+    expect((await f.post(path + '/content', { ...update, title: '誤った更新', expected_updated_at: '古い日時' })).status).toBe(409);
+    const edit = { ...update, changes: { e_1: '受付完了' }, append_template: 'okr', values: { t1: '目標' } };
+    expect((await f.post(path + '/content', edit)).status).toBe(201);
+    expect((await f.post(path + '/content', edit)).status).toBe(409);
+    const scene2 = await revisionScene(f.db, f.storage, id, 2);
+    expect(scene2.pages[0].elements[0]).toMatchObject({ id: 'e_1', text: '受付完了' });
+    expect(scene2.pages[1].elements[0]).toMatchObject({ text: '目標' });
+    expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene1);
   });
 
   test('a reservation is idempotent, private and empty until a complete two-page snapshot is committed', async () => {
@@ -452,8 +565,13 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     const f = await fixture({ DIAGRAMS_REALTIME: '1', DIAGRAM_ROOMS: {} });
     const { id } = await f.create({ title: '会議', personal: true, write_mode: 'room' });
     const path = root + '/' + id;
-    const blank = await roomSource(f.db, f.storage, id, 0);
-    expect(blank).toEqual(await roomSource(f.db, f.storage, id, 0));
+    const info = (await (await f.get(path)).json<CreateResult>()).diagram;
+    expect(
+      (await f.post(path + '/content', { base_rev: 0, epoch: info.epoch, expected_updated_at: info.updated_at, append_template: 'flow' }))
+        .status
+    ).toBe(422);
+    const blank = await revisionScene(f.db, f.storage, id, 0);
+    expect(blank).toEqual(await revisionScene(f.db, f.storage, id, 0));
     const { payload, manifest } = await f.stage(id);
     expect((await f.post(path + '/revisions', payload)).status).toBe(409);
     const checkpoint = {
@@ -468,7 +586,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     };
     const published = await commitRoomCheckpoint(f.db, f.storage, checkpoint);
     expect(published.rev).toBe(1);
-    expect(await roomSource(f.db, f.storage, id, 1)).toEqual(scene);
+    expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene);
     const r = await getRevision(f.db, id, 1);
     expect(r?.preview_pending).toBe(1);
     const before = await readManifest(f.storage, r!);

@@ -8,6 +8,7 @@ interface ResolveResponse {
     thumbnail_url?: string | null;
     preview_revision?: number;
     preview_pending?: boolean;
+    render_preview?: boolean;
     rev?: number;
     head?: number;
     last_seen_rev?: number;
@@ -161,10 +162,31 @@ function watcher(doc: Document) {
       const requests = batch.map(({ link }) => ({ id: link.id, rev: link.rev, anchor_id: link.anchor_id }));
       const result = await resolve(requests, controller.signal);
       if (!result || controller.signal.aborted) return;
-      batch.forEach(({ link, elements }, i) => {
-        const item = result.at(i);
-        if (item) for (const element of elements) if (element.isConnected) paint(element, link, item);
+      const pending: number[] = [];
+      const cancelled = () => controller.signal.aborted;
+      function publish(i: number, item: ResolveResponse['items'][number]) {
+        const { link, elements } = batch[i];
+        for (const element of elements) if (element.isConnected) paint(element, link, item);
+      }
+      result.forEach((item, i) => {
+        if (item.render_preview && item.rev) pending.push(i);
+        else if (batch[i]) publish(i, item);
       });
+      // A server-composed scene has no PNG yet. Limit rasterization to one diagram at a time.
+      for (const i of pending) {
+        if (cancelled()) return;
+        if (!batch[i]?.elements.size) continue;
+        let item = result[i];
+        try {
+          const { finishRevisionPreview } = await import('./revision-preview.ts');
+          await finishRevisionPreview(batch[i].link.id, item.rev!, null, controller.signal);
+          item = (await resolve([requests[i]], controller.signal))?.[0] ?? item;
+        } catch (err) {
+          if (cancelled()) return;
+          console.error('図の表示用画像を作成できません', err);
+        }
+        publish(i, item);
+      }
     } catch (e) {
       if (!controller.signal.aborted) console.error('図を読み込めません', e);
     } finally {

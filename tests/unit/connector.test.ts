@@ -96,6 +96,90 @@ function beforeWrite(db: D1Database, pattern: RegExp, change: () => void) {
 }
 
 describe('Tasklog AI connections', () => {
+  it('requires separate diagram consent and checks every diagram against current project access', async () => {
+    const h = await setup();
+    const names = async (client: Awaited<ReturnType<typeof h.connect>>) =>
+      (await client.call('tools/list')).data.result.tools.map((tool: { name: string }) => tool.name) as string[];
+    const both = { diagrams: true, diagramsWrite: true };
+    const disabled = await h.connect(true, true, both);
+    assert.ok(!(await names(disabled)).includes('list_diagrams'));
+    Object.assign(h.env, { DIAGRAMS_MODE: 'single' });
+    const existing = await h.connect(true, true, fullAccess);
+    assert.ok(!(await names(existing)).includes('list_diagrams'));
+    const writeOnly = await h.connect(false, false, { diagramsWrite: true });
+    assert.ok(!(await names(writeOnly)).includes('create_diagram'));
+    const reader = await h.connect(false, false, { diagrams: true });
+    const readerTools = await names(reader);
+    assert.ok(readerTools.includes('list_diagrams'));
+    assert.ok(!readerTools.includes('update_diagram') && !readerTools.includes('create_diagram'));
+    const client = await h.connect(false, false, both);
+    const definition = (await client.call('tools/list')).data.result.tools.find((t: { name: string }) => t.name === 'create_diagram');
+    assert.deepEqual(definition.inputSchema.required.sort(), ['project_id', 'title']);
+    assert.ok(!('personal' in definition.inputSchema.properties) && !('space_id' in definition.inputSchema.properties));
+    const catalog = await reader.tool('list_diagram_templates', { premium: true, limit: 4 });
+    assert.equal(catalog.total, 27);
+    assert.equal(catalog.next_offset, 4);
+    const template = await reader.tool('get_diagram_template', { template: 'okr' });
+    assert.equal(template.id, 'okr');
+    const args = {
+      project_id: 1,
+      title: '次の四半期',
+      template_id: 'okr',
+      values: { [template.fields[0].key]: '初回体験の改善' },
+      request_id: crypto.randomUUID(),
+    };
+    await client.rejected('create_diagram', { ...args, project_id: 2 });
+    await client.rejected('create_diagram', { ...args, personal: true });
+    await client.rejected('list_diagrams', {});
+    await client.rejected('list_diagrams', { project_id: 2 });
+    const saved = await client.tool('create_diagram', args);
+    const diagram = saved.diagram.id as string;
+    assert.equal(saved.diagram.project_id, 1);
+    assert.equal((await client.tool('create_diagram', args)).diagram.id, diagram);
+    await client.rejected('create_diagram', { ...args, title: '別の作成依頼' });
+    assert.equal((await reader.tool('list_diagrams', { project_id: 1 })).items[0].id, diagram);
+    const current = await reader.tool('get_diagram_content', { diagram });
+    assert.equal(current.head, 1);
+    assert.equal(current.pages.length, 1);
+    const target = current.items.find((e: { text?: string }) => e.text === '初回体験の改善');
+    assert.ok(target);
+    const update = {
+      diagram,
+      base_rev: current.head,
+      epoch: current.epoch,
+      expected_updated_at: current.updated_at,
+      changes: { [target.id]: '初回設定の短縮' },
+      append_template: 'kpt',
+      request_id: crypto.randomUUID(),
+    };
+    assert.equal((await client.tool('update_diagram', update)).rev, 2);
+    assert.equal((await client.tool('update_diagram', update)).rev, 2);
+    await client.rejected('update_diagram', { ...update, request_id: crypto.randomUUID() });
+    const result = await reader.tool('get_diagram_content', { diagram });
+    assert.equal(result.pages.length, 2);
+    assert.equal(result.items.find((e: { id: string }) => e.id === target.id).text, '初回設定の短縮');
+    assert.equal((await reader.tool('diagram_revisions', { diagram })).items.length, 2);
+    assert.equal((await reader.tool('get_diagram', { diagram })).diagram.id, diagram);
+    for (const dest of [{ personal: true }, { project_id: 2 }]) {
+      const local = await h.post(
+        '/api/diagrams/compose',
+        { ...dest, title: '共有していない図', template_id: 'kpt' },
+        { ...h.headers, 'Idempotency-Key': crypto.randomUUID() }
+      );
+      assert.equal(local.status, 201);
+      const hidden = local.data.diagram.id;
+      for (const op of ['get_diagram', 'get_diagram_content', 'diagram_revisions']) await client.rejected(op, { diagram: hidden });
+      await client.rejected('update_diagram', {
+        ...update,
+        diagram: hidden,
+        request_id: crypto.randomUUID(),
+        expected_updated_at: local.data.diagram.updated_at,
+      });
+    }
+    assert.equal((await reader.tool('list_diagrams', { project_id: 1 })).items.length, 1);
+    Object.assign(h.env, { DIAGRAMS_MODE: 'off' });
+    assert.ok(!(await names(client)).includes('get_diagram_content'));
+  });
   it('discovers the server, limits clients and requires explicit browser consent and a matching PKCE exchange', async () => {
     const h = await setup();
     const init = await h.post(mcp, { jsonrpc, id: 1, method: 'initialize' }, h.headers);

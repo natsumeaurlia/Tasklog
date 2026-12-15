@@ -8,6 +8,13 @@ import { VERSION } from '../../../spec/version.ts';
 import { inProcessTransport } from '../mcp.ts';
 
 const routes = {
+  'api/diagrams/index.ts': () => import('../diagrams/index.ts'),
+  'api/diagrams/templates/index.ts': () => import('../diagrams/templates/index.ts'),
+  'api/diagrams/templates/[template].ts': () => import('../diagrams/templates/[template].ts'),
+  'api/diagrams/compose.ts': () => import('../diagrams/compose.ts'),
+  'api/diagrams/[id]/index.ts': () => import('../diagrams/[id]/index.ts'),
+  'api/diagrams/[id]/content.ts': () => import('../diagrams/[id]/content.ts'),
+  'api/diagrams/[id]/revisions/index.ts': () => import('../diagrams/[id]/revisions/index.ts'),
   'api/projects/[key]/index.ts': () => import('../projects/[key]/index.ts'),
   'api/projects/[key]/issues/index.ts': () => import('../projects/[key]/issues/index.ts'),
   'api/issues/[key]/index.ts': () => import('../issues/[key]/index.ts'),

@@ -23,7 +23,7 @@ import { modeControls, mountDiagramModes, sceneChanges, type ViewerTarget } from
 import { icon } from '../icons.ts';
 import { isImeComposing } from '../ime.ts';
 import { diagramBoard, diagramRow, diagramScope, dismissDiagramMenus } from '../diagrams/board.ts';
-import { diagramTemplates, diagramFromTemplate, type TemplateName } from '../diagrams/templates.ts';
+import { diagramTemplates, templateById, type TemplateName } from '../../spec/diagrams/templates.ts';
 import { openTemplateLibrary } from '../diagrams/template-library.ts';
 import { paintTemplates } from '../diagrams/template-previews.ts';
 import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
@@ -73,7 +73,22 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const search = new URLSearchParams(location.search);
       const rev = Number(search.get('rev'));
       const atRevision = Number.isSafeInteger(rev) && rev > 0 ? rev : undefined;
-      const detail = await readDiagram(id, atRevision, search.get('archived') === '1');
+      let detail = await readDiagram(id, atRevision, search.get('archived') === '1');
+      const revision = detail.revision;
+      if (stillHere() && detail.capabilities.can_edit && revision?.preview_pending && revision.room_seq === null) {
+        const generate = async () => {
+          const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');
+          await finishRevisionPreview(id, revision.rev, null, signal);
+          if (!options.edit && stillHere()) detail = await readDiagram(id, atRevision);
+        };
+        const rendered = generate().catch(() => {
+          if (stillHere()) toast('原本は保存されています。表示用画像を作成できなかったため、再読み込みしてください。', 'error');
+        });
+        if (!options.edit) {
+          host.innerHTML = '<p role="status">保存済みの図から表示用画像を作成しています。</p>';
+          await rendered;
+        }
+      }
       const pinnedAnchor = search.get('anchor');
       let target: ViewerTarget | undefined;
       if (pinnedAnchor && !options.edit && !detail.diagram.archived_at && detail.revision) {
@@ -285,23 +300,31 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       void mountEditor(createBlankScene(), undefined).catch(displayError);
     };
     host.querySelector<HTMLButtonElement>('button[name="new"]')!.onclick = createBlank;
-    function library(start?: TemplateName) {
+    function library(start?: TemplateName, premiumOnly = false) {
       openTemplateLibrary(host, {
         start,
         useLabel: 'このテンプレートを使う',
         onBlank: createBlank,
-        onUse(key) {
-          const scene = diagramFromTemplate(key);
-          void mountEditor(scene, undefined, scene.pages[0].name).catch(displayError);
+        premiumOnly,
+        destinations: destination,
+        destination: options.project?.name ?? state.projects.find((p) => p.id === saveProjectId)?.name ?? '個人用（自分のみ）',
+        onUse(scene, title, projectId) {
+          saveProjectId = options.project?.id ?? projectId;
+          void mountEditor(scene, undefined, title ?? scene.pages[0].name).catch(displayError);
         },
       });
     }
     host.querySelector<HTMLButtonElement>('[data-templates]')!.onclick = () => library();
-    for (const [key] of diagramTemplates) {
+    for (const [key] of diagramTemplates.slice(0, 5)) {
       const button = host.querySelector<HTMLButtonElement>(`[data-template="${key}"]`);
       if (button) button.onclick = () => library(key);
     }
-    if (!host.querySelector('.diagram-create[hidden]')) paintTemplates(host);
+    if (!host.querySelector('.diagram-create[hidden]')) {
+      paintTemplates(host);
+      const params = new URLSearchParams(location.search);
+      const template = templateById(params.get('template') ?? '');
+      if (template || params.has('templates')) library(template?.[0], params.get('templates') === 'premium');
+    }
     const picker = host.querySelector<HTMLInputElement>('#diagram-open-file')!;
     host.querySelector<HTMLButtonElement>('[data-import]')!.onclick = () => picker.click();
     picker.onchange = () => {
@@ -1236,8 +1259,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         previewJob = previewJob
           .then(async () => {
             if (rev !== newestRequested || !stillHere()) return;
-            const { finishRoomPreview } = await import('../diagrams/room-preview.ts');
-            await finishRoomPreview(roomId, rev, throughSeq, signal);
+            const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');
+            await finishRevisionPreview(roomId, rev, throughSeq, signal);
           })
           .catch((e: unknown) => {
             if (!stillHere()) return;

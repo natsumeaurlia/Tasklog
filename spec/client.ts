@@ -2,6 +2,7 @@
  * Calls an operation of the catalogue with named arguments. The CLI and the MCP tools both go through
  * here, so both accept the same arguments, and both take a name where the API takes an id.
  */
+import { isRequestId } from './idempotency.ts';
 import type { Field, Lookup, Method, Operation } from './types.ts';
 
 export interface ApiRequest {
@@ -11,6 +12,8 @@ export interface ApiRequest {
   query: Record<string, string>;
   /** JSON body, or undefined when the request has none. */
   body?: Record<string, unknown>;
+  /** A stable retry key for diagram creation and edits. */
+  idempotencyKey?: string;
   /** Stops the request, and the wait for its answer, when it aborts. */
   signal?: AbortSignal;
 }
@@ -56,7 +59,7 @@ export interface Argument {
   /** The API field or path parameter the value is sent as. */
   key: string;
   field: Field;
-  in: 'path' | 'query' | 'body';
+  in: 'path' | 'query' | 'body' | 'header';
 }
 
 /** The arguments an operation takes, path parameters first, in the order of the catalogue. */
@@ -72,6 +75,13 @@ export function argumentsOf(op: Operation): Argument[] {
       if (!field.apiOnly) out.push({ name: field.arg ?? key, key, field, in: where });
     }
   }
+  if (op.idempotencyKey)
+    out.push({
+      name: 'request_id',
+      key: 'Idempotency-Key',
+      in: 'header',
+      field: { type: 'string', description: '再試行時は同じ UUID を指定。省略時は自動発行。' },
+    });
   return out;
 }
 
@@ -298,6 +308,7 @@ export async function buildRequest(op: Operation, args: Readonly<Record<string, 
 
   const resolver = createResolver(transport, values);
   let path = op.path;
+  let idempotencyKey: string | undefined;
   const query: Record<string, string> = {};
   const body: Record<string, unknown> = {};
   for (const { name, key, field, in: where } of accepted) {
@@ -309,9 +320,18 @@ export async function buildRequest(op: Operation, args: Readonly<Record<string, 
       if (value === '.' || value === '..') throw new UsageError(`${name} に「.」「..」は指定できません`);
       path = path.replace(`{${key}}`, encodeURIComponent(String(value)));
     } else if (where === 'query') query[key] = Array.isArray(value) ? value.join(',') : String(value);
-    else body[key] = value;
+    else if (where === 'header') {
+      if (!isRequestId(value)) throw new UsageError('request_id には UUID を指定してください');
+      idempotencyKey = value;
+    } else body[key] = value;
   }
-  return { method: op.method, path, query, body: op.body ? body : undefined };
+  return {
+    method: op.method,
+    path,
+    query,
+    body: op.body ? body : undefined,
+    ...(op.idempotencyKey ? { idempotencyKey: idempotencyKey ?? crypto.randomUUID() } : {}),
+  };
 }
 
 /** A copy of the data without the value at a dotted path. */

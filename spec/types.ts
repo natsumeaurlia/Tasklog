@@ -54,6 +54,8 @@ export interface Operation {
   params?: Fields;
   query?: Fields;
   body?: Fields;
+  /** Requires an Idempotency-Key UUID. CLI/MCP may supply request_id or let the client generate one. */
+  idempotencyKey?: boolean;
   /** The CLI command, such as `issue list`. Operations without one are reached with `tasklog api`. */
   cli?: string;
   /** The MCP tool name. Operations without one are not offered as a tool. */

@@ -7,7 +7,7 @@ import { align, arrangeSelection, editPage, makeGroup, transform, type LayoutPla
 import { PageIndex, snapMove } from '../../src/diagrams/editor-geometry.ts';
 import { distributeX, distributeY, flowDown, flowRight, layoutGrid } from '../../src/diagrams/layout.ts';
 import { mindMap } from '../../src/diagrams/layout-mindmap.ts';
-import { diagramFromTemplate } from '../../src/diagrams/templates.ts';
+import { diagramFromTemplate } from '../../spec/diagrams/templates.ts';
 
 function page(...elements: Shape[]): Page {
   return { id: 'p_layout', name: '配置', elements };

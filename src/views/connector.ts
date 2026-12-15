@@ -1,4 +1,4 @@
-import { api, copyText, esc, safeColor, ICONS } from '../api.ts';
+import { api, copyText, esc, safeColor, ICONS, state } from '../api.ts';
 import '../css/connector.css';
 
 const endpoint = '/api/connector/grants';
@@ -43,6 +43,7 @@ function grantCard(grant: Grant) {
   const canWatch = grant.scope.includes('events:subscribe');
   const edits = grant.scope.includes('items:delete') ? '・編集・削除' : '・編集';
   const permissions = ['課題の閲覧' + (grant.scope.includes('tasks:write') ? edits : '')];
+  if (grant.scope.includes('diagrams:read')) permissions.push(grant.scope.includes('diagrams:write') ? '図の閲覧・作成・編集' : '図の閲覧');
   if (grant.scope.includes('content:read')) permissions.push('資料の閲覧' + (grant.scope.includes('content:write') ? edits : ''));
   const projects = grant.projects
     .map((project) => {
@@ -106,6 +107,8 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
         ${scope.includes('tasks:write') ? option('write', '課題と公開コメントの編集', '課題の作成、担当者・確認者の変更、ボールの受け渡し、コメントの投稿ができます。') : ''}
         ${scope.includes('content:read') ? option('content', '資料の閲覧', 'Wiki、ドキュメント、共有ファイルを読めます。') : ''}
         ${scope.includes('content:read') && scope.includes('content:write') ? option('contentWrite', '資料の編集', 'Wiki や文書の作成・更新、ファイルの追加や移動ができます。') : ''}
+        ${scope.includes('diagrams:read') ? option('diagrams', '図とテンプレートの閲覧', '選択したプロジェクトの図と履歴を確認できます。自分が編集できる図では図形と文字も読めます。') : ''}
+        ${scope.includes('diagrams:read') && scope.includes('diagrams:write') ? option('diagramsWrite', '図の作成と編集', 'テンプレートから作成し、単独編集中の図の名前や文字の変更、ページの追加ができます。') : ''}
         ${scope.includes('items:delete') && (scope.includes('tasks:write') || scope.includes('content:write')) ? option('delete', '削除を許可', '編集できる対象を1件ずつ削除できます。課題や Wiki を消すと、そのコメントや添付も消えます。') : ''}
         ${scope.includes('events:subscribe') ? option('events', '通知の購読を許可', '接続後、Dots などに対象と通知条件を一度伝えると、以降は自動で届きます。') : ''}`
         }
@@ -127,6 +130,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
         if (!allowed) box.checked = false;
       };
       enable('contentWrite', checked('content'));
+      enable('diagramsWrite', checked('diagrams'));
       enable('delete', checked('write') || checked('contentWrite'));
       const count = projects.filter((p) => p.checked).length;
       panel.querySelector('#chosen')!.textContent = count + ' 件選択';
@@ -165,6 +169,8 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
               write: selection.has('write'),
               content: selection.has('content'),
               contentWrite: selection.has('contentWrite'),
+              diagrams: selection.has('diagrams'),
+              diagramsWrite: selection.has('diagramsWrite'),
               delete: selection.has('delete'),
               events: selection.has('events'),
             },
@@ -204,6 +210,14 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
           : ''
       }
       ${data.enabled && connected ? `<details class="mt-3"><summary>別のアプリを接続する</summary>${setup}</details>` : ''}
+      ${
+        data.enabled && state.diagramsEnabled
+          ? `<details class="mt-3"><summary>AI で図を作るには</summary>
+        <p>接続時に保存先のプロジェクトを選び、「図とテンプレートの閲覧」と「図の作成と編集」を許可します。以前の接続に権限を加えるには再接続してください。</p>
+        <p>依頼例　「次の四半期の目標」という図を OKR 計画のテンプレートから作って。目標は「初回登録を簡単にする」。編集リンクも教えて。</p>
+        <p>共同編集中の図は確定版を読めます。個人用の図は共有されません。</p></details>`
+          : ''
+      }
       <details class="mt-3"><summary>スマホから Dots に頼むには</summary>
         <p>Web 版で接続した後、スマホで Dots を開き、Tasklog を利用できることを確認します。</p>
         <p>「今週が期限の自分のタスクを見せて」<br>「金曜までに見積書を送るタスクを作って」<br>「自分がボールを持っている課題を見せて」<br>「最新の議事録を Wiki にまとめて」</p>

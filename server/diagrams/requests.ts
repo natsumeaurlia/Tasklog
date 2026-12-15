@@ -1,10 +1,10 @@
+import { isRequestId } from '../../spec/idempotency.ts';
 import { DiagramError, invalid, mismatchedRequest } from './errors.ts';
 import { sha256 } from './storage.ts';
 
 export function requestId(request: Request) {
   const key = request.headers.get('Idempotency-Key');
-  if (!key || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(key))
-    return invalid('Idempotency-Key に UUID を指定してください');
+  if (!isRequestId(key)) return invalid('Idempotency-Key に UUID を指定してください');
   return key.toLowerCase();
 }
 

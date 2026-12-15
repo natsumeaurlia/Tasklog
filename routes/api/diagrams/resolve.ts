@@ -143,6 +143,7 @@ export const POST = defineHandler(async (c) => {
       thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : (previous?.thumbnails.get(page.pageId) ?? null),
       preview_revision: previousUrl ? previous?.rev : undefined,
       preview_pending: !!revision.preview_pending,
+      render_preview: revision.preview_pending && revision.room_seq === null && access.canEdit ? true : undefined,
       world_bounds: page.worldBounds,
       pixel_width: page.pixelWidth,
       pixel_height: page.pixelHeight,

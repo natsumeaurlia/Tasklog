@@ -33,7 +33,6 @@ import type { LayoutAction, PanelEvents } from './editor-panel.ts';
 import { editorHistory } from './history.ts';
 import type { EditorState } from './history.ts';
 import { openTemplateLibrary } from './template-library.ts';
-import { diagramFromTemplate } from './templates.ts';
 import './editor.css';
 
 export interface EditorOptions {
@@ -390,14 +389,14 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
         const empty = !page.elements.length;
         openTemplateLibrary(host, {
           useLabel: empty ? 'このページに追加' : '新しいページに追加',
-          onUse(key) {
+          onUse(template) {
             if (readOnly || signal.aborted) return;
             const current = canvas.index.page;
             if (current.id !== page.id || (empty && current.elements.length)) {
               panel.notify('編集中のページが変わりました。テンプレートを選び直してください。');
               return;
             }
-            const next = diagramFromTemplate(key).pages[0];
+            const next = template.pages[0];
             // Preserve the blank page's identity so links and other room participants stay on it.
             if (empty) {
               if (commitPage({ ...current, elements: next.elements }, [])) fit();
