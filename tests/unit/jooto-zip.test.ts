@@ -184,6 +184,30 @@ describe('openExport: ZIP', () => {
     await archive.close();
   });
 
+  it('limits the README preview for ZIPs and folders without splitting a UTF-8 character', async () => {
+    const name = 'README.txt';
+    const data = '見'.repeat(30000) + 'END';
+    const dir = fs.mkdtempSync(path.join(scratch, 'preview-'));
+    fs.writeFileSync(path.join(dir, name), data);
+    for (const archive of [await zipOf([{ name, data }]), await zipOf([{ name, data, method: 0 }]), await openExport(dir)]) {
+      try {
+        const preview = await archive.readme();
+        assert.ok(preview && Buffer.byteLength(preview) < 66_000);
+        assert.ok(preview.startsWith('見') && !preview.includes('END') && !preview.includes('�'));
+        assert.match(preview, /先頭 64 KiB/);
+      } finally {
+        await archive.close();
+      }
+    }
+    const exact = 'z'.repeat(64 * 1024);
+    const small = await zipOf([{ name, data: exact }]);
+    try {
+      assert.equal(await small.readme(), exact);
+    } finally {
+      await small.close();
+    }
+  });
+
   it('copies export.sqlite out under a fixed name and removes it on close', async () => {
     const archive = await zipOf([
       { name: 'README.txt', data: 'お読みください' },

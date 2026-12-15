@@ -1,5 +1,5 @@
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, open, readdir, readFile, realpath, rm, stat, statfs } from 'node:fs/promises';
+import { mkdtemp, open, readdir, realpath, rm, stat, statfs } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,7 +19,7 @@ export interface ExportEntry {
 export interface ExportArchive {
   /** A path to `export.sqlite` on disk. From a ZIP it is copied to a temporary folder that `close` removes. */
   sqlitePath(): Promise<string>;
-  /** The text of `README.txt`, or null when the export has none. */
+  /** A bounded preview of `README.txt`, or null when the export has none. */
   readme(): Promise<string | null>;
   entries(): ExportEntry[];
   /** The bytes of a file from `start` up to `end` (not included); the whole file by default. */
@@ -211,6 +211,18 @@ export function findByName(entries: readonly ExportEntry[], names: readonly stri
 
 const README_NAMES = ['README.txt', 'README.ja.txt', 'README.en.txt'];
 
+const README_PREVIEW_BYTES = 64 * 1024;
+
+async function readmePreview(archive: ExportArchive, entries: readonly ExportEntry[]): Promise<string | null> {
+  const entry = findByName(entries, README_NAMES);
+  if (!entry) return null;
+  const bytes = await archive.read(entry.path, 0, README_PREVIEW_BYTES + 1);
+  if (bytes.length <= README_PREVIEW_BYTES) return bytes.toString('utf8');
+  // Leave any partial UTF-8 character at the boundary in the decoder.
+  const prefix = new TextDecoder().decode(bytes.subarray(0, README_PREVIEW_BYTES), { stream: true });
+  return `${prefix}\n…（README は先頭 64 KiB のみ表示しています）`;
+}
+
 /** The folders an export keeps its attachment files in: next to its `export.sqlite`. */
 export function attachmentFolders(entries: readonly ExportEntry[]): string[] {
   const root = path.posix.dirname(findByName(entries, ['export.sqlite'])?.path ?? 'export.sqlite');
@@ -355,9 +367,8 @@ class ZipArchive implements ExportArchive {
     return this.extracted;
   }
 
-  async readme(): Promise<string | null> {
-    const entry = findByName(this.list, README_NAMES);
-    return entry ? (await this.read(entry.path)).toString('utf8') : null;
+  readme(): Promise<string | null> {
+    return readmePreview(this, this.list);
   }
 
   async close(): Promise<void> {
@@ -411,9 +422,8 @@ class FolderArchive implements ExportArchive {
     return Promise.resolve(this.resolve(entry.path));
   }
 
-  async readme(): Promise<string | null> {
-    const entry = findByName(this.list, README_NAMES);
-    return entry ? readFile(this.resolve(entry.path), 'utf8') : null;
+  readme(): Promise<string | null> {
+    return readmePreview(this, this.list);
   }
 
   close(): Promise<void> {

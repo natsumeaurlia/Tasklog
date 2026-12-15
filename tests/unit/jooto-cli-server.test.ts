@@ -240,6 +240,24 @@ describe('tasklog import jooto: public API v1', () => {
     assert.equal(JSON.parse((await server.run(cmd)).out).imported.projects[0].state, 'skipped');
   });
 
+  it('retries an upload normally after the server definitively rejected it before saving', async () => {
+    for (const status of [400, 401, 403, 404, 413, 429]) {
+      const server = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+      const cmd = ['--api', '-p', '公開 API', '--target-key', `REFUSED${status}`, '--json'];
+      server.setTap((request, forward) =>
+        new URL(request.url).pathname.endsWith('/files/upload') ? Promise.resolve(new Response(null, { status })) : forward()
+      );
+      await assert.rejects(server.run(cmd), (err) => err instanceof ApiError && err.status === status);
+      server.setTap((_request, forward) => forward());
+      const done = await server.run(cmd);
+      assert.equal(JSON.parse(done.out).imported.projects[0].attachments.sent, 1);
+      assert.deepEqual(
+        server.seen.filter((r) => r.method === 'POST').map((r) => r.path),
+        [`/api/projects/REFUSED${status}/files/upload`]
+      );
+    }
+  });
+
   it('does not repeat an upload that may still be in flight, and reconciles a late success', async () => {
     const server = await tasklog({ jootoFetch: jootoApiFixture().fetch });
     const cmd = ['--api', '-p', '公開 API', '--target-key', 'SLOW', '--json'];

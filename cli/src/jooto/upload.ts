@@ -125,6 +125,8 @@ async function upload(target: Target, issueId: number, attachment: AttachmentToS
     { method: 'POST', body: form, signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) },
     { sameOriginOnly: true }
   );
+  // Tasklog rejects these requests before persisting the attachment. Keep the marker for a timeout or an unknown outcome.
+  if ([400, 401, 403, 404, 413, 429].includes(res.status)) target.record.rejectUpload(target.entry, attachment.source_key);
   const text = await res.text();
   const data = parseJson(text);
   if (!res.ok) {

@@ -196,6 +196,13 @@ export class ImportRecord {
     }
   }
 
+  rejectUpload(entry: string, sourceKey: string): void {
+    const current = this.get(entry);
+    if (!current?.uploading?.includes(sourceKey)) return;
+    current.uploading = current.uploading.filter((key) => key !== sourceKey);
+    this.save();
+  }
+
   /** Records attachments already found on the server in one atomic write. */
   recordAttachments(entry: string, pairs: readonly [sourceKey: string, id: number][]): void {
     if (pairs.length === 0) return;
