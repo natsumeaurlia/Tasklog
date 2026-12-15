@@ -423,6 +423,7 @@ const SECTIONS = [
       list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'sender_name', 'created_at'),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
+      description: '自分宛ての通知は既読でも成功する。他の人宛ての通知や存在しない ID には 404 を返す。',
       params: { notification: id('お知らせ') },
       cli: 'notification read',
       tool: 'mark_notification_read',
