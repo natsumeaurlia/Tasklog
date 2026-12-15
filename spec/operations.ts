@@ -1051,7 +1051,7 @@ const SECTIONS = [
       list: ls('repos', 'id', 'owner', 'repo', 'default_branch', 'auto_close_issues', 'has_token', 'has_webhook_secret'),
     }),
     pj('POST', 'repos.create', '/git/repos', 'プロジェクトに GitHub リポジトリを連携する', {
-      description: '1つのプロジェクトに複数のリポジトリを、また同じリポジトリを複数のプロジェクトに連携できる。',
+      description: '同じリポジトリを複数のプロジェクトに連携できる。同一プロジェクトへの再登録は大文字小文字を区別せず 409 を返す。',
       body: {
         full_name: str('owner/repo 形式、または GitHub の URL', { arg: 'repository', positional: true }),
         owner: str('リポジトリのオーナー（full_name の代わりに owner と repo で指定する場合）', { apiOnly: true }),
