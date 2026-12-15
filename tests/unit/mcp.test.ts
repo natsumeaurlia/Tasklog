@@ -1,6 +1,7 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import type { ApiRequest, Transport } from '../../spec/client.ts';
+import { EMOJI } from '../../spec/comment-reactions.ts';
 import { createMcpServer, listTools } from '../../spec/mcp.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
 
@@ -33,6 +34,13 @@ function fakeServer(): { transport: Transport; requests: ApiRequest[] } {
     const route = `${request.method} ${request.path}`;
     if (route === 'GET /api/projects/TASK') return Promise.resolve({ status: 200, data: PROJECT });
     if (route === 'GET /api/users') return Promise.resolve({ status: 200, data: { users: USERS } });
+    if (route === 'GET /api/notifications')
+      return Promise.resolve({
+        status: 200,
+        data: { notifications: [{ id: 10, comment_id: 7, reason: 'reaction', reaction: EMOJI.eyes }] },
+      });
+    if (route === 'GET /api/projects/TASK/comment-notifications')
+      return Promise.resolve({ status: 200, data: { notifications: [{ id: 9, comment_id: 7, is_read: 1, my_reaction: EMOJI.eyes }] } });
     if (route === 'GET /api/auth/me') return Promise.resolve({ status: 200, data: { user: { ...USERS[0], api_key: 'pk_secret' } } });
     if (route === 'GET /api/projects/TASK/issues') {
       const issues = [
@@ -207,6 +215,14 @@ describe('MCP server', () => {
 
     const everything = JSON.parse((await call('list_issues', { project: 'TASK', fields: '*' })).text);
     assert.equal(everything.issues[0].id, 5);
+  });
+
+  it('includes the original comment and emoji in default notification results', async () => {
+    const { call } = connect({ toolsets: ['notification'] });
+    const [alert] = JSON.parse((await call('list_notifications', {})).text).notifications;
+    const [card] = JSON.parse((await call('list_comment_notifications', { project: 'TASK', filter: 'read' })).text).notifications;
+    assert.deepEqual([alert.comment_id, alert.reaction], [7, EMOJI.eyes]);
+    assert.deepEqual([card.comment_id, card.my_reaction], [7, EMOJI.eyes]);
   });
 
   it('never hands the API key of the caller to the model', async () => {

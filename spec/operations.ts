@@ -456,7 +456,18 @@ const SECTIONS = [
       },
       cli: 'notification list',
       tool: 'list_notifications',
-      list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'sender_name', 'created_at'),
+      list: ls(
+        'notifications',
+        'id',
+        'is_read',
+        'reason',
+        'issue_key',
+        'issue_summary',
+        'comment_id',
+        'reaction',
+        'sender_name',
+        'created_at'
+      ),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
       params: { notification: id('お知らせ') },
@@ -470,7 +481,7 @@ const SECTIONS = [
     }),
     pj('GET', 'notifications.comments', '/comment-notifications', 'プロジェクト内の自分宛てのコメント通知を取得する', {
       description:
-        'スヌーズ中と本文のない変更履歴は除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。通知IDの降順で返す。',
+        'スヌーズ中、本文のない変更履歴、リアクション通知は除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
       query: {
         filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read'] }),
         before: int('前のページの nextBefore を指定すると、その通知IDより古いものを返す'),
@@ -478,7 +489,18 @@ const SECTIONS = [
       },
       cli: 'notification comments',
       tool: 'list_comment_notifications',
-      list: ls('notifications', 'id', 'is_read', 'issue_key', 'issue_summary', 'sender_name', 'content', 'created_at'),
+      list: ls(
+        'notifications',
+        'id',
+        'is_read',
+        'issue_key',
+        'issue_summary',
+        'comment_id',
+        'my_reaction',
+        'sender_name',
+        'content',
+        'created_at'
+      ),
     }),
     post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
       cli: 'notification read-all',
