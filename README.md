@@ -90,7 +90,7 @@ token : <初回登録用トークン>
   - API キーで呼び出せる REST API（OpenAPI 3.1 の定義と API リファレンスをサーバーが配信）
   - コマンドラインから操作する `tasklog` CLI、AI エージェント向けの MCP サーバー（リモート / 標準入出力）と Agent Skill
 - **AI アシスタント**:
-  - チャット、課題要約、文章レビュー。送信先は Cloudflare Workers AI か、OpenAI 互換の Chat Completions API のどちらかを組織設定で選びます
+  - チャット、課題要約、文章レビュー、[AI 作図](docs/diagrams.md)に対応。管理者が「組織設定 → AIアシスタント」で Cloudflare Workers AI のモデル（既定は Gemma 4 26B A4B）または OpenAI 互換の Chat Completions API を選びます
   - チャットは、プロジェクトの課題（未完了を優先して 60 件）、Wiki（10 ページ）、今日の日付、直近の会話を読んで答えます。会話はプロジェクトごとに分かれます
 - **アカウントとセキュリティ**:
   - 個人 API キー（複数発行、メモ、有効期限、最終利用日時。発行と削除はブラウザーでログインした本人だけ）
@@ -386,7 +386,7 @@ Void がリソース ID を記録した `void.lock.json` が生成された場�
 
 ### `bun run deploy` で運用中の場合
 
-- `npx tasklog-cli@latest deploy` で更新でき、シークレットとダッシュボードで追加した変数は残ります（`WORKERS_AI_MODEL` は同梱の値に戻ります）。
+- `npx tasklog-cli@latest deploy` で更新でき、シークレットとダッシュボードで追加した変数は残ります（`WORKERS_AI_MODEL` は同梱の値に戻ります。組織設定でモデルを明示した場合は、その設定が優先されます）。
 - `email.from` や AI Search などビルドにないバインディングがあると、`tasklog-cli` は Worker を更新せずに止まります。その場合は `bun run deploy` を使います。
 - `tasklog-cli` で更新後に `bun run deploy` へ戻すときは、`void.config.ts` の `cloudflare` に `routes`（カスタムドメインとルート、なければ `[]`）・`workers_dev`・`preview_urls` を書きます（ないと Void が止めます）。
 

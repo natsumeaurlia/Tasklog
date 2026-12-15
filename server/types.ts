@@ -449,6 +449,7 @@ export interface OrgSettingsRow {
   ai_api_url: string | null;
   ai_api_key: string | null;
   ai_model: string | null;
+  workers_ai_model: string;
   email_provider: string;
   resend_api_key: string | null;
   resend_from: string;

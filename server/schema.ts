@@ -137,6 +137,7 @@ export const orgSettings = sqliteTable('org_settings', {
   sso_userinfo_url: text().default(''),
   resend_from: text().notNull().default(''),
   sso_issuer: text().default(''),
+  workers_ai_model: text().notNull().default(''),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {

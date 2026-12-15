@@ -23,9 +23,10 @@ export const POST = defineHandler(async (c) => {
   const spent = await spendAiRequest(c.env.DB, user.id);
   if (spent) return spent;
   // No project, document or diagram data is needed to generate a preview.
-  const result = await callCloudflareOrExternalLLM(c.env, org, diagramInstructions(kind), prompt, { json: true, maxTokens: 2048 }).catch(
-    () => null
-  );
+  const result = await callCloudflareOrExternalLLM(c.env, org, diagramInstructions(kind, prompt), prompt, {
+    json: true,
+    maxTokens: 2048,
+  }).catch(() => null);
   if (!result?.text) return error('AIに接続できませんでした。時間をおいて再試行してください。', 502, 'AI_UPSTREAM_ERROR');
   const plan = readDiagramPlan(result.text, kind);
   if (!plan)

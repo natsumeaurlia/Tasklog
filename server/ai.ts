@@ -1,3 +1,4 @@
+import { defaultWorkersAiModel, workersAiModels } from '../spec/workers-ai.ts';
 import { asText, error } from './http.ts';
 import { consumeRateLimit, isRateLimited, rateLimitError } from './rate-limit.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
@@ -81,11 +82,12 @@ function chunkProjectKey(chunk: AiSearchChunk): string {
 async function callWorkersAi(
   ai: Env['AI'],
   env: AiEnv,
+  model: string,
   systemPrompt: string,
   userPrompt: string,
   { rag, json, maxTokens }: AiOptions
 ): Promise<LlmOutcome> {
-  const model = env.WORKERS_AI_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+  const preset = workersAiModels.find((m) => m.id === model);
   let ragSnippets = '';
   const query = rag ? rag.query.trim() : '';
   const allowed = new Set((rag?.allowedProjectKeys || []).map((k) => k.toUpperCase()));
@@ -112,7 +114,10 @@ async function callWorkersAi(
   }
 
   const aiRes = (await (ai.run as (m: string, input: Record<string, unknown>) => Promise<unknown>)(model, {
-    ...(maxTokens ? { max_tokens: maxTokens } : {}),
+    // Additional reasoning can consume the entire response budget before any text or JSON is returned.
+    ...(preset?.reasoning === 'off' ? { chat_template_kwargs: { enable_thinking: false } } : {}),
+    ...(preset?.reasoning === 'low' ? { reasoning_effort: 'low' } : {}),
+    ...(maxTokens || preset ? { max_tokens: maxTokens ?? 2048 } : {}),
     ...(json ? { response_format: { type: 'json_object' }, temperature: 0.2 } : {}),
     messages: [
       { role: 'system', content: systemPrompt },
@@ -172,7 +177,15 @@ export async function callCloudflareOrExternalLLM(
 ): Promise<LlmOutcome | null> {
   const backend = aiBackend(env, org);
   if (backend === 'disabled') return { disabled: true };
-  if (backend === 'cloudflare' && env.AI) return callWorkersAi(env.AI, env, systemPrompt, userPrompt, options);
+  if (backend === 'cloudflare' && env.AI)
+    return callWorkersAi(
+      env.AI,
+      env,
+      org?.workers_ai_model || env.WORKERS_AI_MODEL || defaultWorkersAiModel,
+      systemPrompt,
+      userPrompt,
+      options
+    );
   if (backend === 'openai' && org) return callChatCompletions(org, systemPrompt, userPrompt, options);
   return null;
 }

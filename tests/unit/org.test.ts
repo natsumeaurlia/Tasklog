@@ -210,6 +210,39 @@ describe('AI assistant settings', () => {
     }
   });
 
+  it('lets only admins choose a tested Workers model while retaining the external model and deployment default', async () => {
+    const runs: { model: string; input: Record<string, unknown> }[] = [];
+    const AI = {
+      run: async (model: string, input: Record<string, unknown>) => {
+        runs.push({ model, input });
+        return { choices: [{ message: { content: '修正案' } }] };
+      },
+    };
+    const { app, patchOrg, asMember, asAdmin } = await orgApp({ AI, WORKERS_AI_MODEL: '@cf/example/custom' });
+    const model = '@cf/google/gemma-4-26b-a4b-it';
+    const get = async () => (await app.request('/api/org', { headers: asAdmin })).data;
+    const ask = async () =>
+      (await app.request('/api/ai/review', { method: 'POST', headers: asMember, body: { text: '校正' } })).data.suggestion;
+    assert.equal((await get()).default_workers_ai_model, '@cf/example/custom');
+    assert.equal((await patchOrg({ workers_ai_model: model }, asMember)).status, 403);
+    assert.equal((await patchOrg({ workers_ai_model: '@cf/unlisted/model' })).status, 400);
+    assert.equal((await patchOrg({ workers_ai_model: model, ai_model: 'other-provider' })).status, 200);
+    assert.equal((await get()).org.workers_ai_model, model);
+    assert.equal(await ask(), '修正案');
+    assert.equal(runs[0].model, model);
+    assert.deepEqual(runs[0].input.chat_template_kwargs, { enable_thinking: false });
+    assert.equal((await patchOrg({ workers_ai_model: '' })).status, 200);
+    assert.equal((await get()).org.ai_model, 'other-provider');
+    assert.equal(await ask(), '修正案');
+    assert.equal(runs[1].model, '@cf/example/custom');
+    assert.equal(runs[1].input.chat_template_kwargs, undefined);
+    assert.equal(runs[1].input.reasoning_effort, undefined);
+    assert.equal((await patchOrg({ workers_ai_model: '@cf/openai/gpt-oss-20b' })).status, 200);
+    assert.equal(await ask(), '修正案');
+    assert.equal(runs[2].input.reasoning_effort, 'low');
+    assert.equal(runs[2].input.chat_template_kwargs, undefined);
+  });
+
   it('uses Workers AI for the cloudflare provider and never falls through to a stored external key', async () => {
     const withoutBinding = await orgApp();
     await withoutBinding.patchOrg({ ai_provider: 'cloudflare', ai_api_key: 'sk-stale', ai_api_url: 'http://127.0.0.1:9/never' });

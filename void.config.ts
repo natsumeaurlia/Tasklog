@@ -1,4 +1,5 @@
 import { defineConfig } from 'void/config';
+import { defaultWorkersAiModel } from './spec/workers-ai.ts';
 
 // The SQLite class belongs to a separate private Worker. A default build has no room resources.
 const roomWorker = process.env.TASKLOG_DIAGRAM_ROOM_WORKER;
@@ -31,7 +32,7 @@ export default defineConfig({
     compatibility_date: '2026-03-27',
     compatibility_flags: ['nodejs_compat'],
     vars: {
-      WORKERS_AI_MODEL: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      WORKERS_AI_MODEL: defaultWorkersAiModel,
     },
   },
   cloudflare: {

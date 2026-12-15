@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import * as diagram from '../../routes/api/ai/diagram.ts';
+import { diagramInstructions } from '../../server/diagrams/ai.ts';
 import { issueApiKey } from '../helpers/memory-db.ts';
 import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -60,6 +61,10 @@ test('AI diagram returns an editable plan only, spends one AI request and never 
   expect(result.headers.get('Cache-Control')).toContain('no-store');
   expect(result.data.plan).toEqual(plan);
   expect(f.calls.length).toBe(1);
+  expect(f.calls[0]).toMatchObject({
+    model: '@cf/google/gemma-4-26b-a4b-it',
+    input: { chat_template_kwargs: { enable_thinking: false }, response_format: { type: 'json_object' } },
+  });
   const { input } = f.calls[0];
   expect(input.messages.map((m) => m.role)).toEqual(['system', 'user']);
   expect(input.messages[1].content).toBe(prompt);
@@ -120,4 +125,10 @@ test('AI diagram shares the hourly assistant budget, even when another AI tool c
   f.sqlite.prepare('UPDATE rate_limits SET count=60 WHERE bucket_key=?').run('ai:user:' + f.member);
   expect((await f.post(body)).status).toBe(429);
   expect(f.calls).toHaveLength(1);
+});
+
+test('architecture guidance keeps the AWS example specific to ECS requests', () => {
+  expect(diagramInstructions('auto', 'AWS の ECS の標準の構成')).toContain('ECS on Fargate');
+  expect(diagramInstructions('architecture', 'Google Cloud で構築するWebサービス')).not.toContain('Fargate');
+  expect(diagramInstructions('flow', 'ECSのリリース手順')).not.toContain('Fargate');
 });

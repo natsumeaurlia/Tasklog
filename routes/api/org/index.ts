@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { defaultWorkersAiModel, workersAiModels } from '../../../spec/workers-ai.ts';
 import { aiAvailable } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAdmin } from '#server/auth.ts';
@@ -118,6 +119,7 @@ const FIELDS: Record<string, { parse: Parser; column?: keyof OrgSettingsRow }> =
   ai_provider: { parse: oneOf('cloudflare', 'openai') },
   ai_api_url: { parse: httpUrl },
   ai_model: { parse: text },
+  workers_ai_model: { parse: oneOf('', ...workersAiModels.map((m) => m.id)) },
   ai_api_key: { parse: secret },
 };
 
@@ -171,7 +173,12 @@ export const GET = defineHandler(async (c) => {
   if (denied) return denied;
   const row = await loadOrg(env.DB);
   if (!row) return error('組織設定が見つかりません', 404);
-  return json({ org: orgView(row), client_ip: getClientIp(request), ai_available: aiAvailable(env, row) });
+  return json({
+    org: orgView(row),
+    client_ip: getClientIp(request),
+    ai_available: aiAvailable(env, row),
+    default_workers_ai_model: env.WORKERS_AI_MODEL || defaultWorkersAiModel,
+  });
 });
 
 export const PATCH = defineHandler(async (c) => {
