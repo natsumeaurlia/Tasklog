@@ -1,0 +1,143 @@
+dialog.tasklog-dialog.diagram-icon-picker {
+  max-width: 800px;
+  max-height: 92dvh;
+}
+.diagram-icon-picker .modal-body {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 22px 14px;
+}
+.diagram-icon-picker .icon-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(190px, 32%);
+  gap: 10px;
+}
+.diagram-icon-picker .icon-search .form-control {
+  min-width: 0;
+  width: 100%;
+}
+.diagram-icon-picker .icon-filters {
+  display: flex;
+  gap: 5px;
+  overflow-x: auto;
+  flex: none;
+}
+.diagram-icon-picker button:is([data-group], .icon-more) {
+  border: 1px solid var(--border, #d5dce6);
+  background: white;
+  color: #3d4960;
+  padding: 7px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.diagram-icon-picker button[aria-pressed='true'] {
+  color: #3b49b7;
+  background: #eef1ff;
+  border-color: #aab3f3;
+  font-weight: 600;
+}
+.diagram-icon-picker :is(.icon-options, footer) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 12px;
+  color: #536177;
+}
+.diagram-icon-picker .icon-options label {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+  cursor: pointer;
+}
+.diagram-icon-picker .icon-results {
+  height: min(46dvh, 435px);
+  min-height: 120px;
+  overflow: auto;
+  padding: 3px;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.diagram-icon-picker .icon-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(105px, 1fr));
+  gap: 8px;
+}
+.diagram-icon-picker .icon-tiles p {
+  grid-column: 1/-1;
+  margin: 35px 0;
+  text-align: center;
+  color: #536177;
+  overflow-wrap: anywhere;
+}
+.diagram-icon-picker .icon-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 10px;
+  background: #fff;
+  color: #374764;
+  border: 1px solid #e0e5ee;
+  border-radius: 9px;
+  height: 92px;
+  padding: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+.diagram-icon-picker .icon-tile span:first-child {
+  font-size: 32px;
+  line-height: 1;
+}
+.diagram-icon-picker .icon-tile span:last-child {
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.diagram-icon-picker .icon-tile:hover,
+.diagram-icon-picker .icon-tile:focus-visible {
+  border-color: #6876d1;
+  background: #f2f5ff;
+  color: #3949ad;
+}
+.diagram-icon-picker button.icon-more:not([hidden]) {
+  display: block;
+  margin: 12px auto;
+}
+.diagram-icon-picker footer {
+  border-top: 1px solid #e0e5ee;
+  padding-top: 10px;
+}
+@media (max-width: 540px) {
+  .diagram-icon-picker .modal-body {
+    gap: 10px;
+    padding: 14px 12px;
+  }
+  .diagram-icon-picker .icon-search {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+  .diagram-icon-picker .icon-tiles {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .diagram-icon-picker .icon-filters {
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .diagram-icon-picker button[data-group] {
+    padding: 7px 6px;
+    font-size: 12px;
+  }
+  .diagram-icon-picker .icon-tile {
+    height: 81px;
+  }
+}

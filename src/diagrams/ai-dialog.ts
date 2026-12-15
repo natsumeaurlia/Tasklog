@@ -4,6 +4,7 @@ import { attachImeGuard, isImeComposing } from '../ime.ts';
 import { diagramKinds, diagramPromptLimit, type DiagramPlan, type DiagramPrompt } from '../../spec/diagrams/ai-plan.ts';
 import type { Scene } from '../../spec/diagrams/scene.ts';
 import { diagramFromTemplate } from '../../spec/diagrams/templates.ts';
+import { prepareIcons } from './icon-fonts.ts';
 import { openDiagramPanel } from './dialog.ts';
 import { drawTemplate } from './template-previews.ts';
 import './ai-dialog.css';
@@ -55,6 +56,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
         <div class="generator-count"><small></small></div>
         <div class="generator-examples"><span>入力例</span>
           ${(ai ? diagramKinds : (['flow'] as const)).map((kind) => `<button type="button" data-example="${kind}">${ai ? formats[kind][1] : '問い合わせ対応'}</button>`).join('')}
+          ${ai ? '<button type="button" data-example="ecs">AWS ECS</button>' : ''}
         </div>
         ${
           ai
@@ -80,7 +82,10 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
         <ol class="generator-connections" aria-label="図形のつながり" hidden></ol>
         <div class="generator-loading" hidden><div class="diagram-spinner" aria-hidden="true"></div><strong>図案を生成しています</strong></div>
       </div>
-      <p role="status" aria-live="polite">図案を確認してから作成できます。</p>
+      <div class="generator-options">
+        <p role="status" aria-live="polite">図案を確認してから作成できます。</p>
+        <label hidden><input type="checkbox" checked> アイコンを表示</label>
+      </div>
       <footer>
         <label>保存先<span data-destination>${esc(options.destination)}</span></label>
         <button type="button" class="btn btn-primary" data-use disabled>作成して編集${icon('arrowRight')}</button>
@@ -95,6 +100,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
     const count = form.querySelector('small')!;
     const preview = panel.querySelector<HTMLElement>('.generator-preview')!;
     const status = preview.querySelector<HTMLElement>('[role=status]')!;
+    const icons = preview.querySelector<HTMLInputElement>('[type=checkbox]')!;
     const loading = preview.querySelector<HTMLElement>('.generator-loading')!;
     const canvas = preview.querySelector('canvas')!;
     const use = preview.querySelector<HTMLButtonElement>('[data-use]')!;
@@ -200,8 +206,9 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
     }
     for (const button of form.querySelectorAll<HTMLButtonElement>('[data-example]')) {
       button.onclick = () => {
-        const kind = button.dataset.example as DiagramPlan['kind'];
-        input.value = ai ? formats[kind][2] : example;
+        const ecs = button.dataset.example === 'ecs';
+        const kind = ecs ? 'architecture' : (button.dataset.example as DiagramPlan['kind']);
+        input.value = ecs ? 'AWS の ECS の標準の構成' : ai ? formats[kind][2] : example;
         if (select) select.value = kind;
         if (!result) sample();
         changed();
@@ -225,7 +232,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
       const source = current();
       if (controls.disabled || !source.prompt) return;
       controls.disabled = true;
-      toggle.disabled = zoom.disabled = true;
+      icons.disabled = toggle.disabled = zoom.disabled = true;
       error.hidden = true;
       loading.hidden = false;
       preview.setAttribute('aria-busy', 'true');
@@ -238,9 +245,19 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
           ? (await api('/api/ai/diagram', { method: 'POST', body: source, signal: controller.signal })).plan
           : planFromSteps(source.prompt);
         if (!active()) return;
-        const scene = sceneFromPlan(plan);
-        paint(scene, plan.kind, plan);
-        result = { scene, source };
+        const decorated = sceneFromPlan(plan);
+        const hasIcons = decorated.pages[0].elements.some((e) => e.kind === 'rect' && e.icon);
+        if (hasIcons) await prepareIcons(decorated.pages[0]);
+        if (!active()) return;
+        icons.closest('label')!.hidden = !hasIcons;
+        // This toggle only changes local presentation, even when the prompt has been edited.
+        const showResult = () => {
+          const scene = hasIcons && !icons.checked ? sceneFromPlan(plan, false) : decorated;
+          paint(scene, plan.kind, plan);
+          result = { scene, source };
+        };
+        icons.onchange = showResult;
+        showResult();
         if (preview.getBoundingClientRect().top > form.getBoundingClientRect().top) preview.scrollIntoView({ block: 'nearest' });
       } catch (err) {
         if (!active()) return;
@@ -251,7 +268,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
         loading.hidden = true;
         preview.setAttribute('aria-busy', 'false');
         controls.disabled = false;
-        toggle.disabled = zoom.disabled = false;
+        icons.disabled = toggle.disabled = zoom.disabled = false;
         update();
       }
     }

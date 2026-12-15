@@ -20,6 +20,11 @@ export const within = ([x, y, w, h]: Box, [a, b]: Point) => x <= a && a <= x + w
 export const overlaps = ([x, y, w, h]: Box, [a, b, c, d]: Box) => x <= a + c && x + w >= a && y <= b + d && y + h >= b;
 export const translateBox = ([x, y, w, h]: Box, [dx, dy]: Point): Box => [x + dx, y + dy, w, h];
 
+export function iconBoxes([x, y, w, h]: Box, label: boolean, fontSize: number): { glyph: Box; caption: Box } {
+  const captionHeight = label ? Math.min(h * 0.66, Math.max(fontSize * 1.5, h - 50)) : 0;
+  return { glyph: [x, y, w, h - captionHeight], caption: [x, y + h - captionHeight, w, captionHeight] };
+}
+
 export function union(boxes: Iterable<Box>): Box {
   let x = Infinity,
     y = Infinity,

@@ -16,6 +16,7 @@ import {
   Group,
   Hand,
   Image,
+  Shapes,
   LayoutTemplate,
   Lock,
   LockOpen,
@@ -55,6 +56,9 @@ type Action =
   | 'group'
   | 'ungroup'
   | 'image'
+  | 'icon'
+  | 'changeIcon'
+  | 'removeIcon'
   | 'templates'
   | 'addPage'
   | 'duplicatePage'
@@ -211,6 +215,10 @@ function propertyFields(ui: UIState, events: PanelEvents, action: (command: Acti
       );
     }
     position.append(numberField('回転 °', shape.rotation ?? 0, -360, 360, (n) => events.geometry(box, n)));
+  }
+  if (single && shape.kind === 'rect') {
+    position.append(action('changeIcon', shape.icon ? 'アイコンを変更' : 'アイコンを付ける'));
+    if (shape.icon) position.append(action('removeIcon', 'アイコンを外す'));
   }
   if (single && shape.kind === 'image') {
     position.append(
@@ -424,6 +432,8 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
   });
   const templates = action('templates', 'テンプレート', LayoutTemplate);
   palette.insertBefore(templates, toolButtons[2].item);
+  const icon = action('icon', 'アイコン', Shapes);
+  palette.insertBefore(icon, toolButtons[2].item);
   const welcome = node('div', 'tld-start');
   welcome.append(
     node('strong', '', 'ここから作図を始めましょう'),
@@ -457,7 +467,7 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
       entry.item.hidden = readOnly && !['select', 'hand', 'region'].includes(entry.tool);
       entry.item.setAttribute('aria-pressed', String(entry.tool === tool));
     }
-    undo.hidden = redo.hidden = image.hidden = addPage.hidden = templates.hidden = readOnly;
+    undo.hidden = redo.hidden = image.hidden = icon.hidden = addPage.hidden = templates.hidden = readOnly;
     welcome.hidden = readOnly || !!index.page.elements.length || tool !== 'select' || hasRegion;
     undo.disabled = !ui.canUndo;
     redo.disabled = !ui.canRedo;

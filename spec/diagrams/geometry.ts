@@ -263,10 +263,14 @@ export class RouteGenerations {
 
 /** Label boxes must be identical in the canvas, the revision manifest and a restored room. */
 export function midpoint(points: Point[]): Point {
+  return pointAt(points, 0.5);
+}
+
+function pointAt(points: Point[], position: number): Point {
   const distance = (a: Point, b: Point) => Math.hypot(b[0] - a[0], b[1] - a[1]);
   let length = 0;
   for (let i = 1; i < points.length; i++) length += distance(points[i - 1], points[i]);
-  let remaining = length / 2;
+  let remaining = length * position;
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1],
       b = points[i],
@@ -281,7 +285,7 @@ export function midpoint(points: Point[]): Point {
 }
 
 export function linkLabel(link: Connector, points: Point[]): Box {
-  const [x, y] = midpoint(points);
+  const [x, y] = pointAt(points, link.labelAt ?? 0.5);
   const font = link.style?.fontSize ?? 16;
   const lines = (link.text ?? '').split('\n');
   const width = Math.max(4 * font, Math.min(280, lines.reduce((n, l) => Math.max(n, l.length), 0) * font + 12));

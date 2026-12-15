@@ -72,7 +72,23 @@ export function unpackFrame(buffer: ArrayBuffer, fromClient = false) {
 }
 
 type RecordMap = Y.Map<unknown>;
-const shapeKeys = ['kind', 'box', 'rotation', 'points', 'via', 'from', 'to', 'route', 'assetId', 'alt', 'parentId', 'locked', 'hidden'];
+const shapeKeys = [
+  'kind',
+  'box',
+  'rotation',
+  'points',
+  'via',
+  'from',
+  'to',
+  'route',
+  'labelAt',
+  'icon',
+  'assetId',
+  'alt',
+  'parentId',
+  'locked',
+  'hidden',
+];
 const styleKeys = ['fill', 'stroke', 'width', 'fontSize', 'align'];
 const shapeFields = new Set(['order', 'deleted', 'style', 'text', 'hasText', ...shapeKeys]);
 const pageFields = new Set(['name', 'elements', 'deleted', 'order']);

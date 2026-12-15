@@ -1,9 +1,11 @@
+import { linkLabel } from '../../spec/diagrams/geometry.ts';
 import type { DiagramPlan } from '../../spec/diagrams/ai-plan.ts';
-import { createBlankScene, createId, parseScene, type Box, type Connector, type Shape } from '../../spec/diagrams/scene.ts';
+import { createBlankScene, createId, parseScene, type Box, type Connector, type Shape, type Page } from '../../spec/diagrams/scene.ts';
 import { arrangeSelection } from './editor-commands.ts';
-import { PageIndex } from './editor-geometry.ts';
+import { overlaps, pad, PageIndex } from './editor-geometry.ts';
 import { mindMap } from './layout-mindmap.ts';
-import { flowDown, flowRight } from './layout.ts';
+import { architectureIcon } from './icon-presets.ts';
+import { flow, flowDown } from './layout.ts';
 
 const shades = {
   box: { fill: '#eaf3ff', stroke: '#26568a' },
@@ -23,8 +25,42 @@ function nodeBox(kind: 'rect' | 'diamond' | 'ellipse', label: string): Box {
   return [0, 0, w, Math.max(h, kind === 'diamond' ? 108 : kind === 'ellipse' ? 76 : 64)];
 }
 
+// The center of a trunk often belongs to several outgoing connectors. Pick a clear
+// point on the actual routed line, then keep that fraction when either endpoint moves.
+function placeLabels(page: Page, lines: Connector[]) {
+  const index = new PageIndex(page);
+  const occupied = page.elements.flatMap((node) => ('box' in node ? [pad(node.box, 5)] : []));
+  const paths = lines.map((line) => {
+    const points = index.paths.get(line.id)!;
+    return points.slice(1).map(([x, y], i): Box => {
+      const [a, b] = points[i];
+      return pad([Math.min(x, a), Math.min(y, b), Math.abs(x - a), Math.abs(y - b)], 3);
+    });
+  });
+  for (const [i, line] of lines.entries()) {
+    if (!line.text) continue;
+    const points = index.paths.get(line.id)!;
+    let best = Infinity;
+    let chosen = 0.5;
+    for (let step = 0; step <= 18; step++) {
+      const labelAt = 0.5 + (step % 2 === 1 ? 1 : -1) * Math.ceil(step / 2) * 0.05;
+      const label = linkLabel({ ...line, labelAt }, points);
+      const collisions = occupied.filter((box) => overlaps(box, label)).length;
+      const crossings = paths.filter((segments, j) => j !== i && segments.some((box) => overlaps(box, label))).length;
+      const penalty = collisions * (lines.length + 1) + crossings;
+      if (penalty < best) {
+        chosen = labelAt;
+        best = penalty;
+        if (!penalty) break;
+      }
+    }
+    if (chosen !== 0.5) line.labelAt = chosen;
+    occupied.push(pad(linkLabel(line, points), 5));
+  }
+}
+
 /** Only Tasklog creates elements, styles, endpoints and coordinates. */
-export function sceneFromPlan(plan: DiagramPlan) {
+export function sceneFromPlan(plan: DiagramPlan, withIcons = true) {
   const scene = createBlankScene(plan.title);
   const page = scene.pages[0];
   const ids = new Map(plan.nodes.map((node) => [node.id, createId('e')]));
@@ -37,6 +73,20 @@ export function sceneFromPlan(plan: DiagramPlan) {
     const type = plan.kind === 'flow' ? (shape ?? 'box') : root ? 'root' : parents.has(id) ? 'box' : 'leaf';
     const kind = type === 'decision' ? 'diamond' : type === 'terminal' || (map && root) ? 'ellipse' : 'rect';
     const text = label.replace(/\s+/g, ' ');
+    const preset = withIcons && plan.kind === 'architecture' ? architectureIcon(text) : undefined;
+    if (preset) {
+      const length = Array.from(text).reduce((width, char) => width + (/^[\x20-\x7e]$/.test(char) ? 10 : 16), 0);
+      const w = Math.min(198, Math.max(116, length + 18));
+      const h = 86 + Math.max(0, Math.ceil(length / (w - 16)) - 1) * 21;
+      return {
+        id: ids.get(id)!,
+        kind: 'rect',
+        text,
+        icon: preset.key,
+        box: [0, 0, w, h],
+        style: { fill: '#ffffff', stroke: preset.color ?? shades[type].stroke, width: 1.5, fontSize: 16 },
+      };
+    }
     return { id: ids.get(id)!, kind, text, box: nodeBox(kind, text), style: { ...shades[type], fontSize: 16 } };
   });
   const lines = plan.edges.map(({ from, to, label }): Connector => ({
@@ -50,7 +100,9 @@ export function sceneFromPlan(plan: DiagramPlan) {
     style: { stroke: '#516683', fontSize: 14 },
   }));
   page.elements = [...lines, ...nodes];
-  const arranged = arrangeSelection(new PageIndex(page), [...ids.values()], map ? mindMap : horizontal ? flowRight : flowDown);
+  const spacing = Math.max(60, ...lines.map((line) => (line.text ? linkLabel(line, [])[2] + 42 : 0)));
+  const layout = map ? mindMap : horizontal ? flow(0, spacing, 52) : flowDown;
+  const arranged = arrangeSelection(new PageIndex(page), [...ids.values()], layout);
   const boxes = new Map(arranged.elements.filter((n) => 'box' in n).map((n) => [n.id, n.box]));
   for (const line of lines) {
     if (!('id' in line.from && 'id' in line.to)) continue;
@@ -59,11 +111,14 @@ export function sceneFromPlan(plan: DiagramPlan) {
     if (map && tx < x) {
       line.from.port = 'left';
       line.to.port = 'right';
+    } else if (plan.kind === 'architecture' && tx > x && Math.abs(ty - y) > 64) {
+      line.from.port = ty < y ? 'top' : 'bottom';
     } else if (!map && (horizontal ? tx <= x : ty <= y)) {
       // Return paths run outside the forward flow.
       line.from.port = line.to.port = horizontal ? (y <= ty ? 'top' : 'bottom') : tx > x ? 'left' : 'right';
     }
   }
+  if (plan.kind === 'architecture' && lines.some((line) => line.text)) placeLabels(arranged, lines);
   scene.pages[0] = arranged;
   return parseScene(scene);
 }

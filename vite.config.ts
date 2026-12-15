@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
-import { build as viteBuild, defineConfig } from 'vite';
+import { build as viteBuild, defineConfig, type Plugin } from 'vite';
 import { voidPlugin } from 'void';
+import { buildDiagramIcons } from './scripts/diagram-icons.ts';
 
 const persistTo = process.env.TASKLOG_PERSIST_TO;
 
@@ -10,10 +11,21 @@ const build = {
   distribution: releaseId ? 'official' : process.env.NODE_ENV === 'development' ? 'dev' : 'custom',
 };
 
+const diagramIcons: Plugin = {
+  name: 'tasklog-diagram-icons',
+  resolveId(id) {
+    if (id === 'virtual:tasklog-diagram-icons') return '\0' + id;
+  },
+  load(id) {
+    if (id === '\0virtual:tasklog-diagram-icons') return 'export default ' + JSON.stringify(buildDiagramIcons());
+  },
+};
+
 export default defineConfig({
   define: { __TASKLOG_BUILD__: JSON.stringify(build) },
   plugins: [
     voidPlugin(persistTo ? { persistTo } : {}),
+    diagramIcons,
     {
       name: 'tasklog-drawio-editor',
       apply: 'build',
@@ -23,6 +35,7 @@ export default defineConfig({
         // the SPA graph changes the common chunks an ordinary issue downloads.
         const built = await viteBuild({
           configFile: false,
+          plugins: [diagramIcons],
           publicDir: false,
           logLevel: 'warn',
           build: {

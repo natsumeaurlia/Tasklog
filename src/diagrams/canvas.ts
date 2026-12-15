@@ -3,6 +3,7 @@ import type { Box, Page, Point, Shape } from '../../spec/diagrams/scene.ts';
 import { center, clampZoom, distance, PageIndex, ports, rotate, simplePath, zoomAt } from './editor-geometry.ts';
 import type { BoxShape, Snap, View } from './editor-geometry.ts';
 import { imagePool, labelFont, paint, renderPreview, trace } from './editor-paint.ts';
+import { prepareIcons } from './icon-fonts.ts';
 import type { ImageLoader, Preview } from './editor-paint.ts';
 
 export interface Cursor {
@@ -339,11 +340,23 @@ export function mountCanvas(
     }
   }
 
+  function loadIcons(page: Page) {
+    if (!page.elements.some((e) => e.kind === 'rect' && e.icon)) return;
+    void prepareIcons(page)
+      .then(() => {
+        if (!disposed && index.page === page) invalidate();
+      })
+      .catch(() => {
+        if (!disposed && index.page === page) options.onError('アイコンを読み込めませんでした。通信状況を確認してください。');
+      });
+  }
   function load(page: Page) {
     if (index.page.id !== page.id) images.clear();
     index = new PageIndex(page);
+    loadIcons(page);
     invalidate();
   }
+  loadIcons(initial);
   schedule();
   return {
     get index() {

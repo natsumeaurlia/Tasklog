@@ -97,7 +97,7 @@ export function orderedGraph(...[items, owner, index]: Parameters<LayoutPlan>) {
   return queue;
 }
 
-function flow(axis: 0 | 1): LayoutPlan {
+export function flow(axis: 0 | 1, spacing = levelGap, rowGap = gap): LayoutPlan {
   return (items, owner, index) => {
     const nodes = orderedGraph(items, owner, index);
     const cross = axis === 0 ? 1 : 0;
@@ -111,7 +111,7 @@ function flow(axis: 0 | 1): LayoutPlan {
       start = Math.min(start, item.box[axis]);
       top = Math.min(top, item.box[cross]);
     }
-    const spans = layers.map((layer) => layer.reduce((sum, { box }) => sum + box[cross + 2] + gap, -gap));
+    const spans = layers.map((layer) => layer.reduce((sum, { box }) => sum + box[cross + 2] + rowGap, -rowGap));
     const total = spans.reduce((max, span) => Math.max(max, span), 0);
     for (const [i, layer] of layers.entries()) {
       let cursor = top + (total - spans[i]) / 2;
@@ -119,10 +119,10 @@ function flow(axis: 0 | 1): LayoutPlan {
       for (const { box, delta } of layer) {
         delta[axis] = start - box[axis];
         delta[cross] = cursor - box[cross];
-        cursor += box[cross + 2] + gap;
+        cursor += box[cross + 2] + rowGap;
         width = Math.max(width, box[axis + 2]);
       }
-      start += width + levelGap;
+      start += width + spacing;
     }
   };
 }

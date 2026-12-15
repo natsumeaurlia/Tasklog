@@ -10,6 +10,7 @@ import {
   createShape,
   duplicatePage,
   editPage,
+  iconPlacement,
   insertShape,
   makeGroup,
   noteGrid,
@@ -32,6 +33,7 @@ import { mountPanel, shortcuts } from './editor-panel.ts';
 import type { LayoutAction, PanelEvents } from './editor-panel.ts';
 import { editorHistory } from './history.ts';
 import type { EditorState } from './history.ts';
+import { openIconPicker } from './icon-picker.ts';
 import { openTemplateLibrary } from './template-library.ts';
 import './editor.css';
 
@@ -407,6 +409,59 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
             }
             choose('select');
           },
+        });
+        break;
+      }
+      case 'removeIcon': {
+        if (item?.kind !== 'rect' || !item.icon || selected.length !== 1) return;
+        const next = { ...item };
+        delete next.icon;
+        if (!next.text && !next.style?.width && next.style?.fill === 'transparent') next.style = { ...next.style, width: 2 };
+        commitPage(editPage(page, [next]));
+        break;
+      }
+      case 'icon':
+      case 'changeIcon': {
+        if (!flush()) return panel.notify('文字の変換を確定してからアイコンを選んでください。');
+        const replace = name === 'changeIcon';
+        const pageId = page.id;
+        openIconPicker(signal, replace, (icon, text, color) => {
+          if (readOnly || signal.aborted) return;
+          const current = canvas.index;
+          if (current.page.id !== pageId) return panel.notify('ページが変わりました。アイコンを選び直してください。');
+          if (replace) {
+            const target = item && current.byId.get(item.id);
+            if (
+              target?.kind !== 'rect' ||
+              selected.length !== 1 ||
+              selected[0] !== target.id ||
+              current.locked.has(target.id) ||
+              current.hidden.has(target.id)
+            )
+              return panel.notify('図形が変わりました。対象を選び直してください。');
+            commitPage(editPage(current.page, [{ ...target, icon }]));
+          } else {
+            const box = iconPlacement(current, canvas.toWorld(viewportCenter()), text);
+            const shape: Shape = {
+              id: createId('e'),
+              kind: 'rect',
+              icon,
+              box,
+              text,
+              style: { width: 0, fill: 'transparent', stroke: color ?? '#364b70', fontSize: 14 },
+            };
+            if (commitPage(insertShape(current, shape), [shape.id])) {
+              const [left, top] = canvas.toScreen([box[0], box[1]]);
+              if (
+                left < 0 ||
+                top < 0 ||
+                left + box[2] * canvas.view.zoom > canvas.size[0] ||
+                top + box[3] * canvas.view.zoom > canvas.size[1]
+              )
+                canvas.focus(box);
+            }
+          }
+          choose('select');
         });
         break;
       }

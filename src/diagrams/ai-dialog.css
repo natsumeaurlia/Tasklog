@@ -87,6 +87,27 @@ dialog.tasklog-dialog.diagram-generator {
 .diagram-generator .generator-privacy {
   font-size: 12px;
 }
+.generator-options {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+.generator-options p {
+  margin: 0;
+}
+.diagram-generator .generator-options label:not([hidden]) {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 13px;
+  cursor: pointer;
+}
+.diagram-generator .generator-options label[hidden] {
+  display: none;
+}
 .generator-preview {
   display: flex;
   flex-direction: column;

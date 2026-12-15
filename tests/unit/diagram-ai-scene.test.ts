@@ -3,7 +3,7 @@ import * as v from 'valibot';
 import { diagramPlanSchema, diagramKinds, type DiagramPlan } from '../../spec/diagrams/ai-plan.ts';
 import { isScene, type Connector } from '../../spec/diagrams/scene.ts';
 import { linkLabel } from '../../spec/diagrams/geometry.ts';
-import { PageIndex, overlaps } from '../../src/diagrams/editor-geometry.ts';
+import { iconBoxes, PageIndex, overlaps } from '../../src/diagrams/editor-geometry.ts';
 import { planFromSteps, sceneFromPlan } from '../../src/diagrams/ai-scene.ts';
 
 const tree: DiagramPlan = {
@@ -117,4 +117,56 @@ test('a database reply stays clear of the request and notification labels', () =
   for (const [i, box] of labels.entries()) {
     for (const other of labels.slice(i + 1)) expect(overlaps(box, other)).toBe(false);
   }
+});
+
+test('ECS fan-out and the reverse request keep captions off services, other labels and crossing lines', () => {
+  const plan: DiagramPlan = {
+    kind: 'architecture',
+    title: 'ECS',
+    nodes: ['EC2', 'ECS', 'RDS', 'ELB', 'CloudWatch'].map((label, i) => ({ id: String(i), label })),
+    edges: [
+      { from: '0', to: '1' },
+      { from: '1', to: '2', label: 'DB' },
+      { from: '1', to: '3', label: 'トラフィック' },
+      { from: '3', to: '1', label: 'リクエスト' },
+      { from: '1', to: '4', label: 'ログ' },
+    ],
+  };
+  const page = sceneFromPlan(plan).pages[0];
+  const index = new PageIndex(page);
+  const lines = page.elements.filter((e) => e.kind === 'connector');
+  const nodes = page.elements.filter((e) => e.kind === 'rect');
+  for (const line of lines) {
+    if (!line.text) continue;
+    const label = linkLabel(line, index.paths.get(line.id)!);
+    for (const node of nodes) expect(overlaps(label, node.box)).toBe(false);
+    for (const other of lines) {
+      if (other === line) continue;
+      const path = index.paths.get(other.id)!;
+      if (other.text) expect(overlaps(label, linkLabel(other, path))).toBe(false);
+      for (let i = 1; i < path.length; i++) {
+        const [x, y] = path[i - 1],
+          [tx, ty] = path[i];
+        expect(overlaps(label, [Math.min(x, tx), Math.min(y, ty), Math.abs(tx - x), Math.abs(ty - y)])).toBe(false);
+      }
+    }
+  }
+  expect(nodes.map((n) => n.icon)).toEqual(['mdi:server', 'tabler:packages', 'mdi:database', 'tabler:load-balancer', 'mdi:chart-line']);
+  expect(sceneFromPlan({ ...plan, kind: 'flow' }).pages[0].elements.some((e) => 'icon' in e)).toBe(false);
+});
+
+test('a full-length Japanese service label fits below its icon', () => {
+  const plan: DiagramPlan = {
+    kind: 'architecture',
+    title: '長いサービス名',
+    nodes: [
+      { id: 'a', label: 'ユーザー' },
+      { id: 'b', label: 'リレーショナルデータベース'.padStart(48, 'あ') },
+    ],
+    edges: [{ from: 'a', to: 'b' }],
+  };
+  const shape = sceneFromPlan(plan).pages[0].elements.find((e) => e.kind === 'rect' && e.icon === 'tabler:database');
+  if (shape?.kind !== 'rect') throw new Error('missing database icon');
+  const { caption } = iconBoxes(shape.box, true, 16);
+  expect(Math.floor(caption[3] / (16 * 1.3)) * Math.floor((caption[2] - 10) / 16)).toBeGreaterThanOrEqual(48);
 });

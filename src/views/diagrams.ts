@@ -31,6 +31,7 @@ import { openTemplateLibrary } from '../diagrams/template-library.ts';
 import { paintTemplates } from '../diagrams/template-previews.ts';
 import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
 import '../css/diagrams.css';
+import '../diagrams/icon-fonts.css';
 
 interface Options {
   id?: string;
