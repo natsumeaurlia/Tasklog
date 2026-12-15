@@ -35,6 +35,23 @@ tasklog api /api/projects/TASK/templates
 
 コマンドの一覧は `tasklog --help`、引数とオプションは `tasklog <コマンド> --help` で確認できます。
 
+## Jooto からの移行
+
+旧形式なら CSV 1 つ、新形式ならタスク CSV（チェックリスト付きまたはタスクのみ）1 つと、必要に応じてコメント CSV 1 つを指定します。1 回の取り込みで新しいプロジェクトを作ります。
+
+```bash
+tasklog import jooto tasks.csv comments.csv --target-key SITE --dry-run
+tasklog import jooto tasks.csv comments.csv --target-key SITE --user-map users.json
+```
+
+- `--dry-run` は取り込みを行いません。ログイン済みの場合は Tasklog からユーザーと移行先プロジェクトの情報を取得します。
+- `--user-map` には、例えば `{"name:担当 A": 12, "name:担当 B": null}` のように、Jooto の表示名と Tasklog のユーザー ID の対応を JSON で指定します。`null` は割り当てなしです。メールアドレスを指定すると、スペース管理者による CSV 取り込み時に新規ユーザーがスペースゲストとして招待される場合があります。
+- `-o site.json` を付けると通信せずにポータブル JSON を保存します。プロジェクト設定の「インポート・エクスポート」から JSON を選び、画面でユーザーを割り当ててください。ユーザー ID と `null` の指定はファイルに含まれません。
+- 直接取り込むと、設定ファイルと同じ場所の `imports/` に進捗を記録します。同じ端末で同じ入力と移行先を指定すると取り込み済みのプロジェクトをスキップします。変更分の同期には対応していません。通信が途切れた場合はまず同じコマンドを再実行し、結果を確認できない場合だけ、移行先にプロジェクトが作られていないことを確かめてから `--resend` を使ってください。
+- [組織情報の ZIP](https://tayori.com/q/jooto-closed/detail/1430350/) は実験的な対応です。Node.js 22.13 以降が必要です。想定した SQLite の構成でのみ動作し、実際の ZIP では未検証です。構成が異なる場合は取り込みを中止します。`tasklog import jooto jooto_export.zip --inspect` で端末上で構成を確認できます。出力にはファイル名と README の内容が含まれます。
+
+その他のオプションは `tasklog import jooto --help` で確認できます。
+
 ## MCP サーバー
 
 ```bash

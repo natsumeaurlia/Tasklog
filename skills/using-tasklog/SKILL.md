@@ -64,6 +64,10 @@ tasklog file download 15 -o report.pdf
 # 横断検索、自分のダッシュボード
 tasklog search "決済"
 tasklog dashboard --json
+
+# Jooto の CSV を確認してから、新しいプロジェクトに取り込む
+tasklog import jooto tasks.csv --target-key SITE --dry-run
+tasklog import jooto tasks.csv --target-key SITE
 ```
 
 ## GitHub 連携

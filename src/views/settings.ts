@@ -473,6 +473,19 @@ export async function renderProjectSettings(
               <p class="text-xs text-muted" style="margin:0;">Backlog は株式会社ヌーラボの登録商標です。Tasklog は株式会社ヌーラボと提携・関係するものではありません。</p>
             </div>
           </div>
+
+          <div class="card">
+            <div class="card-header"><span>4. Jooto からの移行（ローカル CLI）</span></div>
+            <div class="card-body">
+              <p class="text-sm text-muted" style="margin-top:0;">Jooto の CSV を手元の端末で変換し、新しいプロジェクトを作ります。リストは状態、タスクは課題になります。チェックリストとコメントも取り込めます。CSV には添付ファイル本体は含まれません。</p>
+              <p class="text-sm text-muted">旧形式は CSV 1 つを指定します。新形式でコメントも移す場合は、タスクの CSV に続けてコメントの CSV を指定してください。</p>
+              <div class="text-xs text-muted" style="margin:8px 0 4px;">先に件数と警告を確認し、JSON を保存して上の「JSONからインポート」で取り込む場合</div>
+              <pre style="margin:0 0 10px;padding:10px;background:#f7f7f7;border:1px solid #e5e5e5;border-radius:4px;font-size:12px;overflow:auto;"><code>tasklog import jooto tasks.csv --dry-run
+tasklog import jooto tasks.csv -o site.json</code></pre>
+              <div class="text-xs text-muted" style="margin:0 0 4px;"><code>tasklog auth login</code> 済みの端末から直接取り込む場合（新形式の例）</div>
+              <pre style="margin:0;padding:10px;background:#f7f7f7;border:1px solid #e5e5e5;border-radius:4px;font-size:12px;overflow:auto;"><code>tasklog import jooto tasks.csv comments.csv --target-key SITE</code></pre>
+            </div>
+          </div>
         </div>
       `;
     }
