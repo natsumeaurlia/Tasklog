@@ -25,13 +25,29 @@ export function validEmail(email: string | undefined): email is string {
 
 export const AVATAR_COLORS = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D6336C', '#E03131', '#E8590C', '#495057'];
 
-/** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 /** Deletes a user. `projects.created_by` is the one reference to users without ON DELETE, so it is cleared first. */
 export async function deleteUserRow(db: D1Database, userId: number): Promise<void> {
   await orm(db).update(projects).set({ created_by: null }).where(eq(projects.created_by, userId));
   await orm(db).delete(users).where(eq(users.id, userId));
 }
 
+/** The bell counts active notifications across all projects the caller can open. */
+export function unreadNotificationsStatement(db: D1Database, user: AuthUser): D1PreparedStatement {
+  const visible = visibleProjects(user, 'n.project_id');
+  return db
+    .prepare(
+      `SELECT COUNT(*) as cnt
+     FROM notifications n
+     LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
+     WHERE n.user_id = ?
+       AND n.is_read = 0
+       AND (n.project_id IS NULL OR ${visible.sql})
+       AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
+    )
+    .bind(user.id, ...visible.params);
+}
+
+/** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 export async function bootstrapResponse({
   request,
   env,
@@ -50,23 +66,11 @@ export async function bootstrapResponse({
   let pendingUsers = 0;
   let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
   if (user) {
-    const visible = visibleProjects(user, 'n.project_id');
     const { email_notifications } = users;
     const mailItem = rawBatchItem(env.DB, db.select({ email_notifications }).from(users).where(eq(users.id, user.id)));
     const cnt = count().as('cnt');
     const pendingItem = user.role === 'admin' && rawBatchItem(env.DB, db.select({ cnt }).from(users).where(eq(users.status, 'pending')));
-    stmts.push(
-      env.DB.prepare(
-        `SELECT COUNT(*) as cnt
-         FROM notifications n
-         LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
-         WHERE n.user_id = ?
-           AND n.is_read = 0
-           AND (n.project_id IS NULL OR ${visible.sql})
-           AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
-      ).bind(user.id, ...visible.params),
-      mailItem.statement
-    );
+    stmts.push(unreadNotificationsStatement(env.DB, user), mailItem.statement);
     if (pendingItem) stmts.push(pendingItem.statement);
     batchRes = await env.DB.batch(stmts);
     const nRow = batchRes[3].results[0] as { cnt: number } | undefined;

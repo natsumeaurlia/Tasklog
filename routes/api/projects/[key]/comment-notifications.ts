@@ -2,6 +2,7 @@ import { defineHandler } from 'void';
 import { error, json } from '#server/http.ts';
 import { visibleCommentsSql } from '#server/issues.ts';
 import { requireProject } from '#server/projects.ts';
+import { unreadNotificationsStatement } from '#server/users.ts';
 
 export const GET = defineHandler(async (c) => {
   const { denied, user, project, role } = await requireProject(c);
@@ -33,7 +34,6 @@ export const GET = defineHandler(async (c) => {
        ${from} WHERE ${scope} AND n.is_read = 0`
   ).bind(user.id, project.id);
   const size = Number(limit);
-  if (size === 0) return json(await counts.first());
 
   // Advancing changes the read set. A cursor keeps skipped and newly arrived cards out of the next page.
   const list = c.env.DB.prepare(
@@ -49,7 +49,13 @@ export const GET = defineHandler(async (c) => {
        WHERE ${scope} AND n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}
        ORDER BY n.id DESC LIMIT ?`
   ).bind(user.id, project.id, filter === 'read' ? 1 : 0, ...(before ? [Number(before)] : []), size + 1);
-  const [totals, rows] = await c.env.DB.batch<Record<string, unknown>>([counts, list]);
+  const [totals, bell, rows] = await c.env.DB.batch<Record<string, unknown>>([
+    counts,
+    unreadNotificationsStatement(c.env.DB, user),
+    ...(size ? [list] : []),
+  ]);
+  const counters = { ...totals.results[0], unreadNotifications: bell.results[0].cnt };
+  if (!size) return json(counters);
   const notifications = rows.results.slice(0, size);
-  return json({ ...totals.results[0], notifications, nextBefore: rows.results.length > size ? notifications[size - 1].id : null });
+  return json({ ...counters, notifications, nextBefore: rows.results.length > size ? notifications[size - 1].id : null });
 });

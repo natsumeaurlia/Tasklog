@@ -31,7 +31,7 @@ type Card = {
   status_color: string | null;
   has_ball: number;
 };
-type Page = { notifications: Card[]; nextBefore: number | null; unreadCount: number; attentionCount: number };
+type Page = { notifications: Card[]; nextBefore: number | null; unreadCount: number; attentionCount: number; unreadNotifications: number };
 
 function reasonLabel(card: Card) {
   if (card.reason === 'mention') return 'メンション';
@@ -62,7 +62,10 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
     const current = ++revision;
     try {
       const counts = await api(`${path}?limit=0`);
-      if (current === revision) showCount(counts.unreadCount);
+      if (current === revision && button.isConnected) {
+        showCount(counts.unreadCount);
+        setUnreadNotifications(counts.unreadNotifications);
+      }
     } catch (err) {
       if (current !== revision) return;
       badge.hidden = true;
@@ -231,6 +234,7 @@ function bindInbox(dialog: HTMLDialogElement, path: string, showCount: (count: n
       before = page.nextBefore;
       unread = page.unreadCount;
       attention = page.attentionCount;
+      setUnreadNotifications(page.unreadNotifications);
       updateCounts();
       draw();
     } catch (err) {

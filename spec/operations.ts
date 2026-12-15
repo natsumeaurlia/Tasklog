@@ -473,7 +473,7 @@ const SECTIONS = [
       query: {
         filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read'] }),
         before: int('前のページの nextBefore を指定すると、その通知IDより古いものを返す'),
-        limit: int('取得件数（既定10、最大20）。0 のときは未読件数と要確認件数だけを返す'),
+        limit: int('取得件数（既定10、最大20）。0 のときはプロジェクト内の未読・要確認件数と、ベルの未読総数だけを返す'),
       },
       cli: 'notification comments',
       tool: 'list_comment_notifications',

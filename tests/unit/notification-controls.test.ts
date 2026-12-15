@@ -73,10 +73,10 @@ describe('smart notification controls', () => {
     await send('TASK-2', '@admin 確認をお願いします');
     await send('TASK-3', 'どちらにしますか？', { ball_holder_id: idOf('admin') });
     await send('TASK-4', 'レビューをお願いします', { reviewer_ids: [idOf('admin')] });
-    await send('TASK-4', '', { priority_id: 4 });
+    assert.equal((await send('TASK-4', '', { due_date: '2030-01-23' })).status, 200);
     await send('WEB-1', '別のプロジェクト');
     const counts = await app.request(`${inboxPath}?limit=0`, { headers });
-    assert.deepEqual(counts.data, { unreadCount: 4, attentionCount: 3 });
+    assert.deepEqual(counts.data, { unreadCount: 4, attentionCount: 3, unreadNotifications: 6 });
     const first = await app.request(`${inboxPath}?filter=attention&limit=2`, { headers });
     const [review, ball] = first.data.notifications;
     assert.equal(review.reason, 'review');
@@ -89,6 +89,7 @@ describe('smart notification controls', () => {
     assert.equal((await post(review.id, 'read')).status, 200);
     await send('TASK-3', '新着');
     const next = await app.request(`${inboxPath}?before=${ball.id}`, { headers });
+    assert.equal(next.data.unreadNotifications, (await app.request('/api/notifications', { headers })).data.unreadCount);
     assert.deepEqual(
       next.data.notifications.map((n: { content: string }) => n.content),
       ['@admin 確認をお願いします', '最初の報告']

@@ -33,6 +33,7 @@ it('keeps skipped cards unread, undoes a read and retries a private reply withou
       return Response.json({
         unreadCount: 2,
         attentionCount: 2,
+        unreadNotifications: 5,
         nextBefore: null,
         notifications: [{ ...card(2), via_connector: 1, content: '**確認** ![remote](https://example.com/test.png)' }, card(1)],
       });
@@ -55,9 +56,10 @@ it('keeps skipped cards unread, undoes a read and retries a private reply withou
       await tick();
     };
     const key = (key: string) => $('dialog').dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }));
-    state.unreadNotifications = 5;
+    state.unreadNotifications = 4;
     mountCommentInbox($('main'), 'TASK');
     await click('#comment-inbox-trigger');
+    assert.equal($('#nav-notif-btn .badge-dot').textContent, '5');
     assert.match($('.inbox-author').textContent, /AI連携/);
     assert.equal($('.md-body strong').textContent, '確認');
     assert.equal(document.querySelector('.md-body img'), null);
