@@ -37,18 +37,50 @@ tasklog api /api/projects/TASK/templates
 
 ## Jooto からの移行
 
-旧形式なら CSV 1 つ、新形式ならタスク CSV（チェックリスト付きまたはタスクのみ）1 つと、必要に応じてコメント CSV 1 つを指定します。1 回の取り込みで新しいプロジェクトを作ります。
+`tasklog import jooto` は Jooto のリストを状態、タスクを課題、ラベルをカテゴリーに変換し、Tasklog に新しいプロジェクトを作ります。まず `--dry-run` で件数、警告、ユーザーの割り当てを確認し、取り込むときは `--dry-run` を外してください。
+
+### CSV
+
+[旧形式](https://tayori.com/q/jooto-help-center/detail/1011225/)は CSV 1 つ、[新形式](https://tayori.com/q/jooto-help-center/detail/1011373/)はタスク CSV（チェックリスト付きまたはタスクのみ）1 つと、必要に応じてコメント CSV 1 つを指定します。UTF-8（BOM あり・なし）と Shift_JIS に対応します。
 
 ```bash
-tasklog import jooto tasks.csv comments.csv --target-key SITE --dry-run
+tasklog import jooto tasks.csv --target-key SITE --dry-run
 tasklog import jooto tasks.csv comments.csv --target-key SITE --user-map users.json
 ```
 
-- `--dry-run` は取り込みを行いません。ログイン済みの場合は Tasklog からユーザーと移行先プロジェクトの情報を取得します。
+CSV に添付ファイル本体はありません。旧形式では項目の完了状態、コメント日時、リスト内の手動の並び順を復元できません。新形式ではリスト名とタスク名が両方一致する最初の課題にコメントを付けます。
+
+### 公開 API v1
+
+[Jooto の API キー](https://www.jooto.com/api/reference/authentication/)を環境変数 `JOOTO_API_KEY` に設定してから実行します。キーは Jooto の [API v1](https://www.jooto.com/api/reference/request/) にだけ送信します。`--api` のときは一覧表示、事前確認、JSON 保存でも Jooto に GET リクエストを送り、[API の利用上限](https://www.jooto.com/api/reference/restriction/)にカウントされます。タスクごとにチェックリストとコメントを取得するため、件数が多いと時間がかかります。
+
+```bash
+tasklog import jooto --api --list-projects
+tasklog import jooto --api -p "サイト改修" --target-key SITE --dry-run
+tasklog import jooto --api -p "サイト改修" --target-key SITE
+```
+
+`-p` は繰り返し指定できます。`--all-projects` でアーカイブ済みを除く全プロジェクトを選び、`--include-archived` を加えるとアーカイブ済みも含めます。アクティビティ履歴、フォロワー、タスクの手動の並び順は移行しません。
+
+### 組織情報の SQLite・ZIP（実験的対応）
+
+[公式の組織情報エクスポート](https://tayori.com/q/jooto-closed/detail/1430350/)の ZIP、展開したフォルダ、または `export.sqlite` を指定できます。SQLite の読み取りには Node.js 22.13 以降が必要です。添付も移す場合は、`export.sqlite` と同じ場所に `attachment/` を残してください。プロジェクトの選び方は API と同じです。
+
+```bash
+tasklog import jooto export.sqlite --inspect
+tasklog import jooto jooto_export.zip --list-projects
+tasklog import jooto export.sqlite -p "サイト改修" --target-key SITE --dry-run
+```
+
+公式ガイドにはファイル構成が記載されていますが、テーブル定義は確認できていません。公開 API の項目に対応するテーブル・列がある合成データで検証しており、実際の SQLite との互換性は未確認です。必要なテーブルや列がない場合は書き込み前に停止します。`--inspect` は端末上で構成を調べます。出力にはファイル名と README の内容が含まれるため、共有前に確認してください。
+
+### 取り込みと再実行
+
+- `--dry-run` は書き込みを行いません。接続設定がある場合は Tasklog からユーザーと移行先プロジェクトの情報を取得します。
 - `--user-map` には、例えば `{"name:担当 A": 12, "name:担当 B": null}` のように、Jooto の表示名と Tasklog のユーザー ID の対応を JSON で指定します。`null` は割り当てなしです。メールアドレスを指定すると、スペース管理者による CSV 取り込み時に新規ユーザーがスペースゲストとして招待される場合があります。
-- `-o site.json` を付けると通信せずにポータブル JSON を保存します。プロジェクト設定の「インポート・エクスポート」から JSON を選び、画面でユーザーを割り当ててください。ユーザー ID と `null` の指定はファイルに含まれません。
+- `-o site.json` を付けると Tasklog には送信せず、ポータブル JSON を保存します。プロジェクト設定の「インポート・エクスポート」から JSON を選び、画面でユーザーを割り当ててください。ユーザー ID と `null` の指定、添付本体はファイルに含まれません。
+- API と組織情報から直接取り込む場合は、添付ファイルも 1 つ 25 MB まで送信します。コメントを除くには `--no-comments`、添付を除くには `--no-attachments` を指定します。
 - 直接取り込むと、設定ファイルと同じ場所の `imports/` に進捗を記録します。同じ端末で同じ入力と移行先を指定すると取り込み済みのプロジェクトをスキップします。変更分の同期には対応していません。通信が途切れた場合はまず同じコマンドを再実行し、結果を確認できない場合だけ、移行先にプロジェクトが作られていないことを確かめてから `--resend` を使ってください。
-- [組織情報の ZIP](https://tayori.com/q/jooto-closed/detail/1430350/) は実験的な対応です。Node.js 22.13 以降が必要です。想定した SQLite の構成でのみ動作し、実際の ZIP では未検証です。構成が異なる場合は取り込みを中止します。`tasklog import jooto jooto_export.zip --inspect` で端末上で構成を確認できます。出力にはファイル名と README の内容が含まれます。
 
 その他のオプションは `tasklog import jooto --help` で確認できます。
 
