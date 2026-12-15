@@ -174,6 +174,21 @@ describe('Tasklog API', () => {
     assert.equal(anonymous.status, 401);
   });
 
+  it('searches audit logs and CSV with a literal term longer than the D1 LIKE limit', async () => {
+    const name = 'Audit_%' + '検索'.repeat(9);
+    const created = await req('/api/projects/MKT/categories', { method: 'POST', body: { name } });
+    assert.equal(created.status, 201);
+
+    const url = `/api/org/audit-logs?q=${encodeURIComponent(name.toLowerCase())}`;
+    const logs = await req(url);
+    assert.equal(logs.status, 200);
+    assert.equal(logs.data.total, 1);
+    assert.ok(logs.data.logs[0].target.includes(name));
+    const csv = await req(`${url}&format=csv`);
+    assert.equal(csv.status, 200);
+    assert.ok(csv.data.includes(name));
+  });
+
   it('dashboard returns projects, myIssues, and activities', async () => {
     const r = await req('/api/dashboard');
     assert.equal(r.status, 200);
