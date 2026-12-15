@@ -138,6 +138,7 @@ interface ApiOptions {
   timeZone: string;
   comments: boolean;
   attachments: boolean;
+  trackProgress?: boolean;
 }
 
 async function readBoard(
@@ -255,16 +256,23 @@ export async function openApiSource(api: JootoApi, options: ApiOptions): Promise
     notes: ['API から移していないもの: アクティビティ（履歴）、フォロー、タスクの手動の並び順'],
     async loadSelected(keys) {
       const users = new Map<number, JUser>();
+      // A retry after an edit to a title or a comment must still find the original import.
+      // The record is scoped by organization, then by board ID and destination key.
+      const organization = options.trackProgress ? await api.organizationId() : undefined;
+      if (options.trackProgress && organization === undefined)
+        meta.warnings.push('Jooto の組織 ID を取得できないため、元のデータが変わると添付の再開ができません');
       const hash = createHash('sha256').update('jooto-api-v1');
       for (const head of heads) {
         const key = `b${head.id}`;
         if (!keys.includes(key)) continue;
         const result = await readBoard(api, head, options, users, sizes);
         cache.set(key, result);
-        hash.update(JSON.stringify(result));
+        if (organization === undefined) hash.update(JSON.stringify(result));
       }
       meta.users = [...users.values()];
-      meta.source.fingerprint = hash.update(JSON.stringify(meta.users)).digest('hex');
+      meta.source.fingerprint = hash
+        .update(organization === undefined ? JSON.stringify(meta.users) : `:organization:${organization}`)
+        .digest('hex');
     },
     async readBoard(key) {
       const result = cache.get(key);

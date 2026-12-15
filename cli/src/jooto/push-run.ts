@@ -21,6 +21,7 @@ export interface Push {
   record: ImportRecord;
   files: JootoSource['files'];
   maxBytes: number;
+  resend: boolean;
 }
 
 /** What one project of a push came to. */
@@ -37,7 +38,7 @@ export interface ProjectOutcome {
 /** Makes the project in one request, with the record at `sending` until the answer tells what was made. */
 async function sendNew(push: Push, prepared: Prepared, entry: string) {
   const { io, record } = push;
-  record.set(entry, { status: 'sending', import_id: prepared.importId, attachments: {} });
+  record.start(entry, prepared.importId, prepared.send);
   io.err(`Tasklog へ送信中: ${prepared.key}（${prepared.project.name}）...`);
   try {
     const result = await sendProject(push.transport, withImportId(prepared.project.bundle, prepared.importId), prepared.links);
@@ -58,7 +59,7 @@ async function sendFiles(push: Push, prepared: Prepared, project: ProjectOutcome
   try {
     sent = await sendAttachments({ ...push, files, project, entry }, prepared.send, (text) => io.err(`${project.project_key}: ${text}`));
   } catch (err) {
-    io.err(`${project.project_key}: 添付ファイルの送信が途中で止まりました。同じコマンドをもう一度実行すると、続きから送ります`);
+    io.err(`${project.project_key}: 添付ファイルの送信が途中で止まりました。同じコマンドをもう一度実行すると、送信状況を確認します`);
     throw err;
   }
   if (sent.found > 0) io.err(`${project.project_key}: 前回送り終えていた添付ファイル ${sent.found} 件は送り直しませんでした`);

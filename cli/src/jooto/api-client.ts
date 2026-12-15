@@ -127,7 +127,17 @@ export function jootoApi(io: Pick<Io, 'env' | 'sleep'>, request: JootoFetch = fe
     }
   }
 
-  return { list, download };
+  // The public schema makes the organization ID optional.
+  async function organizationId(): Promise<number | undefined> {
+    const result = v.safeParse(
+      v.object({ id: v.optional(v.pipe(v.number(), v.safeInteger(), v.minValue(1))) }),
+      await json('organization')
+    );
+    if (!result.success) throw invalid('organization');
+    return result.output.id;
+  }
+
+  return { list, download, organizationId };
 }
 
 export type JootoApi = ReturnType<typeof jootoApi>;

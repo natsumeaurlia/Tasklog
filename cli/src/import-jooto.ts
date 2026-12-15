@@ -419,7 +419,7 @@ async function sendAll(
   }
   for (const warning of plan.warnings) io.err(`警告: ${warning}`);
   userSummary(shownDecisions(plan), importer).forEach((line) => io.err(line));
-  const push = { io, connection, transport, record, files: plan.source.files, maxBytes: options.limits.attachment };
+  const push = { io, connection, transport, record, files: plan.source.files, maxBytes: options.limits.attachment, resend: options.resend };
   const imported: ProjectOutcome[] = [];
   for (const [index, action] of actions.entries()) {
     const planned = plan.prepared[index];
@@ -485,6 +485,7 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
         timeZone: options.timeZone,
         comments: !options.mapping.withoutComments,
         attachments: options.attachments,
+        trackProgress: server !== undefined,
       })
     : await openSource(options.inputs, options.timeZone, deps);
   const sends = options.mode === 'push' || options.mode === 'file+push';

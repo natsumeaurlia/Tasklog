@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import type { AttachmentToSend } from '../../../importers/jooto/to-bundle.ts';
 import { UsageError } from '../../../spec/client.ts';
 import { configPath } from '../config.ts';
 import type { Io } from '../io.ts';
@@ -13,6 +14,10 @@ export interface ProjectRecord {
   status: 'sending' | 'imported' | 'done';
   /** A UUID for one send, used with the project ID to verify the receipt on Home. */
   import_id: string;
+  /** The initial API attachment IDs, targets and metadata as one digest. Other edits do not invalidate a retry. */
+  api_files?: string;
+  /** Uploads without a confirmed response. They may still be committing on the server. */
+  uploading?: string[];
   project?: { id: number; project_key: string };
   /** The attachments sent, by their key in the export, with the id Tasklog gave them. */
   attachments: Record<string, { id: number }>;
@@ -30,6 +35,11 @@ interface RecordFile {
 }
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
+
+export function attachmentPlan(files: readonly AttachmentToSend[]): string {
+  const rows = files.map((f) => JSON.stringify([f.source_key, f.key_id, f.filename, f.size, f.content_type]));
+  return sha256(rows.sort().join('\n'));
+}
 
 /** Whether a process is running. A process of another user answers EPERM, and is running. */
 function running(pid: number): boolean {
@@ -171,12 +181,19 @@ export class ImportRecord {
     this.save();
   }
 
-  /** Records one uploaded attachment and writes the file at once, so stopping mid-run keeps it. */
-  recordAttachment(entry: string, sourceKey: string, id: number): void {
+  start(entry: string, importId: string, files: readonly AttachmentToSend[]): void {
+    const apiFiles = this.data.source.kind === 'jooto:api' ? attachmentPlan(files) : undefined;
+    this.set(entry, { status: 'sending', import_id: importId, attachments: {}, api_files: apiFiles });
+  }
+
+  beginUpload(entry: string, sourceKey: string): void {
     const current = this.get(entry);
-    if (!current) return;
-    current.attachments[sourceKey] = { id };
-    this.save();
+    if (!current) throw new UsageError('添付先の取り込み記録がありません');
+    const pending = (current.uploading ??= []);
+    if (!pending.includes(sourceKey)) {
+      pending.push(sourceKey);
+      this.save();
+    }
   }
 
   /** Records attachments already found on the server in one atomic write. */
@@ -185,6 +202,7 @@ export class ImportRecord {
     const current = this.get(entry);
     if (!current) return;
     for (const [sourceKey, id] of pairs) current.attachments[sourceKey] = { id };
+    if (current.uploading) current.uploading = current.uploading.filter((key) => !Object.hasOwn(current.attachments, key));
     this.save();
   }
 

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { ApiError, send } from '../../../spec/client.ts';
+import { ApiError, UsageError, send } from '../../../spec/client.ts';
 import type { Transport } from '../../../spec/client.ts';
 import type { AttachmentToSend } from '../../../importers/jooto/to-bundle.ts';
 import type { Connection, Io } from '../io.ts';
@@ -41,6 +41,7 @@ interface Target {
   record: ImportRecord;
   entry: string;
   maxBytes: number;
+  resend?: boolean;
 }
 
 /** The issue's id and the attachments it holds, by the key the comparison uses, with their ids. */
@@ -184,6 +185,13 @@ export async function sendAttachments(
     }
   }
   target.record.recordAttachments(target.entry, foundPairs);
+  // A timed-out POST can still commit after this GET. Never race it with a second upload.
+  const pending = target.record.get(target.entry)?.uploading;
+  const uncertain = jobs.find(({ attachment }) => pending?.includes(attachment.source_key));
+  if (uncertain && !target.resend)
+    throw new UsageError(
+      `${uncertain.attachment.filename}: 前回の添付送信の結果が不明です。時間をおいて再実行し、処理中でも送信済みでもないことを確認した場合だけ --resend を指定してください`
+    );
 
   // A failure stops taking new files but lets the one on its way finish, so the record has every file that arrived.
   let next = 0;
@@ -198,7 +206,9 @@ export async function sendAttachments(
           result.tooLarge.push(attachment);
           continue;
         }
-        target.record.recordAttachment(target.entry, attachment.source_key, await upload(target, issueId, attachment, bytes));
+        target.record.beginUpload(target.entry, attachment.source_key);
+        const id = await upload(target, issueId, attachment, bytes);
+        target.record.recordAttachments(target.entry, [[attachment.source_key, id]]);
         result.sent++;
         progress(`添付ファイル ${result.sent + result.found}/${total}`);
       } catch (err) {

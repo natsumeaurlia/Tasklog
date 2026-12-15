@@ -190,6 +190,92 @@ describe('tasklog import jooto: public API v1', () => {
     for (const path of server.recordFiles()) assert.doesNotMatch(fs.readFileSync(path, 'utf8'), /jooto-test-only|sample@example/);
   });
 
+  it('uses the unchanged snapshot for retries when the optional organization ID is absent', async () => {
+    const api = jootoApiFixture((url) => (url.pathname === '/v1/organization' ? Response.json({ name: '名称のみ' }) : undefined));
+    const server = await tasklog({ jootoFetch: api.fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'NOORG', '--json'];
+    const result = await server.run(cmd);
+    assert.match(result.err, /組織 ID/);
+    assert.equal(JSON.parse((await server.run(cmd)).out).imported.projects[0].state, 'skipped');
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+  });
+
+  it('resumes the same API board after edits, without sending a changed attachment plan or crossing organizations', async () => {
+    const api = jootoApiFixture();
+    let version = 0;
+    let organization = 1;
+    const server = await tasklog({
+      jootoFetch: async (url, init) => {
+        const res = await api.fetch(url, init);
+        if (url.pathname === '/v1/organization') return Response.json({ id: organization });
+        if (url.pathname === '/v1/attachments/91' && version === 0) return new Response('tes');
+        if (url.pathname.endsWith('/tasks') && version > 0) {
+          const data = await res.json<{ tasks: { name: string; task_number: number }[] }>();
+          data.tasks[0].name = '更新後';
+          if (version === 1) data.tasks[0].task_number += 100;
+          return Response.json(data);
+        }
+        return res;
+      },
+    });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'APICONT', '--json'];
+    await assert.rejects(server.run(cmd), /attachments\/91/);
+    assert.equal(issuesOf(server.count, 'APICONT'), 2);
+    version = 1;
+    await assert.rejects(server.run(cmd), /添付.*変わ/);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    version = 2;
+    organization = 2;
+    await assert.rejects(server.run(cmd), /既に使われています/);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    organization = 1;
+    const result = await server.run(cmd);
+    assert.equal(JSON.parse(result.out).imported.projects[0].state, 'resumed');
+    assert.equal(
+      server.count("SELECT COUNT(*) AS n FROM attachments a JOIN issues i ON i.id=a.issue_id WHERE i.issue_key='APICONT-102'"),
+      1
+    );
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM issues WHERE issue_key='APICONT-102' AND summary='見積もり'"), 1);
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'APICONT%'"), 1);
+    assert.equal(JSON.parse((await server.run(cmd)).out).imported.projects[0].state, 'skipped');
+  });
+
+  it('does not repeat an upload that may still be in flight, and reconciles a late success', async () => {
+    const server = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'SLOW', '--json'];
+    let finish: (() => Promise<Response>) | undefined;
+    server.setTap(async (request, forward) => {
+      if (!new URL(request.url).pathname.endsWith('/files/upload')) return forward();
+      const delayed = new Request(request.url, { method: 'POST', headers: request.headers, body: await request.arrayBuffer() });
+      finish = () => fetch(delayed);
+      return new Response('still processing', { status: 504 });
+    });
+    await assert.rejects(server.run(cmd), /HTTP 504/);
+    assert.ok(finish);
+    server.setTap((_request, forward) => forward());
+    await assert.rejects(server.run(cmd), /資料\.txt.*--resend/);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    assert.equal((await finish()).status, 201);
+    const done = await server.run(cmd);
+    assert.equal(JSON.parse(done.out).imported.projects[0].attachments.found, 1);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM attachments a JOIN issues i ON i.id=a.issue_id WHERE i.issue_key='SLOW-102'"), 1);
+  });
+
+  it('allows an explicit resend if the ambiguous upload never arrived', async () => {
+    const server = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'RESENT', '--json'];
+    server.setTap((request, forward) =>
+      new URL(request.url).pathname.endsWith('/files/upload') ? Promise.resolve(new Response(null, { status: 502 })) : forward()
+    );
+    await assert.rejects(server.run(cmd), /HTTP 502/);
+    server.setTap((_request, forward) => forward());
+    await assert.rejects(server.run(cmd), /--resend/);
+    const done = await server.run([...cmd, '--resend']);
+    assert.equal(JSON.parse(done.out).imported.projects[0].attachments.sent, 1);
+    assert.equal(server.count("SELECT COUNT(*) AS n FROM projects WHERE project_key LIKE 'RESENT%'"), 1);
+  });
+
   it('writes portable JSON without contacting Tasklog or requesting omitted details', async () => {
     const api = jootoApiFixture();
     const server = await tasklog({ jootoFetch: api.fetch });

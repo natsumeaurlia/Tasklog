@@ -2,6 +2,8 @@ import { ApiError, UsageError, send } from '../../../spec/client.ts';
 import type { Transport } from '../../../spec/client.ts';
 import type { TasklogBundle } from '../../../importers/bundle.ts';
 import { importReceipt } from '../../../importers/receipt.ts';
+import type { AttachmentToSend } from '../../../importers/jooto/to-bundle.ts';
+import { attachmentPlan } from './record.ts';
 import type { ImportRecord } from './record.ts';
 import type { Importer, LinkFields, TasklogUser } from './users.ts';
 
@@ -128,16 +130,21 @@ export async function decideProject(
   entry: string,
   askedKey: string,
   resend: boolean,
-  requestedFiles: readonly { source_key: string }[]
+  requestedFiles: readonly AttachmentToSend[]
 ): Promise<ProjectAction> {
   const recorded = record.get(entry);
+  const verifyResume = (action: ProjectAction): ProjectAction =>
+    action.action === 'resume' && recorded?.api_files && recorded.api_files !== attachmentPlan(requestedFiles)
+      ? stop(`${askedKey}: Jooto の添付一覧または添付先が前回から変わったため再開できません。元の添付と指定オプションを確認してください`)
+      : action;
   if ((recorded?.status === 'done' || recorded?.status === 'imported') && recorded.project) {
     const found = await projectAt(transport, recorded.project.project_key);
     if (found?.id === recorded.project.id) {
       const project = { id: found.id, project_key: found.project_key };
       // A corrected export may supply files that were missing or too large on the first run.
       const pending = requestedFiles.some(({ source_key }) => !Object.hasOwn(recorded.attachments, source_key));
-      return recorded.status === 'done' && !pending ? { action: 'skip', project } : { action: 'resume', project, confirmed: false };
+      if (recorded.status === 'done' && (recorded.api_files || !pending)) return { action: 'skip', project };
+      return verifyResume({ action: 'resume', project, confirmed: false });
     }
     if (!resend)
       return stop(
@@ -146,7 +153,7 @@ export async function decideProject(
   }
   if (recorded?.status === 'sending') {
     const action = await afterCutOff(transport, recorded.import_id, askedKey, resend);
-    if (action !== null) return action;
+    if (action !== null) return verifyResume(action);
   }
   if ((await projectAt(transport, askedKey)) !== null)
     return {
