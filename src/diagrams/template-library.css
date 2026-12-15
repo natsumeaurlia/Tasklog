@@ -393,7 +393,7 @@
   }
 }
 
-.template-results [data-premium-note] {
+.template-results [data-premium-note]:not([hidden]) {
   display: block;
   margin: -4px 0 18px;
   color: var(--text-secondary);
