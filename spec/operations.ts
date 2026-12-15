@@ -885,6 +885,7 @@ const SECTIONS = [
         ),
         notification_id: int('同時に既読・未読を変更する自分のコメント通知ID'),
         if_read_version: int('通知の read_version が一致するときだけ変更する'),
+        undo_id: str('取り消し操作の識別子。通信失敗時の再送に同じ値を指定する'),
         is_read: bool('通知ID指定時の既読状態'),
         if_emoji: str('変更前の応答。未設定なら none', { enum: [...Object.keys(REACTIONS), 'none'] }),
       },

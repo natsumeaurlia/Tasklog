@@ -1,12 +1,12 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { nowSql } from './http.ts';
 import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
-import { insertEach, orm } from './orm.ts';
-import { activities, issueTypes, projects, wikiRevisions, wikis } from './schema.ts';
-import type { Env, ProjectRow, UserRow } from './types.ts';
+import { insertEach, orm, rawBatchItem } from './orm.ts';
+import { activities, issueTypes, projects, users, wikiRevisions, wikis } from './schema.ts';
+import type { Env, ProjectRow } from './types.ts';
 
 export interface ActivityInput {
   projectId: number | null;
@@ -177,6 +177,18 @@ export async function recordActivity(
   return res.meta.last_row_id || null;
 }
 
+// Use the live membership at each delivery boundary, including for internal notes.
+export function recipientAccess(projectId: number | null = null, excludeGuests = false) {
+  return and(
+    excludeGuests ? sql`${users.role} != 'guest'` : undefined,
+    projectId === null
+      ? undefined
+      : sql`(${users.role} = 'admin' OR EXISTS (
+      SELECT 1 FROM project_members pm WHERE pm.project_id = ${projectId} AND pm.user_id = ${users.id}
+      ${excludeGuests ? sql`AND pm.role != 'guest'` : sql``}))`
+  );
+}
+
 export async function notifiableUserIds(
   db: D1Database,
   {
@@ -192,31 +204,15 @@ export async function notifiableUserIds(
 ): Promise<number[]> {
   const named = [...new Set(userIds.filter((id) => id && (notifySenderInApp || id !== senderId)))] as number[];
   if (named.length === 0) return [];
-  // A notification shows the issue's key and summary, so someone who cannot open the project is not told.
-  // Internal notes additionally exclude guest users at both the space and project levels.
-  let accessible: number[];
-  if (projectId === null) {
-    accessible = excludeGuests
-      ? (
-          await db
-            .prepare("SELECT u.id FROM users u WHERE u.id IN (SELECT value FROM json_each(?)) AND u.role != 'guest'")
-            .bind(JSON.stringify(named))
-            .all<{ id: number }>()
-        ).results.map((row) => row.id)
-      : named;
-  } else {
-    const guestClause = excludeGuests ? "AND u.role != 'guest'" : '';
-    const memberGuestClause = excludeGuests ? "AND pm.role != 'guest'" : '';
-    accessible = (
-      await db
-        .prepare(
-          `SELECT u.id FROM users u WHERE u.id IN (SELECT value FROM json_each(?)) ${guestClause} AND (u.role = 'admin'
-             OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ? AND pm.user_id = u.id ${memberGuestClause}))`
-        )
-        .bind(JSON.stringify(named), projectId)
-        .all<{ id: number }>()
-    ).results.map((row) => row.id);
-  }
+  const access = recipientAccess(projectId, excludeGuests);
+  const accessible = access
+    ? (
+        await orm(db)
+          .select({ id: users.id })
+          .from(users)
+          .where(and(sql`${users.id} IN (SELECT value FROM json_each(${JSON.stringify(named)}))`, access))
+      ).map((row) => row.id)
+    : named;
   return filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
 }
 
@@ -313,16 +309,24 @@ export async function emailNotifiedUsers(
   if (mailRecipients.length === 0) return [];
 
   const sendJob = (async () => {
-    const [{ results: activeRecipients }, org] = await env.DB.batch([
-      env.DB.prepare(
-        `SELECT id, email, email_notifications FROM users
-         WHERE id IN (SELECT value FROM json_each(?)) AND status = 'active'`
-      ).bind(JSON.stringify(mailRecipients)),
-      env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
-    ]);
+    const active = rawBatchItem(
+      env.DB,
+      orm(env.DB)
+        .select({ id: users.id, email: users.email, email_notifications: users.email_notifications })
+        .from(users)
+        .where(
+          and(
+            sql`${users.id} IN (SELECT value FROM json_each(${JSON.stringify(mailRecipients)}))`,
+            eq(users.status, 'active'),
+            recipientAccess(input.projectId, input.excludeGuests)
+          )
+        )
+    );
+    const [activeRecipients, org] = await env.DB.batch([active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
     return Promise.all(
-      (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[])
+      active
+        .rows(activeRecipients)
         .filter((u) => u.email && u.email_notifications !== 0)
         .map(async (u) => ({
           userId: u.id,

@@ -169,7 +169,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   let filter: Filter = 'unread';
   let cards: Card[] = [];
   let before: number | null = null;
-  let last: { card: Card; changed: boolean; sent?: Reaction } | null = null;
+  let last: { card: Card; changed: boolean; sent?: Reaction; undoId?: string } | null = null;
   let selected: Reaction | undefined;
   let unread = 0;
   let attention = 0;
@@ -424,11 +424,13 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     try {
       if (last.changed) {
         const { card, sent } = last;
+        last.undoId ??= crypto.getRandomValues(new Uint32Array(4)).join('-');
         const saved = await saveReaction(card.issue_key, card.comment_id, sent ? (card.my_reaction ?? 'none') : 'keep', {
           notification_id: card.id,
           is_read: Boolean(card.is_read),
           if_emoji: sent,
           if_read_version: card.read_version,
+          undo_id: last.undoId,
         });
         card.read_version = saved.read_version;
         await refresh();

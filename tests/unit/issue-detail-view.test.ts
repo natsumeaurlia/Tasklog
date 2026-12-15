@@ -227,6 +227,42 @@ describe('the issue detail view', () => {
     );
   });
 
+  it('keeps the last saved response when a later choice fails during a delayed reload', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec("INSERT INTO issue_comments (issue_id, content) SELECT id, '確認中のコメント' FROM issues WHERE issue_key = 'TASK-1'");
+      },
+      async (main) => {
+        const bar = () => main.querySelector('.comment-item > .comment-reactions')!;
+        const original = bar();
+        const fetch = globalThis.fetch;
+        const held = Promise.withResolvers<void>();
+        let writes = 0;
+        globalThis.fetch = (async (url: string, init: RequestInit) => {
+          if (init.method === 'POST') {
+            writes++;
+            return writes === 1 ? Response.json({ ok: true }) : Response.json({ error: '保存失敗' }, { status: 503 });
+          }
+          const response = await fetch(url, init);
+          await held.promise;
+          return response;
+        }) as typeof fetch;
+        main.querySelector('button#cm-sort-toggle')!.click();
+        await settle();
+        for (const emoji of [EMOJI.checking, EMOJI.thanks]) {
+          bar().querySelector('button.reaction-add')!.click();
+          bar().querySelector(`.reaction-option[data-emoji="${emoji}"]`)!.click();
+          await settle();
+        }
+        held.resolve();
+        await settle();
+        assert.notEqual(bar(), original);
+        assert.equal(writes, 2);
+        assert.equal(bar().querySelector('.reaction-badge[aria-pressed="true"]')?.getAttribute('data-emoji'), EMOJI.checking);
+      }
+    );
+  });
+
   it('groups reactions on their comment and can add, change or remove only the viewer’s reaction', async () => {
     await onDetailPage(
       (sqlite) => {

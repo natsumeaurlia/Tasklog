@@ -15,7 +15,7 @@ export function saveReaction(
   issueKey: string,
   commentId: number,
   emoji: Reaction | 'none' | 'keep',
-  notification?: { notification_id: number; is_read: boolean; if_emoji?: Reaction | 'none'; if_read_version?: number }
+  notification?: { notification_id: number; is_read: boolean; if_emoji?: Reaction | 'none'; if_read_version?: number; undo_id?: string }
 ) {
   return api(`/api/issues/${encodeURIComponent(issueKey)}/comments/${commentId}/reaction`, {
     method: 'POST',
@@ -91,11 +91,13 @@ export function bindCommentReactions(
         const emoji = choice?.dataset.emoji;
         if (bar.hasAttribute('inert') || !choice || !isReaction(emoji)) return;
         const value = choice.getAttribute('aria-pressed') === 'true' ? 'none' : emoji;
+        const previous = saves.get(id)?.request;
         const request = saveReaction(issueKey, id, value)
           .then(() => value)
           .catch((err: Error) => {
             toast(err.message, 'error');
-            return null;
+            // A reload in flight may still contain the choice from before the previous save.
+            return previous ?? null;
           });
         const current = { request, pending: true };
         saves.set(id, current);

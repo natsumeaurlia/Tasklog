@@ -577,6 +577,16 @@ export const commentInboxReplies = sqliteTable('comment_inbox_replies', {
   reply_id: integer().notNull(),
 });
 
+export const pendingReplyWebhooks = sqliteTable(
+  'pending_reply_webhooks',
+  {
+    reply_id: integer().notNull(),
+    webhook_id: integer().notNull(),
+    lease_until: integer().notNull().default(0),
+  },
+  (t) => [primaryKey({ columns: [t.reply_id, t.webhook_id] })]
+);
+
 export const issueNotificationMutes = sqliteTable(
   'issue_notification_mutes',
   {

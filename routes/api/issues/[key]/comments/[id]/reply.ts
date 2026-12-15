@@ -1,8 +1,10 @@
 import { and, eq, exists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { dispatchReplyWebhooks } from '#server/comment-reply-webhooks.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { applyIssueUpdate, requireIssue } from '#server/issues.ts';
+import { reindexIssue } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
 import { visibleInternalWhere, visibleProjectsWhere } from '#server/projects.ts';
 import { commentInboxReplies, issueComments, notifications } from '#server/schema.ts';
@@ -58,6 +60,10 @@ export const POST = defineHandler(async (c) => {
         .from(target.as('card'))
         .where(sql`coalesce(reply_id, 0) = ${replyId}`)
     );
+  const finish = async (replyId: number, readVersion: number) => {
+    if (!internal) await dispatchReplyWebhooks(env, ctx, replyId, user);
+    return json({ commentId: replyId, read_version: readVersion });
+  };
   if ((original.replyId ?? 0) !== previous) {
     // A receipt includes the activity and in-app notifications. A retry may still need to
     // mark the card read again if another client made it unread after the first attempt.
@@ -84,7 +90,10 @@ export const POST = defineHandler(async (c) => {
         .returning({ id: notifications.id }),
       db.select({ read_version: notifications.read_version }).from(notifications).where(eq(notifications.id, id)),
     ]);
-    if (matched.length) return json({ commentId: replyId, read_version: saved.read_version });
+    if (matched.length) {
+      await reindexIssue(env.DB, issue.id);
+      return finish(replyId, saved.read_version);
+    }
     return error('別の返信があります。再読み込みしてください', 409, 'CONFLICT');
   }
 
@@ -93,5 +102,6 @@ export const POST = defineHandler(async (c) => {
     guard: matchesReply(previous),
   });
   if (result.error !== null) return error(result.error, result.conflict ? 409 : (result.status ?? 400), result.code ?? 'ERROR');
-  return json({ commentId: result.commentId, read_version: result.readVersion });
+  if (result.commentId === null || result.readVersion === undefined) return error('返信の保存を確認できません', 409, 'CONFLICT');
+  return finish(result.commentId, result.readVersion);
 });

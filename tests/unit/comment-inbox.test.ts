@@ -104,9 +104,11 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     await click('.inbox-back');
     assert.equal($('#nav-notif-btn .badge-dot').textContent, '5');
     const path = '/api/issues/TASK-2/comments/12/reaction';
+    const undoId = (writes.at(-1)!.body as { undo_id: string }).undo_id;
+    assert.ok(undoId);
     assert.deepEqual(writes, [
       { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none' } },
-      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 7 } },
+      { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 7, undo_id: undoId } },
     ]);
     await click('[data-unread]');
     await click('[data-reply]');

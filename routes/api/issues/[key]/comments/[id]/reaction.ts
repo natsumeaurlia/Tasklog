@@ -1,4 +1,5 @@
 import { defineHandler } from 'void';
+import { sha256Hex } from '#server/auth.ts';
 import { apiNotFound, digitsParam } from '#server/context.ts';
 import { notifiableUserIds } from '#server/db.ts';
 import { error, json, parseBody } from '#server/http.ts';
@@ -17,9 +18,12 @@ export const POST = defineHandler(async (c) => {
     is_read: read,
     if_emoji: expected,
     if_read_version: version,
+    undo_id: undoId,
   } = await parseBody(c.req.raw);
   if (version !== undefined && (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0 || !notificationId))
     return error('既読状態のバージョンを確認してください', 400, 'INVALID_NOTIFICATION');
+  if (undoId !== undefined && (typeof undoId !== 'string' || !/^[a-z0-9-]{7,64}$/i.test(undoId) || version === undefined))
+    return error('取り消し操作のIDを確認してください', 400, 'INVALID_NOTIFICATION');
   const keep = emoji === 'keep' && notificationId !== undefined;
   if (!keep && emoji !== 'none' && !isReaction(emoji)) return error('リアクションを選んでください', 400, 'INVALID_REACTION');
   if (expected !== undefined && expected !== 'none' && !isReaction(expected))
@@ -44,14 +48,16 @@ export const POST = defineHandler(async (c) => {
     }`;
   const args = [user.id, id, issue.id, ...(notificationId ? [notificationId, user.id, issue.project_id] : [])];
   const comment = await db
-    .prepare(`SELECT cm.created_by, cm.is_internal, r.emoji${notificationId ? ', n.read_version' : ''} ${scope}`)
+    .prepare(`SELECT cm.created_by, cm.is_internal, r.emoji${notificationId ? ', n.read_version, n.inbox_action' : ''} ${scope}`)
     .bind(...args)
-    .first<{ created_by: number | null; is_internal: number; emoji: string | null; read_version?: number }>();
+    .first<{ created_by: number | null; is_internal: number; emoji: string | null; read_version?: number; inbox_action?: string | null }>();
   if (!comment) return error('コメントまたは通知が見つかりません', 404, 'NOT_FOUND');
 
-  // A retry after a lost response can find the requested choice already saved.
   const stale = () => error('既読状態または応答が変更されています。再読み込みしてください', 409, 'CONFLICT');
   const current = isReaction(comment.emoji) ? comment.emoji : 'none';
+  // A receipt proves this exact undo completed. It ceases to match after any later read or response edit.
+  const receipt = undoId ? await sha256Hex(JSON.stringify([undoId, version, expected, emoji, read])) : null;
+  if (receipt && comment.inbox_action === receipt + comment.read_version) return json({ ok: true, read_version: comment.read_version });
   if (version !== undefined && comment.read_version !== version) return stale();
   if (expected !== undefined && current !== expected && (version !== undefined || current !== emoji)) return stale();
   const changed = !keep && emoji !== current;
@@ -60,10 +66,10 @@ export const POST = defineHandler(async (c) => {
   const writes: D1PreparedStatement[] = [];
   let allowed = target;
   let params = bindings;
+  const action = crypto.randomUUID();
   if (notificationId) {
     // Claim the card only if the original choice and version still match. A concurrent change
     // to the same destination emoji must not let any part of a refused swipe through.
-    const action = crypto.randomUUID();
     writes.push(
       db
         .prepare(
@@ -107,6 +113,13 @@ export const POST = defineHandler(async (c) => {
          SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS (${allowed})`
         )
         .bind(id, user.id, emoji, recipients.at(0) ?? null, ...params)
+    );
+  }
+  if (receipt) {
+    writes.push(
+      db
+        .prepare('UPDATE notifications SET inbox_action = ? || read_version WHERE id = ? AND inbox_action = ?')
+        .bind(receipt, notificationId, action)
     );
   }
   // RETURNING precedes the read-version trigger. Read its final value inside the same batch.

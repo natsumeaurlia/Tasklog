@@ -293,6 +293,132 @@ describe('smart notification controls', () => {
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
   });
 
+  it('acknowledges the same saved undo without replaying it over a newer edit', async () => {
+    const { card, react, post } = await commentCard();
+    const saved = await react({ notification_id: card.id, is_read: true, emoji: EMOJI.checking });
+    const undo = {
+      notification_id: card.id,
+      is_read: false,
+      emoji: 'none',
+      if_emoji: EMOJI.checking,
+      if_read_version: saved.data.read_version,
+      undo_id: crypto.randomUUID(),
+    };
+    const first = await react(undo);
+    assert.equal(first.status, 200);
+    assert.deepEqual((await react(undo)).data, first.data);
+    assert.equal((await react({ ...undo, undo_id: crypto.randomUUID() })).status, 409);
+    assert.equal((await react({ ...undo, is_read: true })).status, 409);
+    await post(`/api/notifications/${card.id}/read`);
+    await post(`/api/notifications/${card.id}/unread`);
+    assert.equal((await react(undo)).status, 409);
+  });
+
+  it('repairs the search index after a committed reply without repeating its notifications', async () => {
+    const { app, headers, card, sqlite } = await commentCard();
+    const reply = () =>
+      app.request(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        method: 'POST',
+        headers,
+        body: { content: '@sato testsearchrepair', notification_id: card.id, last_reply_id: 0, is_internal: false },
+      });
+    inbox.clear();
+    sqlite.exec("CREATE TRIGGER fail_index BEFORE INSERT ON search_index_meta BEGIN SELECT RAISE(ABORT,'interrupted'); END;");
+    assert.equal((await reply()).status, 500);
+    sqlite.exec('DROP TRIGGER fail_index');
+    const retry = await reply();
+    assert.equal(retry.status, 200);
+    const found = sqlite.prepare("SELECT rowid FROM search_index_fts WHERE search_index_fts MATCH 'testsearchrepair'").all();
+    assert.equal(found.length, 1);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
+  });
+
+  it('resumes only pending webhooks for a public reply when processing stopped after commit', async () => {
+    const { app, headers, card, DB, sqlite } = await commentCard();
+    const addHook = sqlite.prepare(`INSERT INTO project_webhooks (project_id, name, url)
+      SELECT project_id, 'test', ? FROM issues WHERE id = ?`);
+    addHook.run('https://hooks.example.net/original', card.issue_id);
+    addHook.run('https://hooks.example.net/disabled', card.issue_id);
+    const reply = () =>
+      app.request(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        method: 'POST',
+        headers,
+        body: { content: '@sato webhook test', notification_id: card.id, last_reply_id: 0, is_internal: false },
+      });
+    const actualFetch = globalThis.fetch;
+    const sent: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      sent.push(url);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    const prepare = DB.prepare.bind(DB);
+    DB.prepare = (query) => {
+      if (query.includes('SELECT * FROM org_settings WHERE id = 1') && sqlite.prepare('SELECT 1 FROM comment_inbox_replies').get()) {
+        DB.prepare = prepare;
+        throw new Error('stopped before webhook dispatch');
+      }
+      return prepare(query);
+    };
+    try {
+      assert.equal((await reply()).status, 500);
+      assert.equal(sent.length, 0);
+      sqlite.exec("UPDATE project_webhooks SET active = 0 WHERE url LIKE '%/disabled'");
+      addHook.run('https://hooks.example.net/late', card.issue_id);
+      assert.equal((await reply()).status, 200);
+      assert.equal((await reply()).status, 200);
+      assert.deepEqual(sent, ['https://hooks.example.net/original']);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('checks project access for reply recipients at commit and again at mail delivery', async () => {
+    const { app, headers, card, sqlite, idOf } = await commentCard();
+    const project = 'SELECT project_id FROM issues WHERE id = ' + card.issue_id;
+    const member = idOf('sato');
+    const second = idOf('suzuki');
+    const revoke = (id: number) => `DELETE FROM project_members WHERE project_id = (${project}) AND user_id = ${id};`;
+    sqlite.exec(`CREATE TRIGGER remove_before_bell AFTER INSERT ON issue_comments BEGIN ${revoke(member)} END;
+      CREATE TRIGGER remove_before_mail AFTER INSERT ON comment_inbox_replies BEGIN ${revoke(second)} END;`);
+    inbox.clear();
+    const { data, status } = await app.request(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      method: 'POST',
+      headers,
+      body: { content: '@sato @suzuki 内容確認', notification_id: card.id, last_reply_id: 0, is_internal: false },
+    });
+    assert.equal(status, 200);
+    const notification = sqlite.prepare('SELECT id FROM notifications WHERE user_id = ? AND comment_id = ?');
+    assert.equal(notification.get(member, data.commentId), undefined);
+    assert.ok(notification.get(second, data.commentId));
+    for (const name of ['sato', 'suzuki']) assert.equal(mailTo(inbox, `${name}@tasklog.example`).length, 0);
+  });
+
+  it('excludes a newly demoted guest from internal reply mail and keeps the reply out of webhooks', async () => {
+    const { app, as, sqlite, idOf } = await setup();
+    const headers = as('admin');
+    await app.request('/api/issues/TASK-1/comments', {
+      method: 'POST',
+      headers: as('sato'),
+      body: { content: '@admin 社内メモの確認', is_internal: true },
+    });
+    const [card] = (await app.request('/api/projects/TASK/comment-notifications', { headers })).data.notifications;
+    sqlite.exec(`INSERT INTO project_webhooks (project_id, name, url)
+        SELECT project_id, 'test', 'https://hooks.example.net/internal' FROM issues WHERE id = ${card.issue_id};
+      CREATE TRIGGER restrict_before_mail AFTER INSERT ON comment_inbox_replies BEGIN
+        UPDATE project_members SET role = 'guest' WHERE user_id = ${idOf('sato')};
+      END;`);
+    inbox.clear();
+    const reply = await app.request(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      method: 'POST',
+      headers,
+      body: { content: '@sato 社内メモの返信', notification_id: card.id, last_reply_id: 0, is_internal: true },
+    });
+    assert.equal(reply.status, 200);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 0);
+    assert.equal(sqlite.prepare('SELECT 1 FROM pending_reply_webhooks').get(), undefined);
+    assert.equal(sqlite.prepare('SELECT 1 FROM webhook_deliveries').get(), undefined);
+  });
+
   it('ties each reply to its recipient, source comment, issue and visibility, including retries', async () => {
     const { app, as, sqlite } = await setup();
     const headers = as('sato');

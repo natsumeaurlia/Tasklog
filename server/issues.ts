@@ -22,7 +22,8 @@ import {
   readCategoryChange,
 } from './categories.ts';
 import type { IssueCategoryHydration } from './categories.ts';
-import { commitIssueChange, type QueuedEvent } from './connector/events.ts';
+import { queueReplyWebhooks } from './comment-reply-webhooks.ts';
+import { commitIssueChange, dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { apiContext, rawParam } from './context.ts';
 import {
   asText,
@@ -40,6 +41,7 @@ import {
   emailNotifiedUsers,
   notifiableUserIds,
   notificationTargets,
+  recipientAccess,
   recordActivity,
   notifyUsersAndEmail,
   PRIORITIES,
@@ -767,18 +769,19 @@ export async function applyIssueUpdate(
           db
             .insert(notifications)
             .select(
-              sql`SELECT NULL, u.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
+              sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
           json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL
           FROM json_each(${JSON.stringify(rows)}) recipient
-          JOIN users u ON u.id = json_extract(recipient.value, '$.id')
+          JOIN users ON users.id = json_extract(recipient.value, '$.id')
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
-          WHERE ${stillAsRead}`
+          WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}`
             )
             .returning({ user_id: notifications.user_id }),
           db
             .update(notifications)
             .set({ is_read: 1 })
             .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
+          queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
           db
             .insert(commentInboxReplies)
             .select(sql`SELECT ${inboxReply.notificationId}, ${replyId} WHERE ${stillAsRead}`)
@@ -790,7 +793,7 @@ export async function applyIssueUpdate(
         ],
         stillAsRead
       );
-      const [posted, , delivered, , , cards] = batch.results;
+      const [posted, , delivered, , , , cards] = batch.results;
       commentMeta = posted.meta;
       queued = batch.queued;
       inboxRecipients = delivered.map((row) => row.user_id);
@@ -835,6 +838,7 @@ export async function applyIssueUpdate(
 
   if (commentId !== null) {
     if (inboxDelivery) {
+      if (!isInternal) dispatchEvents(env, ctx, queued);
       await emailNotifiedUsers(env, ctx, inboxDelivery, inboxRecipients);
     } else {
       const activityId = await recordActivity(env.DB, {
@@ -849,7 +853,7 @@ export async function applyIssueUpdate(
       await notifyUsersAndEmail(env, ctx, { ...(await notificationInput()), commentId, activityId });
     }
 
-    if (!isInternal) {
+    if (!isInternal && !inboxReply) {
       const statusName =
         changeLog.find((c) => c.field === 'status_id')?.new || (statusIdForWebhook ? resolveFk('statuses', statusIdForWebhook) : '未設定');
       dispatchProjectWebhooks(
