@@ -121,6 +121,8 @@ export interface MailInput {
   text: string;
 }
 
+type MailClaim = (provider: MailProvider, message: string) => Promise<false | { idempotencyKey?: string }>;
+
 const sanitizeHeader = (value: string): string => value.replace(/[\r\n\0]+/g, ' ').trim();
 
 /**
@@ -132,7 +134,7 @@ export async function sendMail(
   db: D1Database,
   { toEmail, subject, text }: MailInput,
   preloadedOrg?: OrgSettingsRow | null,
-  claim?: () => Promise<boolean>
+  claim?: MailClaim
 ): Promise<EmailSendResult> {
   if (!toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const safeSubject = sanitizeHeader(subject);
@@ -150,12 +152,18 @@ export async function sendMail(
 
   const transport = await resolveMailTransport(env, org);
   if (!transport.ready) return { skipped: true, reason: transport.reason, detail: transport.problem };
-  if (claim && !(await claim())) return { skipped: true, reason: 'not_pending', detail: '送信対象の通知がありません。' };
+  const delivery = claim ? await claim(transport.provider, JSON.stringify([transport.from, toEmail, safeSubject, text])) : {};
+  if (!delivery) return { skipped: true, reason: 'not_pending', detail: '送信対象の通知がありません。' };
   if (transport.provider === 'resend') {
-    return sendViaResend(org?.resend_api_key || env.RESEND_API_KEY || '', transport.from!, { toEmail, subject: safeSubject, text });
+    return sendViaResend(
+      org?.resend_api_key || env.RESEND_API_KEY || '',
+      transport.from!,
+      { toEmail, subject: safeSubject, text },
+      delivery.idempotencyKey
+    );
   }
 
-  const result = await sendEmail({ from: transport.from, to: toEmail, subject: safeSubject, text });
+  const result = await sendEmail({ from: transport.from, to: toEmail, subject: safeSubject, text, ...delivery });
   if (result.ok) return { sent: true, provider: transport.provider };
   const failure = firstFailure(result);
   if (failure.code === 'BINDING_MISSING') {
@@ -192,12 +200,17 @@ const VOID_ERROR_HINTS: Record<SendEmailErrorCode, string> = {
 async function sendViaResend(
   apiKey: string,
   from: string,
-  { toEmail, subject, text }: MailInput & { toEmail: string }
+  { toEmail, subject, text }: MailInput & { toEmail: string },
+  idempotencyKey?: string
 ): Promise<EmailSendResult> {
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      },
       body: JSON.stringify({ from, to: [toEmail], subject, text }),
       signal: AbortSignal.timeout(8000),
     });
@@ -206,7 +219,7 @@ async function sendViaResend(
     return {
       sent: false,
       provider: 'resend',
-      rejected: [400, 401, 403, 422, 429].includes(res.status),
+      rejected: res.status === 429,
       error: `Resend が送信を受け付けませんでした (HTTP ${res.status}): ${detail.slice(0, 180)}`,
     };
   } catch (err) {
@@ -327,7 +340,7 @@ export async function sendNotificationEmail(
   db: D1Database,
   input: NotificationEmailInput,
   preloadedOrg?: OrgSettingsRow | null,
-  claim?: () => Promise<boolean>
+  claim?: MailClaim
 ): Promise<EmailSendResult> {
   if (!input.toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;

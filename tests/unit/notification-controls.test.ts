@@ -536,8 +536,59 @@ describe('smart notification controls', () => {
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
   });
 
-  it('retries only mail explicitly rejected by the provider and leaves uncertain deliveries alone', async () => {
+  it('preserves a newer unread action during delivery of the initial reply', async () => {
     const { card, post, sqlite } = await commentCard();
+    sqlite.exec(`CREATE TRIGGER unread_during_mail AFTER UPDATE OF reply_email_claim ON notifications
+      WHEN NEW.reply_email_claim IS NOT NULL BEGIN
+        UPDATE notifications SET is_read = 0 WHERE id = ${card.id};
+      END;`);
+    const reply = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      content: '@sato 返信',
+      notification_id: card.id,
+      last_reply_id: 0,
+      request_id: 'reply-race',
+      is_internal: false,
+    });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.data.undoable, false);
+    assert.deepEqual(
+      { ...sqlite.prepare('SELECT is_read, read_version FROM notifications WHERE id = ?').get(card.id) },
+      { is_read: 0, read_version: reply.data.read_version }
+    );
+  });
+
+  it('applies mutes and mentions-only preferences changed during a reply to the bell as well as mail', async () => {
+    const { app, as, card, post, sqlite, idOf } = await commentCard();
+    await app.request('/api/issues/TASK-1/watch', { method: 'POST', headers: as('suzuki') });
+    sqlite.exec(`CREATE TRIGGER change_preferences AFTER INSERT ON issue_comments BEGIN
+      INSERT INTO issue_notification_mutes(issue_id, user_id) VALUES (NEW.issue_id, ${idOf('sato')}), (NEW.issue_id, ${idOf('tanaka')});
+      INSERT OR REPLACE INTO user_notification_prefs(user_id, mode) VALUES (${idOf('suzuki')}, 'mentions_only');
+    END;`);
+    inbox.clear();
+    const reply = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      content: '@tanaka 返信',
+      notification_id: card.id,
+      last_reply_id: 0,
+      request_id: 'reply-prefs',
+      is_internal: false,
+    });
+    assert.equal(reply.status, 200);
+    const bell = sqlite.prepare('SELECT user_id FROM notifications WHERE comment_id = ?').all(reply.data.commentId);
+    for (const name of ['sato', 'suzuki', 'tanaka']) {
+      assert.equal(
+        bell.some((n) => n.user_id === idOf(name)),
+        name === 'tanaka',
+        name
+      );
+      assert.equal(mailTo(inbox, name + '@tasklog.example').length, Number(name === 'tanaka'), name);
+    }
+  });
+
+  const runCron = (DB: D1Database) =>
+    scheduledDeliveries({ cron, scheduledTime: Date.now(), noRetry() {} }, { DB } as Env, {} as ExecutionContext);
+
+  it('automatically retries only temporary rejections without reposting the reply', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
     sqlite.exec("UPDATE org_settings SET email_provider='resend', resend_api_key='test', resend_from='demo@tasklog.example'");
     const reply = () =>
       post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
@@ -549,9 +600,11 @@ describe('smart notification controls', () => {
       });
     const actualFetch = globalThis.fetch;
     const recipients: string[] = [];
+    const keys: (string | null)[] = [];
     globalThis.fetch = (async (_url: string, init: RequestInit) => {
       if (typeof init.body !== 'string') throw new Error('expected mail');
       const to = JSON.parse(init.body).to[0];
+      if (to.startsWith('sato@')) keys.push(new Headers(init.headers).get('Idempotency-Key'));
       const retried = recipients.includes(to);
       recipients.push(to);
       if (to.startsWith('sato@') && !retried) return new Response(null, { status: 429 });
@@ -561,7 +614,12 @@ describe('smart notification controls', () => {
     try {
       assert.equal((await reply()).status, 200);
       assert.equal((await reply()).status, 200);
-      assert.equal((await reply()).status, 200);
+      await runCron(DB);
+      assert.equal(recipients.length, 3);
+      sqlite.exec('UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
+      await Promise.all([runCron(DB), runCron(DB)]);
+      assert.ok(keys[0]);
+      assert.equal(keys[0], keys[1]);
       assert.deepEqual(recipients.sort(), [
         'sato@tasklog.example',
         'sato@tasklog.example',
@@ -572,6 +630,103 @@ describe('smart notification controls', () => {
     } finally {
       globalThis.fetch = actualFetch;
     }
+  });
+
+  for (const stage of ['before sending', 'after acceptance']) {
+    it(`recovers a stopped mail worker ${stage} using the original delivery key`, async () => {
+      const { card, post, sqlite, DB, idOf } = await commentCard();
+      const before = stage === 'before sending';
+      // FAIL preserves the claim in SQLite even though the worker did not receive its result.
+      sqlite.exec(`UPDATE org_settings SET email_provider='resend', resend_api_key='test', resend_from='demo@tasklog.example';
+        CREATE TRIGGER stop_mail ${before ? 'AFTER' : 'BEFORE'} UPDATE OF reply_email_claim ON notifications
+        WHEN NEW.user_id = ${idOf('sato')} AND NEW.reply_email_claim IS ${before ? 'NOT' : ''} NULL
+        BEGIN SELECT RAISE(FAIL, 'worker stopped'); END;`);
+      const actualFetch = globalThis.fetch;
+      const keys: (string | null)[] = [];
+      globalThis.fetch = (async (_url: string, init: RequestInit) => {
+        keys.push(new Headers(init.headers).get('Idempotency-Key'));
+        return new Response(null, { status: 200 });
+      }) as typeof fetch;
+      try {
+        const result = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+          content: '@sato 確認',
+          notification_id: card.id,
+          last_reply_id: 0,
+          request_id: 'delivery-crash',
+          is_internal: false,
+        });
+        assert.equal(result.status, 500);
+        sqlite.exec('DROP TRIGGER stop_mail');
+        const pending = sqlite.prepare('SELECT reply_email_key FROM notifications WHERE reply_email_pending = 1');
+        const key = pending.get()?.reply_email_key;
+        assert.ok(key);
+        await runCron(DB);
+        assert.equal(keys.length, before ? 0 : 1);
+        sqlite.exec('UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
+        await runCron(DB);
+        assert.deepEqual(keys, before ? [key] : [key, key]);
+        assert.equal(pending.get(), undefined);
+        assert.equal(sqlite.prepare('SELECT id FROM issue_comments WHERE content = ?').all('@sato 確認').length, 1);
+      } finally {
+        globalThis.fetch = actualFetch;
+      }
+    });
+  }
+
+  it('limits repeated rate limits to three attempts and never retries a permanent rejection', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    sqlite.exec("UPDATE org_settings SET email_provider='resend', resend_api_key='test', resend_from='demo@tasklog.example'");
+    const actualFetch = globalThis.fetch;
+    const recipients: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      if (typeof init.body !== 'string') throw new Error('expected mail');
+      const to = JSON.parse(init.body).to[0];
+      recipients.push(to);
+      return new Response(null, { status: to.startsWith('sato@') ? 429 : 422 });
+    }) as typeof fetch;
+    try {
+      const result = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '@sato @suzuki 確認',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'retry-limit',
+        is_internal: false,
+      });
+      assert.equal(result.status, 200);
+      for (let i = 0; i < 3; i++) {
+        sqlite.exec('UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
+        await runCron(DB);
+      }
+      assert.deepEqual(recipients.sort(), [
+        'sato@tasklog.example',
+        'sato@tasklog.example',
+        'sato@tasklog.example',
+        'suzuki@tasklog.example',
+      ]);
+      assert.equal(sqlite.prepare('SELECT id FROM notifications WHERE reply_email_pending = 1').get(), undefined);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('does not replay an interrupted delivery without provider deduplication', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    inbox.clear();
+    sqlite.exec(`CREATE TRIGGER stop_mail BEFORE UPDATE OF reply_email_claim ON notifications
+      WHEN OLD.reply_email_claim IS NOT NULL AND NEW.reply_email_claim IS NULL
+      BEGIN SELECT RAISE(ABORT, 'worker stopped'); END;`);
+    const result = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+      content: '@sato 確認',
+      notification_id: card.id,
+      last_reply_id: 0,
+      request_id: 'no-key-mail',
+      is_internal: false,
+    });
+    assert.equal(result.status, 500);
+    sqlite.exec('DROP TRIGGER stop_mail; UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
+    await runCron(DB);
+    assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
+    assert.equal(sqlite.prepare('SELECT id FROM notifications WHERE reply_email_pending = 1').get(), undefined);
   });
 
   it('rechecks pending mail against current mutes and mentions-only preferences while still sending explicit mentions', async () => {
@@ -617,7 +772,7 @@ describe('smart notification controls', () => {
       CREATE TRIGGER simulate_claim AFTER INSERT ON pending_reply_webhooks BEGIN
         UPDATE pending_reply_webhooks SET lease_until = ${Date.now() + 60_000}, attempts = 1;
       END;`);
-    const retry = () => scheduledDeliveries({ cron, scheduledTime: Date.now(), noRetry() {} }, { DB } as Env, {} as ExecutionContext);
+    const retry = () => runCron(DB);
     const expire = () => sqlite.exec('UPDATE pending_reply_webhooks SET lease_until = 0');
     const sent: { id: string | null; comment: number }[] = [];
     const actualFetch = globalThis.fetch;

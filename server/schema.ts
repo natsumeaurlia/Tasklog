@@ -100,6 +100,10 @@ export const notifications = sqliteTable('notifications', {
   inbox_action: text(),
   reply_email_pending: integer().notNull().default(0),
   reply_email_claim: text(),
+  reply_email_origin: text(),
+  reply_email_due: integer(),
+  reply_email_attempts: integer().notNull().default(0),
+  reply_email_key: text(),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {

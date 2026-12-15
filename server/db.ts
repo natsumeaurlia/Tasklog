@@ -1,22 +1,11 @@
-import { and, eq, exists, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { nowSql } from './http.ts';
 import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
-import { allowsNotification, filterNotifiableUsers } from './notification-prefs.ts';
+import { filterNotifiableUsers } from './notification-prefs.ts';
 import { insertEach, orm, rawBatchItem } from './orm.ts';
-import {
-  activities,
-  issueComments,
-  issueNotificationMutes,
-  issueTypes,
-  notifications,
-  projects,
-  userNotificationPrefs,
-  users,
-  wikiRevisions,
-  wikis,
-} from './schema.ts';
+import { activities, issueTypes, projects, users, wikiRevisions, wikis } from './schema.ts';
 import type { Env, ProjectRow } from './types.ts';
 
 export interface ActivityInput {
@@ -200,7 +189,7 @@ export function recipientAccess(projectId: number | null = null, excludeGuests =
   );
 }
 
-export async function notifiableUserIds(
+async function notifiableUserIds(
   db: D1Database,
   {
     userIds = [],
@@ -294,89 +283,14 @@ export async function notifyUsersAndEmail(
   ctx: BackgroundContext,
   input: NotifyAndEmailInput
 ): Promise<NotificationEmailOutcome[]> {
-  const recipients = await notifyUsers(env.DB, notificationTargets(input));
-  return emailNotifiedUsers(env, ctx, input, recipients);
-}
-
-// Keep the pending flag through template and transport preparation. At the provider boundary,
-// only one sender can consume it, and a mute or access change also retires the pending mail.
-async function claimReplyMail(d1: D1Database, input: NotifyAndEmailInput, replyId: number, userId: number, email: string, claim: string) {
-  if (input.issueId == null || !input.commentText) return false;
-  const db = orm(d1);
-  const eligible = db
-    .select({ id: users.id })
-    .from(users)
-    .where(
-      and(
-        eq(users.id, userId),
-        eq(users.email, email),
-        eq(users.status, 'active'),
-        eq(users.email_notifications, 1),
-        recipientAccess(input.projectId, input.excludeGuests)
-      )
-    );
-  const current = db
-    .select({ id: issueComments.id })
-    .from(issueComments)
-    .where(
-      and(
-        eq(issueComments.id, replyId),
-        eq(issueComments.issue_id, input.issueId),
-        eq(issueComments.is_internal, Number(input.excludeGuests)),
-        eq(issueComments.content, input.commentText)
-      )
-    );
-  const rows = await db
-    .update(notifications)
-    .set({ reply_email_pending: 0, reply_email_claim: claim })
-    .where(and(eq(notifications.comment_id, replyId), eq(notifications.user_id, userId), eq(notifications.reply_email_pending, 1)))
-    .returning({
-      reason: notifications.reason,
-      eligible: and(exists(eligible), exists(current))!,
-      muted: exists(
-        db
-          .select()
-          .from(issueNotificationMutes)
-          .where(and(eq(issueNotificationMutes.user_id, userId), eq(issueNotificationMutes.issue_id, input.issueId)))
-      ),
-      mentionsOnly: exists(
-        db
-          .select()
-          .from(userNotificationPrefs)
-          .where(and(eq(userNotificationPrefs.user_id, userId), eq(userNotificationPrefs.mode, 'mentions_only')))
-      ),
-    });
-  const row = rows.at(0);
-  return Boolean(row?.eligible && allowsNotification(row.reason, Boolean(row.muted), Boolean(row.mentionsOnly)));
-}
-
-/** Send mail only for recipients whose in-app notifications have already committed. */
-export async function emailNotifiedUsers(
-  env: Env,
-  ctx: BackgroundContext,
-  input: NotifyAndEmailInput,
-  recipients: number[] | { replyId: number }
-): Promise<NotificationEmailOutcome[]> {
-  const {
-    sender,
-    origin,
-    issueKey = '',
-    summary = '',
-    description = '',
-    commentText = '',
-    changes = [],
-    reason,
-    reasonFor,
-  } = notificationTargets(input);
-  const ids = Array.isArray(recipients) ? recipients.filter((id) => id !== sender?.id) : null;
-  if (ids?.length === 0) return [];
+  const targets = notificationTargets(input);
+  const recipients = await notifyUsers(env.DB, targets);
+  const { sender, origin, issueKey = '', summary = '', description = '', commentText = '', changes = [], reason, reasonFor } = targets;
+  const ids = recipients.filter((id) => id !== sender?.id);
+  if (!ids.length) return [];
 
   const sendJob = (async () => {
-    const pending = Array.isArray(recipients) ? null : recipients.replyId;
-    const candidates =
-      pending === null
-        ? sql`SELECT value FROM json_each(${JSON.stringify(ids)})`
-        : sql`SELECT user_id FROM notifications WHERE comment_id = ${pending} AND reply_email_pending = 1`;
+    const candidates = sql`SELECT value FROM json_each(${JSON.stringify(ids)})`;
     const active = rawBatchItem(
       env.DB,
       orm(env.DB)
@@ -384,22 +298,13 @@ export async function emailNotifiedUsers(
         .from(users)
         .where(and(sql`${users.id} IN (${candidates})`, eq(users.status, 'active'), recipientAccess(input.projectId, input.excludeGuests)))
     );
-    const statements = [active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')];
-    if (pending !== null)
-      statements.push(
-        env.DB.prepare('SELECT user_id, reason FROM notifications WHERE comment_id = ? AND reply_email_pending = 1').bind(pending)
-      );
-    const results = await env.DB.batch(statements);
-    const [activeRecipients, org] = results;
-    const pendingRows = results.at(2)?.results as { user_id: number; reason: string }[] | undefined;
-    const pendingReasons = new Map(pendingRows?.map((row) => [row.user_id, row.reason]));
+    const [activeRecipients, org] = await env.DB.batch([active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
     return Promise.all(
       active
         .rows(activeRecipients)
-        .filter((u) => u.email && u.email_notifications !== 0 && u.id !== sender?.id && (pending === null || pendingReasons.has(u.id)))
+        .filter((u) => u.email && u.email_notifications !== 0)
         .map(async (u) => {
-          const claim = pending === null ? null : crypto.randomUUID();
           const outcome = await sendNotificationEmail(
             env,
             env.DB,
@@ -412,21 +317,10 @@ export async function emailNotifiedUsers(
               commentText,
               changes,
               actorName: sender?.name || 'Tasklog',
-              reason: pendingReasons.get(u.id) ?? reasonFor(u.id) ?? reason,
+              reason: reasonFor(u.id) ?? reason,
             },
-            mailOrg,
-            pending === null || !claim ? undefined : () => claimReplyMail(env.DB, input, pending, u.id, u.email, claim)
+            mailOrg
           );
-          if (claim && pending !== null) {
-            // Only a definite rejection may reopen this recipient. A timeout might have delivered the mail.
-            const retry = 'sent' in outcome && outcome.rejected === true;
-            await orm(env.DB)
-              .update(notifications)
-              .set({ reply_email_pending: Number(retry), reply_email_claim: null })
-              .where(
-                and(eq(notifications.comment_id, pending), eq(notifications.user_id, u.id), eq(notifications.reply_email_claim, claim))
-              );
-          }
           return { userId: u.id, ...outcome };
         })
     );

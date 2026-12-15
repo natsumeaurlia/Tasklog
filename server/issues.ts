@@ -22,6 +22,7 @@ import {
   readCategoryChange,
 } from './categories.ts';
 import type { IssueCategoryHydration } from './categories.ts';
+import { REPLY_MAIL_DELAY_MS } from './comment-reply-mail.ts';
 import { queueReplyWebhooks } from './comment-reply-webhooks.ts';
 import { commitIssueChange, dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { apiContext, rawParam } from './context.ts';
@@ -37,19 +38,11 @@ import {
   parseBody,
   safeJsonParse,
 } from './http.ts';
-import {
-  notifiableUserIds,
-  notificationTargets,
-  recipientAccess,
-  recordActivity,
-  notifyUsersAndEmail,
-  PRIORITIES,
-  RESOLUTIONS,
-} from './db.ts';
+import { notificationTargets, recipientAccess, recordActivity, notifyUsersAndEmail, PRIORITIES, RESOLUTIONS } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
-import { gatherIssueParticipants } from './notification-prefs.ts';
+import { gatherIssueParticipants, wantsReplyNotification } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
 import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
 import {
@@ -753,7 +746,8 @@ export async function applyIssueUpdate(
     let commentMeta: D1Result['meta'] | undefined;
     if (inboxReply && inboxDelivery) {
       const targets = notificationTargets(inboxDelivery);
-      const recipients = await notifiableUserIds(env.DB, targets);
+      const recipients = inboxDelivery.userIds.filter((id) => id !== targets.senderId);
+      const reason = sql`json_extract(recipient.value, '$.reason')`;
       const rows = recipients.map((id) => ({ id, reason: targets.reasonFor(id) ?? targets.reason }));
       // Marking the card read closes the original guard. Only the batch that advanced its version
       // may write the immutable request receipt and latest reply pointer.
@@ -774,11 +768,12 @@ export async function applyIssueUpdate(
           ${JSON.stringify(activityContent)}, ${user.id}, ${now} WHERE ${stillAsRead}`),
           db.insert(notifications).select(
             sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
-          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL, 1, NULL
+          ${reason}, 0, ${user.id}, ${now}, 0, NULL, 1, NULL, ${origin}, ${Date.now() + REPLY_MAIL_DELAY_MS}, 0, NULL
           FROM json_each(${JSON.stringify(rows)}) recipient
           JOIN users ON users.id = json_extract(recipient.value, '$.id')
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
-          WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}`
+          WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}
+            AND ${wantsReplyNotification(issue.id, reason)}`
           ),
           queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
           db

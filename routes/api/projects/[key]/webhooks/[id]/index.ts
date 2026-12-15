@@ -39,10 +39,22 @@ export const PATCH = defineHandler(async (c) => {
   }
   const nextActive = body.active !== undefined ? (body.active ? 1 : 0) : existing.active;
 
-  await db
-    .update(projectWebhooks)
-    .set({ name: nextName, url: nextUrl, secret: nextSecret, payload_format: nextFormat, events_json: nextEvents, active: nextActive })
-    .where(eq(projectWebhooks.id, whId));
+  // A rename must not roll back another admin's subscription changes and discard their queued deliveries.
+  const patch: Partial<typeof projectWebhooks.$inferInsert> = {};
+  if (nextName !== existing.name) patch.name = nextName;
+  if (nextUrl !== existing.url) patch.url = nextUrl;
+  if (nextSecret !== existing.secret) patch.secret = nextSecret;
+  if (nextFormat !== existing.payload_format) patch.payload_format = nextFormat;
+  if (nextEvents !== existing.events_json) patch.events_json = nextEvents;
+  if (nextActive !== existing.active) patch.active = nextActive;
+  if (Object.keys(patch).length) {
+    const changed = await db
+      .update(projectWebhooks)
+      .set(patch)
+      .where(and(eq(projectWebhooks.id, whId), eq(projectWebhooks.project_id, project.id)))
+      .returning({ id: projectWebhooks.id });
+    if (!changed.length) return error('Webhookが見つかりません', 404);
+  }
   return json({ ok: true });
 });
 

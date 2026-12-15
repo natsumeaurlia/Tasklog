@@ -2,7 +2,8 @@ import { and, eq, exists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { recordAuditLog } from '#server/audit.ts';
 import { sha256Hex } from '#server/auth.ts';
-import { emailNotifiedUsers, recipientAccess } from '#server/db.ts';
+import { dispatchReplyEmails } from '#server/comment-reply-mail.ts';
+import { recipientAccess } from '#server/db.ts';
 import { dispatchReplyWebhooks } from '#server/comment-reply-webhooks.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
@@ -95,25 +96,19 @@ export const POST = defineHandler(async (c) => {
         )
     );
   const finish = async (replyId: number, readVersion: number) => {
-    await emailNotifiedUsers(
-      env,
-      ctx,
-      {
-        sender: user,
-        origin: url.origin,
-        issueId: issue.id,
-        issueKey: issue.issue_key,
-        summary: issue.summary,
-        commentText: content.trim(),
-        projectId: issue.project_id,
-        excludeGuests: internal,
-        reason: 'comment',
-      },
-      { replyId }
-    );
+    await dispatchReplyEmails(env, ctx, { replyId, origin: url.origin });
     if (!internal) await dispatchReplyWebhooks(env, ctx, replyId);
-    const superseded = original.savedId !== null && original.committedVersion !== readVersion;
-    return json({ commentId: replyId, read_version: readVersion, undoable: superseded ? false : undefined });
+    const current = await db
+      .select({ read_version: notifications.read_version })
+      .from(notifications)
+      .where(and(eq(notifications.id, id), eq(notifications.user_id, user.id)))
+      .get();
+    const committed = original.savedId === null ? readVersion : original.committedVersion;
+    return json({
+      commentId: replyId,
+      read_version: current?.read_version ?? readVersion,
+      undoable: current?.read_version === committed ? undefined : false,
+    });
   };
   const conflict = () => error('返信が変更または削除されています。再読み込みしてください', 409, 'CONFLICT');
   if (original.savedId !== null) {

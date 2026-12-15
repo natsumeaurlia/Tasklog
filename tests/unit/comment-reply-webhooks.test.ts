@@ -4,7 +4,9 @@ import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { dispatchReplyWebhooks } from '../../server/comment-reply-webhooks.ts';
 import { deliverSingleWebhook } from '../../server/webhooks.ts';
 import type { Env, ProjectWebhookRow } from '../../server/types.ts';
-import { createMemoryDb } from '../helpers/memory-db.ts';
+import * as webhookRoute from '../../routes/api/projects/[key]/webhooks/[id]/index.ts';
+import { createRouteApp } from '../helpers/route-app.ts';
+import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 
 async function queuedReply() {
   const { DB, sqlite } = createMemoryDb();
@@ -52,6 +54,63 @@ describe('queued comment reply webhooks', () => {
     assert.equal(deliveries()[0].status_code, 0);
     assert.match(String(deliveries()[0].response_excerpt), /結果不明/);
     assert.equal(status()?.last_error, deliveries()[0].response_excerpt);
+  });
+
+  it('preserves a concurrent subscription change and its queued deliveries on a rename', async () => {
+    const { sqlite, env, hook, reply, pending } = await queuedReply();
+    const app = createRouteApp(env, { '/api/projects/:key/webhooks/:id': webhookRoute });
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (query) => {
+      if (query.startsWith('update "project_webhooks"')) {
+        env.DB.prepare = prepare;
+        sqlite.prepare("UPDATE project_webhooks SET secret = 'rotated' WHERE id = ?").run(hook.id);
+        sqlite
+          .prepare("INSERT INTO pending_reply_webhooks (reply_id, webhook_id, delivery_id) VALUES (?, ?, 'delivery-2')")
+          .run(reply.id, hook.id);
+      }
+      return prepare(query);
+    };
+    const project = sqlite.prepare('SELECT project_key FROM projects WHERE id = ?').get(reply.project_id);
+    assert.ok(project && typeof project.project_key === 'string');
+    const result = await app.request(`/api/projects/${project.project_key}/webhooks/${hook.id}`, {
+      method: 'PATCH',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') },
+      body: { name: 'renamed' },
+    });
+    assert.equal(result.status, 200);
+    assert.deepEqual(
+      { ...sqlite.prepare('SELECT name, secret FROM project_webhooks WHERE id = ?').get(hook.id) },
+      { name: 'renamed', secret: 'rotated' }
+    );
+    assert.deepEqual(
+      pending().map((row) => row.delivery_id),
+      ['delivery-2']
+    );
+  });
+
+  it('does not start a POST if the remaining lease cannot cover its timeout', async () => {
+    const { sqlite, env, hook, reply, pending, deliveries } = await queuedReply();
+    const lease = Date.now() + 3000;
+    sqlite.prepare('UPDATE pending_reply_webhooks SET lease_until = ?, attempts = 3').run(lease);
+    const actualFetch = globalThis.fetch;
+    let sends = 0;
+    globalThis.fetch = (async (_url: string) => {
+      sends++;
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      await deliverSingleWebhook(
+        env,
+        hook,
+        { event: 'issue.commented', actor: null, project: null, payload: { comment_id: reply.id } },
+        { id: 'delivery-1', replyId: reply.id, lease }
+      );
+      assert.equal(sends, 0);
+      assert.equal(pending().length, 1);
+      assert.equal(deliveries().length, 0);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
   });
 
   it('does not send to the old subscription when it changes during signing', async () => {

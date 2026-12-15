@@ -31,6 +31,8 @@ export interface WebhookDeliveryResult {
   duration_ms: number;
 }
 
+const WEBHOOK_TIMEOUT_MS = 8000;
+
 const EVENT_LABELS: Record<string, string> = {
   'issue.created': '課題を追加しました',
   'issue.updated': '課題を更新しました',
@@ -189,7 +191,7 @@ export async function deliverSingleWebhook(
         .from(pendingReplyWebhooks)
         .where(pendingDelivery(webhook.id, delivery))
         .get();
-      if (!owned || Date.now() >= delivery.lease) return expired;
+      if (!owned || delivery.lease - Date.now() < WEBHOOK_TIMEOUT_MS) return expired;
     }
     try {
       const res = await fetch(webhook.url, {
@@ -197,7 +199,7 @@ export async function deliverSingleWebhook(
         headers,
         body: bodyStr,
         redirect: 'manual',
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
       });
       statusCode = res.status;
       await res.body?.cancel().catch(() => {});

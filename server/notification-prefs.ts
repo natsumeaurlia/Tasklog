@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql, type SQL } from 'drizzle-orm';
 import { union } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
 import { orm } from './orm.ts';
@@ -222,6 +222,15 @@ export interface FilterNotifiableInput {
   issueId: number | null;
   reason: string;
   reasonFor?: (userId: number) => string | undefined;
+}
+
+/** Apply the same preferences to the users row at insert time and just before sending a reply email. */
+export function wantsReplyNotification(issueId: number, reason: SQL) {
+  return sql`(${reason} = 'mention' OR (
+    NOT EXISTS (SELECT 1 FROM issue_notification_mutes m WHERE m.issue_id = ${issueId} AND m.user_id = users.id)
+    AND (${reason} IN ('assign', 'ball')
+      OR NOT EXISTS (SELECT 1 FROM user_notification_prefs p WHERE p.user_id = users.id AND p.mode = 'mentions_only'))
+  ))`;
 }
 
 export function allowsNotification(reason: string, muted: boolean, mentionsOnly: boolean) {
