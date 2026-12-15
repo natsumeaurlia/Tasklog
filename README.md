@@ -504,7 +504,9 @@ Secret を省略できるのは、`GITHUB_WEBHOOK_SECRET` を設定した環境�
 
 ## メンテナンスについて
 
-Tasklog は1人のメンテナが空いた時間に細く長く保守しています。不具合の報告は GitHub の Issues で受け付けています。返信や対応には時間がかかることがあります。
+Tasklog は1人のメンテナが空いた時間に細く長く保守しています。一般の不具合は [GitHub Issues](https://github.com/natsumeaurlia/Tasklog/issues)、脆弱性は [Security Policy](SECURITY.md) の非公開窓口で受け付けています。返信や対応には時間がかかることがあります。
+
+[保守の実績と OpenSSF の申請資料](docs/openssf.md) に、変更履歴、リリース、テスト方針などの確認先をまとめています。
 
 ---
 
