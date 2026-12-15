@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream } from 'node:fs';
+import { createWriteStream } from 'node:fs';
 import { mkdtemp, open, readdir, readFile, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -71,9 +71,21 @@ export const normalizePath = (name: string): string =>
 
 async function readAt(handle: FileHandle, position: number, length: number): Promise<Buffer> {
   const buffer = Buffer.alloc(length);
-  const { bytesRead } = await handle.read(buffer, 0, length, position);
-  if (bytesRead !== length) throw new ZipError('ZIP ファイルが途中で終わっています');
+  let offset = 0;
+  while (offset < length) {
+    const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset);
+    if (!bytesRead) throw new ZipError('ファイルが途中で終わっています');
+    offset += bytesRead;
+  }
   return buffer;
+}
+
+/** Positional reads share the archive handle without closing it when a partial read stops early. */
+async function* readRange(handle: FileHandle, start: number, length: number): AsyncGenerator<Buffer> {
+  const chunkSize = 64 * 1024;
+  for (let offset = 0; offset < length; offset += chunkSize) {
+    yield await readAt(handle, start + offset, Math.min(chunkSize, length - offset));
+  }
 }
 
 /** Finds the end of central directory record and, when the archive has one, its ZIP64 counterpart. */
@@ -213,15 +225,13 @@ export async function folderFilesRead(root: string): Promise<string[]> {
 }
 
 class ZipArchive implements ExportArchive {
-  private readonly file: string;
   private readonly handle: FileHandle;
   private readonly list: ZipEntry[];
   private readonly byPath: Map<string, ZipEntry>;
   private tempDir: string | null = null;
   private extracted: Promise<string> | null = null;
 
-  constructor(file: string, handle: FileHandle, list: ZipEntry[]) {
-    this.file = file;
+  constructor(handle: FileHandle, list: ZipEntry[]) {
     this.handle = handle;
     this.list = list;
     this.byPath = new Map(list.map((entry) => [entry.path, entry]));
@@ -252,7 +262,7 @@ class ZipArchive implements ExportArchive {
   private async stream(entry: ZipEntry): Promise<Readable> {
     const dataStart = await this.dataStart(entry);
     if (entry.compressedSize === 0) return Readable.from([]);
-    const raw = createReadStream(this.file, { start: dataStart, end: dataStart + entry.compressedSize - 1 });
+    const raw = Readable.from(readRange(this.handle, dataStart, entry.compressedSize), { objectMode: false });
     if (entry.method === 0) return raw;
     const inflate = createInflateRaw();
     raw.on('error', (err) => inflate.destroy(err));
@@ -267,16 +277,7 @@ class ZipArchive implements ExportArchive {
     if (entry.method === 0 && start >= 0) {
       const dataStart = await this.dataStart(entry);
       if (stop > entry.compressedSize) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
-      const want = stop - start;
-      const buf = Buffer.allocUnsafe(want);
-      let offset = 0;
-      while (offset < want) {
-        const { bytesRead } = await this.handle.read(buf, offset, want - offset, dataStart + start + offset);
-        if (bytesRead === 0) break;
-        offset += bytesRead;
-      }
-      if (offset !== want) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
-      return buf;
+      return readAt(this.handle, dataStart + start, stop - start);
     }
     const bytes = await slice(await this.stream(entry), start, stop);
     if (bytes.length !== stop - start) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
@@ -329,11 +330,14 @@ class FolderArchive implements ExportArchive {
   }
 
   async read(locator: string, start = 0, end?: number): Promise<Buffer> {
-    const target = this.resolve(locator);
-    const size = (await stat(target)).size;
-    const stop = Math.min(end ?? size, size);
-    if (stop <= start) return Buffer.alloc(0);
-    return slice(createReadStream(target, { start, end: stop - 1 }), 0, stop - start);
+    const handle = await open(this.resolve(locator), 'r');
+    try {
+      const { size } = await handle.stat();
+      const stop = Math.min(end ?? size, size);
+      return stop <= start ? Buffer.alloc(0) : await readAt(handle, start, stop - start);
+    } finally {
+      await handle.close();
+    }
   }
 
   sqlitePath(): Promise<string> {
@@ -370,14 +374,24 @@ async function walk(root: string, prefix = ''): Promise<ExportEntry[]> {
 
 /** Opens the organisation export: a `.zip`, or the folder it was unpacked to. */
 export async function openExport(input: string): Promise<ExportArchive> {
-  const info = await stat(input);
-  if (info.isDirectory()) return new FolderArchive(input, await walk(input));
-  const handle = await open(input, 'r');
+  const folder = async () => new FolderArchive(input, await walk(input));
+  let handle: FileHandle;
   try {
-    const { offset, size, count } = await centralDirectory(handle, info.size);
-    return new ZipArchive(input, handle, parseCentral(await readAt(handle, offset, size), count));
+    handle = await open(input, 'r');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EISDIR') return folder();
+    throw err;
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isDirectory()) {
+      const { offset, size, count } = await centralDirectory(handle, info.size);
+      return new ZipArchive(handle, parseCentral(await readAt(handle, offset, size), count));
+    }
   } catch (err) {
     await handle.close();
     throw err;
   }
+  await handle.close();
+  return folder();
 }

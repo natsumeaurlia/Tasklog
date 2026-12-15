@@ -173,11 +173,16 @@ describe('tasklog import jooto: sending', () => {
     assert.match(home.content, /Jooto（旧エクスポート CSV） から移行したプロジェクトです。/);
 
     const [file] = recordFiles();
-    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
-    const text = fs.readFileSync(file, 'utf8');
-    assert.doesNotMatch(text, /合成ボード|山田|利用者B|@|pk_/);
-    assert.equal(Object.values(JSON.parse(text).imports as Record<string, { status: string }>)[0].status, 'done');
+    const fd = fs.openSync(file, 'r');
+    try {
+      assert.equal(fs.fstatSync(fd).mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+      const text = fs.readFileSync(fd, 'utf8');
+      assert.doesNotMatch(text, /合成ボード|山田|利用者B|@|pk_/);
+      assert.equal(Object.values(JSON.parse(text).imports as Record<string, { status: string }>)[0].status, 'done');
+    } finally {
+      fs.closeSync(fd);
+    }
   });
 
   it('stops before sending if the server returns an invalid user list or a different project', async () => {
@@ -1129,21 +1134,22 @@ describe('tasklog import jooto: attachments', () => {
     const open = () => ImportRecord.open(env, 'http://example.test', { kind: 'jooto:old_csv', fingerprint: 'lock' }, { lock: true });
     const first = open();
     const lock = `${first.file}.lock`;
-    assert.ok(fs.existsSync(lock));
+    assert.match(fs.readFileSync(lock, 'utf8'), /^\d+ [0-9a-f]{24}\n$/);
     assert.throws(open, /別の実行が動いています（プロセス \d+）/);
     first.release();
-    assert.equal(fs.existsSync(lock), false);
+    assert.throws(() => fs.readFileSync(lock), { code: 'ENOENT' });
 
     for (const text of ['', '12', `${process.pid}`]) {
-      fs.writeFileSync(lock, text);
+      fs.writeFileSync(lock, text, { flag: 'wx' });
       assert.throws(open, /別の実行が動いています（ロックの持ち主を読めません）/);
       assert.equal(fs.readFileSync(lock, 'utf8'), text);
+      fs.rmSync(lock);
     }
-    fs.rmSync(lock);
 
     const held = open();
     const other = `${process.pid} ${'f'.repeat(24)}\n`;
-    fs.writeFileSync(lock, other);
+    fs.writeFileSync(`${lock}.replacement`, other, { flag: 'wx' });
+    fs.renameSync(`${lock}.replacement`, lock);
     held.release();
     assert.equal(fs.readFileSync(lock, 'utf8'), other);
     assert.deepEqual(

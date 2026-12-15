@@ -23,6 +23,27 @@ const TEXT = 'あいうえお 0123456789 abcdefghij '.repeat(40);
 const SHIFT_JIS_NAME = new Uint8Array([0x93, 0x59, 0x95, 0x74, 0x2e, 0x74, 0x78, 0x74]);
 
 describe('openExport: ZIP', () => {
+  it('keeps reading the opened ZIP if its path is replaced, including compressed entries and SQLite', async () => {
+    const file = path.join(scratch, 'replaced.zip');
+    fs.writeFileSync(
+      file,
+      buildZip([
+        { name: 'export.sqlite', data: TEXT },
+        { name: 'note.txt', data: TEXT, method: 8 },
+      ])
+    );
+    const archive = await openExport(file);
+    try {
+      fs.renameSync(file, path.join(scratch, 'original.zip'));
+      fs.writeFileSync(file, 'another export', { flag: 'wx' });
+      assert.deepEqual(await archive.read('note.txt', 5, 21), Buffer.from(TEXT).subarray(5, 21));
+      assert.equal(fs.readFileSync(await archive.sqlitePath(), 'utf8'), TEXT);
+      assert.equal((await archive.read('note.txt')).toString(), TEXT);
+    } finally {
+      await archive.close();
+    }
+  });
+
   it('reads stored and deflated files, whole and by range', async () => {
     const archive = await zipOf([
       { name: 'stored.txt', data: TEXT, method: 0 },
