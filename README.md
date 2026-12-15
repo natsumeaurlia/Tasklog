@@ -301,15 +301,6 @@ bun run build:cli  # tasklog CLI を 1 ファイルにビルド（開発中は b
 - `tests/api` と `tests/build` は、テストプロセスごとに開発サーバーと本番ビルドを 1 回だけ用意して共有します（`tests/helpers/server.ts`）。
 - セキュリティ自動監査として、CodeQL（`.github/workflows/codeql.yml`）、Dependency Review（`.github/workflows/dependency-review.yml`）、OpenSSF Scorecard（`.github/workflows/scorecard.yml`）、および Dependabot（`.github/dependabot.yml`）を実行します。
 
-#### マージ前のチェックを必須にする
-
-管理者は [GitHub のルールセット](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository#importing-prebuilt-rulesets)で、通常の PR とリリース用 PR に同じ条件を適用できます。
-
-1. **Settings → Rules → Rulesets → New ruleset → Import a ruleset** で [required-checks.json](.github/rulesets/required-checks.json) を追加します。既存のブランチ保護は残します。
-2. 初期状態は **Disabled** です。デフォルトブランチが `main` で、直近の PR に CI の 6 ジョブと CodeQL の `Analyze (javascript-typescript)` が GitHub Actions から報告されていることを確認します。CodeQL の解析結果は `main` と PR の両方で必要です。
-3. **Active** にすると管理者にもブランチの最新化とチェックの通過を求めます。CodeQL の結果が届かない場合や、変更で中以上のセキュリティアラートまたはエラーが出た場合はマージを止めます。
-4. PR のマージ欄で実行待ちのチェックが必須と表示され、成功後に制限が外れることを確認します。設定を戻す場合は追加した **Default branch checks** だけを **Disabled** にします。
-
 ### リリース
 
 `.github/workflows/release.yml` が main への push ごとに [Release Please](https://github.com/googleapis/release-please) を実行します。
@@ -319,7 +310,7 @@ bun run build:cli  # tasklog CLI を 1 ファイルにビルド（開発中は b
 - リポジトリ変数 `NPM_PUBLISH` が `true` のときは、同じリリースで CLI を npm に `tasklog-cli` として公開します。公開するのは、リリースに添付した `tasklog.mjs` と同じファイルです。npm の [Trusted Publishing](https://docs.npmjs.com/trusted-publishers)（OIDC）を使うので、トークンは保存しません。
 - 版番号は `package.json` と `cli/package.json` で揃えます。
 - main へのマージは squash だけなので、プルリクエストのタイトルがそのまま main のコミットメッセージになります。タイトルは Conventional Commits の形式で書きます。
-- リリース用プルリクエストも、最新のコミットで CI と CodeQL が通ってからマージします。GitHub Actions が作成・更新した PR は[ワークフローの実行承認](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)を求められることがあります。差分を確認し、承認待ちなら書き込み権限のある人が PR 上の **Approve workflows to run** を選びます。ブランチが古い場合は先に **Update branch** で最新化します。
+- リリース用プルリクエストは GitHub Actions の標準の権限で作られるため、GitHub は CI を起動しません。変更は `CHANGELOG.md` と版番号だけなので、リポジトリ管理者が必須チェックを回避してマージします。
 
 リリースから取得した成果物は `gh attestation verify` と `SHA256SUMS.txt` で出所と完全性を検証できます。
 
