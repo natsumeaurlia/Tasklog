@@ -4,12 +4,20 @@ import { defineHandler } from 'void';
 import type { CloudContext } from 'void';
 import { apiContext, apiNotFound, rawParam } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
-import { claimInlineAttachments, deleteStoredFiles } from '#server/files.ts';
-import { conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
+import { claimInlineAttachments, deleteWithFiles } from '#server/files.ts';
+import { asText, conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
-import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import {
+  connectorWriteWhere,
+  featureDisabled,
+  hidesInternal,
+  isGuestRole,
+  parseBoolFlag,
+  requireProject,
+  wikiNameProblem,
+} from '#server/projects.ts';
 import { activities, attachments as attachmentsTable, recentlyViewed, stars, users, wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 import type { AuthUser, ProjectRow, UserRole, WikiRow } from '#server/types.ts';
@@ -33,9 +41,10 @@ async function requireWiki(c: CloudContext): Promise<WikiGuard> {
     return { denied: error('Wikiページが見つかりません', 404), user: null, project: null, role: null, wiki: null };
   }
   // A page is named first; a number that names no page is taken as a page id.
-  const byName = await env.DB.prepare('SELECT * FROM wikis WHERE project_id = ? AND name = ?')
-    .bind(guard.project.id, wikiParam)
-    .first<WikiRow>();
+  // Connector tools take stable IDs, even if a different page has a numeric name.
+  const byName = guard.user.connector
+    ? null
+    : await env.DB.prepare('SELECT * FROM wikis WHERE project_id = ? AND name = ?').bind(guard.project.id, wikiParam).first<WikiRow>();
   const wiki =
     byName ??
     (/^\d+$/.test(wikiParam)
@@ -43,7 +52,7 @@ async function requireWiki(c: CloudContext): Promise<WikiGuard> {
           .bind(guard.project.id, Number(wikiParam))
           .first<WikiRow>()
       : null);
-  if (!wiki || (wiki.is_internal === 1 && isGuestRole(guard.user, guard.role))) {
+  if (!wiki || (wiki.is_internal === 1 && hidesInternal(guard.user, guard.role))) {
     return { denied: error('Wikiページが見つかりません', 404), user: null, project: null, role: null, wiki: null };
   }
   return { ...guard, wiki };
@@ -55,6 +64,18 @@ export const GET = defineHandler(async (c) => {
   if (denied) return denied;
 
   const db = orm(env.DB);
+  const page = { ...wiki, tags: safeJsonParse(wiki.tags_json, []) };
+  const author = (id: number | null) => sql<string>`coalesce((SELECT name FROM ${users} WHERE id = ${id}), '')`;
+  const metadata = db
+    .select({
+      star_count: count(),
+      created_by_name: author(wiki.created_by).as('created_by_name'),
+      updated_by_name: author(wiki.updated_by).as('updated_by_name'),
+    })
+    .from(stars)
+    .where(and(eq(stars.target_type, 'wiki'), eq(stars.target_id, wiki.id)));
+  if (user.connector) return json({ wiki: { ...page, ...(await metadata.get()) } });
+
   const { content_json } = activities;
   // A guest does not see the versions saved while the page was internal.
   const internalVersions = db
@@ -68,21 +89,15 @@ export const GET = defineHandler(async (c) => {
         sql`CASE WHEN json_valid(${content_json}) THEN json_extract(${content_json}, '$.is_internal') END = 1`
       )
     );
-  const userName = (id: number) => db.select({ name: users.name }).from(users).where(eq(users.id, id));
-  const [, revs, attachments, [starRow], ...names] = await db.batch([
-    // A link's visit is not recorded: its place in the batch reads nothing.
-    user.link
-      ? db
-          .select({ one: sql`1` })
-          .from(recentlyViewed)
-          .where(sql`0`)
-      : db
-          .insert(recentlyViewed)
-          .values({ user_id: user.id, target_type: 'wiki', target_id: wiki.id, viewed_at: nowSql() })
-          .onConflictDoUpdate({
-            target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
-            set: { viewed_at: sql`excluded.viewed_at` },
-          }),
+  const visit = db
+    .insert(recentlyViewed)
+    .values({ user_id: user.id, target_type: 'wiki', target_id: wiki.id, viewed_at: nowSql() })
+    .onConflictDoUpdate({
+      target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
+      set: { viewed_at: sql`excluded.viewed_at` },
+    });
+  const [[info], revs, attachments] = await db.batch([
+    metadata,
     db
       .select({ ...getTableColumns(wikiRevisions), updated_by_name: sql<string | null>`${users.name}`.as('updated_by_name') })
       .from(wikiRevisions)
@@ -91,27 +106,13 @@ export const GET = defineHandler(async (c) => {
         and(eq(wikiRevisions.wiki_id, wiki.id), isGuestRole(user, role) ? notInArray(wikiRevisions.version, internalVersions) : undefined)
       )
       .orderBy(desc(wikiRevisions.version))
-      .limit(30),
+      .limit(user.link ? 0 : 30),
     db.select().from(attachmentsTable).where(eq(attachmentsTable.wiki_id, wiki.id)).orderBy(desc(attachmentsTable.created_at)),
-    db
-      .select({ c: count() })
-      .from(stars)
-      .where(and(eq(stars.target_type, 'wiki'), eq(stars.target_id, wiki.id))),
-    ...[wiki.created_by, wiki.updated_by].filter((id): id is number => !!id).map(userName),
+    ...(user.link ? [] : [visit]),
   ]);
-  let idx = 0;
-  const creator = wiki.created_by ? names[idx++][0] : null;
-  const updater = wiki.updated_by ? names[idx][0] : null;
   return json({
-    wiki: {
-      ...wiki,
-      tags: safeJsonParse(wiki.tags_json, []),
-      star_count: starRow.c,
-      created_by_name: creator?.name || '',
-      updated_by_name: updater?.name || '',
-    },
-    // A version saved without its internal flag (an older install, a save cut short) reads as public, so a link gets no history.
-    revisions: user.link ? [] : revs,
+    wiki: { ...page, ...info },
+    revisions: revs,
     attachments: listedFiles(c, attachments, wiki.content),
   });
 });
@@ -140,7 +141,7 @@ export const PATCH = defineHandler(async (c) => {
   const db = orm(env.DB);
   const body = await parseBody(request);
   const nextIsInternal = body.is_internal !== undefined ? (parseBoolFlag(body.is_internal) ? 1 : 0) : wiki.is_internal;
-  if (nextIsInternal === 1 && isGuestRole(user, role)) {
+  if (nextIsInternal === 1 && hidesInternal(user, role)) {
     return error('ゲストユーザーは社内限定Wikiを設定できません', 403, 'FORBIDDEN');
   }
   const hasExpectedVersion = body.expected_version !== undefined && body.expected_version !== null && body.expected_version !== '';
@@ -192,6 +193,7 @@ export const PATCH = defineHandler(async (c) => {
       .where(
         and(
           eq(wikis.id, wiki.id),
+          connectorWriteWhere(user, wiki.project_id),
           expectedVersion !== null ? eq(wikis.version, expectedVersion) : undefined,
           expectedUpdatedAt !== null ? eq(wikis.updated_at, expectedUpdatedAt) : undefined
         )
@@ -242,12 +244,18 @@ export const PATCH = defineHandler(async (c) => {
 
 export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
-  const { denied, wiki } = await requireWiki(c);
+  const { denied, user, wiki } = await requireWiki(c);
   if (denied) return denied;
 
-  await deleteStoredFiles(env, 'wiki_id', wiki.id);
+  const target = and(
+    eq(wikis.version, wiki.version),
+    eq(wikis.is_internal, wiki.is_internal),
+    user.connector ? eq(wikis.name, asText((await parseBody(c.req.raw)).confirm)) : undefined,
+    connectorWriteWhere(user, wiki.project_id)
+  );
+  if (!(await deleteWithFiles(env, 'wiki_id', wiki.id, target)))
+    return error('Wikiページが変更されました。再度確認してください。', 409, 'CONFLICT');
   await deleteSearchIndex(env.DB, 'wiki', wiki.id);
-  await orm(env.DB).delete(wikis).where(eq(wikis.id, wiki.id)).run();
   return json({ ok: true });
 });
 

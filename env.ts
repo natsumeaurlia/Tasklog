@@ -14,4 +14,6 @@ export default defineEnv({
   // Creating the first account, which becomes the space admin, asks for this value, so a stranger who reaches a new
   // deployment first cannot claim it.
   SETUP_TOKEN: string().optional(),
+  MCP_CONNECTOR_SECRET: string().optional(),
+  MCP_EVENT_ORIGINS: string().optional(),
 });

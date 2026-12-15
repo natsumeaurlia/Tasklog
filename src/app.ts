@@ -1345,6 +1345,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
       anchor,
       `
         <div class="dropdown-header"><span>${esc(state.user?.name || '')} (${esc(state.user?.user_id || '')})</span></div>
+        <a href="/connect" data-nav="/connect" class="dropdown-item"><span class="dd-icon">${ICONS.link}</span>AI 連携</a>
         <a href="/space-settings?tab=api" data-nav="/space-settings?tab=api" class="dropdown-item"><span class="dd-icon">${ICONS.key}</span>個人設定・APIキー</a>
         ${
           isSpaceAdmin()
@@ -1457,7 +1458,7 @@ async function renderPublicRoute(seq: number): Promise<boolean> {
 }
 
 const RETURN_TO_KEY = 'tasklog_return_to';
-const RETURN_TO_RE = /^\/cli-auth(\?code=[A-Za-z0-9-]{1,16})?$/;
+const RETURN_TO_RE = /^\/(?:cli-auth(?:\?code=[A-Za-z0-9-]{1,16})?|connect(?:\?[^#\r\n]{1,8192})?)$/;
 
 function takeReturnTo(): string | null {
   try {
@@ -1499,10 +1500,17 @@ async function route() {
   if (location.pathname === '/') {
     const target = takeReturnTo();
     if (target) {
-      // Load as a fresh document so /cli-auth response headers (no-referrer, no-store) apply.
+      // Reload the authorization page so its referrer and cache headers apply.
       location.replace(target);
       return;
     }
+  }
+  if (location.pathname === '/connect' && !state.user.link) {
+    takeReturnTo();
+    const { renderConnector } = await import('./views/connector.ts');
+    if (seq !== navSeq) return;
+    await renderConnector(appEl, () => seq === navSeq);
+    return;
   }
   if (location.pathname === '/cli-auth') {
     takeReturnTo();

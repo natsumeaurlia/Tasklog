@@ -90,6 +90,22 @@ describe('production build', () => {
     assert.equal((await missing.json<{ error: { code: string } }>()).error.code, 'NOT_FOUND');
   });
 
+  it('serves the OAuth discovery documents before the SPA and challenges unauthenticated connector requests', async () => {
+    const resource = baseUrl + '/api/connector/mcp';
+    const response = await fetch(resource, { method: 'POST' });
+    assert.equal(response.status, 401);
+    const metadata = baseUrl + '/.well-known/oauth-protected-resource/api/connector/mcp';
+    assert.ok(response.headers.get('WWW-Authenticate')?.includes(metadata));
+    const protectedResource = await (await fetch(metadata)).json<{ resource: string; authorization_servers: string[] }>();
+    assert.equal(protectedResource.resource, resource);
+    assert.deepEqual(protectedResource.authorization_servers, [baseUrl]);
+    const issuer = await (await fetch(baseUrl + '/.well-known/oauth-authorization-server')).json<{ authorization_endpoint: string }>();
+    assert.equal(issuer.authorization_endpoint, baseUrl + '/connect');
+    const consent = await fetch(issuer.authorization_endpoint);
+    assert.equal(consent.headers.get('Cache-Control'), 'no-store');
+    assert.ok((await consent.text()).includes('<title>Tasklog'));
+  });
+
   it('serves the API reference and the MCP endpoint from the worker', async () => {
     const spec = await fetch(`${baseUrl}/api/openapi.json`);
     assert.equal(spec.status, 200);

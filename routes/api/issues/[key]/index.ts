@@ -5,13 +5,13 @@ import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN, checklistsFromResult, checklistsStatement } from '#server/checklists.ts';
 import { apiContext, apiNotFound } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
-import { deleteStoredFiles } from '#server/files.ts';
-import { json, nowSql, safeJsonParse } from '#server/http.ts';
+import { deleteWithFiles } from '#server/files.ts';
+import { error, json, nowSql, safeJsonParse } from '#server/http.ts';
 import { requireIssue, updateIssue, visibleCommentsSql } from '#server/issues.ts';
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
-import { visibleProjects } from '#server/projects.ts';
+import { connectorWriteWhere, visibleProjects } from '#server/projects.ts';
 import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
 import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -66,34 +66,7 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, issue, role } = await requireIssue(c);
   if (denied) return denied;
 
-  // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
-  const visible = visibleProjects(user, 'i.project_id');
-  const watchers = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
-      .from(issueWatchers)
-      .innerJoin(users, eq(users.id, issueWatchers.user_id))
-      .where(eq(issueWatchers.issue_id, issue.id))
-  );
-  const starCount = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select({ c: count().as('c') })
-      .from(stars)
-      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
-  );
-  const events = rawBatchItem(
-    env.DB,
-    orm(env.DB)
-      .select(getTableColumns(githubEvents))
-      .from(githubEventIssues)
-      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
-      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
-      .orderBy(desc(githubEvents.created_at))
-      .limit(20)
-  );
-  const stmts: D1PreparedStatement[] = [
+  const common = [
     env.DB.prepare(
       `SELECT i.*, p.project_key, p.name as project_name,
               st.name as status_name, st.color as status_color, st.is_closed,
@@ -127,6 +100,45 @@ export const GET = defineHandler(async (c) => {
        WHERE cm.issue_id = ? ${visibleCommentsSql(user, role)}
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
+  ];
+  const [people, ball, categories] = peopleHydrationStatements(env.DB, JSON.stringify([issue.id]));
+  if (user.connector) {
+    const [row, comments, roles, holders] = await env.DB.batch([...common, people, ball]);
+    const detail = row.results[0] as IssueDetail | undefined;
+    if (!detail) return apiNotFound(c);
+    const [item] = await applyPeopleHydration(env.DB, [detail], [roles, holders, null]);
+    return json({ issue: item, comments: comments.results });
+  }
+
+  // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
+  const visible = visibleProjects(user, 'i.project_id');
+  const watchers = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ user_id: issueWatchers.user_id, name: users.name, avatar_color: users.avatar_color })
+      .from(issueWatchers)
+      .innerJoin(users, eq(users.id, issueWatchers.user_id))
+      .where(eq(issueWatchers.issue_id, issue.id))
+  );
+  const starCount = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select({ c: count().as('c') })
+      .from(stars)
+      .where(and(eq(stars.target_type, 'issue'), eq(stars.target_id, issue.id)))
+  );
+  const events = rawBatchItem(
+    env.DB,
+    orm(env.DB)
+      .select(getTableColumns(githubEvents))
+      .from(githubEventIssues)
+      .innerJoin(githubEvents, eq(githubEvents.id, githubEventIssues.event_id))
+      .where(and(eq(githubEventIssues.project_id, issue.project_id), eq(githubEventIssues.issue_key, sql`UPPER(${issue.issue_key})`)))
+      .orderBy(desc(githubEvents.created_at))
+      .limit(20)
+  );
+  const stmts: D1PreparedStatement[] = [
+    ...common,
     env.DB.prepare(
       `WITH page AS (SELECT id FROM issues WHERE parent_issue_id = ?)
        SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
@@ -186,7 +198,7 @@ export const GET = defineHandler(async (c) => {
       ) - 1
     : -1;
   const hydrationStart = stmts.length;
-  stmts.push(...peopleHydrationStatements(env.DB, JSON.stringify([issue.id])));
+  stmts.push(people, ball, categories);
   if (!user.link) {
     stmts.push(
       env.DB.prepare(
@@ -253,15 +265,16 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, user, issue } = await requireIssue(c);
   if (denied) return denied;
 
+  const target = and(eq(issues.issue_key, issue.issue_key), connectorWriteWhere(user, issue.project_id));
+  if (!(await deleteWithFiles(env, 'issue_id', issue.id, target)))
+    return error('課題が変更されました。再度確認してください。', 409, 'CONFLICT');
+  await deleteSearchIndex(env.DB, 'issue', issue.id);
   await recordActivity(env.DB, {
     projectId: issue.project_id,
     type: 4,
     content: { issue_key: issue.issue_key, summary: issue.summary },
     userId: user.id,
   });
-  await deleteStoredFiles(env, 'issue_id', issue.id);
-  await deleteSearchIndex(env.DB, 'issue', issue.id);
-  await orm(env.DB).delete(issues).where(eq(issues.id, issue.id));
   dispatchProjectWebhooks(env, ctx, {
     projectId: issue.project_id,
     event: 'issue.deleted',

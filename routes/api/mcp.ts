@@ -13,7 +13,7 @@ import type { JsonRpcResponse } from '../../spec/mcp.ts';
 import { findRouteFile, routePattern } from '../../spec/routes.ts';
 import { VERSION } from '../../spec/version.ts';
 
-type RouteModule = Partial<Record<string, Handler>>;
+type RouteModule = Partial<Record<string, Handler<CloudEnv>>>;
 type RouteModules = Record<string, () => Promise<RouteModule>>;
 
 // Every other route file of the API, loaded on first use and keyed by its path under `routes/`.
@@ -30,7 +30,7 @@ const routeModules = Object.fromEntries(Object.entries(globModules).map(([file, 
  * the route file that serves the path is mounted on a router of its own and called there. The request skips
  * `middleware/01.api.ts`, so the audit log and the error text of the REST API are applied here.
  */
-function inProcessTransport(c: CloudContext, user: AuthUser, routes: RouteModules): Transport {
+export function inProcessTransport(c: CloudContext, user: AuthUser, routes: RouteModules): Transport {
   return async (request) => {
     const file = findRouteFile(request.path, Object.keys(routes));
     const handler = file ? (await routes[file]())[request.method] : undefined;

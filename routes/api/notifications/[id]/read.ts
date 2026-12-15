@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiNotFound, digitsParam } from '#server/context.ts';
-import { json } from '#server/http.ts';
+import { error, json } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
 import { notifications } from '#server/schema.ts';
 
@@ -11,9 +11,10 @@ export const POST = defineHandler(async (c) => {
   if (id === null) return apiNotFound(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  await orm(c.env.DB)
+  const res = await orm(c.env.DB)
     .update(notifications)
     .set({ is_read: 1 })
     .where(and(eq(notifications.id, Number(id)), eq(notifications.user_id, user.id)));
+  if (!res.meta.changes) return error('お知らせが見つかりません', 404, 'NOT_FOUND');
   return json({ ok: true });
 });

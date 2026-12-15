@@ -42,8 +42,15 @@ describe('notifications', () => {
     assert.equal(list.data.unreadCount, 2);
     const first = list.data.notifications[0];
 
-    const read = await app.request(`/api/notifications/${first.id}/read`, { method: 'POST', headers: as('sato') });
-    assert.equal(read.status, 200);
+    const read = (user: string, id: number) => app.request(`/api/notifications/${id}/read`, { method: 'POST', headers: as(user) });
+    const other = await read('admin', first.id);
+    const missing = await read('sato', 999999);
+    assert.deepEqual([other.status, missing.status], [404, 404]);
+    assert.equal(other.data.error.code, 'NOT_FOUND');
+    assert.deepEqual(other.data, missing.data);
+    assert.equal((await app.request('/api/notifications', { headers: as('sato') })).data.unreadCount, 2);
+    assert.equal((await read('sato', first.id)).status, 200);
+    assert.equal((await read('sato', first.id)).status, 200);
     const after = await app.request('/api/notifications', { headers: as('sato') });
     assert.equal(after.data.unreadCount, 1);
     assert.equal(after.data.notifications.find((n: { id: number }) => n.id === first.id).is_read, 1);

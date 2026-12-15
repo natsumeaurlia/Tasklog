@@ -21,6 +21,7 @@ export default defineConfig({
       '/drawio-editor.css': ['Cache-Control: no-cache'],
       '/api/diagrams/*/drawio-editor': ['Referrer-Policy: same-origin'],
       // The CLI sign-in page carries the one-time code in its URL: keep the path/query out of Referer headers, caches and search indexes without tainting same-origin POST Origin.
+      '/connect': ['Referrer-Policy: strict-origin', 'Cache-Control: no-store', 'X-Robots-Tag: noindex'],
       '/cli-auth': ['Referrer-Policy: strict-origin', 'Cache-Control: no-store', 'X-Robots-Tag: noindex'],
       // Header rules overwrite the worker's answer, and a later rule wins over `/*`. A file share token must not leave in a Referer.
       '/api/share/files/*': ['Referrer-Policy: no-referrer'],

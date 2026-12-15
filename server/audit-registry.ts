@@ -127,6 +127,13 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/diagrams/:id/threads/:thread/messages': proj('図の指摘に返信する', (s) => numbered('図', s.params.id)),
   'PATCH /api/diagrams/:id/threads/:thread': proj('図の指摘状態を更新する', (s) => numbered('図', s.params.id)),
 
+  'POST /api/connector/grants': {
+    category: 'auth',
+    action: (s) => (s.result?.decision === 'allow' ? 'AI 連携を許可' : 'AI 連携を拒否'),
+    target: (s) => text(s.result?.client),
+  },
+  'PATCH /api/connector/grants/:id': { category: 'auth', action: 'AI 連携の対象を変更', target: (s) => numbered('接続', s.params.id) },
+  'DELETE /api/connector/grants/:id': { category: 'auth', action: 'AI 連携を解除', target: (s) => numbered('接続', s.params.id) },
   'POST /api/projects': proj('プロジェクトを作成'),
   'PATCH /api/projects/:key': projectUpdated,
   'DELETE /api/projects/:key': projectDeleted,
@@ -361,6 +368,10 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'DELETE /api/ai/prompts/:id': 'personal bookkeeping: a saved prompt only its owner sees',
   'POST /api/projects/:key/webhooks/:id/test': 'connection test: sends a sample delivery',
   'POST /api/org/email-test': 'connection test: sends a test mail',
+  'POST /api/connector/register': 'stateless public OAuth client registration',
+  'POST /api/connector/token': 'exchanges a grant approved and audited in the browser',
+  'POST /api/connector/mcp': 'individual operations and event subscriptions are audited by their handlers',
+  'DELETE /api/connector/mcp': 'only answers 405 Method Not Allowed',
   'POST /api/mcp': 'in-process MCP router; each tool call is audited as the route it reaches (routes/api/mcp.ts)',
   'DELETE /api/mcp': 'only answers 405 Method Not Allowed',
   'POST /api/webhooks/github':
@@ -444,9 +455,11 @@ export async function recordApiAudit(c: CloudContext, body: Promise<RequestBody>
   }
   try {
     const source: AuditSource = { params: c.req.param(), body: (await body) ?? {}, result: await jsonResult(c.res) };
+    const user = c.get('currentUser');
     await recordAuditLog(c.env.DB, {
-      user: c.get('currentUser'),
+      user,
       category: entry.category,
+      ...(user?.connector ? { details: { connector: user.connector.name } } : {}),
       action: typeof entry.action === 'string' ? entry.action : entry.action(source),
       target: entry.target(source),
       request,

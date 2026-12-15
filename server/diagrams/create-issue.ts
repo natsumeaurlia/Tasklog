@@ -4,6 +4,7 @@ import { anchorTargetSchema } from '../../spec/diagrams/anchor.ts';
 import { diagramRefs } from '../../spec/diagrams/markdown.ts';
 import { hydrateIssuesWithPeople } from '../assignees.ts';
 import { requireAuth } from '../auth.ts';
+import { dispatchEvents } from '../connector/events.ts';
 import { json } from '../http.ts';
 import { checkIssueInput, insertNewIssue, IssueValidationError, mergeCustomFields, type NewIssuePlan } from '../issues.ts';
 import { isGuestRole, projectRole } from '../projects.ts';
@@ -190,9 +191,10 @@ async function createLinkedIssue(
   const explicit = Array.isArray(issue.notify_user_ids) ? issue.notify_user_ids.map(Number) : [];
   const linkId = `l_${crypto.randomUUID()}`;
   const target = { linkId, projectId, head, role, anchorId, target: project.target_json };
-  const { created } = await insertNewIssue(env, user, project, checked.input, fields.values, times.value, (plan) =>
+  const { created, queued } = await insertNewIssue(env, user, project, checked.input, fields.values, times.value, (plan) =>
     relatedWrites(ctx, token, eventId, target, plan, hash, refs, explicit)
   );
+  dispatchEvents(env, ctx.ctx, queued);
   return { issue_id: created.id, link_id: linkId };
 }
 
