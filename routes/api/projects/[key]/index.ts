@@ -67,7 +67,7 @@ export const GET = defineHandler(async (c) => {
     env.DB,
     db.select().from(customFields).where(eq(customFields.project_id, project.id)).orderBy(customFields.display_order, customFields.id)
   );
-  const [typeRes, statuses, categories, milestones, members, fieldRes, githubRepos, templates] = await env.DB.batch([
+  const common = [
     typeQuery.statement,
     env.DB.prepare('SELECT * FROM statuses WHERE project_id = ? ORDER BY display_order ASC, id ASC').bind(project.id),
     env.DB.prepare('SELECT * FROM categories WHERE project_id = ? ORDER BY display_order ASC, name ASC, id ASC').bind(project.id),
@@ -81,23 +81,34 @@ export const GET = defineHandler(async (c) => {
          FROM project_members pm JOIN users u ON u.id = pm.user_id
          WHERE pm.project_id = ? ORDER BY u.name ASC`
         ).bind(project.id),
-    fieldQuery.statement,
-    env.DB.prepare(
-      "SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues, CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token, created_at FROM github_repos WHERE project_id = ? ORDER BY id ASC"
-    ).bind(project.id),
-    env.DB.prepare('SELECT * FROM issue_templates WHERE project_id = ? ORDER BY id DESC').bind(project.id),
-  ]);
+  ];
+  const [typeRes, statuses, categories, milestones, members, fieldRes, githubRepos, templates] = await env.DB.batch(
+    user.connector
+      ? common
+      : [
+          ...common,
+          fieldQuery.statement,
+          env.DB.prepare(
+            "SELECT id, project_id, owner, repo, display_name, default_branch, auto_close_issues, CASE WHEN access_token != '' THEN 1 ELSE 0 END as has_token, created_at FROM github_repos WHERE project_id = ? ORDER BY id ASC"
+          ).bind(project.id),
+          env.DB.prepare('SELECT * FROM issue_templates WHERE project_id = ? ORDER BY id DESC').bind(project.id),
+        ]
+  );
 
   const memberList = user.link ? [] : (members.results as ProjectMemberItem[]);
   const myPinned = memberList.find((m) => m.id === user.id)?.pinned || 0;
 
-  return json({
+  const data = {
     project: { ...project, pinned: myPinned, my_role: role },
     issueTypes: typeQuery.rows(typeRes),
     statuses: statuses.results as StatusRow[],
     categories: categories.results as CategoryRow[],
     milestones: milestones.results as MilestoneRow[],
     members: memberList,
+  };
+  if (user.connector) return json(data);
+  return json({
+    ...data,
     filterPeople: user.link ? groupFilterPeople(members.results as FilterPersonRow[]) : undefined,
     customFields: fieldQuery.rows(fieldRes).map((cf) => ({
       ...cf,

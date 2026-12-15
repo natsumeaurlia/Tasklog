@@ -1,0 +1,32 @@
+{
+  "name": "Default branch checks",
+  "target": "branch",
+  "enforcement": "disabled",
+  "bypass_actors": [],
+  "conditions": {
+    "ref_name": { "include": ["~DEFAULT_BRANCH"], "exclude": [] }
+  },
+  "rules": [
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          { "context": "lint", "integration_id": 15368 },
+          { "context": "fmt", "integration_id": 15368 },
+          { "context": "check", "integration_id": 15368 },
+          { "context": "build", "integration_id": 15368 },
+          { "context": "test (1)", "integration_id": 15368 },
+          { "context": "test (2)", "integration_id": 15368 },
+          { "context": "Analyze (javascript-typescript)", "integration_id": 15368 }
+        ]
+      }
+    },
+    {
+      "type": "code_scanning",
+      "parameters": {
+        "code_scanning_tools": [{ "tool": "CodeQL", "alerts_threshold": "errors", "security_alerts_threshold": "medium_or_higher" }]
+      }
+    }
+  ]
+}

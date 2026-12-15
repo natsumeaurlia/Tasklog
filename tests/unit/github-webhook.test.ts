@@ -82,6 +82,17 @@ const mergedPullRequest = (number: number, base: string) => ({
   },
 });
 
+it('rejects duplicate repository links in the same project regardless of case', async () => {
+  const { link, links } = await workspace({ GITHUB_WEBHOOK_SECRET: 'deploy-secret' });
+  const original = links('TASK');
+  for (const body of [{ owner: 'tasklog-demo', repo: 'tasklog' }, { full_name: REPO.toUpperCase() }]) {
+    const res = await link('TASK', 'admin', body);
+    assert.equal(res.status, 409);
+    assert.equal(res.data.error.code, 'CONFLICT');
+  }
+  assert.deepEqual(links('TASK'), original);
+});
+
 describe('linking a GitHub repository without its own webhook secret', () => {
   it('is refused for a project administrator, so the deployment-wide secret cannot bring them the events of another project', async () => {
     const { app, sqlite, link, links, received } = await workspace({ GITHUB_WEBHOOK_SECRET: 'deploy-secret' });

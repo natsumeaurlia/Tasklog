@@ -1,9 +1,10 @@
 import { and, eq, ne, or, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { apiContext } from '#server/context.ts';
-import { deleteStorageKeys, joinFolder, normalizeFolder, requireAttachment } from '#server/files.ts';
-import { json, error, parseBody } from '#server/http.ts';
+import { deleteStorageKeys, deleteWithFiles, joinFolder, normalizeFolder, requireAttachment } from '#server/files.ts';
+import { asText, json, error, parseBody } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
+import { connectorWriteWhere } from '#server/projects.ts';
 import { attachments } from '#server/schema.ts';
 
 const inFolder = (projectId: number, path: string) =>
@@ -56,7 +57,13 @@ export const PATCH = defineHandler(async (c) => {
         .run();
     }
   }
-  await db.update(attachments).set({ filename: nextName, folder_path: nextFolder }).where(eq(attachments.id, att.id)).run();
+  const user = c.get('currentUser');
+  const { meta } = await db
+    .update(attachments)
+    .set({ filename: nextName, folder_path: nextFolder })
+    .where(and(eq(attachments.id, att.id), user ? connectorWriteWhere(user, att.project_id) : undefined))
+    .run();
+  if (!meta.changes) return error('ファイルが見つかりません', 404);
   const updated = (await db.select().from(attachments).where(eq(attachments.id, att.id)).get()) ?? null;
   return json({ attachment: updated });
 });
@@ -66,6 +73,19 @@ export const DELETE = defineHandler(async (c) => {
   const { env } = apiContext(c);
   const { denied, att } = await requireAttachment(c);
   if (denied) return denied;
+  const user = c.get('currentUser');
+  if (user?.connector) {
+    const guard = and(
+      eq(attachments.project_id, att.project_id),
+      eq(attachments.is_shared_file, 1),
+      eq(attachments.is_folder, 0),
+      eq(attachments.filename, asText((await parseBody(c.req.raw)).confirm)),
+      connectorWriteWhere(user, att.project_id)
+    );
+    if (!(await deleteWithFiles(env, 'id', att.id, guard)))
+      return error('ファイルが変更されました。再度確認してください。', 409, 'CONFLICT');
+    return json({ ok: true, deleted: 1 });
+  }
   const db = orm(env.DB);
   const removed = [att];
   const folderPath = att.is_folder ? joinFolder(att.folder_path, att.filename) : null;

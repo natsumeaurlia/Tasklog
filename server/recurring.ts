@@ -1,5 +1,6 @@
 import * as v from 'valibot';
 import { buildPeopleSyncStatements } from './assignees.ts';
+import { commitIssueChange } from './connector/events.ts';
 import { notifyUsersAndEmail, recordActivity } from './db.ts';
 import type { BackgroundContext } from './db.ts';
 import { asText, extractMentions } from './http.ts';
@@ -478,7 +479,14 @@ async function createIssueFromRule(
   const issueKey = `${project.project_key}-${nextSeq}`;
   const actorId = options.actor?.id ?? rule.updated_by ?? rule.created_by ?? null;
 
-  const created = await orm(db)
+  const runEnv = (options.env ?? { DB: db }) as Env;
+  const change = {
+    projectId: project.id,
+    event: 'issue.created',
+    actor: options.actor ?? { name: '繰り返しタスク' },
+    payload: { issue_key: issueKey, summary, description: description.slice(0, 500) },
+  };
+  const insert = orm(db)
     .insert(issues)
     .values({
       project_id: project.id,
@@ -498,8 +506,11 @@ async function createIssueFromRule(
       created_at: nowStr,
       updated_at: nowStr,
     })
-    .returning()
-    .get();
+    .returning();
+  const {
+    results: [[created]],
+    queued,
+  } = await commitIssueChange(runEnv, change, [insert]);
 
   if (rule.assignee_id) {
     const [first, ...rest] = buildPeopleSyncStatements(
@@ -539,7 +550,6 @@ async function createIssueFromRule(
   const mentioned = await resolveMentionUserIds(db, description);
   notifyIds.push(...mentioned);
 
-  const runEnv = (options.env ?? { DB: db }) as Env;
   const origin = options.origin ?? options.env?.APP_URL ?? '';
   // Scheduled runs originate from the system rather than the rule author, so self-assigned rules still notify the assignee.
   const sender = options.actor ? options.actor : { id: null, name: '繰り返しタスク' };
@@ -561,12 +571,7 @@ async function createIssueFromRule(
     });
   }
 
-  dispatchProjectWebhooks(runEnv, options.ctx, {
-    projectId: project.id,
-    event: 'issue.created',
-    actor: options.actor ?? { name: '繰り返しタスク' },
-    payload: { issue_id: created.id, issue_key: issueKey, summary, description: description.slice(0, 500) },
-  });
+  dispatchProjectWebhooks(runEnv, options.ctx, { ...change, payload: { ...change.payload, issue_id: created.id } }, queued);
 
   return created;
 }

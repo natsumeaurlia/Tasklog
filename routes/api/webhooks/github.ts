@@ -1,6 +1,7 @@
 import { eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { verifyHmacSha256 } from '#server/auth.ts';
+import { commitIssueChange, dispatchEvents } from '#server/connector/events.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
@@ -123,30 +124,36 @@ export const POST = defineHandler(async (c) => {
 
         const safeUrl = safeGithubUrl(urlLink);
         const commentBody = `**GitHub ${eventLabel}**: ${safeUrl ? `[詳細を見る](${safeUrl})` : ''}\n> ${text.slice(0, 300)}`;
+        const changeLog: ChangeLogEntry[] = [];
         const db = orm(env.DB);
         const now = nowSql();
-        const insertComment = (changeLog: ChangeLogEntry[]) =>
-          db.insert(issueComments).values({
-            issue_id: issue.id,
-            content: commentBody,
-            change_log_json: JSON.stringify(changeLog),
-            created_at: now,
-            updated_at: now,
+        const close = shouldClose && issue.status_id !== closedStatus.id ? closedStatus : null;
+        if (close) {
+          changeLog.push({
+            field: 'status_id',
+            label: '状態',
+            old: issue.status_name || '未設定',
+            new: close.name,
+            old_id: issue.status_id,
+            new_id: close.id,
           });
-        if (shouldClose && issue.status_id !== closedStatus.id) {
-          const changeLog: ChangeLogEntry[] = [
-            {
-              field: 'status_id',
-              label: '状態',
-              old: issue.status_name || '未設定',
-              new: closedStatus.name,
-              old_id: issue.status_id,
-              new_id: closedStatus.id,
-            },
-          ];
-          await db.batch([
-            db.update(issues).set({ status_id: closedStatus.id, updated_at: now }).where(eq(issues.id, issue.id)),
-            insertComment(changeLog),
+        }
+        const change = {
+          projectId: repoRow.project_id,
+          event: close ? 'issue.updated' : 'issue.commented',
+          payload: { issue_id: issue.id, issue_key: issue.issue_key, summary: issue.summary, comment: commentBody, change_log: changeLog },
+        };
+        const insertComment = db.insert(issueComments).values({
+          issue_id: issue.id,
+          content: commentBody,
+          change_log_json: JSON.stringify(changeLog),
+          created_at: now,
+          updated_at: now,
+        });
+        if (close) {
+          const { queued } = await commitIssueChange(env, change, [
+            db.update(issues).set({ status_id: close.id, updated_at: now }).where(eq(issues.id, issue.id)),
+            insertComment,
             db.insert(activities).values({
               project_id: repoRow.project_id,
               type: 2,
@@ -163,20 +170,10 @@ export const POST = defineHandler(async (c) => {
               created_at: now,
             }),
           ]);
-          dispatchProjectWebhooks(env, ctx, {
-            projectId: repoRow.project_id,
-            event: 'issue.updated',
-            payload: {
-              issue_id: issue.id,
-              issue_key: issue.issue_key,
-              summary: issue.summary,
-              status_name: closedStatus.name,
-              comment: commentBody,
-              change_log: changeLog,
-            },
-          });
+          dispatchProjectWebhooks(env, ctx, { ...change, payload: { ...change.payload, status_name: close.name } }, queued);
         } else {
-          await insertComment([]);
+          const { queued } = await commitIssueChange(env, change, [insertComment]);
+          dispatchEvents(env, ctx, queued);
         }
       }
       return linked;

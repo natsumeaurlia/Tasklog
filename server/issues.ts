@@ -22,6 +22,7 @@ import {
   readCategoryChange,
 } from './categories.ts';
 import type { IssueCategoryHydration } from './categories.ts';
+import { commitIssueChange, type QueuedEvent } from './connector/events.ts';
 import { apiContext, rawParam } from './context.ts';
 import {
   asText,
@@ -41,7 +42,7 @@ import { claimInlineAttachments } from './files.ts';
 import { reindexIssue, touchIssueSearchUpdatedAt, upsertSearchIndex } from './jp-search.ts';
 import { gatherIssueParticipants } from './notification-prefs.ts';
 import { orm, rawBatchItem } from './orm.ts';
-import { isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
+import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseBoolFlag, projectRole } from './projects.ts';
 import { customFields, issueComments, issueTypes, issues, projects, users } from './schema.ts';
 import { DATE_TIME_PAIRS, isIssueDate, resolveTimes } from './time-of-day.ts';
 import type { TimeField } from './time-of-day.ts';
@@ -64,7 +65,7 @@ type NameRow = { name: string };
 
 /** SQL over `issue_comments` aliased `cm` that keeps the comments the reader is shown. */
 export function visibleCommentsSql(user: AuthUser, role: UserRole | null): string {
-  if (!isGuestRole(user, role)) return '';
+  if (!hidesInternal(user, role)) return '';
   // What the GitHub webhook writes names a commit or pull request of the repository, which a link is not shown.
   const fromGithub = "cm.content LIKE '**GitHub Commit `%`**: %' OR cm.content LIKE '**GitHub PR #% (%)**: %'";
   return `AND cm.is_internal = 0 ${user.link ? `AND NOT (${fromGithub})` : ''}`;
@@ -642,17 +643,34 @@ export async function applyIssueUpdate(
   const now = nextUpdatedAt(issue.updated_at);
   let updated: IssueRow = issue;
   const written = Object.keys(set).length > 0 || peopleChanged;
-  if (written) {
+  const change = {
+    projectId: issue.project_id,
+    event: commentText && !changeLog.length ? 'issue.commented' : 'issue.updated',
+    actor: user,
+    payload: { issue_key: issue.issue_key, summary: body.summary || issue.summary, change_log: changeLog },
+  };
+  let queued: QueuedEvent | undefined;
+  let commentId: number | null = null;
+  const hasComment = changeLog.length > 0 || Boolean(commentText);
+  if (written || hasComment) {
     const db = orm(env.DB);
     const where = and(
       eq(issues.id, issue.id),
+      connectorWriteWhere(user, issue.project_id),
       expectedUpdatedAt !== null ? eq(issues.updated_at, expectedUpdatedAt) : undefined,
       ...pairsAsRead
     );
-    // The lists go first, each under the condition the row is updated on, and the row last: in one batch they all
-    // apply, or none do when the issue changed in the meantime or a statement fails.
+    // The issue goes last. Lists, comment and deliveries all use the same precondition inside this batch.
     const stillAsRead = exists(db.select({ id: issues.id }).from(issues).where(where));
+    const comment = db.insert(issueComments).select(sql`SELECT NULL,${issue.id},${commentText},${JSON.stringify(changeLog)},
+      ${user.id},${now},${now},${isInternal ? 1 : 0},'' WHERE ${stillAsRead}`);
+    const update = db
+      .update(issues)
+      .set({ ...set, updated_by: user.id, updated_at: now })
+      .where(where)
+      .returning();
     const [first, ...rest] = [
+      ...(hasComment ? [comment] : []),
       ...(categories ? buildCategorySyncStatements(env.DB, issue.id, categories.next.slice(1), stillAsRead) : []),
       ...buildPeopleSyncStatements(
         env.DB,
@@ -665,18 +683,18 @@ export async function applyIssueUpdate(
         now,
         stillAsRead
       ),
-      db
-        .update(issues)
-        .set({ ...set, updated_by: user.id, updated_at: now })
-        .where(where)
-        .returning(),
+      ...(written ? [update] : []),
     ];
-    const [saved] = (await db.batch([first, ...rest])).at(-1) as [IssueRow?];
-    if (!saved) {
+    const savedBatch = await commitIssueChange(env, hasComment && !isInternal ? change : undefined, [first, ...rest], stillAsRead);
+    queued = savedBatch.queued;
+    const [saved] = written ? (savedBatch.results.at(-1) as [IssueRow?]) : [issue];
+    const commentMeta = hasComment ? (savedBatch.results[0] as D1Result).meta : undefined;
+    if (!saved || (commentMeta && !commentMeta.changes)) {
       const current = await loadIssueConflictSnapshot(env.DB, issue.id, issue);
       return { error: CONFLICT_MESSAGE, conflict: true, current, issue: null, changeLog: null, commentId: null };
     }
     updated = saved;
+    commentId = commentMeta?.last_row_id ?? null;
   }
   if (body.description !== undefined) {
     await claimInlineAttachments(env.DB, {
@@ -687,22 +705,7 @@ export async function applyIssueUpdate(
     });
   }
 
-  let commentId: number | null = null;
-  if (changeLog.length > 0 || commentText) {
-    const storeInternal = isInternal ? 1 : 0;
-    const cmRes = await orm(env.DB)
-      .insert(issueComments)
-      .values({
-        issue_id: issue.id,
-        content: commentText,
-        change_log_json: JSON.stringify(changeLog),
-        is_internal: storeInternal,
-        created_by: user.id,
-        created_at: now,
-        updated_at: now,
-      });
-    commentId = cmRes.meta.last_row_id;
-
+  if (commentId !== null) {
     const activityContent: Record<string, unknown> = {
       issue_key: issue.issue_key,
       summary: body.summary || issue.summary,
@@ -767,19 +770,15 @@ export async function applyIssueUpdate(
     if (!isInternal) {
       const statusName =
         changeLog.find((c) => c.field === 'status_id')?.new || (statusIdForWebhook ? resolveFk('statuses', statusIdForWebhook) : '未設定');
-      dispatchProjectWebhooks(env, ctx, {
-        projectId: issue.project_id,
-        event: commentText && changeLog.length === 0 ? 'issue.commented' : 'issue.updated',
-        actor: user,
-        payload: {
-          issue_id: issue.id,
-          issue_key: issue.issue_key,
-          summary: body.summary || issue.summary,
-          status_name: statusName,
-          comment: commentText,
-          change_log: changeLog,
+      dispatchProjectWebhooks(
+        env,
+        ctx,
+        {
+          ...change,
+          payload: { ...change.payload, issue_id: issue.id, status_name: statusName, comment: commentText },
         },
-      });
+        queued
+      );
     }
   }
 
@@ -881,9 +880,11 @@ export async function createIssue(
       updated_at: now,
     })
     .returning();
-  const [[created]] = await db
-    // The categories go in with the issue, so no request finds the issue without them and changes them in between.
-    .batch([insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1))])
+  const change = { projectId: project.id, event: 'issue.created', actor: user, payload: { issue_key: issueKey, summary } };
+  const {
+    results: [[created]],
+    queued,
+  } = await commitIssueChange(env, change, [insertIssue, insertCategoriesOfNewIssue(env.DB, issueKey, categoryIds.slice(1))])
     // A category deleted since the input was checked fails on its foreign key, and no row is written. The check then says which.
     .catch(async (err: unknown) => {
       const again = await checkIssueInput(env.DB, project.id, body);
@@ -949,12 +950,15 @@ export async function createIssue(
     ballHolderId,
   });
 
-  dispatchProjectWebhooks(env, ctx, {
-    projectId: project.id,
-    event: 'issue.created',
-    actor: user,
-    payload: { issue_id: issueId, issue_key: issueKey, summary, description: description.slice(0, 500) },
-  });
+  dispatchProjectWebhooks(
+    env,
+    ctx,
+    {
+      ...change,
+      payload: { ...change.payload, issue_id: issueId, description: description.slice(0, 500) },
+    },
+    queued
+  );
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [created]);
   return hydrated;

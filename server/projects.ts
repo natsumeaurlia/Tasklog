@@ -51,6 +51,11 @@ export function isGuestRole(user: AuthUser, role?: UserRole | null): boolean {
   return user.role === 'guest' || role === 'guest';
 }
 
+/** OAuth connections only see public comments and Wiki pages, even for project admins. */
+export function hidesInternal(user: AuthUser, role: UserRole | null): boolean {
+  return !!user.connector || isGuestRole(user, role);
+}
+
 /** Whether the user is a guest for `projectId`. Space admins are never guests. */
 export async function isProjectGuest(db: D1Database, user: AuthUser, projectId: number): Promise<boolean> {
   if (user.role === 'admin') return false;
@@ -81,6 +86,14 @@ export function visibleProjects(user: AuthUser, column: string): { sql: string; 
 // Callers put these inside OR and NOT too, so an admin gets a condition that holds, never undefined.
 const qb = new QueryBuilder(dialect);
 const pmInt = alias(projectMembers, 'pm_int');
+
+// Add to the write itself so sharing cannot be withdrawn between the read and the commit.
+export function connectorWriteWhere(user: AuthUser, projectId: number) {
+  if (!user.connector) return undefined;
+  return sql`EXISTS (SELECT 1 FROM mcp_grants g JOIN projects p ON p.id=${projectId}
+    WHERE g.id=${user.connector.grantId} AND g.user_id=${user.id} AND g.expires_at>${Date.now()}
+    AND p.archived=0 AND p.id IN (SELECT value FROM json_each(g.project_ids)) AND ${visibleProjectsWhere(user, sql`p.id`)})`;
+}
 
 export function visibleInternalWhere(user: AuthUser, projectCol: SQLWrapper, internalCol: SQLWrapper): SQL {
   if (user.role === 'admin') return sql`1 = 1`;

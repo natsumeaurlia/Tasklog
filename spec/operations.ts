@@ -285,6 +285,41 @@ const SECTIONS = [
     get('space.health', '/api/health', '稼働状況を確認する', { access: 'public' }),
     get('space.openapi', '/api/openapi.json', 'この API の OpenAPI 3.1 ドキュメントを取得する', { access: 'public' }),
     get('space.docs', '/api/docs', 'API リファレンス（HTML）を表示する', { access: 'public', produces: 'text/html' }),
+    post('connector.register', '/api/connector/register', 'AI 連携の OAuth クライアントを登録する', {
+      access: 'public',
+      body: { redirect_uris: list('リダイレクト先', { required: true }), token_endpoint_auth_method: str('none') },
+    }),
+    post('connector.token', '/api/connector/token', '認可コードまたは更新トークンを交換する', {
+      access: 'public',
+      description: 'OAuth 2.1 のトークンエンドポイント。application/x-www-form-urlencoded で送信する。',
+    }),
+    get('connector.grants', '/api/connector/grants', 'AI 連携の一覧または認可内容を確認する', { access: 'session' }),
+    post('connector.authorize', '/api/connector/grants', 'プロジェクトを選んで AI 連携を許可または拒否する', {
+      access: 'session',
+      body: {
+        action: reqStr('allow または deny'),
+        userId: reqInt('確認画面のユーザー ID'),
+        projects: f('integer[]', 'プロジェクト ID'),
+        write: bool('課題と公開コメントの書き込み'),
+        content: bool('Wiki、ドキュメント、共有ファイルの閲覧'),
+        contentWrite: bool('資料の作成・更新'),
+        delete: bool('書き込みを許可した対象の削除'),
+        events: bool('イベント購読'),
+      },
+    }),
+    patch('connector.projects', '/api/connector/grants/{grant}', 'AI 連携で共有するプロジェクトを変更する', {
+      access: 'session',
+      params: { grant: id('接続') },
+      body: { userId: reqInt('確認画面のユーザー ID'), projects: f('integer[]', 'プロジェクト ID', { required: true }) },
+    }),
+    del('connector.revoke', '/api/connector/grants/{grant}', 'AI 連携と購読を解除する', {
+      access: 'session',
+      params: { grant: id('接続') },
+    }),
+    post('connector.mcp', '/api/connector/mcp', '選択したプロジェクトの課題・資料ツールと MCP Events', {
+      access: 'token',
+      description: 'OAuth で許可した AI 連携専用。JSON-RPC 2.0 のリクエストを受け取る。',
+    }),
     post('space.mcp', '/api/mcp', 'MCP（Model Context Protocol）の Streamable HTTP エンドポイント', {
       description:
         'JSON-RPC 2.0 のメッセージを受け取り、application/json で応答する。ステートレスで、サーバーからの通知ストリームは提供しない。',
@@ -423,6 +458,7 @@ const SECTIONS = [
       list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'sender_name', 'created_at'),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
+      description: '自分宛ての通知は既読でも成功する。他の人宛ての通知や存在しない ID には 404 を返す。',
       params: { notification: id('お知らせ') },
       cli: 'notification read',
       tool: 'mark_notification_read',
@@ -662,7 +698,10 @@ const SECTIONS = [
       body: {
         name: str('Webhook 名'),
         url: str('送信先 URL'),
-        secret: str('署名に使うシークレット'),
+        secret: str(
+          '署名用シークレット。省略で維持し、JSON の null または空文字列で消去する。CLI の --secret "" は消去、--secret null は文字列の設定',
+          { nullable: true }
+        ),
         payload_format: str('ペイロードの形式', { enum: WEBHOOK_FORMATS }),
         events: list(WEBHOOK_EVENTS),
         active: bool('有効にする'),
@@ -1051,7 +1090,7 @@ const SECTIONS = [
       list: ls('repos', 'id', 'owner', 'repo', 'default_branch', 'auto_close_issues', 'has_token', 'has_webhook_secret'),
     }),
     pj('POST', 'repos.create', '/git/repos', 'プロジェクトに GitHub リポジトリを連携する', {
-      description: '1つのプロジェクトに複数のリポジトリを、また同じリポジトリを複数のプロジェクトに連携できる。',
+      description: '同じリポジトリを複数のプロジェクトに連携できる。同一プロジェクトへの再登録は大文字小文字を区別せず 409 を返す。',
       body: {
         full_name: str('owner/repo 形式、または GitHub の URL', { arg: 'repository', positional: true }),
         owner: str('リポジトリのオーナー（full_name の代わりに owner と repo で指定する場合）', { apiOnly: true }),

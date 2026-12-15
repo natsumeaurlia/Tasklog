@@ -5,6 +5,7 @@
  */
 import { ApiError, UsageError, argumentsOf, callOperation, selectFields } from './client.ts';
 import type { Transport } from './client.ts';
+import { isRecord } from './values.ts';
 import { GROUPS, OPERATIONS } from './operations.ts';
 import type { Field, Operation } from './types.ts';
 
@@ -18,12 +19,15 @@ const ERROR_INVALID_PARAMS = -32602;
 const ERROR_INTERNAL = -32603;
 
 /** A failure of the protocol itself, answered as a JSON-RPC error. */
-class RpcError extends Error {
+export class RpcError extends Error {
   code: number;
 
-  constructor(code: number, message: string) {
+  data?: { reason: string };
+
+  constructor(code: number, message: string, data?: { reason: string }) {
     super(message);
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -43,13 +47,17 @@ export interface McpOptions {
   toolsets?: readonly string[];
   /** Offer only the tools that read. */
   readOnly?: boolean;
+  operations?: readonly Operation[];
+  instructions?: string;
+  events?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  oauthScopes?: (op: Operation) => string[];
 }
 
 export interface JsonRpcResponse {
   jsonrpc: '2.0';
   id: string | number | null;
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: { reason: string } };
 }
 
 interface JsonSchema {
@@ -133,52 +141,67 @@ async function callTool(op: Operation, input: Record<string, unknown>, transport
     // A failed call is an answer the model can act on, so it goes back as a tool result, not as a protocol error.
     if (err instanceof ApiError) return textResult(`エラー (${err.status} ${err.code}): ${err.message}`, true);
     if (err instanceof UsageError) return textResult(`引数エラー: ${err.message}`, true);
-    return textResult(`エラー: ${(err as Error).message}`, true);
+    return textResult(`エラー: ${err instanceof Error ? err.message : String(err)}`, true);
   }
 }
-
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 
 /**
  * Returns the function that answers one JSON-RPC message. It resolves to undefined for a notification,
  * which gets no answer.
  */
 export function createMcpServer(options: McpOptions): (message: unknown) => Promise<JsonRpcResponse | undefined> {
-  const operations = toolOperations(options);
+  const operations = options.operations ?? toolOperations(options);
 
   async function dispatch(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === 'initialize') {
       const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
       return {
         protocolVersion: PROTOCOL_VERSIONS.includes(requested) ? requested : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: { listChanged: false } },
+        capabilities: { tools: { listChanged: false }, ...(options.events ? { events: {} } : {}) },
         serverInfo: { name: 'tasklog', title: 'Tasklog', version: options.version },
-        instructions: INSTRUCTIONS,
+        instructions: options.instructions ?? INSTRUCTIONS,
       };
     }
     if (method === 'ping') return {};
-    if (method === 'tools/list') return { tools: operations.map(defineTool) };
+    if (method === 'tools/list')
+      return {
+        tools: operations.map((op) => {
+          const tool = defineTool(op);
+          if (!options.oauthScopes) return tool;
+          const securitySchemes = [{ type: 'oauth2', scopes: options.oauthScopes(op) }];
+          return { ...tool, securitySchemes, _meta: { securitySchemes } };
+        }),
+      };
+    if (options.events && method.startsWith('events/')) return options.events(method, params);
     if (method === 'tools/call') {
       const op = operations.find((candidate) => candidate.tool === params.name);
       if (!op) throw new RpcError(ERROR_INVALID_PARAMS, `Unknown tool: ${String(params.name)}`);
-      return callTool(op, isObject(params.arguments) ? params.arguments : {}, options.transport);
+      return callTool(op, isRecord(params.arguments) ? params.arguments : {}, options.transport);
     }
     throw new RpcError(ERROR_METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
 
   return async (message) => {
-    if (!isObject(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+    if (!isRecord(message) || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
       // An answer to a request this server never sends, or something that is not JSON-RPC at all.
-      if (isObject(message) && message.method === undefined && ('result' in message || 'error' in message)) return undefined;
+      if (isRecord(message) && message.method === undefined && ('result' in message || 'error' in message)) return undefined;
       return { jsonrpc: '2.0', id: null, error: { code: ERROR_INVALID_REQUEST, message: 'Invalid Request' } };
     }
     const id = typeof message.id === 'string' || typeof message.id === 'number' ? message.id : null;
     if (message.id === undefined) return undefined;
     try {
-      return { jsonrpc: '2.0', id, result: await dispatch(message.method, isObject(message.params) ? message.params : {}) };
+      return { jsonrpc: '2.0', id, result: await dispatch(message.method, isRecord(message.params) ? message.params : {}) };
     } catch (err) {
       const code = err instanceof RpcError ? err.code : ERROR_INTERNAL;
-      return { jsonrpc: '2.0', id, error: { code, message: err instanceof Error ? err.message : String(err) } };
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code,
+          message: err instanceof RpcError ? err.message : 'Internal error',
+          ...(err instanceof RpcError && err.data ? { data: err.data } : {}),
+        },
+      };
     }
   };
 }

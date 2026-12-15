@@ -1,5 +1,9 @@
 import { beforeAll, describe, it, setDefaultTimeout } from 'bun:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import installer from '../../deploy/cloudflare/package.json' with { type: 'json' };
+import template from '../../deploy/cloudflare/wrangler.json' with { type: 'json' };
 import { OPERATIONS } from '../../spec/operations.ts';
 import { VERSION } from '../../spec/version.ts';
 import { SERVER_HOOK_TIMEOUT_MS, previewServer } from '../helpers/server.ts';
@@ -13,6 +17,19 @@ describe('production build', () => {
   beforeAll(async () => {
     baseUrl = await previewServer();
   }, SERVER_HOOK_TIMEOUT_MS);
+
+  it('keeps the Deploy to Cloudflare template compatible with the Worker shipped in the CLI', () => {
+    const worker = JSON.parse(readFileSync(join(import.meta.dirname, '../../dist/ssr/wrangler.json'), 'utf8'));
+    const server = 'node_modules/tasklog-cli/dist/server';
+    assert.equal(installer.dependencies['tasklog-cli'], VERSION);
+    assert.equal(template.main, `${server}/ssr/${worker.main}`);
+    assert.deepEqual(template.assets, { ...worker.assets, directory: `${server}/client` });
+    for (const key of ['compatibility_date', 'compatibility_flags', 'no_bundle', 'rules', 'ai', 'vars'] as const) {
+      assert.deepEqual(template[key], worker[key], key);
+    }
+    assert.equal(template.d1_databases[0].binding, worker.d1_databases[0].binding);
+    assert.equal(template.r2_buckets[0].binding, worker.r2_buckets[0].binding);
+  });
 
   it('serves the SPA shell with its bundled stylesheet and script', async () => {
     const page = await fetch(`${baseUrl}/`);
@@ -58,6 +75,22 @@ describe('production build', () => {
     const missing = await fetch(`${baseUrl}/api/no-such-endpoint`);
     assert.equal(missing.status, 404);
     assert.equal((await missing.json<{ error: { code: string } }>()).error.code, 'NOT_FOUND');
+  });
+
+  it('serves the OAuth discovery documents before the SPA and challenges unauthenticated connector requests', async () => {
+    const resource = baseUrl + '/api/connector/mcp';
+    const response = await fetch(resource, { method: 'POST' });
+    assert.equal(response.status, 401);
+    const metadata = baseUrl + '/.well-known/oauth-protected-resource/api/connector/mcp';
+    assert.ok(response.headers.get('WWW-Authenticate')?.includes(metadata));
+    const protectedResource = await (await fetch(metadata)).json<{ resource: string; authorization_servers: string[] }>();
+    assert.equal(protectedResource.resource, resource);
+    assert.deepEqual(protectedResource.authorization_servers, [baseUrl]);
+    const issuer = await (await fetch(baseUrl + '/.well-known/oauth-authorization-server')).json<{ authorization_endpoint: string }>();
+    assert.equal(issuer.authorization_endpoint, baseUrl + '/connect');
+    const consent = await fetch(issuer.authorization_endpoint);
+    assert.equal(consent.headers.get('Cache-Control'), 'no-store');
+    assert.ok((await consent.text()).includes('<title>Tasklog'));
   });
 
   it('serves the API reference and the MCP endpoint from the worker', async () => {

@@ -21,6 +21,15 @@
   },
   "overrides": [
     {
+      "files": ["cli/**", "spec/**"],
+      "rules": {
+        "typescript/no-unsafe-type-assertion": "error",
+        "typescript/no-unsafe-assignment": "error",
+        "typescript/no-unsafe-argument": "error",
+        "typescript/no-unsafe-return": "error"
+      }
+    },
+    {
       "files": ["routes/api/**"],
       "rules": {
         "tasklog/use-route-guard": [
@@ -32,6 +41,7 @@
           {
             "guards": [
               "requireAuth",
+              "requireConnection",
               "requireSession",
               "requireAdmin",
               "requireNonGuest",
@@ -58,6 +68,8 @@
               "routes/api/bootstrap.ts",
               "routes/api/cli-auth/requests/index.ts",
               "routes/api/cli-auth/token.ts",
+              "routes/api/connector/register.ts",
+              "routes/api/connector/token.ts",
               "routes/api/docs.ts",
               "routes/api/health.ts",
               "routes/api/openapi.json.ts",
