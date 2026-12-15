@@ -20,6 +20,7 @@ import {
 import { clearDiagramDraft, draftKey, readDiagramDraft, writeDiagramDraft } from '../diagrams/drafts.ts';
 import { modeControls, mountDiagramModes, type ViewerTarget } from '../diagrams/view-modes.ts';
 import { openDiagramPanel } from '../diagrams/dialog.ts';
+import { mountDiagramVotes, mountVotingSettings } from '../diagrams/votes.ts';
 import { openDiagramHistory } from '../diagrams/version-history.ts';
 import { icon } from '../icons.ts';
 import { isImeComposing } from '../ime.ts';
@@ -559,17 +560,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const settings = host.querySelector<HTMLButtonElement>('[data-diagram-settings]');
     if (settings)
       settings.onclick = () => {
-        openDiagramPanel('図の設定', signal, async (panel, _close, dialog) => {
-          const { mountVotingSettings } = await import('../diagrams/votes.ts');
-          if (dialog.open && !signal.aborted) mountVotingSettings(panel, diagram, settings, votes, signal);
-        });
+        openDiagramPanel('図の設定', signal, (panel) => mountVotingSettings(panel, diagram, settings, votes, signal));
       };
     if (votes && voteRevision)
       votes.onclick = () => {
         if (!diagram.voting_enabled) return;
-        openDiagramPanel('第' + voteRevision + '版への投票', signal, async (panel, _close, dialog) => {
-          const { mountDiagramVotes } = await import('../diagrams/votes.ts');
-          if (!dialog.open || signal.aborted) return;
+        openDiagramPanel('第' + voteRevision + '版への投票', signal, (panel, _close, dialog) => {
           panel.classList.add('diagram-vote-panel');
           const stop = mountDiagramVotes(panel, { id: diagram.id, rev: voteRevision, anchor: 'whole', canEdit: capabilities.can_edit });
           dialog.addEventListener('close', stop, { once: true });

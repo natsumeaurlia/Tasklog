@@ -1,7 +1,7 @@
 import { api, esc, icon, state, toast } from '../api.ts';
 import { diagramsPath, type DiagramDetail } from './client.ts';
 import { mountIssueSearch } from './issue-search.ts';
-import { canLink, type DisplayOption, type InspectorContext } from './view-modes.ts';
+import type { DisplayOption, InspectorContext } from './view-modes.ts';
 
 type Panel = 'links' | 'review' | 'progress' | 'backlinks';
 
@@ -172,12 +172,13 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   if (panel === 'links' || panel === 'progress') {
     const progress = panel === 'progress';
     const rev = revision.rev;
-    const canEdit = !progress && !ctx.pinned && canLink(detail);
+    const canLink = capabilities.can_edit && !diagram.archived_at;
+    const canEdit = !progress && !ctx.pinned && canLink;
     let rows: Item[] = [];
     host.innerHTML = progress
       ? `<h2>関連課題の進捗</h2><p class="diagram-panel-note">${ctx.pinned ? '図は版' + revision.rev + '、課題の情報は現在のものです。' : '図に結び付いた課題の、現在の状況を表示します。'}</p>`
       : '';
-    if (!progress && ctx.pinned && canLink(detail)) {
+    if (!progress && ctx.pinned && canLink) {
       const latest = '/diagrams/' + encodeURIComponent(diagram.id) + '?mode=links';
       host.innerHTML = `<p class="diagram-panel-note">課題の紐付けは最新版で変更できます。<a href="${esc(latest)}" data-nav="${esc(latest)}">最新版を開く</a></p>`;
     }
@@ -238,7 +239,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
       const shown = progress ? unique(filtered) : filtered;
       const all = unique(rows);
       settings.hidden = !all.length;
-      link.hidden = !!all.length || !progress || ctx.pinned || !canLink(detail);
+      link.hidden = !!all.length || !progress || ctx.pinned || !canLink;
       list.hidden = !all.length;
       const selection = progress && (options.open || options.mine) ? ' · 表示 ' + shown.length + '件' : '';
       summary.textContent = !all.length

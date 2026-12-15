@@ -3,6 +3,8 @@ import type { AnchorTarget, Box, Scene, Shape } from '../../spec/diagrams/scene.
 import { diagramsPath, type DiagramDetail, type PreviewPage } from './client.ts';
 import { icon } from '../icons.ts';
 import { openDiagramPanel } from './dialog.ts';
+// Load the inspector with the diagram route so its assets use the router's single reload on deployment.
+import { mountDiagramInspector } from './inspect.ts';
 import './view-modes.css';
 
 const modes = {
@@ -350,7 +352,7 @@ export function mountDiagramModes(
   }
 
   function canSelect() {
-    return mode === 'review' ? capabilities.can_comment : mode === 'links' && !pinned && canLink(detail);
+    return mode === 'review' ? capabilities.can_comment : mode === 'links' && !pinned && capabilities.can_edit;
   }
 
   async function clickPreview(event: MouseEvent) {
@@ -482,8 +484,7 @@ export function mountDiagramModes(
     async function open(el: HTMLElement, kind: Exclude<Mode, 'diagram'> | 'backlinks') {
       el.textContent = '読み込み中…';
       try {
-        const { mountDiagramInspector } = await import('./inspect.ts');
-        if (!request.aborted && el.isConnected) await mountDiagramInspector(el, detail, kind, context);
+        await mountDiagramInspector(el, detail, kind, context);
       } catch (err) {
         if (!request.aborted && el.isConnected) el.textContent = err instanceof Error ? err.message : '図の情報を取得できません。';
       }
@@ -507,10 +508,6 @@ export function mountDiagramModes(
     showSources();
   }
   render();
-}
-
-export function canLink(detail: DiagramDetail) {
-  return detail.capabilities.can_edit && !detail.diagram.archived_at;
 }
 
 function indexScene(scene: Scene) {
