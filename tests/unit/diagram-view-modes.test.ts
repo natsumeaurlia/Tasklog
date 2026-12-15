@@ -798,6 +798,11 @@ describe('diagram generation from the board', () => {
         assert.equal(get('.generator-preview header strong').textContent, plan.title);
         assert.equal(doc.querySelector('dialog img'), null);
         assert.match(get('dialog canvas').getAttribute('aria-label') ?? '', /申請、確認/);
+        click('dialog [data-connections]');
+        assert.equal(get('dialog .generator-viewport').hidden, true);
+        assert.match(get('dialog .generator-connections li').textContent ?? '', /申請.*確認/s);
+        click('dialog [data-connections]');
+        assert.equal(get('dialog .generator-viewport').hidden, false);
         const post = { path: endpoint, method: 'POST', body: { kind: 'flow', prompt: input.value } };
         input.value += '修正';
         input.dispatchEvent(new window.Event('input'));

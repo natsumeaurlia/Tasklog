@@ -61,7 +61,7 @@ export function sceneFromPlan(plan: DiagramPlan) {
       line.to.port = 'right';
     } else if (!map && (horizontal ? tx <= x : ty <= y)) {
       // Return paths run outside the forward flow.
-      line.from.port = line.to.port = horizontal ? (ty < y ? 'top' : 'bottom') : tx > x ? 'left' : 'right';
+      line.from.port = line.to.port = horizontal ? (y <= ty ? 'top' : 'bottom') : tx > x ? 'left' : 'right';
     }
   }
   scene.pages[0] = arranged;

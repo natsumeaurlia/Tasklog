@@ -2,7 +2,8 @@ import { expect, test } from 'bun:test';
 import * as v from 'valibot';
 import { diagramPlanSchema, diagramKinds, type DiagramPlan } from '../../spec/diagrams/ai-plan.ts';
 import { isScene, type Connector } from '../../spec/diagrams/scene.ts';
-import { PageIndex } from '../../src/diagrams/editor-geometry.ts';
+import { linkLabel } from '../../spec/diagrams/geometry.ts';
+import { PageIndex, overlaps } from '../../src/diagrams/editor-geometry.ts';
 import { planFromSteps, sceneFromPlan } from '../../src/diagrams/ai-scene.ts';
 
 const tree: DiagramPlan = {
@@ -91,4 +92,29 @@ test('a space without AI can turn literal steps into a flow within the same mode
   expect(() => planFromSteps('単独の手順')).toThrow('区切って');
   expect(() => planFromSteps('受付→' + '文'.repeat(49))).toThrow('48文字');
   expect(() => planFromSteps('受付→'.repeat(25))).toThrow('24個');
+});
+
+test('a database reply stays clear of the request and notification labels', () => {
+  const plan: DiagramPlan = {
+    kind: 'architecture',
+    title: '予約システム',
+    nodes: [
+      { id: 'a', label: 'ブラウザ' },
+      { id: 'b', label: '予約API' },
+      { id: 'c', label: 'データベース' },
+      { id: 'd', label: 'メールサービス' },
+    ],
+    edges: [
+      { from: 'a', to: 'b', label: '予約' },
+      { from: 'b', to: 'c', label: '照会' },
+      { from: 'c', to: 'b', label: '結果' },
+      { from: 'b', to: 'd', label: '通知' },
+    ],
+  };
+  const page = sceneFromPlan(plan).pages[0];
+  const index = new PageIndex(page);
+  const labels = page.elements.filter((n) => n.kind === 'connector').map((line) => linkLabel(line, index.paths.get(line.id)!));
+  for (const [i, box] of labels.entries()) {
+    for (const other of labels.slice(i + 1)) expect(overlaps(box, other)).toBe(false);
+  }
 });

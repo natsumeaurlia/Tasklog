@@ -72,10 +72,12 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
     </form>
     <section class="generator-preview" aria-label="図のプレビュー">
       <header><strong></strong><span></span>
+        <button type="button" data-connections aria-pressed="false" hidden>文字で確認</button>
         <button type="button" data-zoom aria-pressed="false">${icon('search', 14)}拡大</button>
       </header>
       <div class="generator-canvas">
         <div class="generator-viewport" tabindex="0" aria-label="図案の表示領域"><canvas width="1320" height="960" role="img"></canvas></div>
+        <ol class="generator-connections" aria-label="図形のつながり" hidden></ol>
         <div class="generator-loading" hidden><div class="diagram-spinner" aria-hidden="true"></div><strong>図案を生成しています</strong></div>
       </div>
       <p role="status" aria-live="polite">図案を確認してから作成できます。</p>
@@ -105,9 +107,12 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
     const release = attachImeGuard(input);
     const viewport = preview.querySelector<HTMLElement>('.generator-viewport')!;
     const zoom = preview.querySelector<HTMLButtonElement>('[data-zoom]')!;
+    const toggle = preview.querySelector<HTMLButtonElement>('[data-connections]')!;
+    const connections = preview.querySelector<HTMLOListElement>('.generator-connections')!;
+    let shownKind: DiagramPlan['kind'] = 'flow';
     let showing: Scene['pages'][number] | undefined;
     function redraw() {
-      if (!showing || !dialog.open) return;
+      if (!showing || !dialog.open || viewport.hidden) return;
       drawTemplate(canvas, showing, undefined, {
         width: viewport.clientWidth,
         height: viewport.clientHeight,
@@ -121,9 +126,19 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
       const wide = viewport.scrollWidth - viewport.clientWidth;
       const tall = viewport.scrollHeight - viewport.clientHeight;
       // Trees grow down from the middle, service flows from the left, maps from the centre.
-      viewport.scrollLeft = enabled && current().kind !== 'architecture' ? wide / 2 : 0;
-      viewport.scrollTop = enabled && ['mindmap', 'architecture'].includes(current().kind) ? tall / 2 : 0;
+      viewport.scrollLeft = enabled && shownKind !== 'architecture' ? wide / 2 : 0;
+      viewport.scrollTop = enabled && ['mindmap', 'architecture'].includes(shownKind) ? tall / 2 : 0;
     }
+    function showConnections(open: boolean) {
+      viewport.hidden = zoom.hidden = open;
+      connections.hidden = !open;
+      toggle.textContent = open ? '図に戻る' : '文字で確認';
+      toggle.setAttribute('aria-pressed', String(open));
+    }
+    toggle.onclick = () => {
+      showConnections(!!connections.hidden);
+      redraw();
+    };
     zoom.onclick = () => magnify(zoom.getAttribute('aria-pressed') !== 'true');
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(redraw);
     observer?.observe(viewport);
@@ -138,9 +153,26 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
     );
     let result: { scene: Scene; source: DiagramPrompt } | undefined;
     const current = (): DiagramPrompt => ({ kind: (select?.value ?? 'flow') as DiagramPrompt['kind'], prompt: input.value.trim() });
-    function paint(scene: Scene, sample: boolean) {
+    function paint(scene: Scene, kind: DiagramPlan['kind'], plan?: DiagramPlan) {
+      shownKind = kind;
+      const sample = !plan;
+      toggle.hidden = sample;
+      if (plan) {
+        const names = new Map(plan.nodes.map((node) => [node.id, node.label]));
+        connections.innerHTML = plan.edges
+          .map(
+            (edge) => `<li>
+          <span>${esc(names.get(edge.from))}</span>
+          <span>${edge.label ? '<small>' + esc(edge.label) + '</small>' : ''}${icon('arrowRight', 16)}</span>
+          <span>${esc(names.get(edge.to))}</span>
+        </li>`
+          )
+          .join('');
+        connections.scrollTop = 0;
+      }
+      showConnections(false);
       const page = scene.pages[0];
-      const labels = page.elements.filter((n) => n.kind !== 'connector' && 'text' in n).map((n) => ('text' in n ? n.text : ''));
+      const labels = page.elements.flatMap((n) => (n.kind !== 'connector' && 'text' in n && n.text ? [n.text] : []));
       preview.querySelector('header strong')!.textContent = page.name;
       preview.querySelector('header span')!.textContent = sample ? '見本' : labels.length + '個の図形';
       canvas.setAttribute('aria-label', (sample ? '見本　' : '') + page.name + '　' + labels.join('、'));
@@ -148,8 +180,9 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
       magnify(false);
     }
     function sample() {
-      const kind = current().kind;
-      paint(diagramFromTemplate(formats[kind === 'auto' ? 'flow' : kind][3]), true);
+      const choice = current().kind;
+      const kind = choice === 'auto' ? 'flow' : choice;
+      paint(diagramFromTemplate(formats[kind][3]), kind);
     }
     function update() {
       const { prompt, kind } = current();
@@ -192,7 +225,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
       const source = current();
       if (controls.disabled || !source.prompt) return;
       controls.disabled = true;
-      zoom.disabled = true;
+      toggle.disabled = zoom.disabled = true;
       error.hidden = true;
       loading.hidden = false;
       preview.setAttribute('aria-busy', 'true');
@@ -206,7 +239,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
           : planFromSteps(source.prompt);
         if (!active()) return;
         const scene = sceneFromPlan(plan);
-        paint(scene, false);
+        paint(scene, plan.kind, plan);
         result = { scene, source };
         if (preview.getBoundingClientRect().top > form.getBoundingClientRect().top) preview.scrollIntoView({ block: 'nearest' });
       } catch (err) {
@@ -218,7 +251,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
         loading.hidden = true;
         preview.setAttribute('aria-busy', 'false');
         controls.disabled = false;
-        zoom.disabled = false;
+        toggle.disabled = zoom.disabled = false;
         update();
       }
     }
