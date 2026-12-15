@@ -14,18 +14,21 @@
 コピー先の `package.json` で `tasklog-cli` のバージョンを固定しています。Workers Builds の自動デプロイが有効な場合、本番ブランチへの反映で更新が始まります。
 
 1. [リリースノート](https://github.com/natsumeaurlia/Tasklog/releases) と [テンプレートの変更履歴](https://github.com/natsumeaurlia/Tasklog/commits/main/deploy/cloudflare) を確認します。
-2. 旧版へ戻せるよう、添付の削除や定期処理を含む書き込みを止めてから、D1 と対応する R2 のファイルを同じ時点で保全します。D1 の復元だけでは、削除したファイルは戻りません。
-3. コピー先の固定版を更新します。Worker 名、D1 の ID、R2 のバケット名は引き継ぎます。デプロイ後に稼働版と添付の読み出しを確認してから、書き込みを再開します。
+2. 利用者や外部連携の書き込みを止め、Worker の **Settings → Triggers** で [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) を記録して削除します。反映（最大 15 分）と実行中の処理の終了を待ち、D1 と対応する R2 のファイルを同じ時点で保全します。D1 の復元だけでは、削除したファイルは戻りません。
+3. **公開時に定期処理が再開してよい場合**は、コピー先の固定版を更新します。Worker 名、D1 の ID、R2 のバケット名は引き継ぎます。`npm run deploy` は配布版の Cron を再設定するため、動作確認前に書き込みや外部通知が発生することがあります。確認まで Cron を止めておく場合は、代わりに下記の CLI 手順で更新します。
+4. 稼働版と添付の読み出しを確認し、利用者や外部連携の書き込みを再開します。
 
 ### CLI と切り替える場合
 
-同じ Worker と D1 を更新する方法は一つに絞ってください。CLI に切り替えるときは自動デプロイを停止し、待機中と実行中のビルドがなくなるまで待ちます。
+同じ Worker と D1 を更新する方法は一つに絞ってください。CLI に切り替えるときは自動デプロイを停止し、待機中と実行中のビルドがなくなるまで待ちます。`npx tasklog-cli@<版> deploy --name <既存のWorker名>` を実行し、対象が既存 Worker の更新であることを確認します。ボタンの既定名は `tasklog-web`、CLI の既定名は `tasklog` です。
+
+CLI での既存 Worker の更新は Cron の設定を変えません。手順 2 で停止した場合は、動作確認後に更新した版の `tasklog-cli/dist/server/ssr/wrangler.json` の `triggers.crons` を **Settings → Triggers** で登録します。
 
 CLI やワンクリック更新は、コピー先の固定版を変更しません。次の手順を済ませてから Workers Builds を再開します。
 
 1. CLI の終了を確認します。ワンクリック更新を設定した場合は[更新申請を止めて無効化](https://github.com/natsumeaurlia/Tasklog/blob/main/docs/updates.md#無効にする)します。
 2. 自動デプロイを停止したまま、コピー先の本番ブランチで `package.json` の `tasklog-cli` を稼働中の `/api/health` の `build.version` と同じ版に揃えます。ロックファイルがあれば一緒に更新します。
-3. D1 コンソールで `SELECT name FROM d1_migrations ORDER BY id` を実行し、その版の `db/migrations/` と適用履歴を照合します。版や履歴に食い違いが残る間は再開しません。
+3. D1 コンソールで `SELECT name FROM d1_migrations ORDER BY id` を実行し、[公式リポジトリの db/migrations/（v3.2.1 の例）](https://github.com/natsumeaurlia/Tasklog/tree/v3.2.1/db/migrations) で稼働版のタグを選び、SQL ファイル名と適用履歴を照合します。版や履歴に食い違いが残る間は再開しません。
 
 ## デプロイに失敗したとき
 
