@@ -96,6 +96,10 @@ export const POST = defineHandler(async (c) => {
         .where(and(eq(projects.id, project.id), notExists(duplicate)))
     )
     .returning({ ...repoColumns, created_at: githubRepos.created_at });
-  if (!created.length) return error('このリポジトリは既にプロジェクトに連携されています', 409, 'CONFLICT');
+  if (!created.length) {
+    const present = await db.select({ id: projects.id }).from(projects).where(eq(projects.id, project.id)).get();
+    if (!present) return error('プロジェクトが見つかりません', 404);
+    return error('このリポジトリは既にプロジェクトに連携されています', 409, 'CONFLICT');
+  }
   return json({ repo: created[0] }, 201);
 });
