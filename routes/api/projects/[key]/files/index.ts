@@ -10,7 +10,7 @@ import { attachments, users } from '#server/schema.ts';
 // List shared files in folder (+ search & recently updated)
 export const GET = defineHandler(async (c) => {
   const { env, url } = apiContext(c);
-  const { denied, project } = await requireProject(c);
+  const { denied, user, project } = await requireProject(c);
   if (denied) return denied;
   const off = featureDisabled(project, 'files');
   if (off) return off;
@@ -35,8 +35,10 @@ export const GET = defineHandler(async (c) => {
       )
     )
     .orderBy(desc(attachments.is_folder), q ? desc(attachments.created_at) : asc(attachments.filename));
+  const files = q ? listed.limit(100) : listed;
+  if (user.connector) return json({ items: await files });
   const [items, recentFiles] = await db.batch([
-    q ? listed.limit(100) : listed,
+    files,
     sharedFiles()
       .where(and(eq(attachments.project_id, project.id), eq(attachments.is_shared_file, 1), eq(attachments.is_folder, 0)))
       .orderBy(desc(attachments.created_at))

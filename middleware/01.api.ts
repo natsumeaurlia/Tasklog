@@ -1,6 +1,7 @@
 import { defineMiddleware } from 'void';
 import { captureAuditBody, recordApiAudit } from '#server/audit-registry.ts';
 import { resolveRequestGate } from '#server/auth.ts';
+import { metadata } from '#server/connector/oauth.ts';
 import { apiNotFound } from '#server/context.ts';
 import { error } from '#server/http.ts';
 import { linkAnswer, linkGuest } from '#server/project-share.ts';
@@ -29,6 +30,10 @@ export default defineMiddleware(async (c, next) => {
     const url = new URL(request.url);
     // The router matches the decoded path, so `/%61pi/...` is an API route too and must pass this gate.
     const path = c.req.path;
+    if (request.method === 'GET' && path.startsWith('/.well-known/')) {
+      const discovery = metadata(c.env, url);
+      if (discovery) return discovery;
+    }
     if (!path.startsWith('/api/')) return next();
     const auditBody = captureAuditBody(c);
 

@@ -1,13 +1,14 @@
 import { and, eq, sql } from 'drizzle-orm';
 import { Parser } from 'htmlparser2';
 import { authUserColumns } from './auth.ts';
+import { commitIssueChange } from './connector/events.ts';
 import { recordActivity } from './db.ts';
 import { nowSql, extractIssueKeys } from './http.ts';
 import { reindexIssue, upsertSearchIndex } from './jp-search.ts';
 import { orm, rawBatchItem } from './orm.ts';
 import { projectRole } from './projects.ts';
 import { consumeRateLimit } from './rate-limit.ts';
-import { users } from './schema.ts';
+import { issueComments, issues, users } from './schema.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 import type { ParsedEmail } from 'void/email';
 import type { Env, IssueRow, IssueTypeRow, ProjectRow, StatusRow } from './types.ts';
@@ -163,11 +164,18 @@ export async function handleInboundEmail(
         null);
   if (existing) {
     const content = `メール返信 (${fromEmail}):\n\n${bodyText}`;
-    const cmRes = await env.DB.prepare(
-      'INSERT INTO issue_comments (issue_id, content, change_log_json, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)'
-    )
-      .bind(existing.id, content, '[]', sender.id, now, now)
-      .run();
+    const change = {
+      projectId: project.id,
+      event: 'issue.commented',
+      actor: sender,
+      payload: { issue_key: existing.issue_key, summary: existing.summary, comment: content },
+    };
+    const {
+      results: [cmRes],
+      queued,
+    } = await commitIssueChange(env, change, [
+      orm(env.DB).insert(issueComments).values({ issue_id: existing.id, content, created_by: sender.id, created_at: now, updated_at: now }),
+    ]);
     await reindexIssue(env.DB, existing.id);
     await recordActivity(env.DB, {
       projectId: existing.project_id,
@@ -177,12 +185,7 @@ export async function handleInboundEmail(
       content: { issue_key: existing.issue_key, summary: existing.summary, comment: content.slice(0, 140) },
       userId: sender.id,
     });
-    dispatchProjectWebhooks(env, ctx, {
-      projectId: existing.project_id,
-      event: 'issue.commented',
-      actor: sender,
-      payload: { issue_key: existing.issue_key, summary: existing.summary, comment: content },
-    });
+    dispatchProjectWebhooks(env, ctx, change, queued);
     return { accepted: 'comment', issueKey: existing.issue_key };
   }
 
@@ -196,12 +199,33 @@ export async function handleInboundEmail(
   const nextSeq = (seqRes.results[0] as { issue_seq: number }).issue_seq;
   const issueKey = `${project.project_key}-${nextSeq}`;
   const desc = `送信元: ${fromEmail}\n\n${bodyText}`;
-  const res = await env.DB.prepare(
-    `INSERT INTO issues (project_id, key_id, issue_key, issue_type_id, summary, description, status_id, priority_id, created_by, updated_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 3, ?, ?, ?, ?)`
-  )
-    .bind(project.id, nextSeq, issueKey, defType?.id || null, subject, desc, defSt?.id || null, sender.id, sender.id, now, now)
-    .run();
+  const change = {
+    projectId: project.id,
+    event: 'issue.created',
+    actor: sender,
+    payload: { issue_key: issueKey, summary: subject, description: desc.slice(0, 400) },
+  };
+  const {
+    results: [res],
+    queued,
+  } = await commitIssueChange(env, change, [
+    orm(env.DB)
+      .insert(issues)
+      .values({
+        project_id: project.id,
+        key_id: nextSeq,
+        issue_key: issueKey,
+        issue_type_id: defType?.id || null,
+        summary: subject,
+        description: desc,
+        status_id: defSt?.id || null,
+        priority_id: 3,
+        created_by: sender.id,
+        updated_by: sender.id,
+        created_at: now,
+        updated_at: now,
+      }),
+  ]);
   await upsertSearchIndex(env.DB, {
     entityType: 'issue',
     entityId: res.meta.last_row_id,
@@ -218,11 +242,6 @@ export async function handleInboundEmail(
     content: { issue_key: issueKey, summary: subject, description: desc.slice(0, 140) },
     userId: sender.id,
   });
-  dispatchProjectWebhooks(env, ctx, {
-    projectId: project.id,
-    event: 'issue.created',
-    actor: sender,
-    payload: { issue_key: issueKey, summary: subject, description: desc.slice(0, 400) },
-  });
+  dispatchProjectWebhooks(env, ctx, change, queued);
   return { accepted: 'issue', issueKey };
 }

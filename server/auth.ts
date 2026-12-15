@@ -76,6 +76,16 @@ export async function verifyPassword(password: string, storedHash: string | null
   return constantTimeEqual(toHex(bits), expectedHex);
 }
 
+export async function hmacSha256(secret: string | Uint8Array<ArrayBuffer>, text: string) {
+  const raw = typeof secret === 'string' ? enc.encode(secret) : secret;
+  const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return crypto.subtle.sign('HMAC', key, enc.encode(text));
+}
+
+export async function hmacSha256Hex(secret: string, text: string) {
+  return toHex(await hmacSha256(secret, text));
+}
+
 export async function verifyHmacSha256(
   secret: string | null | undefined,
   payloadText: string,
@@ -83,9 +93,7 @@ export async function verifyHmacSha256(
 ): Promise<boolean> {
   if (!secret || !signatureHeader) return false;
   const sigHex = signatureHeader.replace(/^sha256=/, '').trim();
-  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const mac = await crypto.subtle.sign('HMAC', key, enc.encode(payloadText));
-  return constantTimeEqual(toHex(mac), sigHex);
+  return constantTimeEqual(await hmacSha256Hex(secret, payloadText), sigHex);
 }
 
 export type AuthMethod = SessionRow['auth_method'];

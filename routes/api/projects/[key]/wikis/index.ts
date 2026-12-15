@@ -6,7 +6,7 @@ import { json, error, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
 import { claimInlineAttachments } from '#server/files.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled, upsertSearchIndex } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
-import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import { featureDisabled, hidesInternal, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
 import { wikiRevisions, wikis } from '#server/schema.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 import type { WikiRow } from '#server/types.ts';
@@ -24,8 +24,7 @@ export const GET = defineHandler(async (c) => {
   const off = featureDisabled(project, 'wiki');
   if (off) return off;
 
-  const guest = isGuestRole(user, role);
-  const guestFilter = guest ? 'AND w.is_internal = 0' : '';
+  const publicFilter = hidesInternal(user, role) ? 'AND w.is_internal = 0' : '';
   const q = (url.searchParams.get('q') || '').trim();
   const tag = (url.searchParams.get('tag') || '').trim();
 
@@ -40,7 +39,7 @@ export const GET = defineHandler(async (c) => {
                    WHERE target_type = 'wiki' AND target_id IN (SELECT id FROM wikis WHERE project_id = ?)
                    GROUP BY target_id
                ) sc ON sc.target_id = w.id
-               WHERE w.project_id = ? ${guestFilter}`;
+               WHERE w.project_id = ? ${publicFilter}`;
   const params: (string | number)[] = [project.id, project.id];
   if (q) {
     // Filling the index writes, and a link writes nothing, so it searches the pages themselves.
@@ -67,7 +66,7 @@ export const GET = defineHandler(async (c) => {
 
   const [list, tagRows] = await env.DB.batch([
     env.DB.prepare(sql).bind(...params),
-    env.DB.prepare(`SELECT tags_json FROM wikis WHERE project_id = ? ${guest ? 'AND is_internal = 0' : ''}${tagOrder}`).bind(project.id),
+    env.DB.prepare(`SELECT w.tags_json FROM wikis w WHERE w.project_id = ? ${publicFilter}${tagOrder}`).bind(project.id),
   ]);
   const allWikis = (list.results as WikiListItem[]).map((w) => ({ ...w, tags: safeJsonParse(w.tags_json, []) }));
 
@@ -93,13 +92,13 @@ export const POST = defineHandler(async (c) => {
 
   const body = await parseBody(request);
   const isInternal = parseBoolFlag(body.is_internal);
-  const guest = isGuestRole(user, role);
-  if (isInternal && guest) {
+  const publicOnly = hidesInternal(user, role);
+  if (isInternal && publicOnly) {
     return error('ゲストユーザーは社内限定Wikiを作成できません', 403, 'FORBIDDEN');
   }
   const name = String(body.name || '').trim();
   if (!name) return error('Wikiページ名を入力してください', 400);
-  const problem = wikiNameProblem(name, guest);
+  const problem = wikiNameProblem(name, publicOnly);
   if (problem) return error(problem, 400);
 
   const db = orm(env.DB);

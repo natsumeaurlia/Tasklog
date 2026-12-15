@@ -23,7 +23,7 @@ import * as uploadRoute from '../../routes/api/projects/[key]/files/upload.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import * as wikiRoute from '../../routes/api/projects/[key]/wikis/[...wiki].ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
-import { discardRejectedUpload } from '../../server/files.ts';
+import { discardRejectedUpload, flushStorageDeletes } from '../../server/files.ts';
 import type { Env } from '../../server/types.ts';
 import { ApiError, UsageError } from '../../spec/client.ts';
 import { jootoApiFixture } from '../helpers/jooto-api-fixture.ts';
@@ -306,6 +306,26 @@ describe('tasklog import jooto: public API v1', () => {
     assert.ok(await STORAGE.head(key));
     await discardRejectedUpload(env, key, new Error('D1_ERROR: FOREIGN KEY constraint failed: SQLITE_CONSTRAINT'));
     assert.equal(await STORAGE.head(key), null);
+  });
+
+  it('leaves the rejected upload queued until file storage accepts the deletion', async () => {
+    const { DB, sqlite } = createMemoryDb();
+    const STORAGE = createMemoryBucket();
+    const key = 'JOOTO/pending.txt';
+    await STORAGE.put(key, 'body');
+    const env = { DB, STORAGE } as unknown as Env;
+    const unavailable = {
+      ...STORAGE,
+      delete: async () => {
+        throw new Error('unavailable');
+      },
+    };
+    await discardRejectedUpload({ DB, STORAGE: unavailable } as unknown as Env, key, new Error('D1_ERROR: rejected: SQLITE_CONSTRAINT'));
+    assert.ok(await STORAGE.head(key));
+    assert.equal(sqlite.prepare('SELECT r2_key FROM pending_storage_deletes').get()?.r2_key, key);
+    await flushStorageDeletes(env);
+    assert.equal(await STORAGE.head(key), null);
+    assert.equal(sqlite.prepare('SELECT count(*) AS n FROM pending_storage_deletes').get()?.n, 0);
   });
 
   it('discards unreferenced file bytes when SQLite rejects the attachment and sends them once on confirmed retry', async () => {

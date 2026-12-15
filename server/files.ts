@@ -1,11 +1,11 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, exists, isNull, sql, type SQL } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { requireAuth } from './auth.ts';
 import { parseByteRange } from './byte-range.ts';
 import { apiContext, apiNotFound, digitsParam } from './context.ts';
 import { error } from './http.ts';
 import { orm } from './orm.ts';
-import { attachments, projects, wikis } from './schema.ts';
+import { attachments, issues, pendingStorageDeletes, projects, wikis } from './schema.ts';
 import { featureDisabled, isGuestRole, projectRole } from './projects.ts';
 import type { AttachmentRow, Env, ProjectRow } from './types.ts';
 
@@ -54,12 +54,52 @@ export async function discardRejectedUpload(env: Pick<Env, 'DB' | 'STORAGE'>, ke
   if (!(cause instanceof Error)) return;
   if (!/\bSQLITE_[A-Z0-9_]+$/.test(cause.message) && !('code' in cause && cause.code === 'ERR_SQLITE_ERROR')) return;
   try {
-    const linked = await orm(env.DB).select({ id: attachments.id }).from(attachments).where(eq(attachments.r2_key, key)).get();
-    if (!linked) await env.STORAGE.delete(key);
+    const queued = await orm(env.DB)
+      .insert(pendingStorageDeletes)
+      .select(sql`SELECT ${key} WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE r2_key=${key})`)
+      .onConflictDoNothing()
+      .returning();
+    if (queued.length) await flushStorageDeletes(env, [key]);
   } catch (cleanupError) {
     // Do not log the filename or replace the original insert error.
     console.error('Could not clean up a rejected attachment upload', cleanupError instanceof Error ? cleanupError.name : 'Unknown error');
   }
+}
+
+// Retain the R2 keys across the cascading delete, guarded by exactly the same condition as the owner.
+export async function deleteWithFiles(env: Pick<Env, 'DB' | 'STORAGE'>, owner: 'issue_id' | 'wiki_id' | 'id', id: number, guard?: SQL) {
+  const db = orm(env.DB);
+  const table = owner === 'issue_id' ? issues : owner === 'wiki_id' ? wikis : attachments;
+  const target = and(eq(table.id, id), guard);
+  const matches = exists(db.select({ id: table.id }).from(table).where(target));
+  const [files, removed] = await db.batch([
+    db
+      .insert(pendingStorageDeletes)
+      .select(sql`SELECT r2_key FROM attachments WHERE ${attachments[owner]}=${id} AND r2_key<>'' AND ${matches}`)
+      .onConflictDoNothing()
+      .returning(),
+    db.delete(table).where(target).returning({ id: table.id }),
+  ]);
+  if (!removed.length) return false;
+  await flushStorageDeletes(
+    env,
+    files.map((f) => f.r2_key)
+  ).catch(() => console.warn('Attachment deletion deferred', owner, id));
+  return true;
+}
+
+// A failed or interrupted R2 delete stays queued. Repeating delete on an absent object is safe.
+export async function flushStorageDeletes(env: Pick<Env, 'DB' | 'STORAGE'>, keys?: string[]) {
+  const pending =
+    keys ??
+    (await env.DB.prepare('SELECT r2_key FROM pending_storage_deletes ORDER BY rowid LIMIT 1000').all<{ r2_key: string }>()).results.map(
+      (r) => r.r2_key
+    );
+  if (!pending.length) return;
+  await deleteStorageKeys(env, pending);
+  await env.DB.prepare('DELETE FROM pending_storage_deletes WHERE r2_key IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(pending))
+    .run();
 }
 
 export function normalizeFolder(p: string | null | undefined): string {
@@ -107,13 +147,9 @@ export function joinFolder(parent: string | null, name: string): string {
 
 /**
  * Removes from the bucket the stored files of the attachments whose `owner` column is `id`, before the rows go
- * with the project, issue or wiki page they belong to.
+ * with the project or issue they belong to.
  */
-export async function deleteStoredFiles(
-  env: Pick<Env, 'DB' | 'STORAGE'>,
-  owner: 'project_id' | 'issue_id' | 'wiki_id',
-  id: number
-): Promise<void> {
+export async function deleteStoredFiles(env: Pick<Env, 'DB' | 'STORAGE'>, owner: 'project_id' | 'issue_id', id: number): Promise<void> {
   const rows = await orm(env.DB)
     .select({ r2_key: attachments.r2_key })
     .from(attachments)
