@@ -146,22 +146,29 @@ export type ProjectAction =
 
 /**
  * Decides from the record and the server whether a project is sent, skipped, or only has attachments left.
- * Writes nothing: a record of a project that is gone is overwritten when the project is sent again.
+ * A project that cannot be seen might still exist. Recreating it requires explicit confirmation.
  */
 export async function decideProject(
   transport: Transport,
   record: ImportRecord,
   entry: string,
   askedKey: string,
-  resend: boolean
+  resend: boolean,
+  requestedFiles: readonly { source_key: string }[]
 ): Promise<ProjectAction> {
   const recorded = record.get(entry);
   if ((recorded?.status === 'done' || recorded?.status === 'imported') && recorded.project) {
     const found = await projectAt(transport, recorded.project.project_key);
     if (found?.id === recorded.project.id) {
       const project = { id: found.id, project_key: found.project_key };
-      return recorded.status === 'done' ? { action: 'skip', project } : { action: 'resume', project, confirmed: false };
+      // A corrected export may supply files that were missing or too large on the first run.
+      const pending = requestedFiles.some(({ source_key }) => !Object.hasOwn(recorded.attachments, source_key));
+      return recorded.status === 'done' && !pending ? { action: 'skip', project } : { action: 'resume', project, confirmed: false };
     }
+    if (!resend)
+      return stop(
+        `前回のプロジェクト ${recorded.project.project_key}（ID ${recorded.project.id}）を確認できません。接続先と権限を確認し、削除済みで再作成する場合だけ --resend を指定してください`
+      );
   }
   if (recorded?.status === 'sending') {
     const action = await afterCutOff(transport, recorded.import_id, askedKey, resend);

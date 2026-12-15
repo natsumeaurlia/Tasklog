@@ -62,7 +62,7 @@ async function sendFiles(push: Push, prepared: Prepared, project: ProjectOutcome
     throw err;
   }
   if (sent.found > 0) io.err(`${project.project_key}: 前回送り終えていた添付ファイル ${sent.found} 件は送り直しませんでした`);
-  for (const filename of sent.tooLarge) warn(`${filename} は読み込むと 25MB を超えていたため送りませんでした`);
+  for (const file of sent.tooLarge) warn(`${file.filename} は読み込むと 25MB を超えていたため送りませんでした`);
   return sent;
 }
 
@@ -95,6 +95,12 @@ export async function pushProject(push: Push, prepared: Prepared, action: Go): P
   const sent = await sendFiles(push, prepared, project, entry, warn);
   for (const { reason, files } of skippedByReason(prepared.skipped, isLost))
     warn(`${project.project_key}: ${SKIP_TEXT[reason]} ${files.length} 個（${files.join('、')}）。Home の Wiki にも書きました`);
+  // The Wiki reflects the plan; the final report also includes changes observed while transferring.
+  if (sent.tooLarge.length) {
+    const missed = new Set(sent.tooLarge);
+    prepared.send = prepared.send.filter((file) => !missed.has(file));
+    for (const attachment of missed) prepared.skipped.push({ attachment, reason: 'too_large' });
+  }
   record.set(entry, { ...record.get(entry)!, status: 'done' });
   const counts = result?.counts ?? null;
   const users = result?.users ?? null;

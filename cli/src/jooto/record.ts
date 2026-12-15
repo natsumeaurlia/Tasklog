@@ -59,8 +59,8 @@ function takeLock(file: string): Lock {
   const lock = { file: `${file}.lock`, owner: `${process.pid} ${randomBytes(12).toString('hex')}\n` };
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${lock.file}.${process.pid}-${randomBytes(6).toString('hex')}`;
-  writeFileSync(temporary, lock.owner, { mode: 0o600 });
   try {
+    writeFileSync(temporary, lock.owner, { mode: 0o600, flag: 'wx' });
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         linkSync(temporary, lock.file);
@@ -80,7 +80,22 @@ function takeLock(file: string): Lock {
         throw new UsageError(
           `同じ入力を同じ Tasklog へ取り込む別の実行が動いています（${Number.isSafeInteger(pid) ? `プロセス ${pid}` : 'ロックの持ち主を読めません'}）。終わってからもう一度実行してください。動いていない場合は ${lock.file} を消してください`
         );
-      rmSync(lock.file, { force: true });
+      // Serialize reclamation of this particular owner. If another process took over
+      // between our first read and the claim, its new lock must remain in place.
+      const claim = `${lock.file}.reap-${sha256(text).slice(0, 24)}`;
+      try {
+        linkSync(temporary, claim);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+        throw new UsageError(`別の実行が古いロックを回収中です。終了後にもう一度実行してください（${claim}）`);
+      }
+      try {
+        if (readFileSync(lock.file, 'utf8') === text) rmSync(lock.file);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      } finally {
+        rmSync(claim, { force: true });
+      }
     }
   } finally {
     rmSync(temporary, { force: true });

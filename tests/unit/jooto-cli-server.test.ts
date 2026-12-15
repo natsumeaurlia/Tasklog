@@ -24,7 +24,7 @@ import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
 import { ApiError, UsageError } from '../../spec/client.ts';
 import { jootoApiFixture } from '../helpers/jooto-api-fixture.ts';
-import { buildJootoExportZip, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
+import { buildJootoExportZip, FIXTURE_FILES, exportFiles } from '../helpers/jooto-export-fixture.ts';
 import type { ExportFixtureOptions } from '../helpers/jooto-export-fixture.ts';
 import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -318,7 +318,7 @@ describe('tasklog import jooto: sending', () => {
     assert.ok(seen.every((request) => request.method === 'GET'));
   });
 
-  it('adds nothing when the same command runs again, and imports again once the project is deleted', async () => {
+  it('skips a recorded project and requires explicit confirmation when it is no longer visible', async () => {
     const { run, count, seen, sqlite } = await tasklog();
     const csv = writeCsv('2026-12-08_120000_再実行.csv', BOARD);
     assert.equal((await run([csv, '--target-key', 'AGAIN'])).code, 0);
@@ -330,8 +330,12 @@ describe('tasklog import jooto: sending', () => {
     assert.equal(count('SELECT COUNT(*) AS n FROM projects'), projects);
     assert.ok(seen.every((request) => request.method === 'GET'));
 
+    await assert.rejects(run([csv, '--target-key', 'AGAIN'], 'tanaka'), /前回の.*確認できません.*--resend/);
+    assert.ok(seen.every((r) => r.method === 'GET'));
+    assert.equal(count('SELECT COUNT(*) AS n FROM projects'), projects);
     sqlite.prepare("DELETE FROM projects WHERE project_key = 'AGAIN'").run();
-    const after = await run([csv, '--target-key', 'AGAIN']);
+    await assert.rejects(run([csv, '--target-key', 'AGAIN']), /--resend/);
+    const after = await run([csv, '--target-key', 'AGAIN', '--resend']);
     assert.equal(after.code, 0, after.err);
     assert.equal(issuesOf(count, 'AGAIN'), 2);
   });
@@ -943,11 +947,11 @@ describe('tasklog import jooto: attachments', () => {
 
     const files = filesOf(sqlite, 'FILES');
     assert.deepEqual(
-      files.map(({ filename, size }) => ({ filename, size })),
+      files.map(({ filename, size, issue }) => ({ filename, size, issue })),
       [
-        { filename: 'screen.png', size: 12 },
-        { filename: 'デザイン仕様.pdf', size: 17 },
-        { filename: '手順.txt', size: 23 },
+        { filename: 'screen.png', size: 12, issue: 6 },
+        { filename: 'デザイン仕様.pdf', size: 17, issue: 2 },
+        { filename: '手順.txt', size: 23, issue: 3 },
       ]
     );
     const byName = new Map(Object.values(FIXTURE_FILES).map((file) => [file.name, file.data]));
@@ -1024,6 +1028,56 @@ describe('tasklog import jooto: attachments', () => {
     assert.match(result.err, /警告: LACK: エクスポートにファイルが無い添付 1 個（デザイン仕様\.pdf）/);
     assert.deepEqual(uploads(seen), [201, 201]);
     assert.match(homeOf(sqlite, 'LACK'), /エクスポートにファイルが無い添付 1 個: デザイン仕様\.pdf/);
+    const restored = writeZip('complete.zip');
+    const retry = await run([restored, '-p', '開発 Alpha', '--target-key', 'LACK', '--json']);
+    assert.equal(JSON.parse(retry.out).imported.projects[0].state, 'resumed');
+    assert.deepEqual(uploads(seen), [201]);
+    assert.equal(filesOf(sqlite, 'LACK').length, 3);
+    assert.equal(seen.filter((r) => r.path === '/api/migration/json/import').length, 0);
+  });
+
+  it('does not send files if the issue belongs to a different project ID', async () => {
+    const server = await tasklog();
+    const zip = writeZip('wrong-project.zip');
+    server.setTap(async (request, forward) => {
+      const res = await forward();
+      if (!new URL(request.url).pathname.startsWith('/api/issues/')) return res;
+      const data = await res.json<{ issue: { project_id: number } }>();
+      data.issue.project_id++;
+      return Response.json(data);
+    });
+    const cmd = [zip, '-p', '開発 Alpha', '--target-key', 'WRONGPROJ'];
+    await assert.rejects(server.run(cmd), /送信先のプロジェクト/);
+    assert.deepEqual(uploads(server.seen), []);
+    server.setTap((_request, forward) => forward());
+    assert.equal((await server.run(cmd)).code, 0);
+    assert.deepEqual(uploads(server.seen), [201, 201, 201]);
+  });
+
+  it('reports a file that grows past the limit while sending and resumes once restored', async () => {
+    const server = await tasklog({ limits: { body: 48 * 1024 * 1024, attachment: 32 } });
+    const folder = path.join(server.home, 'export');
+    fs.mkdirSync(folder);
+    for (const file of exportFiles()) {
+      if (typeof file.name !== 'string' || file.data === undefined) continue;
+      const filePath = path.join(folder, file.name);
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, file.data);
+    }
+    const upload = path.join(folder, 'attachment/301/screen.png');
+    server.setTap(async (request, forward) => {
+      const res = await forward();
+      if (new URL(request.url).pathname === '/api/migration/json/import') fs.writeFileSync(upload, Buffer.alloc(33));
+      return res;
+    });
+    const args = [folder, '--all-projects', '--project-key', '開発 Alpha=GREW', '--project-key', '営業チーム=WORK', '--json'];
+    const result = JSON.parse((await server.run(args)).out);
+    assert.equal(result.partial, true);
+    assert.deepEqual(result.exported[0].attachments, { send: 2, skipped: [{ filename: 'screen.png', issue: 6, reason: 'too_large' }] });
+    fs.writeFileSync(upload, FIXTURE_FILES[301].data);
+    const again = JSON.parse((await server.run(args)).out);
+    assert.equal(again.partial, false);
+    assert.deepEqual(uploads(server.seen), [201]);
   });
 
   it('carries on after an upload whose answer was lost, and finds the files already on the issue instead of sending them again', async () => {
@@ -1331,7 +1385,7 @@ describe('tasklog import jooto: attachments', () => {
           now: () => 0,
         },
         connection: { url: 'http://example.test', apiKey: 'k' },
-        transport: () => Promise.resolve({ status: 200, data: { issue: { id: 42 }, attachments: [] } }),
+        transport: () => Promise.resolve({ status: 200, data: { issue: { id: 42, project_id: 1, key_id: 1 }, attachments: [] } }),
         project: { id: 1, project_key: 'BND' },
         files: {
           read: (locator, start, end) => {
@@ -1356,7 +1410,7 @@ describe('tasklog import jooto: attachments', () => {
       () => {}
     );
     assert.deepEqual(readArgs, [['att/huge.bin', 0, 17]]);
-    assert.deepEqual(sent, { sent: 0, found: 0, tooLarge: ['huge.bin'] });
+    assert.deepEqual({ ...sent, tooLarge: sent.tooLarge.map((file) => file.filename) }, { sent: 0, found: 0, tooLarge: ['huge.bin'] });
 
     const decisions = decideUsers(
       [

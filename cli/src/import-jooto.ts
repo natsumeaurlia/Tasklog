@@ -395,7 +395,7 @@ async function decide(plan: Plan, record: ImportRecord | undefined) {
   const actions: (ProjectAction | null)[] = [];
   for (const p of plan.prepared) {
     const entry = ImportRecord.entryKey(p.project.source_project_key, p.key);
-    actions.push(server && record ? await decideProject(server.transport, record, entry, p.key, options.resend) : null);
+    actions.push(server && record ? await decideProject(server.transport, record, entry, p.key, options.resend, p.send) : null);
   }
   const pending = plan.prepared.filter((_, i) => actions[i]?.action !== 'skip');
   const problems = [...blockers(pending, options), ...actions.flatMap((a) => (a?.action === 'stop' ? [a.reason] : []))];
@@ -423,8 +423,13 @@ async function sendAll(
   const push = { io, connection, transport, record, files: plan.source.files, maxBytes: options.limits.attachment };
   const imported: ProjectOutcome[] = [];
   for (const [index, action] of actions.entries()) {
-    const keep = plan.keepBundles || action.action === 'skip';
-    imported.push(await pushProject(push, keep ? plan.prepared[index] : await prepare(plan, index, false), action));
+    const planned = plan.prepared[index];
+    if (!plan.keepBundles && action.action !== 'skip') {
+      const prepared = await prepare(plan, index, false);
+      prepared.bytes = planned.bytes;
+      plan.prepared[index] = prepared;
+    }
+    imported.push(await pushProject(push, plan.prepared[index], action));
   }
   return imported;
 }

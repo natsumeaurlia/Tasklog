@@ -9,6 +9,7 @@ import type { AttachmentFiles } from './source.ts';
 
 /** How many files are on their way at once. */
 const PARALLEL = 2;
+const TRANSFER_TIMEOUT_MS = 120_000;
 
 /** The answer's JSON, or null for one that is not JSON, which is then reported by its status. */
 function parseJson(text: string): unknown {
@@ -28,7 +29,7 @@ export interface AttachmentsSent {
   /** Already on the issue though the record missed them, as when the CLI stopped right after an upload. */
   found: number;
   /** Larger than the limit once read, for a file whose size the export did not give. */
-  tooLarge: string[];
+  tooLarge: AttachmentToSend[];
 }
 
 interface Target {
@@ -47,6 +48,8 @@ async function issueFiles(target: Target, keyId: number): Promise<{ id: number; 
   const data = await send(target.transport, { method: 'GET', path: `/api/issues/${target.project.project_key}-${keyId}`, query: {} });
   if (!isRecord(data) || !isRecord(data.issue) || typeof data.issue.id !== 'number')
     throw new ApiError(502, 'INVALID_RESPONSE', 'Tasklog サーバーから不正な応答が返りました');
+  if (data.issue.project_id !== target.project.id || data.issue.key_id !== keyId)
+    throw new ApiError(409, 'CONFLICT', '送信先のプロジェクトまたは課題が変わったため添付を中止しました');
   const files = new Map<string, number[]>();
   for (const attachment of Array.isArray(data.attachments) ? data.attachments : []) {
     if (!isRecord(attachment) || typeof attachment.id !== 'number' || typeof attachment.filename !== 'string') continue;
@@ -68,7 +71,7 @@ async function serverHash(target: Target, id: number): Promise<string> {
   const res = await target.io.fetch(
     target.connection,
     `/api/attachments/${id}/download?download=1`,
-    { method: 'GET' },
+    { method: 'GET', signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) },
     { sameOriginOnly: true }
   );
   if (!res.ok)
@@ -118,7 +121,7 @@ async function upload(target: Target, issueId: number, attachment: AttachmentToS
   const res = await target.io.fetch(
     target.connection,
     `/api/projects/${encodeURIComponent(target.project.project_key)}/files/upload`,
-    { method: 'POST', body: form },
+    { method: 'POST', body: form, signal: AbortSignal.timeout(TRANSFER_TIMEOUT_MS) },
     { sameOriginOnly: true }
   );
   const text = await res.text();
@@ -192,7 +195,7 @@ export async function sendAttachments(
         // Read at most one byte past maxBytes so an unknown-size file over the limit is never buffered whole.
         const bytes = await target.files.read(attachment.locator!, 0, target.maxBytes + 1);
         if (bytes.byteLength > target.maxBytes) {
-          result.tooLarge.push(attachment.filename);
+          result.tooLarge.push(attachment);
           continue;
         }
         target.record.recordAttachment(target.entry, attachment.source_key, await upload(target, issueId, attachment, bytes));
