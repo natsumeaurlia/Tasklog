@@ -637,6 +637,50 @@ describe('Tasklog AI connections', () => {
     }
   });
 
+  it('rolls back a GitHub close notification when the activity insert fails and sends it once on retry', async () => {
+    const h = await setup();
+    const { call } = await h.connect();
+    const key = randomBytes(32).toString('hex');
+    Object.assign(h.env, { GITHUB_WEBHOOK_SECRET: key });
+    const body = {
+      action: 'closed',
+      repository: { full_name: 'tasklog-demo/tasklog' },
+      pull_request: { number: 42, title: 'fixes TASK-3', merged: true, base: { ref: 'main' } },
+    };
+    const signature = 'sha256=' + createHmac('sha256', key).update(JSON.stringify(body)).digest('hex');
+    const send = () => h.post('/api/webhooks/github', body, { 'X-GitHub-Event': 'pull_request', 'X-Hub-Signature-256': signature });
+    const pending = h.sqlite.prepare('SELECT 1 FROM mcp_deliveries');
+    const received: { name: string; issueKey: string }[] = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+      assert.equal(input, callback);
+      assert.ok(typeof init?.body === 'string');
+      const { challenge, name, data } = JSON.parse(init.body);
+      if (challenge) return Response.json({ challenge });
+      received.push({ name, issueKey: data.issue_key });
+      return new Response(null, { status: 204 });
+    }, original);
+    try {
+      const delivery = { mode: 'webhook', url: callback, secret: secret() };
+      const subscription = await call('events/subscribe', { name: 'issue.updated', arguments: { project: 'TASK' }, delivery });
+      assert.ok(subscription.data.result.id);
+
+      h.sqlite.exec(
+        "CREATE TEMP TRIGGER stop_close BEFORE INSERT ON activities WHEN NEW.type = 2 BEGIN SELECT RAISE(ABORT, 'interrupted'); END"
+      );
+      assert.equal((await send()).status, 500);
+      assert.ok(!pending.get());
+      assert.deepEqual(received, []);
+
+      h.sqlite.exec('DROP TRIGGER stop_close');
+      assert.equal((await send()).status, 200);
+      assert.deepEqual(received, [{ name: 'issue.updated', issueKey: 'TASK-3' }]);
+      assert.ok(!pending.get());
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('uses one subscription for a numeric project key and its ID, including on unsubscribe', async () => {
     const h = await setup();
     h.sqlite.exec("UPDATE projects SET project_key='101' WHERE id=1");
