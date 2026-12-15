@@ -77,7 +77,7 @@ tasklog import jooto export.sqlite -p "サイト改修" --target-key SITE --dry-
 ### 取り込みと再実行
 
 - `--dry-run` は書き込みを行いません。接続設定がある場合は Tasklog からユーザーと移行先プロジェクトの情報を取得します。
-- `--user-map` には、例えば `{"name:担当 A": 12, "name:担当 B": null}` のように、Jooto の表示名と Tasklog のユーザー ID の対応を JSON で指定します。`null` は割り当てなしです。メールアドレスを指定すると、スペース管理者による CSV 取り込み時に新規ユーザーがスペースゲストとして招待される場合があります。
+- `--user-map` には、例えば `{"name:担当 A": 12, "name:担当 B": null}` のように、Jooto の表示名と Tasklog のユーザー ID の対応を JSON で指定します。`null` は割り当てなしです。スペース管理者が直接取り込むと、Jooto や対応表にメールアドレスがある未登録ユーザーが招待される場合があります。事前に `--dry-run` の結果を確認してください。閲覧者は既定で除外します。`--include-viewers` を指定すると、プロジェクト内で編集できるゲストとして取り込みます。
 - `-o site.json` を付けると Tasklog には送信せず、ポータブル JSON を保存します。プロジェクト設定の「インポート・エクスポート」から JSON を選び、画面でユーザーを割り当ててください。ユーザー ID と `null` の指定、添付本体はファイルに含まれません。
 - API と組織情報から直接取り込む場合は、添付ファイルも 1 つ 25 MB まで送信します。コメントを除くには `--no-comments`、添付を除くには `--no-attachments` を指定します。
 - 直接取り込むと、設定ファイルと同じ場所の `imports/` に進捗を記録します。同じ端末で同じ入力と移行先を指定すると取り込み済みのプロジェクトをスキップします。変更分の同期には対応していません。通信が途切れた場合はまず同じコマンドを再実行し、結果を確認できない場合だけ、移行先にプロジェクトが作られていないことを確かめてから `--resend` を使ってください。
@@ -99,7 +99,7 @@ npx wrangler login
 npx tasklog-cli@latest deploy
 ```
 
-同梱した Tasklog を、自分の Cloudflare アカウントにデプロイします。同じコマンドで新しい版に更新できます。このコマンドだけは Node.js 22 以降が必要です（wrangler の要件）。条件と注意は [README](https://github.com/natsumeaurlia/Tasklog#クイックスタート) を参照してください。
+同梱した Tasklog を、自分の Cloudflare アカウントにデプロイします。同じコマンドで新しい版に更新できます。デプロイには Node.js 22 以降が必要です（wrangler の要件）。条件と注意は [README](https://github.com/natsumeaurlia/Tasklog#クイックスタート) を参照してください。
 
 ## ライセンス
 

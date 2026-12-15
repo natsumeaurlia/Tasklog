@@ -6,7 +6,7 @@ import { boardNameFromFileName, readOldCsv } from './old-csv.ts';
 
 /** What the CSV exports leave out, for the result and the project's Home page. */
 export const OLD_CSV_NOTES: readonly string[] = [
-  '旧エクスポート CSV に無いため移していないもの: ステータス、添付ファイル、チェックリストのアイテムの完了・担当者・日付、コメントの日時、アーカイブ済みのタスクとリスト、予定・実績、作成日・作成者、フォロー',
+  '旧エクスポート CSV に無いため移していないもの: ステータス、リスト内の手動の並び順、添付ファイル、チェックリストのアイテムの完了・担当者・日付、コメントの日時、アーカイブ済みのタスクとリスト、予定・実績、作成日・作成者、フォロー',
 ];
 export const NEW_CSV_NOTES: readonly string[] = ['新エクスポート CSV に無いため移していないもの: 添付ファイル、作成日・作成者、フォロー'];
 

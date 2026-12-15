@@ -21,7 +21,7 @@ describe('reading Jooto CSV files the same way in the CLI and the browser', () =
     assert.equal(read.label, '旧エクスポート CSV');
     assert.equal(read.snapshot.boards[0].title, '合成ボード');
     assert.equal(read.snapshot.boards[0].tasks[0].title, '準備');
-    assert.match(read.notes[0], /旧エクスポート CSV に無いため/);
+    assert.match(read.notes[0], /旧エクスポート CSV に無いため.*手動の並び順/);
   });
 
   it('decodes Shift_JIS exports and fingerprints the original bytes', async () => {
