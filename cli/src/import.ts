@@ -11,7 +11,7 @@ const HELP = [
   '',
   '対応しているソース:',
   '  backlog  Backlog API v2（読み取り専用）から課題・コメント・Wiki・カスタム属性を取り込む',
-  '  jooto    Jooto のエクスポート CSV から課題・コメント・チェックリストを取り込む（ZIP は実験的対応）',
+  '  jooto    Jooto のエクスポート CSV・公開 API から取り込む（SQLite・ZIP は実験的対応）',
   '',
   '例:',
   '  tasklog import jooto tasks.csv --dry-run',

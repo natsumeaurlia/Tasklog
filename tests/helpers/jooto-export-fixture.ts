@@ -7,7 +7,7 @@ import { buildZip } from './zip-builder.ts';
 import type { ZipFile } from './zip-builder.ts';
 
 /**
- * A made-up Jooto organisation export in the shape of the `assumed-v0` profile (`cli/src/jooto/profiles.ts`):
+ * A synthetic Jooto organisation export using separate relationship tables:
  * 4 users, 3 projects, and in the first project every case the reader and the mapping have to handle.
  */
 

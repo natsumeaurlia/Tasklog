@@ -23,6 +23,7 @@ import * as wikiRoute from '../../routes/api/projects/[key]/wikis/[...wiki].ts';
 import * as usersRoute from '../../routes/api/users/index.ts';
 import type { Env } from '../../server/types.ts';
 import { ApiError, UsageError } from '../../spec/client.ts';
+import { jootoApiFixture } from '../helpers/jooto-api-fixture.ts';
 import { buildJootoExportZip, FIXTURE_FILES } from '../helpers/jooto-export-fixture.ts';
 import type { ExportFixtureOptions } from '../helpers/jooto-export-fixture.ts';
 import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
@@ -85,6 +86,7 @@ export async function tasklog(deps: Partial<JootoImportDeps> = {}) {
     const io: Io = {
       env: {
         TASKLOG_CONFIG: path.join(home, 'config.json'),
+        ...(deps.jootoFetch ? { JOOTO_API_KEY: 'jooto-test-only' } : {}),
         TASKLOG_URL: server.url.origin,
         TASKLOG_API_KEY: seededApiKey(sqlite, handle),
       },
@@ -141,6 +143,83 @@ const BOARD = [
 
 const issuesOf = (count: (sql: string, ...params: string[]) => number, key: string) =>
   count('SELECT COUNT(*) AS n FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.project_key = ?', key);
+
+describe('tasklog import jooto: public API v1', () => {
+  it('pages through boards and imports the chosen board with dates, checklist, comments and a single attachment', async () => {
+    const api = jootoApiFixture();
+    const server = await tasklog({ jootoFetch: api.fetch });
+    const list = await server.run(['--api', '--list-projects', '--json']);
+    assert.deepEqual(JSON.parse(list.out).projects, [
+      { name: '公開 API', archived: false },
+      { name: '終了', archived: true },
+    ]);
+    assert.deepEqual(
+      api.seen.map((url) => url.pathname),
+      ['/v1/boards', '/v1/boards']
+    );
+    assert.equal(server.seen.length, 0);
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'PUBLIC', '--json'];
+    const dry = await server.run([...cmd, '--dry-run']);
+    const report = JSON.parse(dry.out).exported[0];
+    assert.deepEqual([report.issues, report.comments, report.items, report.attachments.send], [2, 1, 1, 1]);
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    assert.ok(!api.seen.some((url) => url.pathname === '/v1/attachments/91'));
+    const push = await server.run(cmd);
+    assert.equal(push.code, 0);
+    assert.doesNotMatch(push.out + push.err, /jooto-test-only/);
+    const row = server.sqlite
+      .prepare(
+        "SELECT start_date, start_time, due_date, due_time, estimated_hours, actual_hours FROM issues WHERE issue_key = 'PUBLIC-102'"
+      )
+      .get();
+    assert.deepEqual(
+      { ...row },
+      { start_date: '2026-05-03', start_time: '08:30', due_date: '2026-05-05', due_time: '15:15', estimated_hours: 2.5, actual_hours: 2 }
+    );
+    const file = server.sqlite
+      .prepare("SELECT a.id FROM attachments a JOIN issues i ON i.id=a.issue_id WHERE i.issue_key='PUBLIC-102'")
+      .get() as { id: number };
+    assert.equal(new TextDecoder().decode(await server.download(file.id)), 'test');
+    const again = await server.run(cmd);
+    assert.equal(JSON.parse(again.out).imported.projects[0].state, 'skipped');
+    assert.ok(server.seen.every((r) => r.method === 'GET'));
+    assert.equal(api.seen.filter((url) => url.pathname === '/v1/attachments/91').length, 1);
+    assert.ok(api.seen.every((url) => !url.pathname.startsWith('/v1/boards/8/')));
+    for (const path of server.recordFiles()) assert.doesNotMatch(fs.readFileSync(path, 'utf8'), /jooto-test-only|sample@example/);
+  });
+
+  it('writes portable JSON without contacting Tasklog or requesting omitted details', async () => {
+    const api = jootoApiFixture();
+    const server = await tasklog({ jootoFetch: api.fetch });
+    const result = await server.run(['--api', '--all-projects', '--no-comments', '--no-attachments', '-o', '-']);
+    const data = JSON.parse(result.out);
+    assert.equal(data.issues.length, 2);
+    assert.ok(data.issues.every((issue: { comments: unknown[] }) => issue.comments.length === 0));
+    assert.equal(data.issues[0].checklists[0].items[0].checked, 1);
+    assert.equal(data.issues[0].checklists[0].items[0].due_time, '15:00');
+    assert.deepEqual(data.issues[0].assignee_refs, ['u11']);
+    assert.deepEqual(data.issues[0].category_names, ['確認']);
+    assert.ok(api.seen.every((url) => !/(comments|attachments)/.test(url.pathname)));
+    assert.equal(server.seen.length, 0);
+    assert.doesNotMatch(result.out + result.err, /jooto-test-only/);
+  });
+
+  it('stops before posting when a page is missing or the API refuses access, and keeps error bodies private', async () => {
+    for (const response of [
+      () => Response.json({ boards: [], page: 2, per_page: 1, total: 2, total_pages: 2 }),
+      () => new Response('jooto-test-only', { status: 403 }),
+    ]) {
+      const api = jootoApiFixture((url) => (url.searchParams.get('page') === '2' ? response() : undefined));
+      const server = await tasklog({ jootoFetch: api.fetch });
+      await assert.rejects(server.run(['--api', '--all-projects']), (error: Error) => {
+        assert.match(error.message, /Jooto API/);
+        assert.doesNotMatch(error.message, /jooto-test-only/);
+        return true;
+      });
+      assert.ok(server.seen.every((r) => r.method === 'GET'));
+    }
+  });
+});
 
 describe('tasklog import jooto: sending', () => {
   it('imports an old CSV in one request, links an author by name for an administrator, and keeps a private record', async () => {

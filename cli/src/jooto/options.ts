@@ -8,27 +8,29 @@ import type { FlagSpec, Parsed } from '../args.ts';
 import { requireConnection, resolveSettings } from '../config.ts';
 import type { Connection, Io } from '../io.ts';
 import { readUserMap } from './users.ts';
-import { folderFilesRead } from './zip.ts';
+import { isSqlitePath, unpackedFilesRead } from './zip.ts';
 
 export const HELP = [
-  'Jooto のエクスポートを読み、ポータブル JSON の保存または Tasklog への取り込みを行います。',
+  'Jooto のエクスポートまたは公開 API から、ポータブル JSON の保存または Tasklog への取り込みを行います。',
   '',
   '使い方: tasklog import jooto <入力...> [オプション]',
+  '        tasklog import jooto --api (--list-projects | -p <名前> | --all-projects) [オプション]',
   '',
   '入力:',
   '  旧エクスポート CSV を 1 つ、または新エクスポート CSV（タスクの CSV と、あればコメントの CSV）。',
-  '  組織情報のエクスポート ZIP または展開したフォルダは実験的な対応です（実際の ZIP は未検証）。',
-  '  ZIP には Node.js 22.13 以降が必要です。未対応のテーブル構成では取り込みを中止します。',
+  '  組織情報の ZIP、展開したフォルダ、または export.sqlite（実験的対応。実際の DB は未検証）。',
+  '  SQLite の読み取りには Node.js 22.13 以降が必要です。未対応のテーブル構成では取り込みを中止します。',
+  '  --api は環境変数 JOOTO_API_KEY で Jooto 公開 API v1 を読み取ります（一覧・事前確認・保存も通信します）。',
   '',
-  '  -p, --project <名前>          ZIP: 取り込むプロジェクト（繰り返し可）',
-  '      --all-projects            ZIP: 全プロジェクト（--include-archived でアーカイブ済みも含む）',
-  '      --list-projects           入力にあるプロジェクトの一覧だけ表示する（通信しない）',
-  '      --inspect                 ZIP: 構成を表示する（DB の値は出さない。ファイル名と README は出す。通信しない）',
+  '  -p, --project <名前>          組織情報または API から取り込むプロジェクト（繰り返し可）',
+  '      --all-projects            組織情報または API の全プロジェクト（--include-archived でアーカイブ済みも含む）',
+  '      --list-projects           プロジェクトの一覧だけ表示する（Tasklog への通信なし）',
+  '      --inspect                 ZIP・フォルダ・SQLite の構成を表示する（ファイル名と README を含む。通信なし）',
   '      --target-key <キー>       移行先キーを変える（単一プロジェクト時のみ）',
   '      --target-name <名前>      移行先名を変える（単一プロジェクト時のみ）',
   '      --project-key "<名前>=<キー>"  複数プロジェクト時の移行先キー（繰り返し可）',
   '      --[no-]comments           コメントを含める（既定: 含める）',
-  '      --[no-]attachments        ZIP: 添付ファイルを送る（既定: 送る）',
+  '      --[no-]attachments        組織情報または API の添付ファイルを送る（既定: 送る）',
   '      --include-viewers         閲覧者もゲストとして含める',
   '      --allow-partial           移せない添付があっても直接の取り込みを続ける',
   '      --timezone <IANA 名>      時刻つきの日付を読む時刻帯（既定: Asia/Tokyo）',
@@ -36,12 +38,12 @@ export const HELP = [
   '      --open-list "<名前>/<リスト>"    未完了扱いにするリスト（繰り返し可）',
   '      --user-map <JSON ファイル>  ユーザーの対応表。キーは Jooto のメールアドレスか name:<表示名>、',
   '                                値は Tasklog のメールアドレス、ユーザー ID、または null',
-  '  -o, --out <ファイル>          JSON を保存し送信しない（- で標準出力。--push で保存＋送信）',
+  '  -o, --out <ファイル>          JSON を保存する（- で標準出力。--push で Tasklog にも送信）',
   '      --dry-run                 取り込まずに件数と警告を確認する（接続設定があればユーザーとキーも照会）',
   '      --resend                  前回の送信の結果が分からないプロジェクトを、確かめた上でもう一度送る',
   '      --json / -h, --help       JSON 出力 / ヘルプ表示',
   '',
-  '同じ端末で同じコマンドをもう一度実行すると、取り込み済みのプロジェクトは飛ばし、添付は続きから送ります。',
+  '同じ端末で同じ入力と移行先を指定すると、取り込み済みのプロジェクトは飛ばし、添付は続きから送ります。',
   '添付ファイルは 1 つ 25MB まで、1 プロジェクトの JSON は 48MB までです。',
   '',
   '例:',
@@ -49,10 +51,13 @@ export const HELP = [
   '  tasklog import jooto tasks.csv -o site.json',
   '  tasklog import jooto tasks.csv comments.csv --target-key SITE',
   '  tasklog import jooto jooto_export.zip --inspect',
-  '  tasklog import jooto jooto_export.zip -p "サイト改修" --dry-run',
+  '  tasklog import jooto export.sqlite -p "サイト改修" --dry-run',
+  '  tasklog import jooto --api --list-projects',
+  '  tasklog import jooto --api -p "サイト改修" --target-key SITE --dry-run',
 ].join('\n');
 
 const BOOL_FLAGS = new Set([
+  'api',
   'all-projects',
   'include-archived',
   'list-projects',
@@ -128,7 +133,8 @@ export async function checkOut(out: string, parsed: Parsed): Promise<void> {
   const target = statSync(out, { throwIfNoEntry: false });
   const place = target ? realpathSync(out) : placeOf(out);
   for (const input of userMap === undefined ? parsed.positionals : [...parsed.positionals, userMap]) {
-    for (const file of isDirectory(input) ? await folderFilesRead(input) : [input]) {
+    const folder = isDirectory(input);
+    for (const file of folder || isSqlitePath(input) ? await unpackedFilesRead(input, folder) : [input]) {
       const read = statSync(file, { throwIfNoEntry: false });
       const same =
         read && target
@@ -165,7 +171,8 @@ function checkValues(parsed: Parsed, o: Omit<Options, 'userMap' | 'limits'>): vo
   const badList = [...all(parsed, 'closed-list'), ...all(parsed, 'open-list')].find((list) => !list.includes('/'));
   for (const [bad, message] of [
     [badList !== undefined, `--closed-list と --open-list は "<プロジェクト名>/<リスト名>" の形で指定してください: ${badList}`],
-    [o.inputs.length === 0, '取り込む ZIP か CSV を指定してください。使い方: tasklog import jooto <入力...> [オプション]'],
+    [o.api && o.inputs.length > 0, '--api とファイルは同時に指定できません'],
+    [!o.api && o.inputs.length === 0, '取り込む CSV、ZIP、SQLite、展開したフォルダ、または --api を指定してください'],
     [dryRun && (o.out !== undefined || push), '--dry-run は --out / --push と同時に指定できません'],
     [
       parsed.flags.has('push') && !push && o.out === undefined && !dryRun,
@@ -198,6 +205,7 @@ export function readOptions(parsed: Parsed, limits = LIMITS) {
   const out = flagValue(parsed, 'out');
   const values = {
     inputs: parsed.positionals,
+    api: on('api'),
     projects: [...new Set(all(parsed, 'project').map((name) => name.trim()))].filter(Boolean),
     allProjects: on('all-projects'),
     includeArchived: on('include-archived'),

@@ -229,6 +229,55 @@ describe('openExportSource', () => {
     await source.close();
   });
 
+  it('uses the public assigned_user_ids, categories and sender fields when present in SQLite', async () => {
+    const db = path.join(scratch, 'api-fields.sqlite');
+    fs.writeFileSync(
+      db,
+      buildExportSqlite({
+        sql: [
+          'ALTER TABLE tasks ADD COLUMN assigned_user_ids TEXT',
+          'ALTER TABLE items ADD COLUMN assigned_user_ids TEXT',
+          'ALTER TABLE tasks ADD COLUMN categories TEXT',
+          'ALTER TABLE comments ADD COLUMN sender TEXT',
+          'UPDATE tasks SET assigned_user_ids=(SELECT json_group_array(user_id) FROM task_assignees WHERE task_id=tasks.id)',
+          'UPDATE items SET assigned_user_ids=(SELECT json_group_array(user_id) FROM item_assignees WHERE item_id=items.id)',
+          "UPDATE tasks SET categories=(SELECT json_group_array(json_object('id', category_id)) FROM task_categories WHERE task_id=tasks.id)",
+          "UPDATE comments SET sender=json_object('id',sender_id)",
+          'ALTER TABLE comments DROP COLUMN sender_id',
+          'DROP TABLE task_assignees',
+          'DROP TABLE item_assignees',
+          'DROP TABLE task_categories',
+          'DROP TABLE activities',
+        ],
+      })
+    );
+    const actual = await firstBoard(db);
+    const ref = await firstBoard(zipFile());
+    for (const issue of ref.board.tasks) {
+      const read = actual.task(issue.key);
+      assert.deepEqual(read.assignee_keys, issue.assignee_keys);
+      assert.deepEqual(read.label_keys, issue.label_keys);
+      assert.deepEqual(read.checklists, issue.checklists);
+      assert.deepEqual(read.comments, issue.comments);
+    }
+  });
+
+  it('uses activity timestamps when task timestamps are missing from the database', async () => {
+    const { task } = await firstBoard(
+      zipFile({
+        sql: [
+          'ALTER TABLE tasks DROP COLUMN creator_id',
+          'ALTER TABLE tasks DROP COLUMN created_at',
+          'ALTER TABLE tasks DROP COLUMN updated_at',
+        ],
+      })
+    );
+    assert.deepEqual(
+      [task('t108').creator_key, task('t108').created_at, task('t108').updated_at],
+      ['u3', '2026-01-05 00:00:00', '2026-01-06 00:00:00']
+    );
+  });
+
   it('reads nothing from a database of another shape and names what is missing', async () => {
     await assert.rejects(open(zipFile({ dropColumn: { table: 'items', column: 'checked' } })), (err: Error) => {
       assert.ok(err instanceof ExportError);

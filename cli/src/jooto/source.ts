@@ -17,6 +17,8 @@ export interface JootoSource {
   label: string;
   meta: Pick<JootoSnapshot, 'source' | 'organization' | 'users' | 'warnings'>;
   boards: { key: string; title: string; archived: boolean }[];
+  /** An API source fetches only the selected boards and populates users before planning. */
+  loadSelected?(keys: readonly string[]): Promise<void>;
   readBoard(key: string): Promise<JBoard>;
   /** Null when the input carries no attachment files. */
   files: AttachmentFiles | null;

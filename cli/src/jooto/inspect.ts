@@ -1,6 +1,6 @@
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { PROFILES, matchProfile, missingFor, quoteName, readSchema } from './profiles.ts';
+import { profileFor, missingFor, quoteName, readSchema } from './profiles.ts';
 import type { Schema } from './profiles.ts';
 import type { LoadSqlite } from './sqlite-source.ts';
 import { openExport } from './zip.ts';
@@ -72,7 +72,9 @@ export async function inspectExport(input: string, loadSqlite: LoadSqlite): Prom
     const db = new sqlite.DatabaseSync(await archive.sqlitePath(), { readOnly: true });
     try {
       const schema = readSchema(db);
-      const profile = matchProfile(schema);
+      const profile = profileFor(schema);
+      const missing = missingFor(profile, schema);
+      const supported = missing.tables.length === 0 && Object.keys(missing.columns).length === 0;
       return {
         input: path.basename(input),
         entries: entries.filter((entry) => !entry.isDirectory).length,
@@ -80,8 +82,8 @@ export async function inspectExport(input: string, loadSqlite: LoadSqlite): Prom
         top_level: [...top].sort(),
         readme: await archive.readme(),
         tables: tablesOf(db, schema),
-        profile: profile?.id ?? null,
-        missing: profile ? {} : Object.fromEntries(PROFILES.map((candidate) => [candidate.id, missingFor(candidate, schema)])),
+        profile: supported ? profile.id : null,
+        missing: supported ? {} : { [profile.id]: missing },
         verbatim: ['input', 'top_level', 'readme'],
       };
     } finally {

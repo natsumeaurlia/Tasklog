@@ -93,7 +93,7 @@ describe('tasklog import jooto: options', () => {
   it('asks which projects to take from an export with several, and names a project it lacks', async () => {
     await usage([zipFile, '--dry-run'], /プロジェクトが 3 個あります/);
     await usage([zipFile, '-p', 'ありません', '--dry-run'], /-p のプロジェクトがありません: ありません/);
-    await usage([csvFile, '-p', 'サンプル', '--dry-run'], /組織情報のエクスポート ZIP にだけ/);
+    await usage([csvFile, '-p', 'サンプル', '--dry-run'], /CSV は 1 プロジェクト/);
   });
 
   it('stops before writing when one name given with -p belongs to several projects', async () => {
@@ -273,6 +273,39 @@ describe('tasklog import jooto: without a connection', () => {
     fs.writeFileSync(decomposed, buildJootoExportZip({ fileNames: { 303: FIXTURE_FILES[303].name.normalize('NFD') } }));
     const report = JSON.parse((await run([decomposed, '-p', '開発 Alpha', '--dry-run', '--json'])).out);
     assert.deepEqual([report.ok, report.partial, report.exported[0].attachments], [true, false, { send: 3, skipped: [] }]);
+  });
+
+  it('accepts export.sqlite alone, finds its adjacent attachments and leaves unrelated files out', async () => {
+    const folder = path.join(scratch, 'standalone');
+    unpack(folder);
+    fs.writeFileSync(path.join(folder, 'unrelated.txt'), 'not part of the export');
+    const database = path.join(folder, 'export.sqlite');
+    const preview = await run([database, '-p', '開発 Alpha', '--dry-run', '--json']);
+    const board = JSON.parse(preview.out).exported[0];
+    assert.deepEqual([board.issues, board.comments, board.attachments.send], [12, 5, 3]);
+    const inspected = JSON.parse((await run([database, '--inspect', '--json'])).out);
+    assert.deepEqual(inspected.top_level, ['attachment/', 'export.sqlite']);
+    assert.equal(inspected.readme, null);
+    const lists = await run([database, '--list-projects', '--json']);
+    assert.equal(JSON.parse(lists.out).projects.length, 3);
+    for (const dest of [
+      database,
+      database + '-wal',
+      database + '-shm',
+      database + '-journal',
+      path.join(folder, 'attachment/301/screen.png'),
+    ])
+      await usage([database, '-p', '開発 Alpha', '-o', dest], /出力先が入力のファイルと同じです/);
+    const standalone = path.join(folder, 'renamed.sqlite');
+    fs.copyFileSync(database, standalone);
+    const result = await run([standalone, '-p', '開発 Alpha', '-o', '-']);
+    assert.equal(JSON.parse(result.out).issues.length, 12);
+  });
+
+  it('requires explicit API mode and keeps it separate from file inputs', async () => {
+    await usage(['--api', '--list-projects'], /JOOTO_API_KEY/);
+    await usage(['--api', csvFile, '--dry-run'], /同時に指定できません/);
+    await usage(['--api', zipFile, '--list-projects'], /同時に指定できません/);
   });
 
   it('lists the projects of an input', async () => {

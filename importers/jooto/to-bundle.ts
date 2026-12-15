@@ -89,6 +89,7 @@ export const ATTACHMENT_ONLY_COMMENT = '（添付ファイルのみのコメン�
 export const MAX_KEY_ID = 999_999_999;
 const SOURCE_LABELS: Readonly<Record<JSourceKind, string>> = {
   org_zip: 'Jooto（組織情報のエクスポート）',
+  api: 'Jooto API v1',
   old_csv: 'Jooto（旧エクスポート CSV）',
   new_csv: 'Jooto（新エクスポート CSV）',
 };

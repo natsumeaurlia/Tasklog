@@ -14,6 +14,9 @@ import { flagOn, parseArgs } from './args.ts';
 import type { Parsed } from './args.ts';
 import { writeAtomicChunks } from './import-output.ts';
 import type { Connection, Io } from './io.ts';
+import { jootoApi } from './jooto/api-client.ts';
+import type { JootoFetch } from './jooto/api-client.ts';
+import { openApiSource } from './jooto/api-source.ts';
 import { inspectExport } from './jooto/inspect.ts';
 import { FLAGS, HELP, checkOut, connectionFor, isDirectory, readOptions } from './jooto/options.ts';
 import type { Options } from './jooto/options.ts';
@@ -30,12 +33,13 @@ import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-sour
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
 import { decideUsers, linksFor, mappedIdsOutside, userMapKey, withMappedEmails } from './jooto/users.ts';
 import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
-import { ZipError } from './jooto/zip.ts';
+import { ZipError, isSqlitePath } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
 
 /** What the command reaches besides the terminal and the server, so that a test can stand in for it. */
 export interface JootoImportDeps {
   loadSqlite: LoadSqlite;
+  jootoFetch?: JootoFetch;
   now: () => number;
   /** Smaller limits than the server's, so a test can reach them with small files. */
   limits?: { body: number; attachment: number };
@@ -66,7 +70,7 @@ function requireInputs(inputs: readonly string[]): void {
 }
 
 const isExportInput = (inputs: readonly string[]): boolean =>
-  inputs.length === 1 && (isDirectory(inputs[0]) || /\.zip$/i.test(inputs[0]) || startsLikeZip(inputs[0]));
+  inputs.length === 1 && (isDirectory(inputs[0]) || isSqlitePath(inputs[0]) || /\.zip$/i.test(inputs[0]) || startsLikeZip(inputs[0]));
 
 function openSource(inputs: readonly string[], timeZone: string, deps: JootoImportDeps): Promise<JootoSource> {
   requireInputs(inputs);
@@ -80,9 +84,9 @@ type BoardSummary = JootoSource['boards'][number];
 
 /** The projects the options pick: those named, all of them, or the only one there is. */
 function selectBoards(source: JootoSource, options: Options): BoardSummary[] {
-  const zip = source.meta.source.kind === 'org_zip';
-  if (!zip && (options.projects.length > 0 || options.allProjects))
-    throw new UsageError('-p と --all-projects は組織情報のエクスポート ZIP にだけ指定できます（CSV は 1 プロジェクトです）');
+  const single = source.meta.source.kind === 'old_csv' || source.meta.source.kind === 'new_csv';
+  if (single && (options.projects.length > 0 || options.allProjects))
+    throw new UsageError('-p と --all-projects は組織情報のエクスポートと --api で指定できます（CSV は 1 プロジェクトです）');
   const titles = source.boards.map((board) => board.title);
   const missing = options.projects.filter((name) => !titles.includes(name));
   if (missing.length > 0)
@@ -90,7 +94,7 @@ function selectBoards(source: JootoSource, options: Options): BoardSummary[] {
   const shared = options.projects.filter((name) => titles.filter((title) => title === name).length > 1);
   if (shared.length > 0)
     throw new UsageError(
-      `同じ名前のプロジェクトが複数あるため、-p では 1 つに決められません: ${shared.join('、')}。全部を取り込むなら --all-projects、1 つだけなら Jooto で名前を変えてからエクスポートし直してください`
+      `同じ名前のプロジェクトが複数あるため、-p では 1 つに決められません: ${shared.join('、')}。全部を取り込むなら --all-projects、1 つだけなら Jooto で名前を変えてから再度取得してください`
     );
   if (options.projects.length > 0) return source.boards.filter((board) => options.projects.includes(board.title));
   if (options.allProjects) {
@@ -98,7 +102,7 @@ function selectBoards(source: JootoSource, options: Options): BoardSummary[] {
     if (picked.length === 0) throw new UsageError('対象のプロジェクトがありません（--include-archived でアーカイブ済みも対象にできます）');
     return picked;
   }
-  if (source.boards.length === 1) return source.boards;
+  if (source.boards.length === 1 && !options.api) return source.boards;
   throw new UsageError(
     `この入力にはプロジェクトが ${source.boards.length} 個あります。-p <名前> か --all-projects で選んでください（一覧は --list-projects）`
   );
@@ -420,12 +424,16 @@ async function sendAll(
   return imported;
 }
 
-/** `--list-projects`: the projects of the input, without the network. */
+/** `--list-projects`: the input projects, without contacting Tasklog. */
 async function listProjects(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<number> {
-  const others = [...parsed.flags.keys()].filter((name) => !['list-projects', 'json', 'timezone'].includes(name));
-  if (others.length > 0) throw new UsageError('--list-projects には --json 以外の移行オプションを同時に指定できません');
-  if (parsed.positionals.length === 0) throw new UsageError('一覧を表示する ZIP か CSV を指定してください');
-  const source = await openSource(parsed.positionals, DEFAULT_TIMEZONE, deps);
+  const others = [...parsed.flags.keys()].filter((name) => !['list-projects', 'json', 'timezone', 'api'].includes(name));
+  if (others.length > 0) throw new UsageError('--list-projects には --api、--json、--timezone だけを同時に指定できます');
+  const api = flagOn(parsed, 'api');
+  if (api && parsed.positionals.length > 0) throw new UsageError('--api とファイルは同時に指定できません');
+  if (!api && parsed.positionals.length === 0) throw new UsageError('一覧を表示する CSV、ZIP、SQLite または --api を指定してください');
+  const source = api
+    ? await openApiSource(jootoApi(io, deps.jootoFetch, deps.now), { timeZone: DEFAULT_TIMEZONE, comments: false, attachments: false })
+    : await openSource(parsed.positionals, DEFAULT_TIMEZONE, deps);
   try {
     const projects = source.boards.map((board) => ({ name: board.title, archived: board.archived }));
     io.out(flagOn(parsed, 'json') ? JSON.stringify({ projects }, null, 2) : renderTable(projects, ['name', 'archived']));
@@ -439,7 +447,7 @@ async function listProjects(parsed: Parsed, io: Io, deps: JootoImportDeps): Prom
 async function inspect(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<number> {
   const others = [...parsed.flags.keys()].filter((name) => name !== 'inspect' && name !== 'json');
   if (others.length > 0) throw new UsageError('--inspect には --json 以外のオプションを同時に指定できません');
-  if (parsed.positionals.length !== 1) throw new UsageError('点検する ZIP か展開したフォルダを 1 つ指定してください');
+  if (parsed.positionals.length !== 1) throw new UsageError('点検する ZIP、展開したフォルダ、SQLite のいずれか 1 つを指定してください');
   requireInputs(parsed.positionals);
   const report = await inspectExport(parsed.positionals[0], deps.loadSqlite);
   if (flagOn(parsed, 'json')) io.out(JSON.stringify(report, null, 2));
@@ -459,11 +467,18 @@ async function runImport(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise
   const options = readOptions(parsed, deps.limits);
   if (options.out !== undefined && options.out !== '-') await checkOut(options.out, parsed);
   const server = await connect(options, io);
-  const source = await openSource(options.inputs, options.timeZone, deps);
+  const source = options.api
+    ? await openApiSource(jootoApi(io, deps.jootoFetch, deps.now), {
+        timeZone: options.timeZone,
+        comments: !options.mapping.withoutComments,
+        attachments: options.attachments,
+      })
+    : await openSource(options.inputs, options.timeZone, deps);
   const sends = options.mode === 'push' || options.mode === 'file+push';
   let record: ImportRecord | undefined;
   try {
     const boards = selectBoards(source, options);
+    await source.loadSelected?.(boards.map((board) => board.key));
     const plan = await planImport({ io, deps, source, options, boards, keys: askedKeys(boards, options), server });
     if (await writeOut(plan)) return 0;
     const { kind, fingerprint } = source.meta.source;

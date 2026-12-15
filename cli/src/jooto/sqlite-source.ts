@@ -19,7 +19,7 @@ import type {
 import { matchProfile, mismatchMessage, readSchema } from './profiles.ts';
 import type { SqliteProfile } from './profiles.ts';
 import type { JootoSource } from './source.ts';
-import { attachmentFolders, openExport } from './zip.ts';
+import { attachmentFolders, isSqlitePath, openExport } from './zip.ts';
 import type { ExportArchive, ExportEntry } from './zip.ts';
 
 /** The part of `node:sqlite` the reader uses. */
@@ -36,7 +36,7 @@ export class ExportError extends Error {
   }
 }
 
-export const SQLITE_REQUIRED = '組織情報のエクスポート ZIP の取り込みには Node.js 22.13 以降が必要です';
+export const SQLITE_REQUIRED = '組織情報のエクスポート（ZIP / SQLite）の取り込みには Node.js 22.13 以降が必要です';
 
 /**
  * Loads `node:sqlite` only when an export is read, so that the CSV import and the other commands run on older
@@ -143,7 +143,7 @@ const taskOf = (row: Row): string => text(row.task_id);
 const TASK_PAGE = 500;
 const RETIRED_USER = '退会したユーザー';
 const ZIP_NOTES = [
-  'ZIP は想定したテーブル構成でのみ動作する実験的な機能です。実際のエクスポートでは未検証です。',
+  'SQLite は公開 API の項目と対応を確認できる構成に限り読み取ります。Jooto が出力した実ファイルでは未検証です。',
   '組織情報のエクスポートから移していないもの: アクティビティ（履歴）、リスト内の手動の並び順、プロジェクトのフォルダ',
 ];
 
@@ -218,7 +218,7 @@ class SqliteSource implements JootoSource {
     });
     const id = organization ? text(organization.id) : fingerprint;
     return {
-      source: { kind: 'org_zip', id: `jooto:org:${id}`, has_ids: this.profile.hasIds, fingerprint },
+      source: { kind: 'org_zip', id: `jooto:org:${id}`, has_ids: true, fingerprint },
       organization: organization ? { name: text(organization.name) } : null,
       users,
       warnings: unknownRoles > 0 ? [`組織での権限が読めないユーザー ${unknownRoles} 人を、ゲストとして扱います`] : [],
@@ -418,7 +418,8 @@ class SqliteSource implements JootoSource {
     const checklists = this.checklists(id, problems);
     const comments = this.comments(id, problems);
     const attachments = this.attachments(id, problems, comments);
-    const times = new Map(Array.from(this.iterate(queries.taskTimes, id), (row) => [taskOf(row), row]));
+    const times = new Map<string, Row>();
+    if (queries.taskTimes) for (const row of this.iterate(queries.taskTimes, id)) times.set(taskOf(row), row);
     const tasks: JTask[] = [];
     const statement = this.db.prepare(queries.tasks);
     for (let after: SQLInputValue = Number.MIN_SAFE_INTEGER; ;) {
@@ -479,7 +480,11 @@ export async function openExportSource(input: string, options: { timeZone: strin
       const profile = matchProfile(schema);
       if (!profile) throw new ExportError(mismatchMessage(schema, input));
       return new SqliteSource({
-        label: input.toLowerCase().endsWith('.zip') ? '組織情報のエクスポート ZIP' : '組織情報のエクスポート（展開したフォルダ）',
+        label: isSqlitePath(input)
+          ? '組織情報のエクスポート SQLite'
+          : input.toLowerCase().endsWith('.zip')
+            ? '組織情報のエクスポート ZIP'
+            : '組織情報のエクスポート（展開したフォルダ）',
         db,
         archive,
         profile,

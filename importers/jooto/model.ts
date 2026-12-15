@@ -1,13 +1,13 @@
 /**
  * What a Jooto export holds, whatever it was read from: the organisation export ZIP, the old CSV export or the
- * new CSV export. Every adapter fills this shape and knows nothing of Tasklog; `to-bundle.ts` maps it to Tasklog.
+ * new CSV export, or the public API. Every adapter fills this shape and knows nothing of Tasklog; `to-bundle.ts` maps it to Tasklog.
  * A value the source does not carry is null.
  */
 
 export type JStatus = 'to_do' | 'in_progress' | 'done' | 'cancel' | 'pending';
 /** A date and time on the calendar of `--timezone`. A date given without a time has `time: null`. */
 export type JDate = { date: string /* YYYY-MM-DD */; time: string | null /* HH:MM */ } | null;
-export type JSourceKind = 'org_zip' | 'old_csv' | 'new_csv';
+export type JSourceKind = 'org_zip' | 'old_csv' | 'new_csv' | 'api';
 
 export interface JootoSnapshot {
   source: { kind: JSourceKind; id: string; has_ids: boolean; fingerprint: string };

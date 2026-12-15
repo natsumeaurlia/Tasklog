@@ -206,22 +206,39 @@ export function attachmentFolders(entries: readonly ExportEntry[]): string[] {
   return [`${prefix}attachment/`, `${prefix}attachments/`];
 }
 
+export const isSqlitePath = (file: string): boolean => /\.sqlite$/i.test(file);
+
+/** The standalone database only owns the documented attachment folders next to it. */
+async function sqliteEntries(file: string, size: number): Promise<ExportEntry[]> {
+  const root = path.dirname(file);
+  const entries: ExportEntry[] = [{ path: 'export.sqlite', size, isDirectory: false }];
+  if (path.basename(file).toLowerCase() !== 'export.sqlite') return entries;
+  for (const dirent of await readdir(root, { withFileTypes: true })) {
+    if (dirent.isDirectory() && (dirent.name === 'attachment' || dirent.name === 'attachments')) {
+      entries.push({ path: dirent.name, size: 0, isDirectory: true }, ...(await walk(root, dirent.name)));
+    }
+  }
+  return entries;
+}
+
 /**
  * The paths of the files of an unpacked export that an import reads: its `export.sqlite` with the WAL, shared memory
  * and journal SQLite reads beside it, its README and its attachment files.
  */
-export async function folderFilesRead(root: string): Promise<string[]> {
-  const entries = await walk(root);
+export async function unpackedFilesRead(input: string, folder: boolean): Promise<string[]> {
+  const root = folder ? input : path.dirname(input);
+  const entries = folder ? await walk(root) : await sqliteEntries(input, 0);
   const folders = attachmentFolders(entries);
   const sqlite = findByName(entries, ['export.sqlite']);
-  const besideSqlite = sqlite ? ['-wal', '-shm', '-journal'].map((suffix) => path.join(root, `${sqlite.path}${suffix}`)) : [];
+  const dbPath = folder && sqlite ? path.join(root, sqlite.path) : input;
   return [
-    sqlite,
-    findByName(entries, README_NAMES),
-    ...entries.filter((entry) => !entry.isDirectory && folders.some((folder) => entry.path.startsWith(folder))),
-  ]
-    .flatMap((entry) => (entry ? [path.join(root, entry.path)] : []))
-    .concat(besideSqlite);
+    dbPath,
+    ...['-wal', '-shm', '-journal'].map((suffix) => dbPath + suffix),
+    ...[
+      findByName(entries, README_NAMES),
+      ...entries.filter((entry) => !entry.isDirectory && folders.some((prefix) => entry.path.startsWith(prefix))),
+    ].flatMap((entry) => (entry ? [path.join(root, entry.path)] : [])),
+  ];
 }
 
 class ZipArchive implements ExportArchive {
@@ -312,9 +329,12 @@ class FolderArchive implements ExportArchive {
   private readonly root: string;
   private readonly list: ExportEntry[];
 
-  constructor(root: string, list: ExportEntry[]) {
+  private readonly database?: string;
+
+  constructor(root: string, list: ExportEntry[], database?: string) {
     this.root = root;
     this.list = list;
+    this.database = database;
   }
 
   entries(): ExportEntry[] {
@@ -341,6 +361,7 @@ class FolderArchive implements ExportArchive {
   }
 
   sqlitePath(): Promise<string> {
+    if (this.database) return Promise.resolve(this.database);
     const entry = findByName(this.list, ['export.sqlite']);
     if (!entry)
       return Promise.reject(
@@ -384,6 +405,12 @@ export async function openExport(input: string): Promise<ExportArchive> {
   }
   try {
     const info = await handle.stat();
+    if (info.isFile() && isSqlitePath(input)) {
+      if (info.size < 16 || (await readAt(handle, 0, 16)).toString() !== 'SQLite format 3\0')
+        throw new ZipError('SQLite ファイルとして読めません');
+      await handle.close();
+      return new FolderArchive(path.dirname(input), await sqliteEntries(input, info.size), input);
+    }
     if (!info.isDirectory()) {
       const { offset, size, count } = await centralDirectory(handle, info.size);
       return new ZipArchive(handle, parseCentral(await readAt(handle, offset, size), count));
