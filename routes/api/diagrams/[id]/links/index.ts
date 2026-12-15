@@ -2,8 +2,11 @@ import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext, rawParam } from '#server/context.ts';
 import { diagramsEnabled } from '#server/diagrams/access.ts';
-import { linkDiagramIssue } from '#server/diagrams/links.ts';
+import { diagramRoute } from '#server/diagrams/api.ts';
+import { linkDiagramIssue, searchDiagramIssues } from '#server/diagrams/links.ts';
 import { error, json } from '#server/http.ts';
+
+export const GET = defineHandler((c) => diagramRoute(c, requireAuth(c.get('currentUser')), searchDiagramIssues));
 
 export const POST = defineHandler(async (c) => {
   const { env, request } = apiContext(c);

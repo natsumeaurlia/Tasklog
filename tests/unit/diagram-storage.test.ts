@@ -61,7 +61,7 @@ beforeAll(async () => {
   app.use(apiMiddleware as unknown as MiddlewareHandler);
   for (const [path, module] of Object.entries(await loadApiRoutes())) {
     if (
-      !['/api/org/users/:id', '/api/projects/:key', '/api/projects/:key/members/:id'].includes(path) &&
+      !['/api/issues/:key/diagrams', '/api/org/users/:id', '/api/projects/:key', '/api/projects/:key/members/:id'].includes(path) &&
       !/^(\/api\/(diagram-spaces|diagrams)(\/|$)|\/api\/projects\/:key\/diagrams$)/.test(path)
     )
       continue;
@@ -459,6 +459,97 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.call('DELETE', member)).status).toBe(204);
     expect((await f.get(viewer.pages[0].preview_url, f.other)).status).toBe(404);
     expect((await f.get(path, f.other)).status).toBe(404);
+  });
+
+  test('searches by title or key inside the diagram project and checks the scope again on link', async () => {
+    const f = await fixture();
+    const { id } = await f.create({ title: '検索', project_id: f.project });
+    const path = root + '/' + id;
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const url = path + '/links';
+    f.sqlite.exec("UPDATE issues SET summary='草案 85%_完成' WHERE issue_key IN ('TASK-1','WEB-1')");
+    f.sqlite.prepare("INSERT INTO issues(project_id,key_id,issue_key,summary) VALUES (?,100,'TASK-100','追加課題')").run(f.project);
+    const first = await f.get(url);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toContain('no-store');
+    type Page = { items: { id: number; issue_key: string; summary: string }[]; next_offset: number | null };
+    const page = await first.json<Page>();
+    expect(page.items.length).toBe(8);
+    expect(page.next_offset).toBe(8);
+    const rest = await (await f.get(url + '?offset=8')).json<Page>();
+    expect(rest.items.length).toBeGreaterThan(0);
+    expect(page.items.some((a) => rest.items.some((b) => b.id === a.id))).toBe(false);
+    const search = async (q: string) => (await (await f.get(url + '?q=' + encodeURIComponent(q))).json<Page>()).items;
+    expect((await search('task-1'))[0].issue_key).toBe('TASK-1');
+    expect((await search('85%_完')).map((i) => i.issue_key)).toEqual(['TASK-1']);
+    expect(await search('WEB-1')).toEqual([]);
+    expect((await f.get(url + '?offset=-1')).status).toBe(422);
+    expect((await f.get(url + '?q=' + 'x'.repeat(201))).status).toBe(422);
+    const web = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
+    expect((await f.post(url, { anchor_id: 'whole', issue_id: web, role: 'work' })).status).toBe(404);
+    f.sqlite.prepare("UPDATE project_members SET role='guest' WHERE project_id=? AND user_id=?").run(f.project, f.actor);
+    expect((await f.get(url)).status).toBe(403);
+    expect((await f.post(url, { anchor_id: 'whole', issue_id: page.items[0].id, role: 'work' })).status).toBe(404);
+  });
+
+  test('linking a personal diagram keeps it private, including on the issue, and requires ongoing project access', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id;
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const url = path + '/links';
+    expect((await f.get(url, f.admin)).status).toBe(404);
+    const found = await (await f.get(url + '?q=web-1')).json<{ items: { id: number; issue_key: string }[] }>();
+    expect(found.items[0].issue_key).toBe('WEB-1');
+    const input = { anchor_id: 'whole', issue_id: found.items[0].id, role: 'work' };
+    const initial = await f.post(url, input);
+    expect(initial.status).toBe(201);
+    const { link } = await initial.json<{ link: { id: string; created: boolean } }>();
+    expect(await (await f.post(url, input)).json()).toEqual({ link: { id: link.id, created: false } });
+    const reverse = async (user: number) =>
+      (await (await f.get('/api/issues/WEB-1/diagrams', user)).json<{ explicit: { diagram_id: string }[] }>()).explicit;
+    expect((await reverse(f.actor)).map((r) => r.diagram_id)).toEqual([id]);
+    expect(await reverse(f.admin)).toEqual([]);
+    const links = async () =>
+      (await f.get(path + '/issues')).json<{ items: { issue_key: string; anchor_id: string }[]; counts: { total: number } }>();
+    expect((await links()).counts.total).toBe(1);
+    const { anchor_id } = await (
+      await f.post(path + '/anchors', { rev: 1, target: { kind: 'page', pageId: 'p_1' } })
+    ).json<{ anchor_id: string }>();
+    const dest = url + '/' + link.id;
+    expect((await f.call('PATCH', dest, { from_anchor_id: 'whole', anchor_id, rev: 1, epoch: 1 })).status).toBe(200);
+    expect((await links()).items[0]).toMatchObject({ issue_key: 'WEB-1', anchor_id });
+    const membership = f.sqlite.prepare(
+      "UPDATE project_members SET role=? WHERE user_id=? AND project_id=(SELECT id FROM projects WHERE project_key='WEB')"
+    );
+    membership.run('guest', f.actor);
+    expect((await links()).counts.total).toBe(0);
+    expect(await (await f.get(url + '?q=web-1')).json()).toMatchObject({ items: [] });
+    expect((await f.post(url, input)).status).toBe(404);
+    expect((await f.call('PATCH', dest, { from_anchor_id: anchor_id, anchor_id: 'whole', rev: 1, epoch: 1 })).status).toBe(404);
+    await f.call('DELETE', dest);
+    membership.run('member', f.actor);
+    expect((await links()).counts.total).toBe(1);
+    expect((await f.call('DELETE', dest)).status).toBe(204);
+    expect((await links()).items).toEqual([]);
+  });
+
+  test('a team link is only visible to team members who also have project access', async () => {
+    const f = await fixture();
+    const { space } = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();
+    const member = `/api/diagram-spaces/${space.id}/members/${f.other}`;
+    await f.call('PUT', member, { role: 'editor' });
+    const { id } = await f.create({ space_id: space.id, title: '図' });
+    const path = root + '/' + id;
+    await f.post(path + '/revisions', (await f.stage(id)).payload);
+    const issue_id = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
+    const input = { anchor_id: 'whole', issue_id, role: 'work' };
+    expect((await f.post(path + '/links', input)).status).toBe(201);
+    expect(await (await f.get(path + '/links?q=WEB-1', f.other)).json()).toMatchObject({ items: [] });
+    expect((await f.post(path + '/links', input, f.other)).status).toBe(404);
+    expect(await (await f.get(path + '/issues', f.other)).json()).toMatchObject({ items: [], counts: { total: 0 } });
+    await f.call('PUT', member, { role: 'viewer' });
+    expect((await f.get(path + '/links?q=TASK-1', f.other)).status).toBe(403);
   });
 
   test('moves only the selected explicit link off a deleted shape, with current permission and optimistic guards', async () => {

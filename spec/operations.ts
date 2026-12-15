@@ -211,11 +211,13 @@ const SECTIONS = [
       cli: 'diagram project-list',
       tool: 'tasklog_project_diagrams',
     }),
-    patch('diagram.configure', DIAGRAM, '図の名前・アーカイブ・編集モードを更新する', {
+    patch('diagram.configure', DIAGRAM, '図の名前・アーカイブ・編集モード・投票設定を更新する', {
       params: DIAGRAM_PARAMS,
       body: {
         title: str('名前'),
         archived: bool('アーカイブ'),
+        voting_enabled: bool('共有図で投票を使う（管理者のみ、初期値はオフ）'),
+        expected_updated_at: str('設定を開いたときの図の更新時刻'),
         write_mode: str('保存方式'),
         base_rev: int('保存済みの最新版'),
         epoch: int('編集世代'),
@@ -260,6 +262,13 @@ const SECTIONS = [
     }),
     get('diagram.backlinks', DIAGRAM + '/backlinks', '図の参照元を一覧する', { params: DIAGRAM_PARAMS }),
     get('diagram.issueRefs', ISS + '/diagrams', '課題本文とコメントの図参照、明示リンクを取得する', { params: IS }),
+    get('diagram.linkCandidates', DIAGRAM + '/links', '図に紐付けられる課題を検索する', {
+      description:
+        '編集者向け。プロジェクトの図は同じプロジェクトに限定し、個人図とチームの図は自分が編集できるプロジェクトを対象にします。1回に8件まで返します。',
+      params: DIAGRAM_PARAMS,
+      query: { q: str('課題キーまたは件名の一部。省略時は更新順'), offset: int('続きの next_offset') },
+      list: ls('items', 'issue_key', 'summary', 'project_name', 'status_name'),
+    }),
     post('diagram.link', DIAGRAM + '/links', '図と既存の課題を関連付ける', {
       params: DIAGRAM_PARAMS,
       body: { anchor_id: reqStr('対象ID'), issue_id: reqInt('課題ID'), role: reqStr('関連の種類') },
@@ -276,11 +285,11 @@ const SECTIONS = [
     del('diagram.unlink', DIAGRAM + '/links/{link}', '図と課題の関連付けを解除する', {
       params: { ...DIAGRAM_PARAMS, link: reqStr('関連ID') },
     }),
-    get('diagram.votes', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版・アンカーの票数を取得する', {
+    get('diagram.votes', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '投票が有効な共有図の指定版・アンカーの票数を取得する', {
       access: 'session',
       params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
     }),
-    put('diagram.vote', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版で自分の投票を設定する', {
+    put('diagram.vote', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '投票が有効な共有図の指定版で自分の投票を設定する', {
       access: 'session',
       params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
       body: { voted: bool('投票する。false は取消', { required: true }) },

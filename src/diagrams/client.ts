@@ -11,6 +11,7 @@ export interface DiagramInfo {
   head: number;
   epoch: number;
   write_mode: 'single' | 'room';
+  voting_enabled: boolean;
   space_id: string;
   kind?: 'personal' | 'team' | 'project';
   project_id?: number | null;

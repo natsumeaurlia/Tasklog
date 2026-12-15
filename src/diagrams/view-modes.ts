@@ -76,23 +76,22 @@ function preferences(user: number, id: string) {
   return { data, save };
 }
 
-export function modeControls({ diagram, capabilities }: DiagramDetail) {
+export function modeControls({ diagram, capabilities, revision }: DiagramDetail, params: URLSearchParams) {
   const project = diagram.kind === 'project';
   return `<div role="group" class="diagram-modes" aria-label="図の表示モード">
     ${Object.entries(modes)
       .map(([mode, info]) => {
         if (!project && mode === 'progress') return '';
         const [symbol, label, hint] =
-          !project && mode === 'links'
-            ? ['link' as const, '参照元', '図の掲載先']
+          capabilities.can_edit && mode === 'links' && revision?.rev === diagram.head && !params.has('rev')
+            ? ['link' as const, '関連課題', '検索・紐付け']
             : mode === 'review' && !capabilities.can_comment
               ? ['comment' as const, 'レビュー', '指摘と返信を読む']
               : info;
         return `<button type="button" data-mode="${mode}" data-${mode} aria-pressed="false" aria-label="${label}" aria-describedby="diagram-mode-${mode}">
         ${icon(symbol, 18)}<strong>${label}</strong><small id="diagram-mode-${mode}">${hint}</small></button>`;
       })
-      .join('')}
-    <button type="button" class="btn" data-backlinks hidden aria-pressed="false" title="この図が貼られた課題や資料を表示します">参照元</button></div>`;
+      .join('')}</div>`;
 }
 
 function showHelp(host: HTMLElement, detail: DiagramDetail, signal: AbortSignal) {
@@ -120,17 +119,14 @@ function showHelp(host: HTMLElement, detail: DiagramDetail, signal: AbortSignal)
           'この版の一部を画像にして、課題またはプロジェクトの共有リンクに追加します。',
         ],
         [
-          project,
+          true,
           '関連課題',
-          '図と結びついた課題を確認します。編集権限があれば、最新版の図形を選んで課題を作成したり、既存の課題を結びつけたりできます。',
+          capabilities.can_edit
+            ? '最新版の図全体や選んだ場所に、件名や課題キーで検索した課題を紐付けます。' +
+              (project ? 'このプロジェクトに新しく課題を作ることもできます。' : '')
+            : 'この図に紐付いた課題を確認できます。',
         ],
         [project, '課題の進捗', '関連課題の現在の担当者・期限・状態を、図の上と一覧で確認します。'],
-        [
-          !project,
-          '課題と連携するには',
-          '関連課題と進捗はプロジェクトの図で使えます。' +
-            (host.querySelector('[data-copy]') ? '「その他」の「複製」から、保存先にプロジェクトを選べます。' : ''),
-        ],
         [true, '参照元', 'この図が貼られた課題、コメント、Wiki、ドキュメントを確認します。'],
         [
           true,
@@ -139,8 +135,9 @@ function showHelp(host: HTMLElement, detail: DiagramDetail, signal: AbortSignal)
             ? '図全体や選んだ場所に修正点を書き込みます。返信で相談し、対応が終わったら解決済みにします。'
             : 'この版までに寄せられた指摘と返信を確認できます。',
         ],
+        [host.querySelector('[data-diagram-settings]'), '図の設定', 'この図で投票を使うかどうかを管理者が設定できます。'],
         [
-          host.querySelector('[data-votes]'),
+          host.querySelector('[data-votes]:not([hidden])'),
           '投票',
           '表示中の版に集まった票を確認します。編集権限があれば自分の票を追加・取り消しできます。',
         ],
@@ -196,7 +193,6 @@ export function mountDiagramModes(
   let mode = explicit.length === 1 && validMode(explicit[0]) ? explicit[0] : pinned && data.mode === 'progress' ? 'diagram' : data.mode;
   if (!projectDiagram && mode === 'progress') mode = 'links';
   const sidebar = host.querySelector<HTMLElement>('[data-inspector]')!;
-  const button = host.querySelector<HTMLButtonElement>('[data-backlinks]')!;
   const img = host.querySelector<HTMLImageElement>('.diagram-preview-surface img');
   const layer = host.querySelector<HTMLElement>('[data-diagram-overlay]');
   const cache = new Map<string, ViewerTarget>();
@@ -265,7 +261,7 @@ export function mountDiagramModes(
       ? '青い枠が対象です。図の別の場所を選ぶと変更できます。'
       : mode === 'review'
         ? '図の中をクリックすると、その場所に指摘を付けられます。'
-        : '図の中をクリックすると、その場所に課題を関連付けられます。';
+        : '図の中をクリックして場所を変更できます。';
   }
 
   async function resolveSelection() {
@@ -441,9 +437,8 @@ export function mountDiagramModes(
         : mode === 'diagram' && diagram.format === 'scene' && capabilities.can_edit && !pinned && revision?.manifest_url
           ? '図形をクリックして編集画面でフォーカス'
           : '';
-    button.hidden = !projectDiagram || mode !== 'links';
     sidebar.hidden = mode === 'diagram';
-    sidebar.setAttribute('aria-label', mode === 'links' && !projectDiagram ? '参照元' : modes[mode][1]);
+    sidebar.setAttribute('aria-label', modes[mode][1]);
     sidebar.replaceChildren();
     if (mode === 'diagram') return;
     sidebar.scrollTop = 0;
@@ -453,12 +448,14 @@ export function mountDiagramModes(
       const changes = sidebar.querySelector<HTMLButtonElement>('[data-changes]');
       if (changes) changes.onclick = compare;
     }
-    if (mode === 'links' && projectDiagram) sidebar.innerHTML = '<h2>関連課題</h2>';
+    if (mode === 'links')
+      sidebar.innerHTML = `<div class="diagram-panel-heading"><h2>関連課題</h2>
+      <button type="button" class="btn btn-sm" data-backlinks aria-pressed="false" title="この図が貼られた課題や資料を表示します">参照元</button></div>`;
     if (canSelect() && revision && img) {
       sidebar.insertAdjacentHTML(
         'beforeend',
         `<div class="diagram-selection">
-        <div><span>${mode === 'review' ? '指摘する場所' : '課題を結び付ける場所'}</span><strong data-selection aria-live="polite"></strong>
+        <div><span>${mode === 'review' ? '指摘する場所' : '紐付ける場所'}</span><strong data-selection aria-live="polite"></strong>
         <button type="button" data-reset>図全体に戻す</button></div><p data-selection-hint></p></div>`
       );
       showSelection();
@@ -468,12 +465,6 @@ export function mountDiagramModes(
     const refs = document.createElement('div');
     panel.className = 'diagram-inspector-content';
     sidebar.append(refs, panel);
-    if (mode === 'links' && !projectDiagram) {
-      const tip = document.createElement('p');
-      tip.className = 'diagram-panel-note';
-      tip.textContent = '課題の関連付けと進捗の確認は、プロジェクトに保存した図で利用できます。';
-      sidebar.append(tip);
-    }
     const context: InspectorContext = {
       userId,
       pinned,
@@ -497,11 +488,13 @@ export function mountDiagramModes(
         if (!request.aborted && el.isConnected) el.textContent = err instanceof Error ? err.message : '図の情報を取得できません。';
       }
     }
-    void open(panel, mode === 'links' && !projectDiagram ? 'backlinks' : mode);
+    void open(panel, mode);
+    if (mode !== 'links') return;
+    const button = sidebar.querySelector<HTMLButtonElement>('[data-backlinks]')!;
     function showSources() {
       button.setAttribute('aria-pressed', String(data.backlinks));
       refs.replaceChildren();
-      if (mode !== 'links' || !projectDiagram || !data.backlinks) return;
+      if (!data.backlinks) return;
       sidebar.scrollTop = 0;
       const content = document.createElement('section');
       refs.append(content);
@@ -517,7 +510,7 @@ export function mountDiagramModes(
 }
 
 export function canLink(detail: DiagramDetail) {
-  return detail.capabilities.can_edit && detail.diagram.kind === 'project';
+  return detail.capabilities.can_edit && !detail.diagram.archived_at;
 }
 
 function indexScene(scene: Scene) {

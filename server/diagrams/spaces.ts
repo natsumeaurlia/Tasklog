@@ -1,6 +1,6 @@
 import { json } from '../http.ts';
 import { projectRole } from '../projects.ts';
-import { EDITABLE_SPACES, VISIBLE_SPACES, editable, type AccessibleSpace } from './access.ts';
+import { EDITABLE_PROJECTS, EDITABLE_SPACES, VISIBLE_SPACES, editable, type AccessibleSpace } from './access.ts';
 import { inputBody, nameField, numberParam, type DiagramContext } from './api.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
 import { snapshotRooms } from './recheck.ts';
@@ -10,16 +10,7 @@ export async function listSpaces({ env, user, url }: DiagramContext) {
   const rows = await env.DB.prepare(`SELECT * FROM (${VISIBLE_SPACES}) ORDER BY kind,name,id`).bind(user.id).all<AccessibleSpace>();
   const projects =
     url.searchParams.get('copy_targets') === '1'
-      ? (
-          await env.DB.prepare(
-            `SELECT p.id,p.name FROM projects p JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
-         LEFT JOIN project_members pm ON pm.user_id=u.id AND pm.project_id=p.id
-         WHERE p.importing=0 AND p.archived=0 AND u.role<>'guest' AND (u.role='admin' OR pm.role IN ('admin','member'))
-         ORDER BY p.name,p.id`
-          )
-            .bind(user.id)
-            .all<{ id: number; name: string }>()
-        ).results
+      ? (await env.DB.prepare(`${EDITABLE_PROJECTS} ORDER BY p.name,p.id`).bind(user.id).all<{ id: number; name: string }>()).results
       : undefined;
   return json({
     items: rows.results.map(({ role, ...s }) => ({ ...s, role, can_edit: editable(role), can_manage: role === 'owner' })),

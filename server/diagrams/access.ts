@@ -39,6 +39,18 @@ export const VISIBLE_SPACES = `SELECT ds.id, ds.kind, COALESCE(p.name,ds.name) A
 export const EDITABLE_SPACES = `SELECT id FROM (${VISIBLE_SPACES}) WHERE role IN ('editor','owner')`;
 export const MANAGED_SPACES = `SELECT id FROM (${VISIBLE_SPACES}) WHERE role='owner'`;
 
+export const EDITABLE_PROJECTS = `SELECT p.id,p.name FROM projects p JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
+ LEFT JOIN project_members pm ON pm.user_id=u.id AND pm.project_id=p.id
+ WHERE p.importing=0 AND p.archived=0 AND u.role<>'guest' AND (u.role='admin' OR pm.role IN ('admin','member'))`;
+
+// Bind the current actor twice. A project diagram never reaches outside its project.
+// For personal/team diagrams, check the viewer’s own project membership on every read and write.
+export const DIAGRAM_ISSUE_SCOPE = `SELECT d.id AS diagram_id, d.head, d.epoch, s.role, p.id AS project_id, p.name AS project_name
+ FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
+ JOIN projects p ON (s.project_id=p.id OR
+   (s.kind IN ('personal','team') AND p.id IN (SELECT id FROM (${EDITABLE_PROJECTS}))))
+ WHERE d.archived_at IS NULL AND p.archived=0 AND p.importing=0`;
+
 export function editable(role: SpaceRole) {
   return role === 'owner' || role === 'editor';
 }
@@ -78,7 +90,21 @@ export async function roomAccess(db: D1Database, diagramId: string, userId: numb
 /** Only these columns cross the wire. Internal access checks and object keys stay on the server. */
 export function diagramInfo(d: DiagramAccess) {
   const { id, space_id, project_id, kind, title, format, write_mode, epoch, head, created_by, updated_at, archived_at } = d;
-  return { id, space_id, project_id, kind, title, format, write_mode, epoch, head, created_by, updated_at, archived_at };
+  return {
+    id,
+    space_id,
+    project_id,
+    kind,
+    title,
+    format,
+    write_mode,
+    epoch,
+    head,
+    created_by,
+    updated_at,
+    archived_at,
+    voting_enabled: !!d.voting_enabled,
+  };
 }
 
 export function capabilities({ canEdit, canComment, canManage, canReadSource }: DiagramAccess) {

@@ -457,7 +457,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       fallback.url.startsWith(diagramsPath(diagram.id) + '/revisions/' + fallback.rev + '/blobs/')
         ? fallback
         : undefined;
-    const voteRevision = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at ? revision?.rev : undefined;
+    const shared = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at;
+    const voteRevision = shared && (diagram.voting_enabled || capabilities.can_manage) ? revision?.rev : undefined;
     const moreActions = [
       !diagram.archived_at && capabilities.can_read_source && revision
         ? `<button type="button" class="btn" data-copy>${icon('copy')}複製</button>
@@ -496,9 +497,10 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       <p role="status" data-detached hidden></p>
       ${
         !diagram.archived_at
-          ? `<div class="diagram-view-toolbar">${modeControls(detail)}
+          ? `<div class="diagram-view-toolbar">${modeControls(detail, params)}
       <div class="diagrams-bar">
-        ${voteRevision ? `<button type="button" class="btn" data-votes aria-haspopup="dialog">${icon('checkSquare')}投票</button>` : ''}
+        ${voteRevision ? `<button type="button" class="btn" data-votes aria-haspopup="dialog" ${diagram.voting_enabled ? '' : 'hidden'}>${icon('checkSquare')}投票</button>` : ''}
+        ${shared && capabilities.can_manage ? `<button type="button" class="btn" data-diagram-settings aria-haspopup="dialog" title="この図の投票を設定">${icon('settings')}図の設定</button>` : ''}
         <button type="button" class="btn" data-view-help aria-haspopup="dialog">${icon('help')}使い方</button>
       </div></div>`
           : ''
@@ -554,8 +556,17 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       toast(result.seen_rev == null ? '図の更新購読を解除しました' : '作図ボードの「購読中の更新」で確認できます');
     });
     const votes = host.querySelector<HTMLButtonElement>('[data-votes]');
+    const settings = host.querySelector<HTMLButtonElement>('[data-diagram-settings]');
+    if (settings)
+      settings.onclick = () => {
+        openDiagramPanel('図の設定', signal, async (panel, _close, dialog) => {
+          const { mountVotingSettings } = await import('../diagrams/votes.ts');
+          if (dialog.open && !signal.aborted) mountVotingSettings(panel, diagram, settings, votes, signal);
+        });
+      };
     if (votes && voteRevision)
       votes.onclick = () => {
+        if (!diagram.voting_enabled) return;
         openDiagramPanel('第' + voteRevision + '版への投票', signal, async (panel, _close, dialog) => {
           const { mountDiagramVotes } = await import('../diagrams/votes.ts');
           if (!dialog.open || signal.aborted) return;

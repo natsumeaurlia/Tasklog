@@ -40,7 +40,9 @@ async function withViewer(
     click: (selector: string) => void;
   }) => Promise<void>,
   edit = true,
-  kind: 'personal' | 'project' = 'project'
+  kind: 'personal' | 'team' | 'project' = 'project',
+  manage = false,
+  voting = false
 ) {
   const domOptions = { url: 'https://tasklog.example/diagrams/d_x', pretendToBeVisual: true };
   const { window } = new JSDOM('<main></main><div id="modal-root"></div>', domOptions);
@@ -55,6 +57,7 @@ async function withViewer(
       this.dispatchEvent(new window.Event('close'));
     },
   });
+  Object.assign(window.HTMLElement.prototype, { scrollIntoView: () => undefined });
   Object.assign(window.HTMLCanvasElement.prototype, { getContext: () => null });
   const calls: Request[] = [];
   const replacement = {
@@ -76,9 +79,9 @@ async function withViewer(
           rev = Number(match[2] || 5);
         const base = '/api/diagrams/' + id + '/revisions/' + rev + '/blobs/';
         return Response.json({
-          diagram: { id, head: 5, epoch: 2, kind, title: '受付フロー', format: 'scene' },
+          diagram: { id, head: 5, epoch: 2, kind, voting_enabled: voting, updated_at: 't1', title: '受付フロー', format: 'scene' },
           revision: { rev, manifest_url: edit ? base + 'manifest' : undefined, source_url: edit ? base + 'original' : undefined },
-          capabilities: { can_edit: edit, can_comment: true, can_manage: false, can_read_source: edit },
+          capabilities: { can_edit: edit, can_comment: true, can_manage: manage, can_read_source: edit },
           pages: ['p_a', 'p_b'].map((page_id) => ({
             page_id,
             name: page_id,
@@ -207,16 +210,109 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('lets a manager switch voting on and off without changing modes or discarding an unsent review', async () => {
+    await withViewer(
+      ({ method, body }) => {
+        if (method === 'PATCH') {
+          const next = (body as { voting_enabled: boolean }).voting_enabled;
+          return { diagram: { voting_enabled: next, updated_at: next ? 't2' : 't3' } };
+        }
+        return { items: [], messages: [] };
+      },
+      async ({ window, show, get, calls, click }) => {
+        await show('?mode=review');
+        await until(() => window.document.querySelector('[data-inspector] textarea'));
+        const draft = window.document.querySelector('textarea')!;
+        draft.value = '書きかけの指摘';
+        assert.ok(!window.document.querySelector('[data-votes]:not([hidden])'));
+        click('[data-diagram-settings]');
+        await until(() => window.document.querySelector('dialog [role=switch]'));
+        const toggle = get('dialog [role=switch]');
+        assert.ok(toggle instanceof window.HTMLInputElement);
+        assert.equal(toggle.checked, false);
+        toggle.click();
+        await until(() => !get('[data-votes]').hidden);
+        assert.deepEqual(calls.find((c) => c.method === 'PATCH')?.body, {
+          voting_enabled: true,
+          expected_updated_at: 't1',
+          base_rev: 5,
+          epoch: 2,
+        });
+        assert.match(get('dialog output').textContent ?? '', /保存/);
+        toggle.click();
+        await until(() => get('[data-votes]').hidden);
+        assert.deepEqual(calls.filter((c) => c.method === 'PATCH')[1].body, {
+          voting_enabled: false,
+          expected_updated_at: 't2',
+          base_rev: 5,
+          epoch: 2,
+        });
+        click('#modal-close-btn');
+        assert.equal(draft.isConnected, true);
+        assert.equal(draft.value, '書きかけの指摘');
+        assert.ok(!calls.some((c) => c.path.includes('/votes/')));
+      },
+      true,
+      'project',
+      true
+    );
+  });
+
+  it('restores the last saved voting switch when a settings update conflicts', async () => {
+    await withViewer(
+      () => Response.json({ error: '更新されています' }, { status: 409 }),
+      async ({ window, show, get, click }) => {
+        await show();
+        click('[data-diagram-settings]');
+        await until(() => window.document.querySelector('dialog [role=switch]'));
+        const toggle = get('dialog [role=switch]');
+        assert.ok(toggle instanceof window.HTMLInputElement);
+        toggle.click();
+        await until(() => !toggle.disabled);
+        assert.equal(toggle.checked, false);
+        assert.ok(get('[data-votes]').hidden);
+        assert.match(get('dialog output').textContent ?? '', /再読み込み/);
+      },
+      true,
+      'team',
+      true
+    );
+  });
+
+  it('does not show the setting to a viewer or allow them to vote', async () => {
+    await withViewer(
+      () => ({ count: 2 }),
+      async ({ window, show, get, click }) => {
+        await show();
+        assert.ok(!window.document.querySelector('[data-diagram-settings]'));
+        click('[data-votes]');
+        await until(() => get('dialog').textContent?.includes('2票'));
+        assert.doesNotMatch(get('dialog').textContent ?? '', /この版に投票|自分の票/);
+      },
+      false,
+      'project',
+      false,
+      true
+    );
+  });
+
   it('keeps task progress out of personal diagrams and explains which actions are available', async () => {
     await withViewer(
       () => ({ items: [], messages: [] }),
       async ({ window, show, get, click, calls }) => {
         await show('?mode=progress');
+        await until(() => window.document.querySelector('[data-link-form]'));
+        assert.ok(
+          !window.document.querySelector(
+            '[data-mode=progress], [data-public-crops], [data-votes], [data-diagram-settings], [data-new-issue]'
+          )
+        );
+        assert.equal(get('[data-mode][aria-pressed=true]').getAttribute('aria-label'), '関連課題');
+        assert.match(get('[data-inspector]').textContent ?? '', /個人図は共有されません/);
+        assert.ok(calls.some((r) => r.path.endsWith('/issues')));
+        assert.ok(!calls.some((r) => r.path.includes('/links?')));
+        click('[data-backlinks]');
         await until(() => calls.some((r) => r.path.endsWith('/backlinks')));
-        assert.ok(!window.document.querySelector('[data-mode=progress], [data-public-crops], [data-votes]'));
-        assert.equal(get('[data-mode][aria-pressed=true]').getAttribute('aria-label'), '参照元');
-        assert.match(get('[data-inspector]').textContent ?? '', /プロジェクトに保存した図/);
-        assert.ok(!calls.some((r) => r.path.endsWith('/issues')));
         click('[data-view-help]');
         assert.match(get('dialog[open]').textContent ?? '', /変更履歴.*更新を購読.*レビュー/s);
         click('#modal-close-btn');
@@ -226,7 +322,8 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.doesNotMatch(get('[data-selection-hint]').textContent ?? '', /右側|左側/);
       },
       true,
-      'personal'
+      'personal',
+      true
     );
   });
 
@@ -362,6 +459,110 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('keeps search read-only through Japanese composition, pagination, selection and cancellation', async () => {
+    const candidate = (id: number) => ({
+      id,
+      issue_key: 'TASK-' + id,
+      summary: '検討案 ' + id,
+      project_name: '企画',
+      status_name: '確認中',
+    });
+    await withViewer(
+      ({ path }) => {
+        const url = new URL(path, 'https://tasklog.example');
+        if (url.pathname.endsWith('/links')) {
+          if (url.searchParams.get('offset')) return { items: [candidate(5)], next_offset: null };
+          if (url.searchParams.get('q')) return { items: [candidate(3), candidate(4)], next_offset: 2 };
+          return { items: [candidate(1)], next_offset: null };
+        }
+      },
+      async ({ window, get, show, calls, click }) => {
+        await show('?mode=links');
+        await until(() => window.document.querySelector('#diagram-issue-query'));
+        const input = get('#diagram-issue-query');
+        assert.ok(input instanceof window.HTMLInputElement);
+        const key = (key: string) => input.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+        input.focus();
+        await until(() => input.getAttribute('aria-expanded') === 'true');
+        assert.match(get('[data-link-form] output').textContent ?? '', /最近更新/);
+        input.dispatchEvent(new window.Event('compositionstart'));
+        input.value = 'けん';
+        input.dispatchEvent(new window.Event('input'));
+        key('Enter');
+        assert.equal(input.getAttribute('aria-expanded'), 'false');
+        assert.equal(get('[data-choice]').hidden, true);
+        input.value = '検討';
+        input.dispatchEvent(new window.Event('compositionend'));
+        await until(() => window.document.querySelectorAll('[role=option]').length === 2);
+        assert.deepEqual(
+          calls.filter((c) => c.path.includes('/links?')).map((c) => decodeURIComponent(c.path.split('?q=')[1])),
+          ['', '検討']
+        );
+        key('ArrowDown');
+        key('ArrowDown');
+        assert.match(get('[aria-selected=true]').textContent ?? '', /TASK-4/);
+        click('[data-more]');
+        await until(() => window.document.querySelectorAll('[role=option]').length === 3);
+        assert.match(get('[aria-selected=true]').textContent ?? '', /TASK-5/);
+        key('Enter');
+        assert.match(get('[data-choice]').textContent ?? '', /TASK-5/);
+        assert.ok(get('[data-query]').hidden);
+        click('[data-change]');
+        await until(() => input.getAttribute('aria-expanded') === 'true');
+        key('Escape');
+        assert.equal(input.getAttribute('aria-expanded'), 'false');
+        assert.equal(window.document.querySelectorAll('[role=option]').length, 0);
+        assert.ok(!calls.some((r) => r.method !== 'GET'));
+        await show('?rev=5&mode=links');
+        await until(() => window.document.querySelector('.diagram-inspector-content a'));
+        assert.equal(get('.diagram-inspector-content a').getAttribute('href'), '/diagrams/d_x?mode=links');
+        assert.ok(!window.document.querySelector('[data-link-form], [data-new-issue]'));
+      },
+      true,
+      'personal'
+    );
+  });
+
+  it('never displays stale suggestions or attaches an earlier choice when the search changes', async () => {
+    let finish: ((value: unknown) => void) | undefined;
+    const delayed = new Promise((resolve) => {
+      finish = resolve;
+    });
+    await withViewer(
+      ({ path }) => {
+        if (path.endsWith('/links?q=')) return delayed;
+        if (path.endsWith('/links?q=latest'))
+          return { items: [{ id: 35, issue_key: 'DEMO-35', summary: '<b>最新版</b>' }], next_offset: null };
+        if (path.endsWith('/links?q=missing')) return { items: [], next_offset: null };
+      },
+      async ({ window, get, calls, show, click }) => {
+        await show('?mode=links');
+        await until(() => window.document.querySelector('#diagram-issue-query'));
+        const input = get('#diagram-issue-query');
+        assert.ok(input instanceof window.HTMLInputElement);
+        input.focus();
+        await until(() => calls.some((r) => r.path.endsWith('/links?q=')));
+        input.value = 'latest';
+        input.dispatchEvent(new window.Event('input'));
+        await until(() => window.document.querySelector('[role=option]'));
+        finish?.({ items: [{ id: 2, issue_key: 'STALE-2', summary: 'old' }], next_offset: null });
+        await pause();
+        assert.equal(window.document.querySelectorAll('[role=option]').length, 1);
+        assert.match(get('[role=option]').textContent ?? '', /DEMO-35.*<b>最新版<\/b>/);
+        assert.ok(!window.document.querySelector('[role=option] b'));
+        click('[role=option]');
+        click('[data-change]');
+        input.value = 'missing';
+        input.dispatchEvent(new window.Event('input'));
+        await until(() => get('[data-link-form] output').textContent?.includes('該当'));
+        input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter' }));
+        assert.equal(get('[data-choice]').hidden, true);
+        assert.equal(window.document.querySelectorAll('[role=option]').length, 0);
+        assert.ok(!calls.some((c) => c.method !== 'GET'));
+      }
+    );
+  });
+
   it('keeps backlinks independent, targets the clicked pin and restores a detached anchor at the last visible revision', async () => {
     await withViewer(
       ({ path, body }) => {
@@ -375,7 +576,9 @@ describe('diagram view modes through renderDiagrams', () => {
                 : { state: 'ok', page_id: 'p_a', focus: [50, 20, 40, 10] }
             ),
           };
-        if (path === '/api/issues/DEMO-9') return { issue: { id: 9 } };
+        if (path.endsWith('/links?q=DEMO-9'))
+          return { items: [{ id: 9, issue_key: 'DEMO-9', summary: 'フォーム確認' }], next_offset: null };
+        if (path.endsWith('/links')) return { link: { created: true } };
       },
       async ({ window, calls, show, get, click }) => {
         await show('?mode=links');
@@ -388,7 +591,7 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.equal(window.document.querySelectorAll('li .diagram-pin-key[data-active]').length, 2);
         assert.equal(new URLSearchParams(window.location.search).get('anchor'), 'a_1');
         assert.equal(get('[data-diagram-focus]').style.left, '25%');
-        const input = window.document.querySelector('input[name=key]')!;
+        const input = window.document.querySelector('[data-link-form] input[type=search]')!;
         Object.assign(input, { value: 'DEMO-9' });
         click('[data-backlinks]');
         await until(() => get('[data-inspector]').textContent?.includes('コメント'));
@@ -396,7 +599,11 @@ describe('diagram view modes through renderDiagrams', () => {
         click('[data-backlinks]');
         assert.ok(!get('[data-inspector]').textContent?.includes('コメント'));
         assert.ok(input.isConnected);
-        click('[data-link-form] button');
+        input.dispatchEvent(new window.Event('input'));
+        await until(() => window.document.querySelector('[data-link-form] [role=option]'));
+        click('[data-link-form] [role=option]');
+        assert.ok(!calls.some((r) => r.method === 'POST' && r.path.endsWith('/links')));
+        click('[data-link-confirm]');
         await until(() => calls.some((r) => r.path.endsWith('/links')));
         assert.deepEqual(calls.find((r) => r.path.endsWith('/links'))?.body, { anchor_id: 'a_1', issue_id: 9, role: 'work' });
         await show('?anchor=a_old');

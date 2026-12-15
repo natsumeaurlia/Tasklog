@@ -628,3 +628,157 @@ dialog.diagram-history:has([data-comparison]:not([hidden])) {
     margin: 3px 0 15px;
   }
 }
+
+.diagram-voting-settings label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  cursor: pointer;
+  font-size: 16px;
+}
+.diagram-voting-settings input[role='switch'] {
+  appearance: none;
+  width: 46px;
+  height: 26px;
+  flex: none;
+  padding: 3px;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 20px;
+  background: var(--text-secondary);
+  cursor: pointer;
+}
+.diagram-voting-settings input[role='switch']::before {
+  content: '';
+  display: block;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: white;
+}
+.diagram-voting-settings input:checked {
+  background: var(--brand-primary);
+}
+.diagram-voting-settings input:checked::before {
+  transform: translateX(20px);
+}
+.diagram-voting-settings input:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 3px;
+}
+.diagram-voting-settings input:disabled {
+  opacity: 0.6;
+}
+.diagram-dialog .diagram-voting-settings > p {
+  line-height: 1.8;
+  margin: 14px 0 18px;
+}
+.diagram-voting-settings output {
+  color: var(--text-secondary);
+}
+.diagram-issue-search [data-query]:not([hidden]),
+.diagram-issue-search [data-choice]:not([hidden]),
+.diagram-chosen-issue,
+.diagram-issue-search [role='option'] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.diagram-issue-search [data-query] {
+  scroll-margin-top: 68px;
+}
+.diagram-query-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.diagram-query-field svg {
+  position: absolute;
+  left: 12px;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+.diagram-query-field .form-control {
+  width: 100%;
+  padding-inline: 37px 10px;
+  min-height: 42px;
+}
+.diagram-issue-search output {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.diagram-issue-search output:empty {
+  display: none;
+}
+.diagram-issue-search [role='listbox'] {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  max-height: min(310px, 42vh);
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-light);
+  border-radius: 8px;
+}
+.diagram-chosen-issue,
+.diagram-issue-search [role='option'] {
+  padding: 11px 12px;
+  gap: 4px;
+  line-height: 1.55;
+}
+.diagram-issue-search [role='option'] {
+  cursor: pointer;
+}
+.diagram-issue-search [role='option'] + [role='option'] {
+  border-top: 1px solid var(--border-light);
+}
+.diagram-issue-search [role='option']:hover {
+  background: var(--surface-subtle);
+}
+.diagram-chosen-issue,
+.diagram-issue-search [role='option'][aria-selected='true'] {
+  background: var(--brand-tint);
+  box-shadow: inset 3px 0 var(--brand-primary);
+}
+.diagram-chosen-issue {
+  border-radius: 6px;
+  margin-block: 2px 6px;
+}
+.diagram-issue-search span > strong {
+  color: var(--brand-primary-hover);
+  margin-right: 4px;
+}
+.diagram-issue-search small {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.diagram-create-issue {
+  border-bottom: 1px solid var(--border-light);
+  padding-bottom: 14px;
+}
+.diagram-create-issue summary {
+  cursor: pointer;
+  color: var(--link);
+  width: fit-content;
+}
+.diagram-create-issue form {
+  margin-top: 10px;
+}
+.diagram-panel-heading [data-backlinks][aria-pressed='true'] {
+  background: var(--brand-tint);
+  color: var(--brand-primary-hover);
+}
+@media (width < 800px) {
+  .diagram-view-layout [data-inspector] .diagram-issue-search .form-control {
+    font-size: 16px;
+  }
+}
+@media (width < 420px) {
+  .diagram-view-toolbar > .diagrams-bar .btn {
+    padding-inline: 5px;
+  }
+  .diagram-view-toolbar > .diagrams-bar .btn svg {
+    display: none;
+  }
+}

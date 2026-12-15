@@ -755,6 +755,7 @@ export const diagrams = sqliteTable(
     created_by: integer().references(() => users.id, { onDelete: 'set null' }),
     updated_at: text().notNull().default(now),
     archived_at: text(),
+    voting_enabled: integer().notNull().default(0),
   },
   (t) => [
     index('dg_list').on(t.space_id, t.archived_at, sql`${t.updated_at} DESC`, sql`${t.id} DESC`),
@@ -763,6 +764,7 @@ export const diagrams = sqliteTable(
     check('diagram_mode', sql`${t.write_mode} IN ('single','room')`),
     check('diagram_epoch', sql`${t.epoch}>=1`),
     check('diagram_head', sql`${t.head}>=0`),
+    check('diagram_voting', sql`${t.voting_enabled} IN (0,1)`),
   ]
 );
 

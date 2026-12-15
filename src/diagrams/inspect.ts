@@ -1,5 +1,6 @@
 import { api, esc, icon, state, toast } from '../api.ts';
 import { diagramsPath, type DiagramDetail } from './client.ts';
+import { mountIssueSearch } from './issue-search.ts';
 import { canLink, type DisplayOption, type InspectorContext } from './view-modes.ts';
 
 type Panel = 'links' | 'review' | 'progress' | 'backlinks';
@@ -152,7 +153,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   const active = () => !signal.aborted && host.isConnected;
   const path = diagramsPath(diagram.id);
   const url = (value: string) => path + value;
-  const write = (route: string, method: string, body?: unknown): Promise<unknown> =>
+  const write = <T = unknown>(route: string, method: string, body?: unknown): Promise<T> =>
     api(url(route), {
       method,
       headers: { 'Idempotency-Key': crypto.randomUUID() },
@@ -176,6 +177,10 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     host.innerHTML = progress
       ? `<h2>関連課題の進捗</h2><p class="diagram-panel-note">${ctx.pinned ? '図は版' + revision.rev + '、課題の情報は現在のものです。' : '図に結び付いた課題の、現在の状況を表示します。'}</p>`
       : '';
+    if (!progress && ctx.pinned && canLink(detail)) {
+      const latest = '/diagrams/' + encodeURIComponent(diagram.id) + '?mode=links';
+      host.innerHTML = `<p class="diagram-panel-note">課題の紐付けは最新版で変更できます。<a href="${esc(latest)}" data-nav="${esc(latest)}">最新版を開く</a></p>`;
+    }
     const settings = document.createElement('div');
     if (progress) {
       settings.className = 'diagram-progress-options';
@@ -334,22 +339,20 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
       }
     }
     if (canEdit) {
-      host.insertAdjacentHTML(
-        'beforeend',
-        '<form data-link-form class="diagrams-bar"><label>課題キー <input class="form-control" name="key" placeholder="例：TASK-123" required maxlength="96"></label><button type="submit" class="btn">既存の課題を関連付ける</button></form><form data-new-issue class="diagrams-bar"><label>課題の件名 <input class="form-control" name="summary" placeholder="例：申請フローを確認する" required maxlength="200"></label><button type="submit" class="btn">新しい課題を作成</button></form>'
-      );
-      formAction(
-        host.querySelector<HTMLFormElement>('[data-link-form]'),
-        async (fields) => {
-          const key = fields.get('key');
-          if (typeof key !== 'string' || !key.trim()) return;
-          const anchor_id = await ctx.anchor();
-          const issue: { issue: { id: number } } = await api('/api/issues/' + encodeURIComponent(key.trim()));
-          if (!active()) return;
-          await write('/links', 'POST', { anchor_id, issue_id: issue.issue.id, role: 'work' });
-          await reload();
-        },
-        error
+      mountIssueSearch(host, diagram, signal, async (issue_id) => {
+        const anchor_id = await ctx.anchor();
+        if (!active()) return false;
+        const { link } = await write<{ link: { created: boolean } }>('/links', 'POST', { anchor_id, issue_id, role: 'work' });
+        await reload();
+        return link.created;
+      });
+    }
+    if (canEdit && diagram.kind === 'project') {
+      row.insertAdjacentHTML(
+        'beforebegin',
+        `<details class="diagram-create-issue"><summary>新しい課題を作成</summary>
+          <form data-new-issue><label>課題の件名 <input class="form-control" name="summary" placeholder="例：申請フローを確認する" required maxlength="200"></label>
+          <button type="submit" class="btn">課題を作成して紐付ける</button></form></details>`
       );
       formAction(
         host.querySelector<HTMLFormElement>('[data-new-issue]'),
@@ -359,6 +362,9 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           const anchor_id = await ctx.anchor();
           if (!active()) return;
           await write('/issues', 'POST', { anchor_id, role: 'work', embed: true, issue: { summary: summary.trim() } });
+          if (!active()) return;
+          host.querySelector<HTMLDetailsElement>('.diagram-create-issue')!.open = false;
+          toast('課題を作成して紐付けました');
           await reload();
         },
         error

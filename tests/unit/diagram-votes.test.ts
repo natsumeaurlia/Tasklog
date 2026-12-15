@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
+import * as diagram from '../../routes/api/diagrams/[id]/index.ts';
 import * as votes from '../../routes/api/diagrams/[id]/revisions/[rev]/votes/[anchor].ts';
 import { issueApiKey } from '../helpers/memory-db.ts';
 import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 const url = '/api/diagrams/d_one/revisions/1/votes/whole';
-async function fixture(enabled = true) {
+async function fixture(enabled = true, voting = true) {
   const { env, sqlite } = await seededEnv({ DIAGRAMS_MODE: enabled ? 'single' : 'off' });
   const owner = userIdOf(sqlite, 'sato');
   const editor = userIdOf(sqlite, 'suzuki');
@@ -16,14 +17,44 @@ async function fixture(enabled = true) {
     VALUES ('d_one',1,'k1','hash','source','manifest','sha','manual'),('d_one',2,'k2','hash','source','manifest','sha','manual');
     INSERT INTO diagram_anchors(diagram_id,id,target_json,created_rev)
     VALUES ('d_one','whole','{"kind":"whole"}',1),('d_one','a_page','{"kind":"page","pageId":"p_a"}',1);`);
-  const app = createRouteApp(env, { '/api/diagrams/:id/revisions/:rev/votes/:anchor': votes });
+  if (voting) sqlite.exec("UPDATE diagrams SET voting_enabled=1 WHERE id='d_one'");
+  const app = createRouteApp(env, { '/api/diagrams/:id': diagram, '/api/diagrams/:id/revisions/:rev/votes/:anchor': votes });
   const actor = sessionCookieFor(sqlite, owner);
   const other = sessionCookieFor(sqlite, editor);
   const get = (cookie = actor, path = url) => app.request(path, { headers: { Cookie: cookie } });
   const put = (voted: unknown, cookie = actor, key: string = crypto.randomUUID(), path = url) =>
     app.request(path, { method: 'PUT', headers: { Cookie: cookie, 'Idempotency-Key': key }, body: { voted } });
-  return { app, sqlite, actor, other, owner, get, put };
+  const toggle = (value: unknown, cookie = actor, key: string = crypto.randomUUID(), expected?: string) =>
+    app.request('/api/diagrams/d_one', {
+      method: 'PATCH',
+      headers: { Cookie: cookie, 'Idempotency-Key': key },
+      body: { voting_enabled: value, expected_updated_at: expected },
+    });
+  return { app, sqlite, actor, other, owner, get, put, toggle };
 }
+
+test('a manager opts the diagram into voting, and turning it off freezes existing votes across revisions', async () => {
+  const f = await fixture(true, false);
+  expect((await f.get()).status).toBe(404);
+  expect((await f.put(true)).status).toBe(404);
+  expect((await f.toggle(true, f.other)).status).toBe(403);
+  expect((await f.toggle('yes')).status).toBe(422);
+  const key = crypto.randomUUID();
+  const enabled = await f.toggle(true, f.actor, key);
+  expect(enabled.data.diagram).toMatchObject({ voting_enabled: true, head: 2, epoch: 1 });
+  expect((await f.toggle(false, f.actor, key)).status).toBe(409);
+  expect((await f.put(true, f.other)).data).toEqual({ count: 1 });
+  expect((await f.toggle(false)).data.diagram.voting_enabled).toBe(false);
+  expect((await f.get(f.other)).status).toBe(404);
+  expect((await f.put(false, f.other)).status).toBe(404);
+  expect((await f.put(true, f.actor, crypto.randomUUID(), url.replace('/1/', '/2/'))).status).toBe(404);
+  expect((await f.toggle(true, f.actor, key)).data.diagram.voting_enabled).toBe(false);
+  expect((await f.toggle(true, f.actor, crypto.randomUUID(), enabled.data.diagram.updated_at)).status).toBe(409);
+  expect((await f.toggle(true)).status).toBe(200);
+  expect((await f.get()).data).toEqual({ count: 1 });
+  f.sqlite.exec("UPDATE diagram_spaces SET kind='personal'");
+  expect((await f.toggle(true)).status).toBe(422);
+});
 
 test('one private vote per actor, revision and anchor; retries return only the live count', async () => {
   const f = await fixture();

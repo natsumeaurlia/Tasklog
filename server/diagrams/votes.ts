@@ -11,7 +11,7 @@ import { readManifest } from './storage.ts';
 const scope = `FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
  JOIN diagram_revisions r ON r.diagram_id=d.id
  JOIN diagram_anchors a ON a.diagram_id=d.id AND a.created_rev<=r.rev
- WHERE d.id=? AND r.rev=? AND a.id=? AND d.archived_at IS NULL AND s.kind IN ('team','project')`;
+ WHERE d.id=? AND r.rev=? AND a.id=? AND d.archived_at IS NULL AND d.voting_enabled=1 AND s.kind IN ('team','project')`;
 
 export async function countVotes({ env, id, params, user }: DiagramContext) {
   const result = await env.DB.prepare(
@@ -45,7 +45,7 @@ async function validateTarget(ctx: DiagramContext, rev: number) {
 export async function setVote(ctx: DiagramContext) {
   const { id, env, user, params, key } = ctx;
   const diagram = await visibleDiagram(ctx);
-  if (diagram.kind === 'personal') return unavailable();
+  if (diagram.kind === 'personal' || !diagram.voting_enabled) return unavailable();
   if (!diagram.canEdit) return forbidden();
   const body = await inputBody(ctx);
   if (typeof body.voted !== 'boolean' || Object.keys(body).length !== 1) return invalid('投票の指定が正しくありません');

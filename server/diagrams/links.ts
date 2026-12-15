@@ -1,15 +1,42 @@
-import { getIssueByKeyOrId, visibleCommentsSql } from '../issues.ts';
-import { isGuestRole, projectRole, visibleInternalSql, visibleProjects } from '../projects.ts';
+import { visibleCommentsSql } from '../issues.ts';
+import { visibleInternalSql, visibleProjects } from '../projects.ts';
 import type { AuthUser, UserRole } from '../types.ts';
-import { diagramAccess } from './access.ts';
+import { json } from '../http.ts';
+import { DIAGRAM_ISSUE_SCOPE, diagramAccess } from './access.ts';
+import { numberParam, visibleDiagram, type DiagramContext } from './api.ts';
+import { forbidden, invalid } from './errors.ts';
 
 const roles = ['work', 'bug', 'review', 'test'] as const;
 type LinkRole = (typeof roles)[number];
 
+const linkScope = `JOIN (${DIAGRAM_ISSUE_SCOPE}) scope ON scope.diagram_id=l.diagram_id AND scope.project_id=i.project_id`;
+
+export async function searchDiagramIssues(ctx: DiagramContext) {
+  const { env, url, user, id } = ctx;
+  if (!(await visibleDiagram(ctx)).canEdit) return forbidden();
+  const q = url.searchParams.get('q')?.trim() ?? '';
+  if (q.length > 200) return invalid('検索は200文字以内で入力してください');
+  const offset = numberParam(url.searchParams.get('offset') ?? 0, true);
+  const limit = 8;
+  const rows = await env.DB.prepare(
+    `SELECT i.id,i.issue_key,i.summary,st.name AS status_name,scope.project_name
+     FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
+     LEFT JOIN statuses st ON st.id=i.status_id AND st.project_id=i.project_id
+     WHERE scope.diagram_id=? AND scope.role IN ('owner','editor')
+       AND (instr(lower(i.issue_key),lower(?))>0 OR instr(lower(i.summary),lower(?))>0)
+     ORDER BY (i.issue_key=? COLLATE NOCASE) DESC,i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?`
+  )
+    .bind(user.id, user.id, id, q, q, q, limit + 1, offset)
+    .all();
+  return json({ items: rows.results.slice(0, limit), next_offset: rows.results.length > limit ? offset + limit : null }, 200, {
+    'Cache-Control': 'private, no-store',
+  });
+}
+
 export async function diagramLinks(
   db: D1Database,
   diagramId: string,
-  projectId: number,
+  actorId: number,
   params: URLSearchParams = new URLSearchParams()
 ): Promise<unknown> {
   const anchor = params.get('anchor_id');
@@ -29,14 +56,14 @@ export async function diagramLinks(
         FROM issue_assignees ia JOIN users au ON au.id=ia.user_id
         WHERE ia.issue_id=i.id AND ia.role='assignee' AND ia.user_id IS NOT i.assignee_id) AS secondary_json
      FROM diagram_issue_links l JOIN issues i ON l.issue_id=i.id
-       JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
+       ${linkScope}
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
        LEFT JOIN users u ON u.id=i.assignee_id
-     WHERE l.diagram_id=? AND i.project_id=? AND l.id>?
+     WHERE l.diagram_id=? AND l.id>?
        AND ${filters}
      ORDER BY l.id LIMIT 101`
     )
-    .bind(diagramId, projectId, start, ...args)
+    .bind(actorId, actorId, diagramId, start, ...args)
     .all<{ id: string; assignee_id: number | null; assignee_name: string | null; secondary_json: string }>();
   const count = await db
     .prepare(
@@ -45,12 +72,12 @@ export async function diagramLinks(
       COUNT(DISTINCT CASE WHEN s.is_closed=0 THEN i.id END) AS open,
       COUNT(DISTINCT CASE WHEN s.is_closed IS NULL THEN i.id END) AS unknown
      FROM diagram_issue_links l JOIN issues i ON l.issue_id=i.id
-       JOIN projects p ON p.id=i.project_id AND p.archived=0 AND p.importing=0
+       ${linkScope}
        LEFT JOIN statuses s ON s.id=i.status_id AND s.project_id=i.project_id
-     WHERE l.diagram_id=? AND i.project_id=?
+     WHERE l.diagram_id=?
        AND ${filters}`
     )
-    .bind(diagramId, projectId, ...args)
+    .bind(actorId, actorId, diagramId, ...args)
     .first();
   const items = rs.results.slice(0, 100).map(({ secondary_json, ...row }) => {
     const assignees: { id: number; name: string }[] = JSON.parse(secondary_json);
@@ -66,23 +93,26 @@ export async function linkDiagramIssue(
   actor: AuthUser,
   input: { anchor: string; issue_id: number; role: string }
 ): Promise<{ id: string; created: boolean } | null> {
-  const [access, issue] = await Promise.all([diagramAccess(db, diagramId, actor.id), getIssueByKeyOrId(db, input.issue_id)]);
-  if (!access?.canEdit || access.archived_at || access.project_id === null || access.project_id !== issue?.project_id) return null;
-  const role = await projectRole(db, actor, issue.project_id);
-  if (!role || isGuestRole(actor, role) || !roles.includes(input.role as LinkRole)) return null;
-  const anchor = await db.prepare('SELECT 1 FROM diagram_anchors WHERE diagram_id=? AND id=?').bind(diagramId, input.anchor).first();
-  if (!anchor) return null;
+  if (!roles.includes(input.role as LinkRole)) return null;
   const id = 'l_' + crypto.randomUUID();
-  await db
+  const insert = db
     .prepare(
-      'INSERT INTO diagram_issue_links(id,diagram_id,anchor_id,issue_id,role,created_by) VALUES(?,?,?,?,?,?) ON CONFLICT(diagram_id,anchor_id,issue_id,role) DO NOTHING'
+      `INSERT INTO diagram_issue_links(id,diagram_id,anchor_id,issue_id,role,created_by)
+     SELECT ?,scope.diagram_id,anchor.id,i.id,?,?
+     FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
+     JOIN diagram_anchors anchor ON anchor.diagram_id=scope.diagram_id AND anchor.id=?
+     WHERE scope.diagram_id=? AND i.id=? AND scope.role IN ('owner','editor')
+     ON CONFLICT(diagram_id,anchor_id,issue_id,role) DO NOTHING`
     )
-    .bind(id, diagramId, input.anchor, input.issue_id, input.role, actor.id)
-    .run();
-  const row = await db
-    .prepare('SELECT id FROM diagram_issue_links WHERE diagram_id=? AND anchor_id=? AND issue_id=? AND role=?')
-    .bind(diagramId, input.anchor, input.issue_id, input.role)
-    .first<{ id: string }>();
+    .bind(id, input.role, actor.id, actor.id, actor.id, input.anchor, diagramId, input.issue_id);
+  const read = db
+    .prepare(
+      `SELECT l.id FROM diagram_issue_links l JOIN issues i ON i.id=l.issue_id ${linkScope}
+     WHERE l.diagram_id=? AND l.anchor_id=? AND l.issue_id=? AND l.role=? AND scope.role IN ('owner','editor')`
+    )
+    .bind(actor.id, actor.id, diagramId, input.anchor, input.issue_id, input.role);
+  const [, result] = await db.batch<{ id: string }>([insert, read]);
+  const row = result.results.at(0);
   return row ? { id: row.id, created: row.id === id } : null;
 }
 
@@ -97,8 +127,11 @@ export async function readIssueDiagrams(db: D1Database, issueId: number, actor: 
     .bind(issueId, issueId)
     .all<{ diagram_id: string; anchor_id: string | null }>();
   const explicit = await db
-    .prepare('SELECT diagram_id, anchor_id, id, role FROM diagram_issue_links WHERE issue_id=? ORDER BY id LIMIT 100')
-    .bind(issueId)
+    .prepare(
+      `SELECT l.diagram_id,l.anchor_id,l.id,l.role FROM diagram_issue_links l
+      JOIN issues i ON i.id=l.issue_id ${linkScope} WHERE l.issue_id=? ORDER BY l.id LIMIT 100`
+    )
+    .bind(actor.id, actor.id, issueId)
     .all<{ diagram_id: string; anchor_id: string }>();
   const allow = new Map<string, string>();
   const checked = new Set<string>();

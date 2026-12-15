@@ -15,8 +15,7 @@ export const GET = defineHandler(async (c) => {
   const id = rawParam(c, 'id');
   const access = await diagramAccess(env.DB, id, user.id);
   if (!access || access.archived_at) return error('図が見つかりません', 404);
-  if (access.project_id == null) return json({ items: [], counts: { total: 0, closed: 0, open: 0, unknown: 0 } });
-  return json(await diagramLinks(env.DB, id, access.project_id, url.searchParams), 200, { 'Cache-Control': 'private, no-store' });
+  return json(await diagramLinks(env.DB, id, user.id, url.searchParams), 200, { 'Cache-Control': 'private, no-store' });
 });
 
 export const POST = defineHandler((c) => diagramRoute(c, requireAuth(c.get('currentUser')), fromDiagram));
