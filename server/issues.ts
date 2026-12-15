@@ -284,6 +284,11 @@ export type IssueConflictSnapshot = IssueRow &
     issue_type_name: string | null;
     assignee_name: string | null;
     updated_by_name: string | null;
+    // The ball holder lives in issue_ball_holders, not on the issue row; the
+    // conflict dialog shows it, so the snapshot must carry the current one
+    // instead of letting the client read a missing value as "unset".
+    ball_holder_id: number | null;
+    ball_holder_name: string | null;
   };
 
 async function loadIssueConflictSnapshot(db: D1Database, issueId: number, fallback: IssueRow): Promise<IssueConflictSnapshot> {
@@ -294,12 +299,16 @@ async function loadIssueConflictSnapshot(db: D1Database, issueId: number, fallba
               it.name as issue_type_name,
               u.name as assignee_name,
               uu.name as updated_by_name,
+              ib.user_id as ball_holder_id,
+              bu.name as ball_holder_name,
               ${CATEGORIES_JSON_COLUMN}
        FROM issues i
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
        LEFT JOIN users u ON u.id = i.assignee_id
        LEFT JOIN users uu ON uu.id = i.updated_by
+       LEFT JOIN issue_ball_holders ib ON ib.issue_id = i.id
+       LEFT JOIN users bu ON bu.id = ib.user_id
        WHERE i.id = ?`
     )
     .bind(issueId)
@@ -309,10 +318,20 @@ async function loadIssueConflictSnapshot(db: D1Database, issueId: number, fallba
         issue_type_name: string | null;
         assignee_name: string | null;
         updated_by_name: string | null;
+        ball_holder_id: number | null;
+        ball_holder_name: string | null;
         categories_json?: string | null;
       }
     >();
-  const base = row ?? { ...fallback, status_name: null, issue_type_name: null, assignee_name: null, updated_by_name: null };
+  const base = row ?? {
+    ...fallback,
+    status_name: null,
+    issue_type_name: null,
+    assignee_name: null,
+    updated_by_name: null,
+    ball_holder_id: null,
+    ball_holder_name: null,
+  };
   return {
     ...attachCategories([base], [])[0],
     custom_fields: safeJsonParse(base.custom_fields_json, {}),
