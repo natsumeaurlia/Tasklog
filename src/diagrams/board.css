@@ -270,15 +270,49 @@ span.diagram-destination {
 }
 [data-layout='grid'] .diagram-row-info {
   grid-area: 2/1;
-  padding-right: 69px;
 }
-[data-layout='grid'] .diagram-list-row .btn {
-  position: absolute;
-  top: 176px;
-  right: 12px;
+.diagram-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.diagram-row-actions:empty {
+  display: none;
+}
+.diagram-row-actions .btn {
   font-size: 12px;
-  padding-inline: 8px;
-  height: 31px;
+  padding-inline: 10px;
+  height: 32px;
+}
+.diagram-row-actions [data-archive] {
+  color: var(--text-secondary);
+}
+.diagram-row-actions [data-archive]:hover {
+  color: var(--danger);
+  border-color: currentColor;
+}
+[data-layout='grid'] .diagram-row-actions {
+  margin-top: 5px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-light);
+}
+.diagram-board [data-trash-hint] {
+  margin-top: 10px;
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+.diagram-removal {
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.7;
+}
+.diagram-removal .diagrams-bar {
+  justify-content: flex-end;
+  margin-top: 20px;
+}
+.diagram-removal [role='alert'] {
+  color: var(--danger);
 }
 [data-layout='grid'] .diagram-row-update {
   flex-direction: row-reverse;
@@ -308,6 +342,10 @@ span.diagram-destination {
   }
   [data-layout='rows'] .diagram-row-update {
     order: 1;
+    width: 100%;
+  }
+  [data-layout='rows'] .diagram-row-actions {
+    order: 2;
     width: 100%;
   }
   .diagram-open {

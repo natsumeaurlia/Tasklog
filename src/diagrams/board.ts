@@ -1,6 +1,7 @@
-import { esc, formatDateTime, state } from '../api.ts';
+import { api, esc, formatDateTime, state, toast } from '../api.ts';
 import { icon } from '../icons.ts';
-import type { DiagramInfo } from './client.ts';
+import { diagramsPath, type DiagramInfo } from './client.ts';
+import { openDiagramPanel } from './dialog.ts';
 import { diagramTemplates } from '../../spec/diagrams/templates.ts';
 import { templateCard } from './template-library.ts';
 import './board.css';
@@ -37,7 +38,7 @@ export function diagramBoard(project?: { id: number; name: string }): string {
       <nav aria-label="図の絞り込み">
         <button type="button" data-scope="all" aria-pressed="true">${icon('grid')}すべての図</button>
         <button type="button" data-scope="mine" aria-pressed="false">${icon('user')}自分の図</button>
-        <button type="button" data-scope="archived" aria-pressed="false">${icon('package')}アーカイブ</button>
+        <button type="button" data-scope="archived" aria-pressed="false">${icon('trash')}ゴミ箱</button>
       </nav>
       ${
         project || !state.projects.length
@@ -59,6 +60,7 @@ export function diagramBoard(project?: { id: number; name: string }): string {
         <header class="diagram-library"><h2 data-scope-title>すべての図</h2>
           ${project ? '' : '<details class="diagram-menu" data-diagram-updates><summary class="btn">' + icon('bell') + '購読中の更新</summary><div class="diagram-menu-panel" data-update-list aria-live="polite"></div></details>'}
         </header>
+        <p data-trash-hint hidden>削除した図と、以前アーカイブした図が入ります。復元すると元の保存先で再び開けます。</p>
         <form class="diagram-filters">
           <label class="diagram-search">${icon('search')}<input class="form-control" aria-label="図の名前で検索" name="q" type="search" placeholder="図の名前で検索" maxlength="120"></label>
           <button class="btn" type="submit">検索</button>
@@ -81,6 +83,7 @@ export function diagramRow(item: DiagramInfo, href: string): HTMLElement {
   row.className = 'diagram-list-row';
   if (item.head && !item.archived_at) row.dataset.tasklogDiagramSrc = href + '?view=embed&rev=' + item.head;
   const canEdit = item.can_edit && !item.archived_at && item.format === 'scene';
+  const archiveAction = item.archived_at ? '復元' : '削除';
   row.innerHTML = `<a class="diagram-open" href="${esc(href)}" data-nav="${esc(href)}" aria-label="${esc(item.title)}">
     ${icon('diagram', 28)}
     <span class="diagram-row-info"><strong>${esc(item.title)}</strong>
@@ -88,7 +91,10 @@ export function diagramRow(item: DiagramInfo, href: string): HTMLElement {
     </span></a>
     <span class="diagram-row-update">${item.write_mode === 'room' ? '<span>' + icon('users', 14) + '共同編集</span>' : ''}
       <time datetime="${esc(item.updated_at)}">${esc(formatDateTime(item.updated_at).slice(0, 16))} 更新</time></span>
-    ${canEdit ? `<a class="btn" href="${esc(href)}/edit" data-nav="${esc(href)}/edit" aria-label="${esc(item.title)}を編集">${icon('edit', 14)}編集</a>` : ''}`;
+    <div class="diagram-row-actions" ${canEdit || item.can_manage ? '' : 'hidden'}>
+    ${canEdit ? `<a class="btn" href="${esc(href)}/edit" data-nav="${esc(href)}/edit" aria-label="${esc(item.title)}を編集">${icon('edit', 14)}編集</a>` : ''}
+    ${item.can_manage ? `<button type="button" class="btn" data-archive aria-label="${esc(item.title)}を${archiveAction}">${icon(item.archived_at ? 'undo' : 'trash', 14)}${archiveAction}</button>` : ''}
+    </div>`;
   return row;
 }
 
@@ -118,4 +124,62 @@ export function dismissDiagramMenus(host: HTMLElement, signal: AbortSignal): voi
     document.addEventListener('pointerdown', outside, { signal });
     document.addEventListener('focusin', outside, { signal });
   }
+}
+
+export function confirmDiagramRemoval(item: DiagramInfo, signal: AbortSignal, onChanged: () => void) {
+  const removing = !item.archived_at;
+  const shared = item.kind === 'project' || item.kind === 'team';
+  const verb = removing ? '削除' : '復元';
+  const note = removing
+    ? (shared ? '共有相手もこの図を開けなくなります。' : '') + '後から「ゴミ箱」で復元できます。'
+    : shared
+      ? '元の共有先で再び閲覧できるようになります。'
+      : '元の保存先に戻します。';
+  openDiagramPanel('図を' + verb + 'しますか？', signal, (panel, close, dialog) => {
+    panel.innerHTML = `<div class="diagram-removal"><strong>${esc(item.title)}</strong>
+      <p>${note}</p><p role="alert" hidden></p>
+      <div class="diagrams-bar"><button type="button" class="btn" data-cancel>キャンセル</button>
+      <button type="button" class="btn ${removing ? 'btn-danger' : 'btn-primary'}" data-confirm>${icon(removing ? 'trash' : 'undo')}${removing ? 'ゴミ箱に移動' : '復元する'}</button></div></div>`;
+    const cancel = panel.querySelector<HTMLButtonElement>('[data-cancel]')!;
+    const confirm = panel.querySelector<HTMLButtonElement>('[data-confirm]')!;
+    const error = panel.querySelector<HTMLElement>('[role=alert]')!;
+    cancel.onclick = close;
+    cancel.focus();
+    const request = crypto.randomUUID();
+    const leftPage = () => signal.aborted;
+    confirm.onclick = async () => {
+      if (confirm.disabled || leftPage()) return;
+      error.hidden = true;
+      cancel.disabled = confirm.disabled = true;
+      confirm.textContent = verb + '中…';
+      try {
+        await api(diagramsPath(item.id), {
+          method: 'PATCH',
+          headers: { 'Idempotency-Key': request },
+          body: { archived: removing, expected_updated_at: item.updated_at, base_rev: item.head, epoch: item.epoch },
+        });
+        if (signal.aborted) return;
+        if (dialog.isConnected && dialog.open) close();
+        toast(removing ? '図をゴミ箱に移動しました' : '図を復元しました');
+        onChanged();
+      } catch (err) {
+        if (signal.aborted) return;
+        const conflict = err instanceof Error && 'status' in err && err.status === 409;
+        const message = conflict
+          ? '図が更新されました。再読み込みしてからもう一度お試しください。'
+          : err instanceof Error
+            ? err.message
+            : '図を' + verb + 'できませんでした。';
+        if (!dialog.isConnected || !dialog.open) {
+          toast(message, 'error');
+          return;
+        }
+        error.textContent = message;
+        error.hidden = false;
+        cancel.disabled = false;
+        confirm.disabled = conflict;
+        confirm.textContent = removing ? 'ゴミ箱に移動' : '復元する';
+      }
+    };
+  });
 }

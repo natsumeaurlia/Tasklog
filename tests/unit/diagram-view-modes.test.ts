@@ -39,12 +39,23 @@ async function withViewer(
     get: (selector: string) => Win['document']['body'];
     click: (selector: string) => void;
   }) => Promise<void>,
-  edit = true
+  edit = true,
+  kind: 'personal' | 'project' = 'project'
 ) {
   const domOptions = { url: 'https://tasklog.example/diagrams/d_x', pretendToBeVisual: true };
-  const { window } = new JSDOM('<main></main>', domOptions);
+  const { window } = new JSDOM('<main></main><div id="modal-root"></div>', domOptions);
   const { document } = window;
   const main = document.querySelector('main')!;
+  Object.assign(window.HTMLDialogElement.prototype, {
+    showModal(this: { open: boolean }) {
+      this.open = true;
+    },
+    close(this: { open: boolean; dispatchEvent(event: unknown): void }) {
+      this.open = false;
+      this.dispatchEvent(new window.Event('close'));
+    },
+  });
+  Object.assign(window.HTMLCanvasElement.prototype, { getContext: () => null });
   const calls: Request[] = [];
   const replacement = {
     window,
@@ -52,18 +63,20 @@ async function withViewer(
     location: window.location,
     history: window.history,
     AbortController: window.AbortController,
+    HTMLDialogElement: window.HTMLDialogElement,
+    MutationObserver: window.MutationObserver,
     CustomEvent: window.CustomEvent,
     FormData: window.FormData,
     fetch: async (path: string, options?: { method?: string; body?: string }) => {
       const request = { path, method: options?.method ?? 'GET', body: options?.body ? JSON.parse(options.body) : undefined };
       calls.push(request);
       const match = /^\/api\/diagrams\/(d_\w+)(?:\?rev=(\d+))?$/.exec(path);
-      if (match) {
+      if (match && request.method === 'GET') {
         const id = match[1],
           rev = Number(match[2] || 5);
         const base = '/api/diagrams/' + id + '/revisions/' + rev + '/blobs/';
         return Response.json({
-          diagram: { id, head: 5, epoch: 2, kind: 'project', title: '受付フロー', format: 'scene' },
+          diagram: { id, head: 5, epoch: 2, kind, title: '受付フロー', format: 'scene' },
           revision: { rev, manifest_url: edit ? base + 'manifest' : undefined, source_url: edit ? base + 'original' : undefined },
           capabilities: { can_edit: edit, can_comment: true, can_manage: false, can_read_source: edit },
           pages: ['p_a', 'p_b'].map((page_id) => ({
@@ -92,10 +105,10 @@ async function withViewer(
       state.user = { id: user };
       window.history.replaceState({}, '', '/diagrams/' + id + query);
       dispose = renderDiagrams(main, { id, realtime: false });
-      await until(() => main.querySelector('[data-mode][aria-pressed=true]'));
+      await until(() => main.querySelector(id ? '[data-mode][aria-pressed=true]' : '.diagram-list article'));
     };
     function get(selector: string) {
-      const element = main.querySelector(selector);
+      const element = document.querySelector(selector);
       assert.ok(element instanceof window.HTMLElement, 'Missing ' + selector + ': ' + main.textContent);
       return element;
     }
@@ -117,7 +130,7 @@ describe('diagram view modes through renderDiagrams', () => {
       () => ({ items: [], messages: [] }),
       async ({ window, calls, show, get, click }) => {
         await show();
-        assert.equal(get('[data-mode][aria-pressed=true]').textContent, '図のみ');
+        assert.equal(get('[data-mode][aria-pressed=true]').getAttribute('aria-label'), '図のみ');
         assert.deepEqual(
           calls.map((r) => r.path),
           ['/api/diagrams/d_x']
@@ -135,7 +148,7 @@ describe('diagram view modes through renderDiagrams', () => {
         for (const query of ['', '?mode=invalid', '?mode=links&mode=review', '?mode=toString']) {
           await show(query);
           await until(() => window.document.querySelector('input[name=due]'));
-          assert.equal(get('[data-mode][aria-pressed=true]').textContent, '進捗');
+          assert.equal(get('[data-mode][aria-pressed=true]').getAttribute('aria-label'), '課題の進捗');
           assert.ok(!window.document.querySelector('input[name=due]:checked'));
         }
         for (const query of ['?rev=2', '?rev=5']) {
@@ -150,6 +163,117 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.ok(get('[data-inspector]').textContent?.includes('現在'));
         assert.ok(!get('[data-inspector]').textContent?.includes('0/0'));
         assert.ok(calls.every((r) => r.method === 'GET'));
+      }
+    );
+  });
+
+  it('compares the selected revision in a dialog and preserves the review draft when returning to the history', async () => {
+    const version = (rev: number) => ({ rev, purpose: rev === 5 ? 'manual' : 'auto', created_at: '2026-01-01 10:11:12' });
+    await withViewer(
+      ({ path }) => {
+        if (path.endsWith('/revisions')) return { items: [version(5), version(4)], next_before: 4 };
+        if (path.endsWith('/revisions?before=4')) return { items: [version(3), version(2)] };
+        return { items: [], messages: [] };
+      },
+      async ({ window, show, get, click, calls }) => {
+        await show('?mode=review&rev=2');
+        const doc = window.document;
+        await until(() => doc.querySelector('[data-new-thread] textarea'));
+        const input = doc.querySelector('textarea')!;
+        input.value = '変更箇所を確認中';
+        click('[data-changes]');
+        await until(() => doc.querySelectorAll('dialog[open] [data-result] figure').length === 2);
+        assert.match(get('[data-comparison]').textContent ?? '', /第2版.*第5版（最新版）/s);
+        assert.ok(!doc.querySelector('main [data-history-panel]'));
+        assert.ok(!doc.querySelector('[data-restore]'));
+        click('[data-back]');
+        assert.ok(!get('[data-history-panel]').hidden && get('[data-comparison]').hidden);
+        assert.match(get('[data-history-panel]').textContent ?? '', /手動保存.*自動保存/s);
+        click('[data-older]');
+        await until(() => doc.querySelectorAll('dialog li').length === 4);
+        assert.ok(get('[data-older]').hidden);
+        click('[data-compare="3"]');
+        await until(() => get('[data-result]').textContent?.includes('第3版'));
+        click('#modal-close-btn');
+        assert.equal(doc.querySelector('[data-new-thread] textarea'), input);
+        assert.equal(input.value, '変更箇所を確認中');
+        assert.ok(!calls.some((r) => r.path.includes('/blobs/')));
+        click('[data-history]');
+        assert.ok(doc.querySelector('dialog[open]'));
+        await show('?mode=diagram');
+        assert.equal(doc.querySelector('dialog'), null);
+      },
+      false
+    );
+  });
+
+  it('keeps task progress out of personal diagrams and explains which actions are available', async () => {
+    await withViewer(
+      () => ({ items: [], messages: [] }),
+      async ({ window, show, get, click, calls }) => {
+        await show('?mode=progress');
+        await until(() => calls.some((r) => r.path.endsWith('/backlinks')));
+        assert.ok(!window.document.querySelector('[data-mode=progress], [data-public-crops], [data-votes]'));
+        assert.equal(get('[data-mode][aria-pressed=true]').getAttribute('aria-label'), '参照元');
+        assert.match(get('[data-inspector]').textContent ?? '', /プロジェクトに保存した図/);
+        assert.ok(!calls.some((r) => r.path.endsWith('/issues')));
+        click('[data-view-help]');
+        assert.match(get('dialog[open]').textContent ?? '', /変更履歴.*更新を購読.*レビュー/s);
+        click('#modal-close-btn');
+        click('[data-review]');
+        assert.equal(get('[data-selection]').textContent, '図全体');
+        assert.ok(get('[data-reset]').hidden);
+        assert.doesNotMatch(get('[data-selection-hint]').textContent ?? '', /右側|左側/);
+      },
+      true,
+      'personal'
+    );
+  });
+
+  it('offers deletion only to managers, confirms the diagram and restores the same version from the trash', async () => {
+    const item = {
+      id: 'd_x',
+      kind: 'project',
+      format: 'scene',
+      title: '申請図',
+      head: 5,
+      epoch: 2,
+      updated_at: '2026-02-03 04:05:06',
+      can_manage: true,
+    };
+    const other = { ...item, id: 'd_y', title: '閲覧用', can_manage: false };
+    await withViewer(
+      ({ path }) => {
+        if (path === '/api/diagrams?') return { items: [item, other] };
+        if (path === '/api/diagrams?archived=1') return { items: [{ ...item, archived_at: item.updated_at, epoch: 3 }] };
+      },
+      async ({ window, show, get, click, calls }) => {
+        const doc = window.document;
+        await show('', 7, '');
+        assert.equal(doc.querySelectorAll('[data-archive]').length, 1);
+        click('[aria-label="申請図を削除"]');
+        assert.match(get('dialog[open]').textContent ?? '', /申請図.*共有相手.*ゴミ箱/s);
+        click('[data-cancel]');
+        assert.ok(!calls.some((r) => r.method === 'PATCH'));
+        click('button[data-layout=rows]');
+        click('[data-archive]');
+        click('[data-confirm]');
+        await until(() => doc.querySelectorAll('.diagram-list article').length === 1);
+        assert.equal(get('article strong').textContent, '閲覧用');
+        click('[data-scope=archived]');
+        await until(() => doc.querySelector('[aria-label="申請図を復元"]'));
+        assert.equal(get('[data-trash-hint]').hidden, false);
+        click('[data-archive]');
+        click('[data-confirm]');
+        await until(() => calls.filter((r) => r.method === 'PATCH').length === 2);
+        assert.deepEqual(
+          calls.filter((r) => r.method === 'PATCH'),
+          [true, false].map((archived, index) => ({
+            method: 'PATCH',
+            path: '/api/diagrams/d_x',
+            body: { archived, expected_updated_at: item.updated_at, base_rev: 5, epoch: 2 + index },
+          }))
+        );
       }
     );
   });
@@ -174,6 +298,8 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.equal(window.document.querySelectorAll('.diagram-issue-list li').length, 4);
         assert.equal(get('[data-pin=a_1]').textContent, '現在 · 未完了2/3');
         assert.equal(get('[data-pin=a_1]').style.left, '35%');
+        assert.ok(!get('[data-pin=a_3]').textContent?.includes('担当者'));
+        assert.match(get('[data-pin=a_3]').getAttribute('aria-label') ?? '', /DEMO-1.*担当者7/);
         const requests = calls.length;
         assert.match(rows(), /配布済み/);
         assert.match(rows(), /担当者7/);
@@ -258,6 +384,8 @@ describe('diagram view modes through renderDiagrams', () => {
         assert.ok(!calls.some((r) => r.path.endsWith('/backlinks')));
         click('[data-pin]');
         assert.equal(window.document.activeElement?.tagName, 'LI');
+        assert.equal(get('li .diagram-pin-key[data-active]').textContent, get('[data-pin]').dataset.marker);
+        assert.equal(window.document.querySelectorAll('li .diagram-pin-key[data-active]').length, 2);
         assert.equal(new URLSearchParams(window.location.search).get('anchor'), 'a_1');
         assert.equal(get('[data-diagram-focus]').style.left, '25%');
         const input = window.document.querySelector('input[name=key]')!;

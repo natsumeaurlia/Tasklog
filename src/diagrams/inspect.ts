@@ -1,4 +1,4 @@
-import { api, esc, state, toast } from '../api.ts';
+import { api, esc, icon, state, toast } from '../api.ts';
 import { diagramsPath, type DiagramDetail } from './client.ts';
 import { canLink, type DisplayOption, type InspectorContext } from './view-modes.ts';
 
@@ -99,6 +99,7 @@ function optionBar(host: HTMLElement, ctx: InspectorContext, fields: [DisplayOpt
     bar.append(control);
   }
   host.append(bar);
+  return bar;
 }
 
 function sourcePath(item: Source) {
@@ -173,21 +174,34 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     const canEdit = !progress && !ctx.pinned && canLink(detail);
     let rows: Item[] = [];
     host.innerHTML = progress
-      ? `<h2>現在の進捗</h2>${ctx.pinned ? '<p>図は版' + revision.rev + '、課題の情報は現在のものです。</p>' : ''}`
-      : '<h2>関連課題</h2>';
+      ? `<h2>関連課題の進捗</h2><p class="diagram-panel-note">${ctx.pinned ? '図は版' + revision.rev + '、課題の情報は現在のものです。' : '図に結び付いた課題の、現在の状況を表示します。'}</p>`
+      : '';
+    const settings = document.createElement('div');
     if (progress) {
+      settings.className = 'diagram-progress-options';
+      settings.innerHTML = '<strong>表示項目</strong>';
       optionBar(
-        host,
+        settings,
         ctx,
         [
           ['assignee', '担当者'],
           ['due', '期限'],
-          ['status', '状態名'],
+          ['status', '状態'],
+        ],
+        draw
+      );
+      settings.insertAdjacentHTML('beforeend', '<strong>絞り込み</strong>');
+      optionBar(
+        settings,
+        ctx,
+        [
           ['open', '未完了のみ'],
           ['mine', '自分の課題'],
         ],
         draw
       );
+      settings.hidden = true;
+      host.append(settings);
     }
     const summary = document.createElement('p');
     summary.setAttribute('role', 'status');
@@ -196,9 +210,18 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     const refresh = document.createElement('button');
     refresh.type = 'button';
     refresh.className = 'btn btn-sm';
-    refresh.textContent = '課題を更新';
+    refresh.textContent = '再読み込み';
     refresh.onclick = () => void reload();
-    host.append(summary, refresh, list);
+    const row = document.createElement('div');
+    row.className = 'diagram-panel-heading';
+    row.append(summary, refresh);
+    const link = document.createElement('button');
+    link.type = 'button';
+    link.className = 'btn';
+    link.textContent = '「関連課題」を開く';
+    link.hidden = true;
+    link.onclick = () => ctx.showLinks();
+    host.append(row, link, list);
     function draw() {
       const filtered = progress
         ? rows.filter(
@@ -209,6 +232,9 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
         : rows;
       const shown = progress ? unique(filtered) : filtered;
       const all = unique(rows);
+      settings.hidden = !all.length;
+      link.hidden = !!all.length || !progress || ctx.pinned || !canLink(detail);
+      list.hidden = !all.length;
       const selection = progress && (options.open || options.mine) ? ' · 表示 ' + shown.length + '件' : '';
       summary.textContent = !all.length
         ? 'まだ関連課題はありません'
@@ -224,7 +250,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           button.type = 'button';
           button.className = 'btn btn-sm';
           button.dataset.remove = item.id;
-          button.textContent = '解除';
+          button.textContent = '関連を解除';
           button.onclick = () => {
             button.disabled = move.disabled = true;
             void write('/links/' + encodeURIComponent(item.id), 'DELETE')
@@ -277,8 +303,12 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
           const label = progress
             ? '現在 · ' + (issues.length > 1 ? counts(issues) : [first.issue_key, extras(first, ctx)].filter(Boolean).join(' · '))
             : first.issue_key + (issues.length > 1 ? ' ほか' + (issues.length - 1) + '件' : '');
-          const row = targets.get(progress ? first.issue_id : first.id)!;
-          return { anchor, label, row, relatedRows: progress ? undefined : linked.map((item) => targets.get(item.id)!) };
+          const caption =
+            progress && issues.length === 1
+              ? [first.issue_key, options.status && (first.status_name || '状態不明')].filter(Boolean).join(' · ')
+              : label;
+          const relatedRows = linked.map((item) => targets.get(progress ? item.issue_id : item.id)!);
+          return { anchor, label, caption, row: relatedRows[0], relatedRows };
         })
       );
     }
@@ -306,7 +336,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     if (canEdit) {
       host.insertAdjacentHTML(
         'beforeend',
-        '<form data-link-form class="diagrams-bar"><label>課題キー <input class="form-control" name="key" placeholder="例：TASK-123" required maxlength="96"></label><button type="submit" class="btn">既存課題を関連づける</button></form><form data-new-issue class="diagrams-bar"><label>課題の件名 <input class="form-control" name="summary" placeholder="例：申請フローを確認する" required maxlength="200"></label><button type="submit" class="btn">図から課題を作成</button></form>'
+        '<form data-link-form class="diagrams-bar"><label>課題キー <input class="form-control" name="key" placeholder="例：TASK-123" required maxlength="96"></label><button type="submit" class="btn">既存の課題を関連付ける</button></form><form data-new-issue class="diagrams-bar"><label>課題の件名 <input class="form-control" name="summary" placeholder="例：申請フローを確認する" required maxlength="200"></label><button type="submit" class="btn">新しい課題を作成</button></form>'
       );
       formAction(
         host.querySelector<HTMLFormElement>('[data-link-form]'),
@@ -353,16 +383,23 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   const result: { items: Review[]; messages: ReviewMessage[] } = await api(url('/threads'));
   if (!active()) return;
   const reviews = result.items.filter((thread) => thread.rev <= revision.rev);
-  host.innerHTML = '<h2>レビュー</h2><button type="button" class="btn btn-sm" data-changes>版の変更箇所を見る</button>';
-  host.querySelector<HTMLButtonElement>('[data-changes]')!.onclick = () => ctx.compare();
-  optionBar(host, ctx, [['unresolved', '未解決のみ']], drawReviews);
+  host.innerHTML = capabilities.can_comment
+    ? `<form data-new-thread>
+      <label>指摘内容<textarea class="form-control" name="body" rows="3" placeholder="例：この分岐に差し戻しの手順を追加してください" required maxlength="10000"></textarea></label>
+      <button class="btn btn-primary" type="submit">${icon('comment', 15)}第${revision.rev}版に指摘を追加</button>
+      </form>`
+    : '';
+  const heading = document.createElement('div');
+  heading.className = 'diagram-panel-heading diagram-review-count';
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
-  host.append(status);
+  heading.append(status);
+  if (reviews.length) optionBar(heading, ctx, [['unresolved', '未解決のみ']], drawReviews);
+  host.append(heading);
   const articles = document.createElement('div');
   articles.innerHTML = reviews
     .map(
-      (item) => `<article class="diagram-review-entry"><header>版${esc(item.rev)} · ${item.resolved_at ? '解決済み' : '未解決'}</header>
+      (item) => `<article class="diagram-review-entry"><header>第${esc(item.rev)}版 · ${item.resolved_at ? '解決済み' : '未解決'}</header>
        ${result.messages
          .filter((m) => m.thread_id === item.id)
          .reverse()
@@ -392,22 +429,18 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
       }
     });
     status.textContent =
-      (shown.length ? '指摘 ' + shown.length + '件' : '表示する指摘はありません。') +
+      (shown.length ? '指摘 ' + shown.length + '件' : reviews.length ? '未解決の指摘はありません。' : 'まだ指摘はありません。') +
       (result.items.length === 100 || result.messages.length === 500 ? '（最新100件・メッセージ500件まで）' : '');
     ctx.pins(
       perAnchor(shown).map(([anchor, threads]) => ({
         anchor,
         label: '指摘 ' + threads.length + '件 · 未解決 ' + threads.filter((t) => !t.resolved_at).length,
         row: targets.get(threads[0].id)!,
+        relatedRows: threads.map((thread) => targets.get(thread.id)!),
       }))
     );
   }
   drawReviews();
-  if (capabilities.can_comment)
-    host.insertAdjacentHTML(
-      'beforeend',
-      '<form data-new-thread class="diagrams-bar"><label>指摘 <textarea class="form-control" name="body" rows="3" placeholder="修正したい箇所や理由を入力" required maxlength="10000"></textarea></label><button class="btn">この版に指摘を追加</button></form>'
-    );
   for (const button of host.querySelectorAll<HTMLButtonElement>('[data-thread]')) {
     button.onclick = () => {
       button.disabled = true;

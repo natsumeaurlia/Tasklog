@@ -1,4 +1,5 @@
 import './css/notifications.css';
+import { recoverRouteAsset } from './route-assets.ts';
 import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
@@ -1724,8 +1725,9 @@ async function route() {
     navigate('/');
   } catch (err) {
     if (seq !== navSeq) return;
-    toast((err as ApiError).message || 'ページの読み込みに失敗しました', 'error');
     const content = appEl.querySelector<HTMLElement>('#page-content') || appEl;
+    if (recoverRouteAsset(err, content)) return;
+    toast((err as ApiError).message || 'ページの読み込みに失敗しました', 'error');
     content.innerHTML = `<div class="card"><div class="empty-state">${esc((err as ApiError).message)}</div></div>`;
   }
 }

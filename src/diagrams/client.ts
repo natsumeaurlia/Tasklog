@@ -17,6 +17,7 @@ export interface DiagramInfo {
   updated_at: string;
   archived_at?: string | null;
   can_edit?: boolean;
+  can_manage?: boolean;
 }
 
 export interface PreviewPage {
