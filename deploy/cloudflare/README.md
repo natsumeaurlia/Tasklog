@@ -11,24 +11,39 @@
 
 ## 更新する
 
-コピー先の `package.json` で `tasklog-cli` のバージョンを固定しています。Workers Builds の自動デプロイが有効な場合、本番ブランチへの反映で更新が始まります。
+コピー先の `package.json` で `tasklog-cli` のバージョンを固定しています。Workers Builds は本番ブランチへの反映でデプロイを始め、CLI の保守ロックを確認しません。**同じ Worker と D1 を複数の方法で同時に更新しないでください。**
+
+### 更新前の準備
 
 1. [リリースノート](https://github.com/natsumeaurlia/Tasklog/releases) と [テンプレートの変更履歴](https://github.com/natsumeaurlia/Tasklog/commits/main/deploy/cloudflare) を確認します。
-2. 利用者や外部連携の書き込みを止め、Worker の **Settings → Triggers** で [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) を記録して削除します。反映（最大 15 分）と実行中の処理の終了を待ち、D1 と対応する R2 のファイルを同じ時点で保全します。D1 の復元だけでは、削除したファイルは戻りません。
-3. **公開時に定期処理が再開してよい場合**は、コピー先の固定版を更新します。Worker 名、D1 の ID、R2 のバケット名は引き継ぎます。`npm run deploy` は配布版の Cron を再設定するため、動作確認前に書き込みや外部通知が発生することがあります。確認まで Cron を止めておく場合は、代わりに下記の CLI 手順で更新します。
-4. 稼働版と添付の読み出しを確認し、利用者や外部連携の書き込みを再開します。
+2. 本番ブランチへの反映、手動ビルド、CLI の新規実行を止めます。Workers Builds に接続中なら、対象 Worker のビルド設定を控え、[Settings → Builds → Disconnect](https://developers.cloudflare.com/workers/ci-cd/builds/#disconnecting-builds) で自動デプロイを停止します。待機中・実行中のビルドと CLI がすべて終了するまで待ちます。
+3. ワンクリック更新を設定している場合は、[更新申請を止めて無効化](https://github.com/natsumeaurlia/Tasklog/blob/main/docs/updates.md#無効にする)します。本体の Cron を止めても更新専用 Worker は動くため、申請の処理完了、更新専用 Worker の Cron 停止、専用トークンの失効まで確認します。
+4. D1 コンソールで `SELECT owner FROM update_maintenance` を実行します。ロックが残っている場合は[中断した作業を確認](https://github.com/natsumeaurlia/Tasklog/blob/main/docs/updates.md#手動で配備し直したとき)し、結果が 0 行になるまで進みません。
+5. 利用者や外部連携の書き込みを止め、本体の **Settings → Triggers** で [Cron Triggers](https://developers.cloudflare.com/workers/configuration/cron-triggers/) を記録して削除します。反映（最大 15 分）と実行中の処理の終了を待ち、D1 と対応する R2 のファイルを同じ時点で保全します。D1 の復元だけでは、削除したファイルは戻りません。
 
-### CLI と切り替える場合
+### Workers Builds で更新する
 
-同じ Worker と D1 を更新する方法は一つに絞ってください。CLI に切り替えるときは自動デプロイを停止し、待機中と実行中のビルドがなくなるまで待ちます。`npx tasklog-cli@<版> deploy --name <既存のWorker名>` を実行し、対象が既存 Worker の更新であることを確認します。ボタンの既定名は `tasklog-web`、CLI の既定名は `tasklog` です。
+`npm run deploy` は公開時に配布版の Cron を再設定します。動作確認前の書き込みや外部通知を避けたい場合は、下記の CLI 手順で更新してください。
 
-CLI での既存 Worker の更新は Cron の設定を変えません。手順 2 で停止した場合は、動作確認後に更新した版の `tasklog-cli/dist/server/ssr/wrangler.json` の `triggers.crons` を **Settings → Triggers** で登録します。
+1. 保全後も CLI とワンクリック更新を止めたまま、[再接続前の確認](#再接続前の確認)を済ませます。
+2. [既存の Worker に同じリポジトリを接続](https://developers.cloudflare.com/workers/ci-cd/builds/#connect-an-existing-worker)し、本番ブランチとデプロイコマンド `npm run deploy` を確認します。
+3. コピー先の固定版を更新し、ロックファイルがあれば一緒に本番ブランチに反映します。Worker 名、D1 の ID、R2 のバケット名は引き継ぎます。
+4. ビルドの成功、公開先の `/api/health` の `build.version`、添付の読み出し、Cron の設定を確認してから、利用者や外部連携の書き込みを再開します。
 
-CLI やワンクリック更新は、コピー先の固定版を変更しません。次の手順を済ませてから Workers Builds を再開します。
+### CLI で更新する
 
-1. CLI の終了を確認します。ワンクリック更新を設定した場合は[更新申請を止めて無効化](https://github.com/natsumeaurlia/Tasklog/blob/main/docs/updates.md#無効にする)します。
-2. 自動デプロイを停止したまま、コピー先の本番ブランチで `package.json` の `tasklog-cli` を稼働中の `/api/health` の `build.version` と同じ版に揃えます。ロックファイルがあれば一緒に更新します。
-3. D1 コンソールで `SELECT name FROM d1_migrations ORDER BY id` を実行し、[公式リポジトリの db/migrations/（v3.2.1 の例）](https://github.com/natsumeaurlia/Tasklog/tree/v3.2.1/db/migrations) で稼働版のタグを選び、SQL ファイル名と適用履歴を照合します。版や履歴に食い違いが残る間は再開しません。
+Node.js 22 以降を用意し、初回は `npx wrangler login` で対象 Worker のアカウントにログインします。
+
+1. 更新前の準備を済ませ、自動デプロイを止めたまま `npx tasklog-cli@<版> deploy --name <既存のWorker名>` を実行します。ボタンの既定名は `tasklog-web`、CLI の既定名は `tasklog` です。既存 Worker の更新と表示された場合だけ続け、ワンクリック更新の設定はスキップします。
+2. CLI は既存 Worker の Cron 設定を変えません。公開先の `/api/health` の `build.version` が更新した版と一致し、添付を読み出せることを確認します。
+3. 空の作業フォルダで `npm install --prefix . --no-save --ignore-scripts tasklog-cli@<稼働版>` を実行します。`node_modules/tasklog-cli/dist/server/ssr/wrangler.json` の `triggers.crons` にある式をすべて **Settings → Triggers** に登録し、書き込みを再開します。
+
+### 再接続前の確認
+
+CLI やワンクリック更新はコピー先の固定版を変更しません。古い版を再公開しないよう、自動デプロイを止めた状態で確認します。
+
+1. コピー先の本番ブランチで `package.json` の `tasklog-cli` を稼働中の `/api/health` の `build.version` と同じ版に揃えます。ロックファイルがあれば一緒に更新します。
+2. D1 コンソールで `SELECT name FROM d1_migrations ORDER BY id` を実行し、[公式リポジトリの db/migrations/（v3.2.1 の例）](https://github.com/natsumeaurlia/Tasklog/tree/v3.2.1/db/migrations) で稼働版のタグを選び、SQL ファイル名と適用履歴を照合します。版や履歴に食い違いが残る間は再開しません。
 
 ## デプロイに失敗したとき
 
