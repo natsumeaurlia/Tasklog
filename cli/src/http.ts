@@ -2,6 +2,9 @@ import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
 
+export const isLoopback = (h: string): boolean => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+export const isHttpsOrLocal = (url: URL): boolean => url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname));
+
 /** The server could not be reached, or sent the request on to another origin. */
 export class ConnectionError extends Error {
   constructor(message: string);

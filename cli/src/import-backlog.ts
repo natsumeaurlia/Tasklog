@@ -8,7 +8,7 @@ import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import type { FlagSpec } from './args.ts';
 import { requireConnection } from './config.ts';
-import { ConnectionError } from './http.ts';
+import { ConnectionError, isHttpsOrLocal, isLoopback } from './http.ts';
 import { writeAtomicChunks } from './import-output.ts';
 import type { Io } from './io.ts';
 import { renderTable } from './output.ts';
@@ -134,8 +134,6 @@ export function redactSecret(text: string, apiKey: string): string {
   return enc === apiKey ? masked : masked.replaceAll(enc, '***');
 }
 
-const isLoopback = (h: string): boolean => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
-const isHttpsOrLocal = (url: URL): boolean => url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname));
 const isStdHost = (h: string): boolean =>
   ['backlog.com', 'backlog.jp', 'backlogtool.com'].some((d) => h === d || h.endsWith(`.${d}`)) || isLoopback(h);
 

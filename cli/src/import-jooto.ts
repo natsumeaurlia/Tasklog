@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { UsageError } from '../../spec/client.ts';
 import type { Transport } from '../../spec/client.ts';
-import type { TasklogBundle, UserLinkChoices } from '../../importers/bundle.ts';
+import type { TasklogBundle } from '../../importers/bundle.ts';
 import { looksLikeZip } from '../../importers/jooto/detect.ts';
 import { addCounts, emptyCounts, estimateRows, freePlanNote } from '../../importers/jooto/estimate.ts';
 import type { ImportCounts } from '../../importers/jooto/estimate.ts';
@@ -12,6 +12,7 @@ import { MappingError, boardToImport, homeWiki, projectKeyFor } from '../../impo
 import type { AttachmentToSend, ProjectImport } from '../../importers/jooto/to-bundle.ts';
 import { flagOn, parseArgs } from './args.ts';
 import type { Parsed } from './args.ts';
+import { isHttpsOrLocal } from './http.ts';
 import { writeAtomicChunks } from './import-output.ts';
 import type { Connection, Io } from './io.ts';
 import { jootoApi } from './jooto/api-client.ts';
@@ -32,7 +33,7 @@ import type { JootoSource } from './jooto/source.ts';
 import { ExportError, openExportSource, sqliteLoader } from './jooto/sqlite-source.ts';
 import type { LoadSqlite } from './jooto/sqlite-source.ts';
 import { decideUsers, linksFor, mappedIdsOutside, userMapKey, withMappedEmails } from './jooto/users.ts';
-import type { Importer, UserDecision, UserMap } from './jooto/users.ts';
+import type { Importer, LinkFields, TasklogUser, UserDecision, UserMap } from './jooto/users.ts';
 import { ZipError, isSqlitePath } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
 
@@ -130,7 +131,7 @@ export interface Prepared {
   send: AttachmentToSend[];
   skipped: { attachment: AttachmentToSend; reason: SkipReason }[];
   /** What the server is told about the people, when there is a server. */
-  links: UserLinkChoices | undefined;
+  links: LinkFields | undefined;
   /** Made for this send of the project; the Home page sent ends with it (`withImportId`). */
   importId: string;
   /** The size of the JSON the import API is sent, or of the bundle written with `-o` alone. */
@@ -203,8 +204,8 @@ export interface Plan extends Run {
 }
 
 /** Exact UTF-8 byte length of the JSON body sent for one bundle, measured per issue so a large bundle is never stringified whole. */
-function bundleByteLength(bundle: TasklogBundle, links: UserLinkChoices | undefined): number {
-  const envelope = links ? { ...bundle, issues: [], user_links: links } : { ...bundle, issues: [] };
+function bundleByteLength(bundle: TasklogBundle, links: LinkFields | undefined): number {
+  const envelope = { ...bundle, issues: [], ...links };
   let bytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
   if (bundle.issues.length > 0) {
     bytes += bundle.issues.length - 1;
@@ -256,19 +257,23 @@ async function linkPeople(
   const active = await usersIn(transport, 'active');
   const activeIds = new Set(active.map((user) => user.id));
   const outside = mappedIdsOutside(userMap, activeIds);
-  // A user map id that is not active may be an invited, pending or suspended account, which only an administrator can list.
-  let known: Set<number> | null = activeIds;
-  if (outside.length > 0 && importer.isAdmin) {
-    known = new Set(activeIds);
-    for (const status of ['invited', 'pending', 'suspended'] as const)
-      for (const user of await usersIn(transport, status)) known.add(user.id);
-  } else if (outside.length > 0) known = null;
+  // Only administrators can check an email or ID against non-active accounts.
+  const emails = new Set(active.map((user) => user.email.trim().toLowerCase()));
+  const missingEmail = users.some((user) => {
+    const key = userMapKey(user, userMap);
+    const value = key === undefined ? user.email : userMap[key];
+    return typeof value === 'string' && value.trim() !== '' && !emails.has(value.trim().toLowerCase());
+  });
+  const inactive: TasklogUser[] = [];
+  if (importer.isAdmin && (outside.length > 0 || missingEmail))
+    for (const status of ['invited', 'pending', 'suspended'] as const) inactive.push(...(await usersIn(transport, status)));
+  const known = importer.isAdmin ? new Set([...activeIds, ...inactive.map((user) => user.id)]) : null;
   const warnings = (known ? mappedIdsOutside(userMap, known) : outside).map(([key, id]) =>
     known
       ? `--user-map の「${key}」のユーザー ID ${id} は Tasklog にいないため、結び付けません（元の名前を本文に残します）`
       : `--user-map の「${key}」のユーザー ID ${id} は Tasklog の有効なユーザーにいません。スペース管理者でないため招待中などのアカウントか確かめられず、ID のまま送ります（元の名前は本文に残します）`
   );
-  const decisions = decideUsers(users, userMap, importer, active, known);
+  const decisions = decideUsers(users, userMap, importer, active, known, inactive);
   const linked = new Set(decisions.filter((d) => d.result === 'existing' || d.result === 'invite').map((d) => d.ref));
   return { people: { importer, decisions: new Map(decisions.map((d) => [d.ref, d])), linked }, decisions, warnings };
 }
@@ -459,6 +464,8 @@ async function inspect(parsed: Parsed, io: Io, deps: JootoImportDeps): Promise<n
 async function connect(options: Options, io: Io): Promise<Server | undefined> {
   const connection = connectionFor(options, io.env);
   if (!connection) return undefined;
+  if (!URL.canParse(connection.url) || !isHttpsOrLocal(new URL(connection.url)))
+    throw new UsageError('Tasklog の接続先 URL には https://（または localhost）を指定してください');
   const transport = io.connect(connection, { sameOriginOnly: true });
   return { connection, transport, importer: await whoImports(transport) };
 }

@@ -1,8 +1,8 @@
 import { ApiError, UsageError, send } from '../../../spec/client.ts';
 import type { Transport } from '../../../spec/client.ts';
-import type { TasklogBundle, UserLinkChoices } from '../../../importers/bundle.ts';
+import type { TasklogBundle } from '../../../importers/bundle.ts';
 import type { ImportRecord } from './record.ts';
-import type { Importer, TasklogUser } from './users.ts';
+import type { Importer, LinkFields, TasklogUser } from './users.ts';
 
 export const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null;
 const recordIn = (data: unknown, key: string): Record<string, unknown> => (isRecord(data) && isRecord(data[key]) ? data[key] : {});
@@ -182,12 +182,12 @@ export interface ImportResult {
 }
 
 /** Sends one project to the JSON import, which makes it a new project in one request. */
-export async function sendProject(transport: Transport, bundle: TasklogBundle, links: UserLinkChoices): Promise<ImportResult> {
+export async function sendProject(transport: Transport, bundle: TasklogBundle, links: LinkFields | undefined): Promise<ImportResult> {
   const res = await send(transport, {
     method: 'POST',
     path: '/api/migration/json/import',
     query: {},
-    body: { ...bundle, user_links: links },
+    body: { ...bundle, ...links },
   });
   const [project, counts, users] = ['project', 'counts', 'users'].map((key) => recordIn(res, key));
   const id = numberIn(project, 'id');

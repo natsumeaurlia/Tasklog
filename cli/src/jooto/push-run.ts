@@ -40,7 +40,7 @@ async function sendNew(push: Push, prepared: Prepared, entry: string) {
   record.set(entry, { status: 'sending', import_id: prepared.importId, attachments: {} });
   io.err(`Tasklog へ送信中: ${prepared.key}（${prepared.project.name}）...`);
   try {
-    const result = await sendProject(push.transport, withImportId(prepared.project.bundle, prepared.importId), prepared.links ?? {});
+    const result = await sendProject(push.transport, withImportId(prepared.project.bundle, prepared.importId), prepared.links);
     return { result, project: { id: result.project.id, project_key: result.project.project_key } };
   } catch (err) {
     // The server answers 401 and 403 before the import writes anything, so nothing was made.

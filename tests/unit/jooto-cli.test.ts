@@ -28,11 +28,11 @@ const zipFile = path.join(scratch, 'jooto-export.zip');
 fs.writeFileSync(zipFile, buildJootoExportZip());
 
 /** Runs `tasklog import jooto` with no Tasklog connection configured. */
-async function run(argv: string[]) {
+async function run(argv: string[], env: Io['env'] = {}) {
   const out: string[] = [];
   const err: string[] = [];
   const io: Io = {
-    env: { TASKLOG_CONFIG: path.join(scratch, 'none.json') },
+    env: { TASKLOG_CONFIG: path.join(scratch, 'none.json'), ...env },
     out: (text) => void out.push(text),
     err: (text) => void err.push(text),
     interactive: false,
@@ -300,6 +300,12 @@ describe('tasklog import jooto: without a connection', () => {
     fs.copyFileSync(database, standalone);
     const result = await run([standalone, '-p', '開発 Alpha', '-o', '-']);
     assert.equal(JSON.parse(result.out).issues.length, 12);
+  });
+
+  it('checks the Tasklog URL before connecting for dry runs or direct imports', async () => {
+    const env = { TASKLOG_URL: 'http://example.com', TASKLOG_API_KEY: 'not-used' };
+    for (const args of [[csvFile, '--dry-run'], [csvFile]]) await assert.rejects(run(args, env), /https:.*localhost/);
+    assert.equal((await run([csvFile, '-o', '-'], env)).code, 0);
   });
 
   it('requires explicit API mode and keeps it separate from file inputs', async () => {

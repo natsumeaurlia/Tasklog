@@ -11,7 +11,7 @@ export interface Importer {
   isAdmin: boolean;
 }
 
-/** An active Tasklog user. */
+/** A Tasklog account visible to the importer. */
 export interface TasklogUser {
   id: number;
   email: string;
@@ -22,7 +22,7 @@ export interface TasklogUser {
 export interface UserDecision {
   ref: string;
   name: string;
-  /** `unconfirmed`: a user map id the importer cannot look up, sent as it is. */
+  /** `unconfirmed`: an ID or email only the server can verify. */
   result: 'existing' | 'invite' | 'none' | 'unconfirmed';
   /** What decided it: the user map, the email address or the display name. */
   by: 'map' | 'email' | 'name' | null;
@@ -50,6 +50,7 @@ export function readUserMap(file: string | undefined): UserMap {
   }
   if (typeof map !== 'object' || map === null || Array.isArray(map))
     throw new UsageError('--user-map は JSON のオブジェクトにしてください');
+  const normalized: UserMap = Object.create(null);
   for (const [key, value] of Object.entries(map)) {
     if (!key.trim() || key.trim() === 'name:')
       throw new UsageError('--user-map のキーにメールアドレスまたは name:<表示名> を指定してください');
@@ -58,13 +59,19 @@ export function readUserMap(file: string | undefined): UserMap {
       (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) ||
       (typeof value === 'string' && EMAIL.test(value.trim().toLowerCase()));
     if (!valid) throw new UsageError(`--user-map の「${key}」の値は、メールアドレス、ユーザー ID（数値）、null のどれかにしてください`);
+    const trimmed = key.trim();
+    const name = trimmed.startsWith('name:') ? trimmed : trimmed.toLowerCase();
+    if (Object.hasOwn(normalized, name)) throw new UsageError(`--user-map のキーが重複しています: ${key}`);
+    normalized[name] = value;
   }
-  return map as UserMap;
+  return normalized;
 }
 
 /** The entry of the map for a Jooto user: by email first, then by `name:<display name>`. */
 export function userMapKey(user: Pick<BundleUser, 'email' | 'name'>, map: UserMap): string | undefined {
-  return [user.email ? user.email.toLowerCase() : '', `name:${user.name}`].find((candidate) => candidate && Object.hasOwn(map, candidate));
+  return [user.email ? user.email.trim().toLowerCase() : '', `name:${user.name}`].find(
+    (candidate) => candidate && Object.hasOwn(map, candidate)
+  );
 }
 
 /** The bundle users with the map's Tasklog email addresses put in, which the server then links by. */
@@ -87,9 +94,10 @@ export function decideUsers(
   map: UserMap,
   importer: Importer,
   active: readonly TasklogUser[],
-  known: ReadonlySet<number> | null
+  known: ReadonlySet<number> | null,
+  inactive: readonly TasklogUser[] = []
 ): UserDecision[] {
-  const byEmail = new Map(active.map((user) => [user.email.toLowerCase(), user]));
+  const byEmail = new Map([...inactive, ...active].map((user) => [user.email.trim().toLowerCase(), user]));
   const activeIds = new Set(active.map((user) => user.id));
   // Unique trimmed display name -> user; null marks a shared name so display-name linking stays unambiguous.
   const byUniqueName = new Map<string, TasklogUser | null>();
@@ -121,7 +129,7 @@ export function decideUsers(
     if (EMAIL.test(email)) {
       const found = byEmail.get(email);
       if (found) return decision('existing', by, found.id);
-      return importer.isAdmin ? decision('invite', by, null) : decision('none', null, null);
+      return decision(importer.isAdmin ? 'invite' : 'unconfirmed', by, null);
     }
     if (importer.isAdmin) {
       const unique = byUniqueName.get(user.name.trim());
@@ -131,14 +139,21 @@ export function decideUsers(
   });
 }
 
-/** The `user_links` of one bundle: the decisions about its users that the server is told. */
-export function linksFor(users: readonly Pick<BundleUser, 'ref'>[], decisions: ReadonlyMap<string, UserDecision>): UserLinkChoices {
-  const links: UserLinkChoices = {};
-  for (const user of users) {
-    const link = decisions.get(user.ref)?.link;
-    if (link !== undefined) links[user.ref] = link;
+export interface LinkFields {
+  user_links: UserLinkChoices;
+  expected_user_links?: Record<string, number>;
+}
+
+/** Protect the automatic email matches the importer saw without turning them into explicit overrides. */
+export function linksFor(users: readonly Pick<BundleUser, 'ref'>[], decisions: ReadonlyMap<string, UserDecision>): LinkFields {
+  const fields: LinkFields = { user_links: {} };
+  for (const { ref } of users) {
+    const decision = decisions.get(ref);
+    if (!decision) continue;
+    if (decision.link !== undefined) fields.user_links[ref] = decision.link;
+    else if (decision.result === 'existing' && decision.user_id !== null) (fields.expected_user_links ??= {})[ref] = decision.user_id;
   }
-  return links;
+  return fields;
 }
 
 const RESULTS = { existing: '既存のユーザー', invite: '招待', none: '結び付けなし', unconfirmed: '確かめられない ID' } as const;
@@ -153,7 +168,12 @@ export function mappedIdsOutside(map: UserMap, ids: ReadonlySet<number>): [key: 
 export function decisionRows(decisions: readonly UserDecision[]): { name: string; result: string; by: string }[] {
   return decisions.map((decision) => ({
     name: decision.name,
-    result: decision.user_id === null ? RESULTS[decision.result] : `${RESULTS[decision.result]}（ID ${decision.user_id}）`,
+    result:
+      decision.user_id === null
+        ? decision.result === 'unconfirmed'
+          ? 'サーバーで照合（未確認）'
+          : RESULTS[decision.result]
+        : `${RESULTS[decision.result]}（ID ${decision.user_id}）`,
     by: decision.by === null ? '' : BASES[decision.by],
   }));
 }

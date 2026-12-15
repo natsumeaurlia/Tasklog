@@ -419,6 +419,13 @@ describe('tasklog import jooto: sending', () => {
     assert.match(dry.out, /Tasklog: 新しいプロジェクトとして作る/);
 
     assert.equal((await run([csv, '--target-key', 'MAPPED', '--user-map', map])).code, 0);
+    // A past author is linked to their comment without joining the project.
+    assert.equal(
+      sqlite
+        .prepare("SELECT 1 FROM project_members pm JOIN projects p ON pm.project_id=p.id WHERE p.project_key='MAPPED' AND pm.user_id=?")
+        .get(satoId),
+      undefined
+    );
     const authors = sqlite
       .prepare(
         "SELECT u.user_id AS author FROM issue_comments c JOIN issues i ON i.id = c.issue_id JOIN projects p ON p.id = i.project_id JOIN users u ON u.id = c.created_by WHERE p.project_key = 'MAPPED' ORDER BY c.id"
@@ -457,6 +464,38 @@ describe('tasklog import jooto: sending', () => {
         /メールアドレス、ユーザー ID（数値）、null のどれか/
       );
     }
+  });
+
+  it('protects email matches against changes after preflight and distinguishes undisclosed accounts', async () => {
+    const server = await tasklog({ jootoFetch: jootoApiFixture().fetch });
+    const cmd = ['--api', '-p', '公開 API', '--target-key', 'EXPECTED'];
+    const id = Number(
+      server.sqlite
+        .prepare(
+          "INSERT INTO users (user_id, email, name, password_hash, role, status, avatar_color) VALUES ('waiting', 'sample@example.com', '招待中', '', 'member', 'invited', '#4655C4')"
+        )
+        .run().lastInsertRowid
+    );
+    const preview = await server.run([...cmd, '--dry-run']);
+    assert.ok(preview.out.includes(`既存のユーザー（ID ${id}）`));
+    assert.match((await server.run([...cmd, '--dry-run'], 'sato')).out, /サーバーで照合（未確認）/);
+    const map = path.join(server.home, 'map.json');
+    fs.writeFileSync(map, JSON.stringify({ ' SAMPLE@example.COM ': null }));
+    assert.match((await server.run([...cmd, '--dry-run', '--user-map', map])).out, /結び付けなし/);
+    fs.writeFileSync(map, JSON.stringify({ 'SAMPLE@example.com': null, 'sample@example.com': id }));
+    await assert.rejects(server.run([...cmd, '--dry-run', '--user-map', map]), /重複/);
+    let matched = false;
+    server.setTap(async (request, forward) => {
+      if (request.method === 'POST' && new URL(request.url).pathname === '/api/migration/json/import') {
+        const body = await request.clone().json<{ expected_user_links?: Record<string, number> }>();
+        matched = body.expected_user_links?.u11 === id;
+        server.sqlite.prepare("UPDATE users SET email='changed@example.com' WHERE id=?").run(id);
+      }
+      return forward();
+    });
+    await assert.rejects(server.run(cmd), /一致先が変更/);
+    assert.equal(matched, true);
+    assert.equal(issuesOf(server.count, 'EXPECTED'), 0);
   });
 
   it('links a user map id of an invited account for an administrator, and sends it as it is for a member', async () => {
