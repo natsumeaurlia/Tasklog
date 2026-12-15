@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue } from 'node:sqlite';
-import { statusFromName, utcSql, zonedDate } from '../../../importers/jooto/model.ts';
+import { isCalendarDate, statusFromName, utcSql, zonedDate } from '../../../importers/jooto/model.ts';
 import type {
   JAttachment,
   JBoard,
@@ -85,11 +85,13 @@ const OFFSET = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 function instantOf(value: SQLOutputValue): Date | null {
   if (typeof value === 'number' || typeof value === 'bigint') {
     const number = Number(value);
-    return new Date(number > 1e11 ? number : number * 1000);
+    const date = new Date(number > 1e11 ? number : number * 1000);
+    return Number.isFinite(date.getTime()) ? date : null;
   }
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (!/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(trimmed)) return null;
+  if (!isCalendarDate(trimmed.slice(0, 10))) return null;
   const iso = trimmed
     .replace(' ', 'T')
     .replace(/(\.\d{3})\d+/, '$1')
@@ -241,7 +243,7 @@ class SqliteSource implements JootoSource {
       if (instant) return zonedDate(instant, this.timeZone);
     } else {
       const day = /^\d{4}-\d{2}-\d{2}$/.exec(raw);
-      if (day) return { date: day[0], time: null };
+      if (day && isCalendarDate(day[0])) return { date: day[0], time: null };
     }
     problems.add('読めない開始日・締切日を空にしました');
     return null;
@@ -278,13 +280,11 @@ class SqliteSource implements JootoSource {
     for (const candidate of paths) {
       const entry = this.attachmentEntries.get(candidate);
       if (entry) return entry;
-    }
-    this.composedEntries ??= groupBy(
-      this.attachmentEntries.values(),
-      (entry) => entry.path.normalize('NFC'),
-      (entry) => entry
-    );
-    for (const candidate of paths) {
+      this.composedEntries ??= groupBy(
+        this.attachmentEntries.values(),
+        (entry) => entry.path.normalize('NFC'),
+        (entry) => entry
+      );
       const found = this.composedEntries.get(candidate.normalize('NFC'));
       if (found?.length === 1) return found[0];
       if (found && found.length > 1) {

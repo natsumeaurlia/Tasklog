@@ -296,6 +296,10 @@ describe('tasklog import jooto: without a connection', () => {
       path.join(folder, 'attachment/301/screen.png'),
     ])
       await usage([database, '-p', '開発 Alpha', '-o', dest], /出力先が入力のファイルと同じです/);
+    const alias = path.join(scratch, 'alias.sqlite');
+    fs.symlinkSync(database, alias);
+    for (const suffix of ['-wal', '-shm', '-journal'])
+      await usage([alias, '-p', '開発 Alpha', '-o', database + suffix], /出力先が入力のファイルと同じです/);
     const standalone = path.join(folder, 'renamed.sqlite');
     fs.copyFileSync(database, standalone);
     const result = await run([standalone, '-p', '開発 Alpha', '-o', '-']);

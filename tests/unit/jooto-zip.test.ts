@@ -23,6 +23,65 @@ const TEXT = 'あいうえお 0123456789 abcdefghij '.repeat(40);
 const SHIFT_JIS_NAME = new Uint8Array([0x93, 0x59, 0x95, 0x74, 0x2e, 0x74, 0x78, 0x74]);
 
 describe('openExport: ZIP', () => {
+  it('reads a ZIP containing the end signature in its comment and rejects out-of-file directory bounds', async () => {
+    const raw = Buffer.from(buildZip([{ name: 'note.txt', data: TEXT }]));
+    const comment = Buffer.alloc(38, 65);
+    comment.writeUInt32LE(0x06054b50, 2);
+    raw.writeUInt16LE(comment.length, raw.length - 2);
+    const file = path.join(scratch, 'comment.zip');
+    fs.writeFileSync(file, Buffer.concat([raw, comment]));
+    const archive = await openExport(file);
+    try {
+      assert.equal((await archive.read('note.txt')).toString(), TEXT);
+    } finally {
+      await archive.close();
+    }
+    raw.writeUInt16LE(0, raw.length - 2);
+    raw.writeUInt32LE(raw.length + 1, raw.length - 10);
+    fs.writeFileSync(file, raw);
+    await assert.rejects(openExport(file), /中央ディレクトリ/);
+  });
+
+  it('rejects duplicate normalized paths and verifies CRC on full attachment reads', async () => {
+    await assert.rejects(
+      zipOf([
+        { name: 'export.sqlite', data: 'first' },
+        { name: './export.sqlite', data: 'second' },
+      ]),
+      /重複/
+    );
+    for (const method of [0, 8]) {
+      const raw = Buffer.from(buildZip([{ name: 'file.txt', data: TEXT, method }]));
+      const at = raw.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+      raw.writeUInt32LE(0, at + 16);
+      const file = path.join(scratch, `wrong-crc-${method}.zip`);
+      fs.writeFileSync(file, raw);
+      const archive = await openExport(file);
+      try {
+        assert.equal((await archive.read('file.txt', 3, 7)).length, 4);
+        await assert.rejects(archive.read('file.txt'), /CRC/);
+      } finally {
+        await archive.close();
+      }
+    }
+  });
+
+  it('stops extracting SQLite if its expanded length or checksum differs from the directory', async () => {
+    for (const field of [16, 24]) {
+      const raw = Buffer.from(buildZip([{ name: 'export.sqlite', data: TEXT }]));
+      const at = raw.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+      raw.writeUInt32LE(1, at + field);
+      const file = path.join(scratch, `wrong-db-${field}.zip`);
+      fs.writeFileSync(file, raw);
+      const archive = await openExport(file);
+      try {
+        await assert.rejects(archive.sqlitePath(), field === 16 ? /CRC/ : /大きさ/);
+      } finally {
+        await archive.close();
+      }
+    }
+  });
+
   it('keeps reading the opened ZIP if its path is replaced, including compressed entries and SQLite', async () => {
     const file = path.join(scratch, 'replaced.zip');
     fs.writeFileSync(

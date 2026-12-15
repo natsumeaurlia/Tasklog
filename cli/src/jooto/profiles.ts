@@ -121,12 +121,12 @@ export function profileFor(schema: Schema): SqliteProfile {
         ? `SELECT t.id AS task_id, json_extract(c.value,'$.id') AS label_id
         FROM tasks t, json_each(t.categories) c WHERE t.board_id = ? ORDER BY t.id, c.key`
         : `SELECT tc.task_id, tc.category_id AS label_id FROM task_categories tc
-                   JOIN tasks t ON t.id = tc.task_id WHERE t.board_id = ? ORDER BY tc.rowid`,
+                   JOIN tasks t ON t.id = tc.task_id WHERE t.board_id = ? ORDER BY tc.task_id, tc.category_id`,
       taskAssignees: taskUsers
         ? `SELECT t.id AS task_id, u.value AS user_id FROM tasks t, json_each(t.assigned_user_ids) u
          WHERE t.board_id = ? ORDER BY t.id, u.key`
         : `SELECT ta.task_id, ta.user_id FROM task_assignees ta
-                      JOIN tasks t ON t.id = ta.task_id WHERE t.board_id = ? ORDER BY ta.rowid`,
+                      JOIN tasks t ON t.id = ta.task_id WHERE t.board_id = ? ORDER BY ta.task_id, ta.user_id`,
       taskFollowers: null,
       checklists: `SELECT c.id, c.task_id, c.title FROM checklists c
                    JOIN tasks t ON t.id = c.task_id WHERE t.board_id = ? ORDER BY c.id`,
@@ -139,7 +139,7 @@ export function profileFor(schema: Schema): SqliteProfile {
          WHERE t.board_id = ? ORDER BY i.id, u.key`
         : `SELECT ia.item_id, ia.user_id FROM item_assignees ia
                       JOIN items i ON i.id = ia.item_id JOIN checklists c ON c.id = i.checklist_id JOIN tasks t ON t.id = c.task_id
-                      WHERE t.board_id = ? ORDER BY ia.rowid`,
+                      WHERE t.board_id = ? ORDER BY ia.item_id, ia.user_id`,
       comments: `SELECT cm.id, cm.task_id, ${senderId} AS author_id, COALESCE(NULLIF(u.display_name, ''), u.name) AS author_name,
                  cm.content AS body, cm.created_at
                  FROM comments cm JOIN tasks t ON t.id = cm.task_id LEFT JOIN users u ON u.id = ${senderId}
@@ -222,7 +222,7 @@ export function mismatchMessage(schema: Schema, input: string): string {
   lines.push('export.sqlite にあるテーブルと列:');
   for (const [table, columns] of schema) lines.push(`  ${table}: ${columns.map((column) => column.name).join(', ')}`);
   lines.push(
-    `tasklog import jooto ${JSON.stringify(input)} --inspect の出力を添えて、Tasklog の開発元に知らせてください。`,
+    `tasklog import jooto --inspect -- '${input.replaceAll("'", "'\"'\"'")}' の出力を添えて、Tasklog の開発元に知らせてください。`,
     'その出力は、データベースの値を含みません。入力のファイル名、最上位のファイル名とフォルダ名、README の本文はそのまま出るので、共有する前に氏名やメールアドレスが無いか確かめてください。'
   );
   return lines.join('\n');

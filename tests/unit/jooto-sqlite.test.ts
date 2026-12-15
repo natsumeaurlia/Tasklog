@@ -205,7 +205,9 @@ describe('openExportSource', () => {
   it('finds a file whose name the ZIP keeps decomposed, and reports two that compose to the same name', async () => {
     const decomposed = FIXTURE_FILES[303].name.normalize('NFD');
     assert.notEqual(decomposed, FIXTURE_FILES[303].name);
-    const { task } = await firstBoard(zipFile({ fileNames: { 303: decomposed } }));
+    const { task } = await firstBoard(
+      zipFile({ fileNames: { 303: decomposed }, extraFiles: [{ name: `attachment/${FIXTURE_FILES[303].name}`, data: 'wrong file' }] })
+    );
     const found = task('t102').attachments[0];
     assert.equal(found.locator, `attachment/303/${decomposed}`);
     assert.equal(found.size, FIXTURE_FILES[303].data.length);
@@ -278,6 +280,33 @@ describe('openExportSource', () => {
     );
   });
 
+  it('reads relationship tables without rowids and discards out-of-range timestamps', async () => {
+    const sql = ['task_assignees:task_id:user_id', 'task_categories:task_id:category_id', 'item_assignees:item_id:user_id'].flatMap(
+      (spec) => {
+        const [table, left, right] = spec.split(':');
+        return [
+          `ALTER TABLE ${table} RENAME TO old_${table}`,
+          `CREATE TABLE ${table} (${left} INTEGER, ${right} INTEGER, PRIMARY KEY(${left},${right})) WITHOUT ROWID`,
+          `INSERT INTO ${table} SELECT * FROM old_${table}`,
+        ];
+      }
+    );
+    sql.push(
+      'ALTER TABLE comments RENAME COLUMN created_at TO original_date',
+      'ALTER TABLE comments ADD COLUMN created_at INTEGER',
+      'UPDATE comments SET created_at=8640000000000001'
+    );
+    const s = await open(zipFile({ sql }));
+    try {
+      const result = await s.readBoard('b1');
+      assert.ok(result.tasks.some((t) => t.assignee_keys.length && t.label_keys.length));
+      assert.ok(result.tasks.flatMap((t) => t.comments).every((c) => c.created_at === null));
+      assert.match(s.meta.warnings.join(''), /読めない日時/);
+    } finally {
+      await s.close();
+    }
+  });
+
   it('reads nothing from a database of another shape and names what is missing', async () => {
     await assert.rejects(open(zipFile({ dropColumn: { table: 'items', column: 'checked' } })), (err: Error) => {
       assert.ok(err instanceof ExportError);
@@ -290,17 +319,20 @@ describe('openExportSource', () => {
   });
 
   it('points at an inspect command that runs as it is written', async () => {
-    const input = zipFile({ dropTable: 'comments' });
+    const input = path.join(scratch, "team's $export.zip");
+    fs.renameSync(zipFile({ dropTable: 'comments' }), input);
     const message = await open(input).then(
       () => '',
       (err: Error) => err.message
     );
-    const guided = /^tasklog import jooto (".*") --inspect の出力を添えて/m.exec(message);
+    const guided = /^tasklog import jooto --inspect -- '(.*)' の出力を添えて/m.exec(message);
     assert.ok(guided, message);
-    assert.equal(JSON.parse(guided[1]), input);
+    assert.ok(guided[1].includes("'\"'\"'"));
+    const file = guided[1].replaceAll("'\"'\"'", "'");
+    assert.equal(file, input);
     assert.match(message, /README の本文はそのまま出る/);
     const out: string[] = [];
-    const code = await importJooto([JSON.parse(guided[1]) as string, '--inspect'], {
+    const code = await importJooto(['--inspect', '--', file], {
       env: {},
       out: (text) => void out.push(text),
       err: () => {},

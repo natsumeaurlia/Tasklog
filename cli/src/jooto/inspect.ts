@@ -44,7 +44,9 @@ function tablesOf(db: DatabaseSync, schema: Schema): InspectReport['tables'] {
     for (const column of columns) {
       if (!DATE_LIKE_NAME.test(column.name) && !DATE_LIKE_TYPE.test(column.type)) continue;
       const values = db
-        .prepare(`SELECT ${quoteName(column.name)} AS value FROM ${quoteName(name)} WHERE ${quoteName(column.name)} IS NOT NULL LIMIT ?`)
+        .prepare(
+          `SELECT substr(${quoteName(column.name)}, 1, 40) AS value FROM ${quoteName(name)} WHERE ${quoteName(column.name)} IS NOT NULL LIMIT ?`
+        )
         .all(SAMPLE_ROWS) as { value: unknown }[];
       const found = new Set<string>();
       for (const { value } of values) {

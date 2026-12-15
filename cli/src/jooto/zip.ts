@@ -1,11 +1,11 @@
 import { createWriteStream } from 'node:fs';
-import { mkdtemp, open, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, open, readdir, readFile, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { createInflateRaw } from 'node:zlib';
+import zlib from 'node:zlib';
 
 /** A file or folder in the export. */
 export interface ExportEntry {
@@ -43,6 +43,7 @@ const MAX16 = 0xffff;
 const MAX32 = 0xffffffff;
 
 interface ZipEntry extends ExportEntry {
+  crc: number;
   method: number;
   flags: number;
   compressedSize: number;
@@ -90,11 +91,11 @@ async function* readRange(handle: FileHandle, start: number, length: number): As
 
 /** Finds the end of central directory record and, when the archive has one, its ZIP64 counterpart. */
 async function centralDirectory(handle: FileHandle, fileSize: number): Promise<{ offset: number; size: number; count: number }> {
-  const tailLength = Math.min(fileSize, 22 + MAX16);
+  const tailLength = Math.min(fileSize, 20 + 22 + MAX16);
   const tail = await readAt(handle, fileSize - tailLength, tailLength);
   let at = -1;
   for (let i = tail.length - 22; i >= 0; i--) {
-    if (tail.readUInt32LE(i) === EOCD) {
+    if (tail.readUInt32LE(i) === EOCD && i + 22 + tail.readUInt16LE(i + 20) === tail.length) {
       at = i;
       break;
     }
@@ -104,9 +105,12 @@ async function centralDirectory(handle: FileHandle, fileSize: number): Promise<{
   let size = tail.readUInt32LE(at + 12);
   let offset = tail.readUInt32LE(at + 16);
 
+  let end = fileSize - tailLength + at;
   const locatorAt = at - 20;
   if (locatorAt >= 0 && tail.readUInt32LE(locatorAt) === ZIP64_LOCATOR) {
     const recordOffset = Number(tail.readBigUInt64LE(locatorAt + 8));
+    if (!Number.isSafeInteger(recordOffset) || recordOffset + 56 > end - 20) throw new ZipError('ZIP64 の終端の記録が壊れています');
+    end = recordOffset;
     const record = await readAt(handle, recordOffset, 56);
     if (record.readUInt32LE(0) !== ZIP64_EOCD) throw new ZipError('ZIP64 の終端の記録が壊れています');
     count = Number(record.readBigUInt64LE(32));
@@ -115,6 +119,8 @@ async function centralDirectory(handle: FileHandle, fileSize: number): Promise<{
   } else if (count === MAX16 || size === MAX32 || offset === MAX32) {
     throw new ZipError('ZIP64 の記録が見つかりません');
   }
+  if (![offset, size, count].every(Number.isSafeInteger) || offset + size > end || count > Math.floor(size / 46))
+    throw new ZipError('ZIP の中央ディレクトリの範囲が壊れています');
   return { offset, size, count };
 }
 
@@ -122,7 +128,7 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
   const entries: ZipEntry[] = [];
   let at = 0;
   for (let n = 0; n < count; n++) {
-    if (directory.readUInt32LE(at) !== CENTRAL) throw new ZipError('ZIP の中央ディレクトリが壊れています');
+    if (at + 46 > directory.length || directory.readUInt32LE(at) !== CENTRAL) throw new ZipError('ZIP の中央ディレクトリが壊れています');
     const flags = directory.readUInt16LE(at + 8);
     const method = directory.readUInt16LE(at + 10);
     let compressedSize = directory.readUInt32LE(at + 20);
@@ -131,6 +137,8 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
     const extraLength = directory.readUInt16LE(at + 30);
     const commentLength = directory.readUInt16LE(at + 32);
     let localOffset = directory.readUInt32LE(at + 42);
+    if (at + 46 + nameLength + extraLength + commentLength > directory.length)
+      throw new ZipError('ZIP の中央ディレクトリが途中で終わっています');
     const nameBytes = directory.subarray(at + 46, at + 46 + nameLength);
     const extra = directory.subarray(at + 46 + nameLength, at + 46 + nameLength + extraLength);
 
@@ -141,7 +149,9 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
       if (id === 0x0001) {
         let field = e + 4;
         const next = (): number => {
+          if (field + 8 > e + 4 + length || field + 8 > extra.length) throw new ZipError('ZIP64 の拡張情報が壊れています');
           const value = Number(extra.readBigUInt64LE(field));
+          if (!Number.isSafeInteger(value)) throw new ZipError('ZIP64 のサイズが大きすぎます');
           field += 8;
           return value;
         };
@@ -155,6 +165,7 @@ function parseCentral(directory: Buffer, count: number): ZipEntry[] {
     const name = (flags & 0x800) !== 0 ? utf8Loose.decode(nameBytes) : decodeName(nameBytes);
     entries.push({
       path: normalizePath(name),
+      crc: directory.readUInt32LE(at + 16),
       size,
       isDirectory: name.endsWith('/'),
       method,
@@ -231,9 +242,9 @@ export async function unpackedFilesRead(input: string, folder: boolean): Promise
   const folders = attachmentFolders(entries);
   const sqlite = findByName(entries, ['export.sqlite']);
   const dbPath = folder && sqlite ? path.join(root, sqlite.path) : input;
+  const databases = [...new Set([dbPath, ...(sqlite ? [await realpath(dbPath)] : [])])];
   return [
-    dbPath,
-    ...['-wal', '-shm', '-journal'].map((suffix) => dbPath + suffix),
+    ...databases.flatMap((file) => ['', '-wal', '-shm', '-journal'].map((suffix) => file + suffix)),
     ...[
       findByName(entries, README_NAMES),
       ...entries.filter((entry) => !entry.isDirectory && folders.some((prefix) => entry.path.startsWith(prefix))),
@@ -251,7 +262,11 @@ class ZipArchive implements ExportArchive {
   constructor(handle: FileHandle, list: ZipEntry[]) {
     this.handle = handle;
     this.list = list;
-    this.byPath = new Map(list.map((entry) => [entry.path, entry]));
+    this.byPath = new Map();
+    for (const entry of list) {
+      if (this.byPath.has(entry.path)) throw new ZipError(`ZIP に重複するパスがあります: ${entry.path}`);
+      this.byPath.set(entry.path, entry);
+    }
   }
 
   entries(): ExportEntry[] {
@@ -281,15 +296,35 @@ class ZipArchive implements ExportArchive {
     if (entry.compressedSize === 0) return Readable.from([]);
     const raw = Readable.from(readRange(this.handle, dataStart, entry.compressedSize), { objectMode: false });
     if (entry.method === 0) return raw;
-    const inflate = createInflateRaw();
+    const inflate = zlib.createInflateRaw();
     raw.on('error', (err) => inflate.destroy(err));
     inflate.on('close', () => raw.destroy());
     return raw.pipe(inflate);
   }
 
+  /** Verify the actual expanded length while streaming, including for SQLite files written to disk. */
+  private async *verified(entry: ZipEntry): AsyncGenerator<Buffer> {
+    const stream = await this.stream(entry);
+    let length = 0;
+    let crc = 0;
+    for await (const chunk of stream as AsyncIterable<Buffer>) {
+      length += chunk.length;
+      if (length > entry.size) throw new ZipError(`ZIP の大きさが合いません: ${entry.path}`);
+      crc = zlib.crc32(chunk, crc);
+      yield chunk;
+    }
+    if (length !== entry.size) throw new ZipError(`ZIP の大きさが合いません: ${entry.path}`);
+    if (crc !== entry.crc) throw new ZipError(`ZIP の CRC-32 が一致しません: ${entry.path}`);
+  }
+
   async read(locator: string, start = 0, end?: number): Promise<Buffer> {
     const entry = this.entry(locator);
     const stop = Math.min(end ?? entry.size, entry.size);
+    if (start === 0 && stop === entry.size) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of this.verified(entry)) chunks.push(chunk);
+      return Buffer.concat(chunks, entry.size);
+    }
     if (stop <= start) return Buffer.alloc(0);
     if (entry.method === 0 && start >= 0) {
       const dataStart = await this.dataStart(entry);
@@ -308,7 +343,7 @@ class ZipArchive implements ExportArchive {
       this.tempDir = await mkdtemp(path.join(tmpdir(), 'tasklog-jooto-'));
       // The file gets a fixed name: a path from inside the ZIP never decides where anything is written.
       const target = path.join(this.tempDir, 'export.sqlite');
-      await pipeline(await this.stream(this.entry(entry.path)), createWriteStream(target, { mode: 0o600 }));
+      await pipeline(this.verified(this.entry(entry.path)), createWriteStream(target, { mode: 0o600 }));
       return target;
     })();
     return this.extracted;
