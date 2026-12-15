@@ -32,6 +32,8 @@ import { mountPanel, shortcuts } from './editor-panel.ts';
 import type { LayoutAction, PanelEvents } from './editor-panel.ts';
 import { editorHistory } from './history.ts';
 import type { EditorState } from './history.ts';
+import { openTemplateLibrary } from './template-library.ts';
+import { diagramFromTemplate } from './templates.ts';
 import './editor.css';
 
 export interface EditorOptions {
@@ -65,7 +67,6 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
   const controller = new AbortController();
   const { signal } = controller;
   const pageViews = new Map<string, View>();
-  const downloads = new Map<string, number>();
   const remote = new Map<string, { cursor: Cursor; timer: number }>();
   let scene = parseScene(initial);
   let selected: string[] = [],
@@ -303,21 +304,6 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
   function report(cause: unknown) {
     if (!signal.aborted) panel.notify(cause instanceof Error ? cause.message : '図を処理できませんでした。');
   }
-  function download(blob: Blob, fileName: string) {
-    if (signal.aborted) return;
-    const link = document.createElement('a');
-    const url = URL.createObjectURL(blob);
-    link.download = fileName;
-    link.href = url;
-    link.click();
-    downloads.set(
-      url,
-      window.setTimeout(() => {
-        URL.revokeObjectURL(url);
-        downloads.delete(url);
-      }, 30000)
-    );
-  }
   async function insertImage(file: File, point: Point) {
     const id = canvas.index.page.id;
     const current = epoch;
@@ -380,13 +366,11 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
 
   function action(name: Parameters<PanelEvents['action']>[0]) {
     command++;
-    if (name === 'png' || name === 'json') {
-      if (!flush()) return panel.notify('文字の変換を確定してから書き出してください。');
-    } else if (inline && !inline.finish(true)) return;
+    if (inline && !inline.finish(true)) return;
     const { index } = canvas;
     const { page } = index;
     const item = index.byId.get(selected[0]);
-    if (readOnly && !['fit', 'zoomOut', 'zoomIn', 'resetZoom', 'png', 'json', 'exitGroup'].includes(name)) return;
+    if (readOnly && !['fit', 'zoomOut', 'zoomIn', 'resetZoom', 'exitGroup'].includes(name)) return;
     gestures.cancel();
     switch (name) {
       case 'fit':
@@ -401,15 +385,32 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       case 'resetZoom':
         canvas.zoom(viewportCenter(), 1 / canvas.view.zoom);
         break;
-      case 'png':
-        void canvas
-          .exportPng(index.worldBounds, 2)
-          .then((blob) => download(blob, page.name + '.png'))
-          .catch(report);
+      case 'templates': {
+        if (!flush()) return panel.notify('文字の変換を確定してからテンプレートを選んでください。');
+        const empty = !page.elements.length;
+        openTemplateLibrary(host, {
+          useLabel: empty ? 'このページに追加' : '新しいページに追加',
+          onUse(key) {
+            if (readOnly || signal.aborted) return;
+            const current = canvas.index.page;
+            if (current.id !== page.id || (empty && current.elements.length)) {
+              panel.notify('編集中のページが変わりました。テンプレートを選び直してください。');
+              return;
+            }
+            const next = diagramFromTemplate(key).pages[0];
+            // Preserve the blank page's identity so links and other room participants stay on it.
+            if (empty) {
+              if (commitPage({ ...current, elements: next.elements }, [])) fit();
+            } else {
+              const pages = scene.pages.slice();
+              pages.splice(pages.indexOf(current) + 1, 0, next);
+              commit({ scene: { ...scene, pages }, pageId: next.id, selected: [] });
+            }
+            choose('select');
+          },
+        });
         break;
-      case 'json':
-        download(new Blob([JSON.stringify(scene)], { type: 'application/json' }), 'diagram.json');
-        break;
+      }
       case 'image':
         panel.inputs.click();
         break;
@@ -713,10 +714,6 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       inline?.finish(false);
       detachIme();
       clearPeers();
-      for (const [url, timer] of downloads) {
-        clearTimeout(timer);
-        URL.revokeObjectURL(url);
-      }
       canvas.dispose();
       local.clear();
       root.remove();

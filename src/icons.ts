@@ -64,6 +64,7 @@ import {
   User,
   Users,
   Webhook,
+  Workflow,
   X,
 } from 'lucide';
 import type { IconNode } from 'lucide';
@@ -94,6 +95,7 @@ const ICON_MAP = {
   help: HelpCircle,
   dots: MoreHorizontal,
   grid: LayoutGrid,
+  diagram: Workflow,
   search: Search,
   menu: Menu,
   sparkle: Sparkles,
@@ -186,6 +188,7 @@ export const ICONS = Object.freeze({
   help: icon('help', 16),
   dots: icon('dots', 16),
   grid: icon('grid', 16),
+  diagram: icon('diagram', 16),
   search: icon('search', 15),
   menu: icon('menu', 18),
   sparkle: icon('sparkle', 14),

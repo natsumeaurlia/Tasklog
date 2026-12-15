@@ -48,7 +48,6 @@ export interface CanvasAdapter {
   focus(bounds: Box): void;
   hitHandle(point: Point, margin: number): Handle | undefined;
   getPreview(page: Page): Promise<Preview>;
-  exportPng(bounds: Box, scale: number): Promise<Blob>;
   dispose(): void;
 }
 
@@ -206,7 +205,7 @@ export function mountCanvas(
     const chosen = new Set(state.selected);
     function paintShape(ctx: CanvasRenderingContext2D, shape: Shape, path?: Point[]) {
       const bitmap = shape.kind === 'image' ? images.get(shape.assetId, Math.max(shape.box[2], shape.box[3]) * zoom * dpr) : undefined;
-      const show = (shape.style?.fontSize ?? 16) * zoom >= 8 || chosen.has(shape.id);
+      const show = (shape.style?.fontSize ?? 16) * zoom >= (index.page.elements.length <= 50 ? 5 : 8) || chosen.has(shape.id);
       paint(ctx, shape, path, bitmap, show && shape.id !== state.editing);
     }
 
@@ -390,9 +389,6 @@ export function mountCanvas(
     },
     getPreview(page) {
       return renderPreview(page === index.page ? index : new PageIndex(page), options.loadImage);
-    },
-    async exportPng(bounds, scale) {
-      return (await renderPreview(index, options.loadImage, bounds, scale)).blob;
     },
     dispose() {
       disposed = true;

@@ -16,6 +16,7 @@ import {
   Group,
   Hand,
   Image,
+  LayoutTemplate,
   Lock,
   LockOpen,
   Maximize,
@@ -53,9 +54,8 @@ type Action =
   | 'toBack'
   | 'group'
   | 'ungroup'
-  | 'png'
-  | 'json'
   | 'image'
+  | 'templates'
   | 'addPage'
   | 'duplicatePage'
   | 'deletePage'
@@ -403,12 +403,17 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
   const undoGroup = action('exitGroup', 'グループの外へ');
   const live = node('span', 'tld-status');
   live.setAttribute('role', 'status');
-  const toggle = button('プロパティと要素一覧', PanelRight, () => setSheet(!root.classList.contains('tld-sheet')));
+  const narrow = () => window.innerWidth <= 767;
+  const toggle = button('プロパティと要素一覧', PanelRight, () => {
+    if (narrow()) setSheet(!root.classList.contains('tld-sheet'));
+    else toggle.setAttribute('aria-expanded', String(!root.classList.toggle('tld-collapsed')));
+  });
+  toggle.setAttribute('aria-expanded', String(!narrow()));
   function setSheet(open: boolean) {
     root.classList.toggle('tld-sheet', open);
-    toggle.setAttribute('aria-expanded', String(open));
+    if (narrow()) toggle.setAttribute('aria-expanded', String(open));
   }
-  head.append(undo, redo, undoGroup, live, action('png', 'PNG'), action('json', 'JSON'), toggle);
+  head.append(undo, redo, undoGroup, live, toggle);
   const toolButtons = tools.map(([tool, title, icon]) => {
     const key = Object.keys(shortcuts).find((k) => shortcuts[k as keyof typeof shortcuts] === tool)!;
     const item = button(title, icon, () => events.tool(tool), title + ' (' + key.toUpperCase() + ')');
@@ -417,6 +422,15 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
     palette.append(item);
     return { item, tool };
   });
+  const templates = action('templates', 'テンプレート', LayoutTemplate);
+  palette.insertBefore(templates, toolButtons[2].item);
+  const welcome = node('div', 'tld-start');
+  welcome.append(
+    node('strong', '', 'ここから作図を始めましょう'),
+    node('p', '', '図形を選び、キャンバスをドラッグして描けます。'),
+    action('templates', 'テンプレートを選ぶ', LayoutTemplate)
+  );
+  root.append(welcome);
   const image = action('image', '画像', Image);
   if (canImage) palette.insertBefore(image, toolButtons.at(-2)!.item);
 
@@ -443,7 +457,8 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
       entry.item.hidden = readOnly && !['select', 'hand', 'region'].includes(entry.tool);
       entry.item.setAttribute('aria-pressed', String(entry.tool === tool));
     }
-    undo.hidden = redo.hidden = image.hidden = addPage.hidden = readOnly;
+    undo.hidden = redo.hidden = image.hidden = addPage.hidden = templates.hidden = readOnly;
+    welcome.hidden = readOnly || !!index.page.elements.length || tool !== 'select' || hasRegion;
     undo.disabled = !ui.canUndo;
     redo.disabled = !ui.canRedo;
     undoGroup.hidden = !scope;
@@ -451,7 +466,13 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
       ...scene.pages.map((page: Page, i) => new Option(i + 1 + '. ' + page.name, page.id, false, page.id === index.page.id))
     );
     const status = selected.length ? selected.length + '件選択中' : hasRegion ? '範囲を指定中' : index.page.elements.length + '件の要素';
-    live.textContent = (readOnly ? '閲覧専用 ・ ' : '') + status;
+    live.textContent = readOnly
+      ? '閲覧専用 ・ ' + status
+      : !index.page.elements.length && tool === 'select'
+        ? '白紙のページ'
+        : selected.length || hasRegion
+          ? status
+          : (toolButtons.find((entry) => entry.tool === tool)?.item.getAttribute('aria-label') ?? '') + ' ・ ' + status;
     // A remote edit must not detach the focused input: doing so cancels native
     // IME composition and discards the uncommitted text and caret position.
     if (!readOnly && nameField && editingPageId === index.page.id && (composing || document.activeElement === nameField)) {
@@ -461,9 +482,14 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
     nameField = undefined;
     composing = false;
     deferred = undefined;
-    const title = selected.length === 1 ? labels[index.byId.get(selected[0])!.kind] : selected.length > 1 ? status : 'ページ';
+    const title =
+      selected.length === 1
+        ? labels[index.byId.get(selected[0])!.kind]
+        : selected.length > 1
+          ? status
+          : 'ページ（' + scene.pages.length + '）';
     const heading = node('div', 'tld-heading', title);
-    heading.append(button('閉じる', X, () => setSheet(false)));
+    heading.append(button('閉じる', X, () => toggle.click()));
     const content = node('div', 'tld-body');
     if (!readOnly) {
       if (selected.length) content.append(propertyFields(ui, events, action));
@@ -487,10 +513,13 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
           });
         });
         rename.maxLength = 100;
+        rename.placeholder = '例：申請の流れ';
         const duplicate = action('duplicatePage', 'ページを複製');
         const remove = action('deletePage', 'ページを削除');
         remove.disabled = scene.pages.length === 1;
-        content.append(field('ページ名', rename), duplicate, remove);
+        const create = action('addPage', 'ページを追加', Plus);
+        create.classList.add('tld-new-page');
+        content.append(field('ページ名', rename), create, duplicate, remove);
       }
     }
     const count = node('div', 'tld-heading', '要素 ・ ' + index.page.elements.length);

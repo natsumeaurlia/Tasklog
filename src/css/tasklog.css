@@ -387,6 +387,50 @@ textarea:focus-visible {
   color: #111111;
   text-decoration: none;
 }
+.nav-diagrams[aria-current='page'] {
+  background: var(--brand-tint);
+  color: var(--brand-primary);
+  font-weight: 600;
+}
+#compact-nav-toggle {
+  display: none;
+}
+@media (max-width: 1340px) {
+  .topbar:has(.nav-diagrams) .space-pill-btn span {
+    display: none;
+  }
+}
+@media (max-width: 1180px) {
+  .topbar:has(.nav-diagrams) .global-search input {
+    width: 160px;
+  }
+}
+@media (max-width: 1100px) {
+  #compact-nav-toggle {
+    display: inline-flex;
+  }
+  .topbar:has(#compact-nav-toggle[aria-expanded='false']) .topbar-left > :not(.space-logo-btn, #compact-nav-toggle, .nav-diagrams),
+  .topbar:has(#compact-nav-toggle[aria-expanded='false'])
+    .topbar-right
+    > :not(#nav-cmd-palette-btn, :has(#nav-user-btn), :has(#nav-notif-btn)) {
+    display: none;
+  }
+  .topbar:has(#compact-nav-toggle[aria-expanded='true']),
+  .topbar:has(#compact-nav-toggle[aria-expanded='true']) :is(.topbar-left, .topbar-right) {
+    flex-wrap: wrap;
+    height: auto;
+    max-width: 100%;
+    gap: 4px;
+  }
+  .topbar:has(#compact-nav-toggle[aria-expanded='true']) {
+    padding-block: 6px;
+  }
+}
+@media (max-width: 370px) {
+  .topbar:has(#compact-nav-toggle[aria-expanded='false']) .topbar-right > :has(#nav-notif-btn) {
+    display: none;
+  }
+}
 .topbar-nav-item.active {
   color: var(--link);
 }
@@ -2643,6 +2687,69 @@ textarea.form-control {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+}
+.diagram-picker-search {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+}
+.diagram-picker-search label {
+  display: grid;
+  flex: 1;
+  gap: 8px;
+  font-weight: 600;
+}
+.diagram-form {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.diagram-form:is([data-results], [data-save-mermaid]) {
+  margin-top: 18px;
+}
+.diagram-form h2 {
+  font-size: 17px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.diagram-form p {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.diagram-form label:has(.form-control) {
+  display: grid;
+  gap: 6px;
+  font-weight: 600;
+}
+.diagram-picker-search .form-control,
+.diagram-form .form-control {
+  min-width: 0;
+  font-weight: 400;
+}
+.diagram-form textarea.form-control {
+  height: auto;
+  resize: vertical;
+}
+.diagram-form .diagram-picker-result {
+  min-width: 0;
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+  height: auto;
+  padding: 12px;
+  gap: 10px;
+}
+.diagram-picker-result span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.diagram-picker-result .lucide-icon {
+  color: var(--brand-primary);
+}
+.md-tool-btn[data-md-act='diagram'] {
+  gap: 4px;
+  white-space: nowrap;
 }
 .md-tool-btn:hover {
   background: #e8e8e8;

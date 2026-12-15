@@ -1,7 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import type { AnchorTarget, Scene } from '../../spec/diagrams/scene.ts';
+import { parseScene, type AnchorTarget, type Scene } from '../../spec/diagrams/scene.ts';
+import { diagramFromTemplate, diagramTemplates } from '../../src/diagrams/templates.ts';
 
 // The client has its own DOM types. These checks exercise user events without
 // pretending that a mock canvas measures actual rendering or native IME timing.
@@ -73,6 +74,57 @@ async function withDom(
     window.close();
   }
 }
+
+describe('diagram templates', () => {
+  it('builds independent editable scenes with valid links and unique identities', () => {
+    for (const [key, name] of diagramTemplates) {
+      const first = parseScene(diagramFromTemplate(key)).pages[0];
+      const next = parseScene(diagramFromTemplate(key)).pages[0];
+      assert.equal(first.name, name);
+      assert.ok(first.elements.length);
+      assert.notEqual(first.id, next.id);
+      const ids = new Set(first.elements.map((shape) => shape.id));
+      assert.ok(next.elements.every((shape) => !ids.has(shape.id)));
+    }
+  });
+
+  it('previews without edits, filters by category and name, then adds an undoable page without replacing existing work', async () => {
+    await withDom(({ document, HTMLCanvasElement, HTMLDialogElement, Event }, changes, editor) => {
+      Object.assign(HTMLCanvasElement.prototype, { getContext: () => null });
+      Object.assign(HTMLDialogElement.prototype, {
+        showModal(this: { open: boolean }) {
+          this.open = true;
+        },
+        close(this: { remove(): void }) {
+          this.remove();
+        },
+      });
+      const first = editor.getScene().pages[0];
+      document.querySelector('.tld-palette [data-command=templates]')!.click();
+      const dialog = document.querySelector('dialog')!;
+      const search = dialog.querySelector('input')!;
+      search.value = 'ＫＰＴ';
+      search.dispatchEvent(new Event('input'));
+      assert.equal(dialog.querySelectorAll('.template-grid button:not([hidden])').length, 1);
+      const categories = [...dialog.querySelectorAll('[data-category]')];
+      categories.find((item) => item.textContent === '設計・開発')!.click();
+      assert.equal(dialog.querySelectorAll('.template-grid button:not([hidden])').length, 0);
+      categories.find((item) => item.textContent === '会議・発想')!.click();
+      dialog.querySelector('[data-template=kpt]')!.click();
+      assert.equal(changes.length, 0);
+      dialog.querySelector('.diagram-back')!.click();
+      assert.equal(search.value, 'ＫＰＴ');
+      dialog.querySelector('[data-template=kpt]')!.click();
+      dialog.querySelector('[data-use]')!.click();
+      const pages = editor.getScene().pages;
+      assert.equal(pages.length, 2);
+      assert.deepEqual(pages[0], first);
+      assert.equal(pages[1].name, 'KPT ふりかえり');
+      document.querySelector('[data-command=undo]')!.click();
+      assert.deepEqual(editor.getScene().pages, [first]);
+    });
+  });
+});
 
 describe('diagram editor input', () => {
   it('preserves the zoom label node when a gesture does not change the displayed percentage', async () => {

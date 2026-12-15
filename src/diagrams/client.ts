@@ -16,6 +16,7 @@ export interface DiagramInfo {
   project_id?: number | null;
   updated_at: string;
   archived_at?: string | null;
+  can_edit?: boolean;
 }
 
 export interface PreviewPage {
@@ -98,6 +99,28 @@ export async function readDiagram(id: string, rev?: number, archived = false): P
   if (rev) query.set('rev', String(rev));
   if (archived) query.set('archived', '1');
   return api(diagramsPath(id) + (query.size ? '?' + query : ''));
+}
+
+// Room checkpoints persist the shared canvas. The title belongs to the catalog
+// and may have been changed by a different editor since the room was opened.
+export async function saveRoomTitle(
+  diagram: Pick<DiagramInfo, 'id' | 'epoch'>,
+  previous: string,
+  title: string,
+  signal?: AbortSignal
+): Promise<void> {
+  const path = diagramsPath(diagram.id);
+  const { diagram: current }: DiagramDetail = await api(path, { signal });
+  if (current.epoch !== diagram.epoch || current.write_mode !== 'room')
+    throw new Error('編集モードが変更されました。再読み込みしてください。');
+  if (current.title === title) return;
+  if (current.title !== previous) throw new Error('別の人が図の名前を変更しました。再読み込みして確認してください。');
+  await api(path, {
+    method: 'PATCH',
+    headers: { 'Idempotency-Key': crypto.randomUUID() },
+    body: { title, expected_updated_at: current.updated_at, epoch: diagram.epoch, base_rev: current.head },
+    signal,
+  });
 }
 
 export async function loadOriginal(id: string, version: DiagramRevision, signal?: AbortSignal): Promise<Response> {

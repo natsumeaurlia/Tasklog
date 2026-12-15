@@ -1,0 +1,410 @@
+.diagrams-page.diagram-board {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  padding: 0;
+  max-width: none;
+  min-height: calc(100dvh - var(--global-header-h));
+  position: relative;
+}
+.diagram-sidebar {
+  padding: 22px 16px;
+  background: var(--surface);
+  border-right: 1px solid var(--border-light);
+}
+.diagram-board .diagram-sidebar h1 {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  font-size: 18px;
+}
+.diagram-sidebar h1 svg {
+  color: var(--brand-primary);
+}
+.diagram-create,
+.diagram-destination {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.diagram-create {
+  margin: 24px 0;
+}
+.diagram-destination {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+.diagram-destination select {
+  min-width: 0;
+}
+span.diagram-destination {
+  display: flex;
+  align-items: center;
+}
+.diagram-sidebar nav,
+.diagram-projects {
+  margin-top: 20px;
+  display: grid;
+  gap: 4px;
+}
+.diagram-sidebar nav button,
+.diagram-projects a,
+.diagram-layout button,
+.diagram-featured header button {
+  background: none;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 38px;
+  padding: 6px 11px;
+  font-size: 13px;
+  text-align: left;
+  border-radius: 6px;
+  border: 0;
+  cursor: pointer;
+}
+.diagram-sidebar :is(button, a, span) svg {
+  flex-shrink: 0;
+}
+.diagram-sidebar nav button:hover,
+.diagram-projects a:hover,
+.diagram-layout button:hover {
+  background: var(--surface-subtle);
+  text-decoration: none;
+}
+.diagram-sidebar nav [aria-pressed='true'],
+.diagram-layout [aria-pressed='true'] {
+  color: var(--brand-primary);
+  background: var(--brand-tint);
+  font-weight: 600;
+}
+.diagram-projects {
+  padding-top: 20px;
+  border-top: 1px solid var(--border-light);
+}
+.diagram-board .diagram-projects h2 {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 10px 5px;
+}
+.diagram-board-main {
+  container-type: inline-size;
+  min-width: 0;
+  padding: clamp(16px, 2.1vw, 36px);
+}
+.diagram-featured {
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  padding: 14px 20px 18px;
+  margin-bottom: 28px;
+}
+.diagram-featured header,
+.diagram-library,
+.diagram-filters,
+.diagram-layout,
+.diagram-row-update,
+.diagram-row-update span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.diagram-featured header {
+  margin-bottom: 12px;
+}
+.diagram-featured header button {
+  color: var(--link);
+  padding-inline: 3px;
+  gap: 3px;
+  font-weight: 600;
+}
+.diagram-featured header button:hover {
+  text-decoration: underline;
+}
+.diagram-templates {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 16px;
+}
+.diagram-board .diagram-library h2 {
+  font-size: 21px;
+}
+.diagram-filters {
+  justify-content: flex-start;
+  margin: 16px 0;
+}
+.diagram-search {
+  display: flex;
+  align-items: center;
+  position: relative;
+  min-width: 0;
+}
+.diagram-filters .diagram-search {
+  flex: 0 1 300px;
+}
+.diagram-search svg {
+  position: absolute;
+  left: 10px;
+  color: var(--text-muted);
+}
+.diagram-search input.form-control {
+  padding-left: 34px;
+  min-width: 0;
+}
+.diagram-filters select.form-control {
+  margin-left: auto;
+  width: auto;
+}
+.diagram-layout {
+  gap: 2px;
+}
+.diagram-layout button {
+  min-height: 36px;
+  padding: 8px 10px;
+}
+.diagram-list {
+  display: grid;
+  gap: 8px;
+}
+.diagram-list > p,
+.diagram-list [data-more] {
+  grid-column: 1/-1;
+  text-align: center;
+}
+.diagram-list > p {
+  color: var(--text-secondary);
+  border: 1px dashed var(--border-input);
+  border-radius: 8px;
+  padding: 32px 12px;
+}
+.diagram-list [data-more] {
+  justify-self: center;
+}
+.diagram-list-row {
+  position: relative;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  padding: 12px 16px;
+  border-radius: 9px;
+}
+.diagram-list-row:hover {
+  border-color: var(--border-input);
+  box-shadow: 0 3px 12px #2f36540c;
+}
+.diagram-open {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  align-items: center;
+  flex: 1;
+  gap: 15px;
+  min-width: 0;
+  color: var(--text);
+}
+.diagram-open:hover {
+  color: var(--brand-primary);
+  text-decoration: none;
+}
+.diagram-open > :is(svg, img) {
+  grid-area: 1/1;
+  width: 100%;
+  height: 70px;
+  padding: 4px;
+  object-fit: contain;
+}
+.diagram-open > svg {
+  padding: 20px;
+  color: var(--border-input);
+}
+.diagram-open:has(img) > svg {
+  display: none;
+}
+.diagram-row-info {
+  grid-area: 1/2;
+  display: grid;
+  gap: 5px;
+}
+.diagram-row-info strong {
+  font-size: 14px;
+}
+.diagram-row-info span,
+.diagram-row-update,
+.diagram-list-row small {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.diagram-row-info svg {
+  vertical-align: -2px;
+}
+.diagram-row-update span {
+  color: var(--brand-primary);
+  gap: 5px;
+}
+.diagram-list[data-layout='grid'] {
+  grid-template-columns: repeat(auto-fill, minmax(min(295px, 100%), 1fr));
+  gap: 18px;
+}
+[data-layout='grid'] .diagram-list-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+  padding: 0 16px 14px;
+}
+[data-layout='grid'] .diagram-open {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 13px;
+}
+[data-layout='grid'] .diagram-open > :is(svg, img) {
+  height: 165px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border-light);
+}
+[data-layout='grid'] .diagram-open > svg {
+  padding: 58px;
+}
+[data-layout='grid'] .diagram-row-info {
+  grid-area: 2/1;
+  padding-right: 69px;
+}
+[data-layout='grid'] .diagram-list-row .btn {
+  position: absolute;
+  top: 176px;
+  right: 12px;
+  font-size: 12px;
+  padding-inline: 8px;
+  height: 31px;
+}
+[data-layout='grid'] .diagram-row-update {
+  flex-direction: row-reverse;
+  flex-wrap: wrap;
+}
+[data-layout='grid'] .diagram-row-update time {
+  margin-right: auto;
+}
+@container (width < 815px) {
+  .diagram-templates {
+    display: flex;
+    gap: 12px;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    padding: 3px;
+    margin: -3px;
+    scrollbar-width: thin;
+  }
+  .diagram-templates button {
+    flex: 0 0 144px;
+    scroll-snap-align: start;
+  }
+  [data-layout='rows'] .diagram-list-row {
+    flex-wrap: wrap;
+    padding: 12px;
+    gap: 8px;
+  }
+  [data-layout='rows'] .diagram-row-update {
+    order: 1;
+    width: 100%;
+  }
+  .diagram-open {
+    grid-template-columns: 78px minmax(0, 1fr);
+    gap: 9px;
+  }
+}
+@container (width < 550px) {
+  .diagram-filters {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .diagram-filters .diagram-search {
+    flex: 1 1 calc(100% - 75px);
+  }
+  .diagram-filters select.form-control {
+    margin-left: 0;
+    flex: 1;
+  }
+  .diagram-featured {
+    padding: 10px 12px 12px;
+    margin-bottom: 20px;
+  }
+  .diagram-featured header {
+    margin-bottom: 8px;
+  }
+  .diagram-featured h2 {
+    font-size: 14px;
+  }
+  .diagram-template span {
+    font-size: 12px;
+  }
+  .diagram-board .diagram-library h2 {
+    font-size: 18px;
+  }
+}
+@media (max-width: 850px) {
+  .diagrams-page.diagram-board {
+    display: block;
+  }
+  .diagram-sidebar {
+    padding: 14px 16px 10px;
+    border-bottom: 1px solid var(--border-light);
+  }
+  .diagram-create {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin: 13px 0;
+  }
+  .diagram-create .btn {
+    min-width: 0;
+    padding-inline: 6px;
+  }
+  .diagram-destination,
+  .diagram-create:has([data-new-room]:not([hidden])) [name='new'] {
+    grid-column: 1/-1;
+  }
+  .diagram-destination {
+    display: flex;
+    align-items: center;
+    white-space: nowrap;
+  }
+  .diagram-sidebar nav {
+    display: flex;
+    gap: 4px;
+    margin-top: 10px;
+    overflow-x: auto;
+  }
+  .diagram-sidebar nav button {
+    gap: 4px;
+    padding-inline: 8px;
+    white-space: nowrap;
+  }
+  .diagram-projects {
+    display: none;
+  }
+  .workspace-body:has(.diagrams-page) {
+    flex-direction: column;
+  }
+  .workspace-body:has(.diagrams-page) .project-sidebar {
+    position: static;
+    width: 100%;
+    transition: none;
+    height: auto;
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .workspace-body:has(.diagrams-page) .sidebar-nav {
+    flex-direction: row;
+    display: flex;
+    flex: 1;
+    padding: 4px;
+  }
+  .workspace-body:has(.diagrams-page) .sidebar-item {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .workspace-body:has(.diagrams-page) .sidebar-footer {
+    display: none;
+  }
+}

@@ -306,7 +306,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     if (canEdit) {
       host.insertAdjacentHTML(
         'beforeend',
-        '<form data-link-form class="diagrams-bar"><label>課題キー <input name="key" required maxlength="96"></label><button type="submit" class="btn">既存課題を関連づける</button></form><form data-new-issue class="diagrams-bar"><label>件名 <input name="summary" required maxlength="200"></label><button type="submit" class="btn">図から課題を作成</button></form>'
+        '<form data-link-form class="diagrams-bar"><label>課題キー <input class="form-control" name="key" placeholder="例：TASK-123" required maxlength="96"></label><button type="submit" class="btn">既存課題を関連づける</button></form><form data-new-issue class="diagrams-bar"><label>課題の件名 <input class="form-control" name="summary" placeholder="例：申請フローを確認する" required maxlength="200"></label><button type="submit" class="btn">図から課題を作成</button></form>'
       );
       formAction(
         host.querySelector<HTMLFormElement>('[data-link-form]'),
@@ -372,7 +372,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
         capabilities.can_comment
           ? `<button type="button" class="btn btn-sm" data-thread="${esc(item.id)}" data-resolved="${Boolean(item.resolved_at)}">
         ${item.resolved_at ? '再開する' : '解決済みにする'}</button>
-        ${item.resolved_at ? '' : `<form data-reply="${esc(item.id)}"><label>返信 <input name="body" required maxlength="10000"></label><button class="btn btn-sm">返信</button></form>`}`
+        ${item.resolved_at ? '' : `<form data-reply="${esc(item.id)}"><label>返信 <input class="form-control" name="body" placeholder="返信を入力" required maxlength="10000"></label><button class="btn btn-sm">返信</button></form>`}`
           : ''
       }
       </article>`
@@ -406,7 +406,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   if (capabilities.can_comment)
     host.insertAdjacentHTML(
       'beforeend',
-      '<form data-new-thread class="diagrams-bar"><label>指摘 <textarea name="body" required maxlength="10000"></textarea></label><button class="btn">この版に指摘を追加</button></form>'
+      '<form data-new-thread class="diagrams-bar"><label>指摘 <textarea class="form-control" name="body" rows="3" placeholder="修正したい箇所や理由を入力" required maxlength="10000"></textarea></label><button class="btn">この版に指摘を追加</button></form>'
     );
   for (const button of host.querySelectorAll<HTMLButtonElement>('[data-thread]')) {
     button.onclick = () => {

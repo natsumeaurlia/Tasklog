@@ -404,7 +404,7 @@ async function checkRoomBrowser() {
     // subscriber in the app, without changing the shared diagram or sending mail.
     await peer.goto(base + '/diagrams/d_local');
     await peer.getByRole('button', { name: '更新を購読', exact: true }).click();
-    await peer.getByRole('button', { name: '更新を購読', pressed: true }).waitFor();
+    await peer.getByRole('button', { name: '購読中', pressed: true }).waitFor();
     let unpause;
     const gate = new Promise((resolve) => {
       unpause = resolve;
@@ -442,7 +442,7 @@ async function checkRoomBrowser() {
       unpause();
       await nextImage;
       await peer.goto(base + '/diagrams');
-      await peer.getByText('購読している図の更新', { exact: true }).click();
+      await peer.getByText('購読中の更新', { exact: true }).click();
       const unread = peer.getByRole('link', { name: 'Room（未読 1 版）', exact: true });
       await unread.waitFor();
       assert.equal(await unread.getAttribute('href'), '/diagrams/d_local?rev=2');
@@ -452,6 +452,7 @@ async function checkRoomBrowser() {
       unpause();
     }
     await peer.goto(base + '/diagrams/d_local?rev=2');
+    await peer.getByText('その他', { exact: true }).click();
     await peer.getByRole('button', { name: '複製', exact: true }).click();
     const copyDialog = peer.getByRole('dialog');
     await copyDialog.getByLabel('複製先', { exact: true }).selectOption('s_test');
@@ -462,6 +463,26 @@ async function checkRoomBrowser() {
     assert.equal(copy.diagram.space_id, 's_test');
     assert.equal(copy.revision.rev, 1);
     assert.equal(copy.seen_rev, null);
+
+    // A title is catalog metadata. Saving it must not depend on a canvas edit,
+    // and a peer with the previous name must never overwrite the newer one.
+    await peer.goto(base + '/diagrams/d_local/edit');
+    await peer.getByText('同期済み', { exact: true }).waitFor();
+    const title = editor.getByRole('textbox', { name: '図の名前' });
+    await title.fill('申請フロー');
+    const renamed = editor.waitForResponse(
+      (response) => response.request().method() === 'PATCH' && new URL(response.url()).pathname === '/api/diagrams/d_local'
+    );
+    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    assert.ok((await renamed).ok());
+    const stale = peer.getByRole('textbox', { name: '図の名前' });
+    await stale.fill('古い名前で上書き');
+    await stale.press('Enter');
+    await peer.getByText(/別の人が図の名前を変更/).waitFor();
+    await peer.reload();
+    await peer.getByText('同期済み', { exact: true }).waitFor();
+    assert.equal(await stale.inputValue(), '申請フロー');
+    console.log('PASS: room title persists after Save and a stale editor cannot overwrite it');
     console.log(
       'PASS: two local browsers edited a room, one editor rendered the committed snapshot; the peer read fixed JSON and PNG, followed changes, and copied into a team'
     );

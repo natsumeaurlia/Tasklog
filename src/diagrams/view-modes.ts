@@ -3,7 +3,7 @@ import type { AnchorTarget, Box, Scene, Shape } from '../../spec/diagrams/scene.
 import { diagramsPath, type DiagramDetail, type PreviewPage } from './client.ts';
 import './view-modes.css';
 
-const modes = { diagram: '図のみ', links: 'リンク', progress: '進捗', review: 'レビュー' } as const;
+const modes = { diagram: '図のみ', links: '関連課題', progress: '進捗', review: 'レビュー' } as const;
 type Mode = keyof typeof modes;
 const defaults = { assignee: true, due: true, status: true, open: false, mine: false, unresolved: false, backlinks: false };
 type Options = typeof defaults;
