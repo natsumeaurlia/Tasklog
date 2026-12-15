@@ -6,7 +6,7 @@ import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { flagOn, parseArgs } from '../../cli/src/args.ts';
-import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
+import { ConnectionError, fetchFrom, httpTransport } from '../../cli/src/http.ts';
 import type { Connection, Io } from '../../cli/src/io.ts';
 import { main } from '../../cli/src/main.ts';
 import { describe as describeValue, displayWidth, renderTable } from '../../cli/src/output.ts';
@@ -451,6 +451,33 @@ describe('tasklog CLI: commands', () => {
     assert.deepEqual(JSON.parse(uploaded.out), data);
   });
 
+  it('reports the saved, unconfirmed and unsent files when one upload cannot be confirmed', async () => {
+    const files = ['a', 'b', 'c'].map((name) => {
+      const file = path.join(scratch, `${name}.txt`);
+      fs.writeFileSync(file, name);
+      return file;
+    });
+    const args = ['file', 'upload', '-p', 'TASK', ...files, '--json'];
+    const respond = (request: ApiRequest) =>
+      request.path.endsWith('/files/upload')
+        ? { status: 201, data: { attachment: request.body?.filename === 'b.txt' ? null : { id: 5, filename: 'a.txt' } } }
+        : undefined;
+    const partial = await run(args, { respond });
+    assert.equal(partial.code, 1);
+    assert.equal(partial.requests.length, 2);
+    assert.deepEqual(JSON.parse(partial.out), {
+      uploaded: [{ attachment: { id: 5, filename: 'a.txt' } }],
+      unconfirmed: files[1],
+      not_sent: [files[2]],
+    });
+    assert.match(partial.err, /未送信のファイル: .*c\.txt/);
+
+    const text = await run(['file', 'upload', '-p', 'TASK', ...files], { respond });
+    assert.equal(text.code, 1);
+    assert.equal(text.out, 'アップロードしました: a.txt（ID 5）');
+    assert.match(text.err, /b\.txt/);
+  });
+
   it('calls any endpoint with tasklog api', async () => {
     const read = await run(['api', 'projects/TASK/issues?sort=updated', '-f', 'statusId=not_closed'], { respond: listIssues });
     assert.deepEqual(read.requests, [
@@ -862,6 +889,10 @@ describe('tasklog CLI: HTTP', () => {
         return !/secret|part|next/.test(err.message);
       });
       await assert.rejects(send('GET', '/loop'), /redirect count exceeded/);
+      await assert.rejects(
+        httpTransport({ url: server.url, apiKey: 'pk_example\nother' })({ method: 'GET', path: '/next', query: {} }),
+        (err: Error) => err instanceof ConnectionError && /サーバーに接続できません/.test(err.message)
+      );
 
       const { io, errors } = realIo('redirect', { readInput: () => Promise.resolve('pk_secret\n') });
       assert.equal(await main(['auth', 'login', '--url', server.url, '--with-token'], io), 1);

@@ -59,8 +59,13 @@ export async function fetchFrom(
   }
   const maxRedirects = options?.sameOriginOnly ? 3 : MAX_REDIRECTS;
   let target = start;
-  const headers = new Headers(headersFor(connection));
-  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  let headers: Headers;
+  try {
+    headers = new Headers(headersFor(connection));
+    new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  } catch (err) {
+    throw new ConnectionError(start.origin, err);
+  }
   let request: RequestInit = { ...init, redirect: 'manual', headers };
 
   for (let redirects = 0; ; redirects++) {

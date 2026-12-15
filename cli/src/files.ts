@@ -37,7 +37,7 @@ const UPLOAD_HELP = [
   '  -p, --project <キー>     プロジェクト（省略時は TASKLOG_PROJECT、--issue があれば課題のプロジェクト）',
   '      --folder <フォルダ>  共有ファイルの保存先フォルダ。省略時は /',
   '      --issue <課題キー>   添付先の課題',
-  '      --json               JSON で出力する',
+  '      --json               JSON で出力する。結果を確認できないファイルがあるときは uploaded / unconfirmed / not_sent を返す',
 ].join('\n');
 
 const DOWNLOAD_HELP = [
@@ -83,7 +83,7 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
 
   const uploadFile = OPERATIONS.find((op) => op.id === 'files.upload')!;
   const results: v.InferOutput<typeof Uploaded>[] = [];
-  for (const file of parsed.positionals) {
+  for (const [index, file] of parsed.positionals.entries()) {
     let content: Buffer;
     try {
       content = readFileSync(file);
@@ -102,7 +102,15 @@ export async function upload(argv: readonly string[], io: Io): Promise<number> {
       },
       transport
     );
-    if (!v.is(Uploaded, result)) throw new ConnectionError('アップロード結果を確認できません。再送する前にファイル一覧を確認してください');
+    if (!v.is(Uploaded, result)) {
+      const notSent = parsed.positionals.slice(index + 1);
+      io.err(`アップロード結果を確認できません: ${file}。再送する前にファイル一覧を確認してください`);
+      if (notSent.length > 0) io.err(`未送信のファイル: ${notSent.join(', ')}`);
+      if (flagOn(parsed, 'json')) {
+        io.out(JSON.stringify({ uploaded: results, unconfirmed: file, not_sent: notSent }, null, 2));
+      }
+      return 1;
+    }
     results.push(result);
     if (!flagOn(parsed, 'json')) io.out(`アップロードしました: ${result.attachment.filename}（ID ${result.attachment.id}）`);
   }
