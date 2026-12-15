@@ -461,7 +461,7 @@ describe('Tasklog AI connections', () => {
     const { call, tool } = await h.connect();
     const { project } = await tool('get_project', { project: '1' });
     const delivery = { mode: 'webhook', url: callback, secret: secret() };
-    const params = (ref: string) => ({ name: 'issue.created', arguments: { project: ref }, delivery });
+    const params = (ref: string | number) => ({ name: 'issue.created', arguments: { project: ref }, delivery });
     const original = globalThis.fetch;
     globalThis.fetch = Object.assign(async (_input: RequestInfo | URL, init?: RequestInit) => {
       assert.ok(typeof init?.body === 'string');
@@ -473,9 +473,25 @@ describe('Tasklog AI connections', () => {
       const byId = params(String(project.id));
       assert.equal((await call('events/subscribe', byId)).data.result?.id, legacy.data.result.id);
       assert.equal((await call('events/unsubscribe', params('999'))).data.error.code, -32602);
-      assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM mcp_subscriptions').get()!.n, 1);
+      const watches = () =>
+        h.sqlite
+          .prepare('SELECT project_id FROM mcp_subscriptions ORDER BY project_id')
+          .all()
+          .map((row) => row.project_id);
+      assert.deepEqual(watches(), [1]);
+
+      // A newly shared project's ID now collides with the old subscription's numeric key.
+      h.sqlite.exec("INSERT INTO projects (id, project_key, name) VALUES (101, 'OTHER', 'Other')");
+      const body = { userId: h.userId, projects: [1, 101] };
+      assert.equal((await h.app.request(grants + '/1', { method: 'PATCH', headers: h.headers, body })).status, 200);
+      assert.equal((await call('events/unsubscribe', params('101'))).data.error?.code, -32602);
+      assert.ok((await call('events/subscribe', params('101'))).data.result.id);
+      assert.equal((await call('events/unsubscribe', params('101'))).data.error?.code, -32602);
+      assert.deepEqual(watches(), [1, 101]);
+      assert.deepEqual((await call('events/unsubscribe', params(101))).data.result, {});
+      assert.deepEqual(watches(), [1]);
       assert.deepEqual((await call('events/unsubscribe', byId)).data.result, {});
-      assert.equal(h.sqlite.prepare('SELECT COUNT(*) AS n FROM mcp_subscriptions').get()!.n, 0);
+      assert.deepEqual(watches(), []);
     } finally {
       globalThis.fetch = original;
     }

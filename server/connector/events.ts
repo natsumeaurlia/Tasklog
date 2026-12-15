@@ -27,7 +27,13 @@ function catalog() {
     delivery: ['webhook'],
     inputSchema: {
       type: 'object',
-      properties: { project: { ...text, description: 'list_projects のプロジェクトキーまたは ID。数字だけのキーは ID を指定する。' } },
+      properties: {
+        project: {
+          type: ['string', 'integer'],
+          minimum: 1,
+          description: 'list_projects のプロジェクトキーまたは ID。数字だけのキーは ID を数値で指定する。',
+        },
+      },
       required: ['project'],
       additionalProperties: false,
     },
@@ -49,20 +55,30 @@ export async function eventRequest(env: EventEnv, grant: Connection, method: str
     !names.has(name) ||
     !record(args) ||
     Object.keys(args).length !== 1 ||
-    typeof args.project !== 'string' ||
+    (typeof args.project !== 'string' && (typeof args.project !== 'number' || !Number.isSafeInteger(args.project) || args.project < 1)) ||
     !record(delivery) ||
     delivery.mode !== 'webhook' ||
     !allowedCallback(env, delivery.url)
   )
     throw new RpcError(-32602, 'Invalid event, project or webhook destination');
   // Previously subscriptions only accepted keys, including numeric ones. Keep their IDs and sealed destinations valid.
-  const project = sharedProject(grant.projects, args.project) ?? grant.projects.find((p) => p.project_key === args.project);
+  const legacy =
+    typeof args.project === 'string' && /^\d+$/.test(args.project) ? grant.projects.find((p) => p.project_key === args.project) : undefined;
+  const project = sharedProject(grant.projects, String(args.project)) ?? legacy;
   if (!project) throw new RpcError(-32602, 'Project not shared');
   const key = project.project_key;
   const hash = await digest(env, JSON.stringify([grant.id, delivery.url]));
   const id = 'sub_' + (await digest(env, JSON.stringify([hash, name, key])));
   const action = method === 'events/unsubscribe' ? '課題の購読を解除' : '課題を購読';
   if (method === 'events/unsubscribe') {
+    if (legacy && legacy.id !== project.id) {
+      const subscribed = await env.DB.prepare(
+        'SELECT 1 FROM mcp_subscriptions WHERE grant_id=? AND destination_hash=? AND name=? AND project_id=? AND expires_at>?'
+      )
+        .bind(grant.id, hash, name, legacy.id, Date.now())
+        .first();
+      if (subscribed) throw new RpcError(-32602, 'Ambiguous project. Pass the project ID from list_projects as a JSON number.');
+    }
     await env.DB.prepare('DELETE FROM mcp_subscriptions WHERE id=? AND grant_id=?').bind(id, grant.id).run();
     await recordAuditLog(env.DB, { category: 'webhook', action, user: grant.user, target: name, request });
     return {};
