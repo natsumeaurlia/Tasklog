@@ -662,7 +662,7 @@ const SECTIONS = [
       body: {
         name: str('Webhook 名'),
         url: str('送信先 URL'),
-        secret: str('署名に使うシークレット'),
+        secret: str('署名に使うシークレット。省略すると維持し、null または空文字列で消去する', { nullable: true }),
         payload_format: str('ペイロードの形式', { enum: WEBHOOK_FORMATS }),
         events: list(WEBHOOK_EVENTS),
         active: bool('有効にする'),
