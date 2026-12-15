@@ -190,6 +190,8 @@ curl -X POST -H "X-API-Key: $TASKLOG_API_KEY" -H "Content-Type: application/json
   -d '{"summary": "API から登録した課題"}' "https://<your-tasklog-domain>/api/projects/TASK/issues"
 ```
 
+コメント通知からの公開返信を Webhook で受け取る場合は、`X-Tasklog-Delivery` ヘッダーで重複を判定できます。送信結果の記録前に中断した場合、同じ ID で再送されることがあります。JSON 形式では `content.comment_id` が返信 ID です。送信先や署名設定、購読内容を変更すると、その購読の保留分は破棄されます。
+
 ### tasklog CLI
 
 依存パッケージのない Node.js（20 以降）製のコマンドです。npm の [`tasklog-cli`](https://www.npmjs.com/package/tasklog-cli) から入れます。

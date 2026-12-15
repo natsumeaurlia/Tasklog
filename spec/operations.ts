@@ -869,6 +869,7 @@ const SECTIONS = [
       params: P_COMMENT,
       body: {
         notification_id: reqInt('自分の通知ID'),
+        request_id: reqStr('返信ごとの識別子（英数字とハイフンで7〜64文字）。同じ返信の再送には同じ値を使う'),
         last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
         content: reqStr('返信本文'),
         is_internal: bool('元コメントと同じ公開範囲', { required: true }),
@@ -880,13 +881,13 @@ const SECTIONS = [
         emoji: reqStr(
           Object.entries(REACTIONS)
             .map(([emoji, label]) => emoji + label)
-            .join('、') + '。none で解除、keep で応答を維持して既読状態だけ変更',
+            .join('、') + '。none で解除。keep は既読状態だけを変更し、notification_id と is_read が必須',
           { enum: [...Object.keys(REACTIONS), 'none', 'keep'] }
         ),
-        notification_id: int('同時に既読・未読を変更する自分のコメント通知ID'),
-        if_read_version: int('通知の read_version が一致するときだけ変更する'),
-        undo_id: str('取り消し操作の識別子。通信失敗時の再送に同じ値を指定する'),
-        is_read: bool('通知ID指定時の既読状態'),
+        notification_id: int('自分のコメント通知ID（正の整数）。keep または is_read 指定時は必須'),
+        if_read_version: int('通知の read_version が一致するときだけ変更する。notification_id が必要。undo_id 指定時は必須'),
+        undo_id: str('取り消し操作の識別子（英数字とハイフンで7〜64文字）。if_read_version が必要。再送には同じ値を使う'),
+        is_read: bool('既読状態（真偽値）。keep または notification_id 指定時は必須'),
         if_emoji: str('変更前の応答。未設定なら none', { enum: [...Object.keys(REACTIONS), 'none'] }),
       },
     }),

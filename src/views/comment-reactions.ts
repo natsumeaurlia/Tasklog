@@ -6,7 +6,7 @@ export function reactionChoices(selected?: Reaction) {
   return Object.entries(REACTIONS)
     .map(
       ([emoji, label]) =>
-        `<button type="button" class="reaction-option" data-emoji="${emoji}" aria-label="${label}" title="${label}" aria-pressed="${selected === emoji}"><span aria-hidden="true">${emoji}</span></button>`
+        `<button type="button" class="reaction-option" data-emoji="${emoji}" aria-label="${label}" aria-pressed="${selected === emoji}"><span aria-hidden="true">${emoji}</span></button>`
     )
     .join('');
 }
@@ -47,8 +47,8 @@ export function bindCommentReactions(
           .map(([emoji, label]) => {
             const names = comment.reactions.filter((r) => r.emoji === emoji).map((r) => r.user_name);
             if (!names.length) return '';
-            const title = esc(`${names.join('、')} ・ ${label}${emoji === mine ? '（クリックで取り消し）' : ''}`);
-            return `<button type="button" class="reaction-badge" data-emoji="${emoji}" aria-pressed="${emoji === mine}" title="${title}" aria-label="${title}">${emoji} <span>${names.length}</span></button>`;
+            const title = esc(names.join('、'));
+            return `<button type="button" class="reaction-badge" data-emoji="${emoji}" aria-pressed="${emoji === mine}" title="${title}" aria-label="${title} ・ ${label}${emoji === mine ? '（クリックで取り消し）' : ''}">${emoji} <span>${names.length}</span></button>`;
           })
           .join('');
         bar.innerHTML = `${badges}<button type="button" class="reaction-add" aria-expanded="false" title="応答を選ぶ" aria-label="応答を選ぶ">${icon('smilePlus', 16)} 応答</button>`;

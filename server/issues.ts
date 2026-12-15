@@ -38,7 +38,6 @@ import {
   safeJsonParse,
 } from './http.ts';
 import {
-  emailNotifiedUsers,
   notifiableUserIds,
   notificationTargets,
   recipientAccess,
@@ -56,6 +55,7 @@ import { connectorWriteWhere, hidesInternal, isGuestRole, isProjectGuest, parseB
 import {
   activities,
   commentInboxReplies,
+  commentReplyRequests,
   customFields,
   issueComments,
   issueTypes,
@@ -437,7 +437,7 @@ export async function applyIssueUpdate(
   /** The site origin that links in notification mail point to. */
   origin: string,
   role?: UserRole,
-  inboxReply?: { notificationId: number; guard: SQL }
+  inboxReply?: { notificationId: number; requestId: string; fingerprint: string; guard: SQL; onCreated: () => Promise<void> }
 ): Promise<IssueUpdateResult> {
   const isInternal = parseBoolFlag(body.is_internal);
   if (isInternal) {
@@ -675,7 +675,6 @@ export async function applyIssueUpdate(
   let commentId: number | null = null;
   const hasComment = changeLog.length > 0 || Boolean(commentText);
   let readVersion: number | undefined;
-  let inboxRecipients: number[] = [];
   const activityContent: Record<string, unknown> = {
     issue_key: issue.issue_key,
     summary: body.summary || issue.summary,
@@ -766,22 +765,24 @@ export async function applyIssueUpdate(
           comment,
           db.insert(activities).select(sql`SELECT NULL, ${issue.project_id}, 3, ${issue.id}, NULL, ${replyId},
           ${JSON.stringify(activityContent)}, ${user.id}, ${now} WHERE ${stillAsRead}`),
-          db
-            .insert(notifications)
-            .select(
-              sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
-          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL
+          db.insert(notifications).select(
+            sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
+          json_extract(recipient.value, '$.reason'), 0, ${user.id}, ${now}, 0, NULL, 1
           FROM json_each(${JSON.stringify(rows)}) recipient
           JOIN users ON users.id = json_extract(recipient.value, '$.id')
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
           WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}`
-            )
-            .returning({ user_id: notifications.user_id }),
+          ),
           db
             .update(notifications)
             .set({ is_read: 1 })
             .where(and(eq(notifications.id, inboxReply.notificationId), stillAsRead)),
           queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
+          db
+            .insert(commentReplyRequests)
+            .select(
+              sql`SELECT ${inboxReply.notificationId}, ${inboxReply.requestId}, ${inboxReply.fingerprint}, ${replyId} WHERE ${stillAsRead}`
+            ),
           db
             .insert(commentInboxReplies)
             .select(sql`SELECT ${inboxReply.notificationId}, ${replyId} WHERE ${stillAsRead}`)
@@ -793,10 +794,9 @@ export async function applyIssueUpdate(
         ],
         stillAsRead
       );
-      const [posted, , delivered, , , , cards] = batch.results;
+      const [posted, , , , , , , cards] = batch.results;
       commentMeta = posted.meta;
       queued = batch.queued;
-      inboxRecipients = delivered.map((row) => row.user_id);
       readVersion = cards.at(0)?.read_version;
     } else {
       const [first, ...rest] = [
@@ -837,9 +837,9 @@ export async function applyIssueUpdate(
   }
 
   if (commentId !== null) {
-    if (inboxDelivery) {
+    if (inboxReply) {
+      await inboxReply.onCreated();
       if (!isInternal) dispatchEvents(env, ctx, queued);
-      await emailNotifiedUsers(env, ctx, inboxDelivery, inboxRecipients);
     } else {
       const activityId = await recordActivity(env.DB, {
         projectId: issue.project_id,

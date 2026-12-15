@@ -4,7 +4,7 @@ import { dispatchEvents, type QueuedEvent } from './connector/events.ts';
 import { asText, nowSql, safeJsonParse } from './http.ts';
 import { orm } from './orm.ts';
 import { DEFAULT_EVENTS, isValidHttpUrl } from './project-webhooks.ts';
-import { projects, projectWebhooks, webhookDeliveries } from './schema.ts';
+import { pendingReplyWebhooks, projects, projectWebhooks, webhookDeliveries } from './schema.ts';
 import type { BackgroundContext } from './db.ts';
 import type { Env, ProjectRow, ProjectWebhookRow } from './types.ts';
 
@@ -129,7 +129,8 @@ function buildPayload(
 export async function deliverSingleWebhook(
   env: Pick<Env, 'DB' | 'APP_URL'>,
   webhook: ProjectWebhookRow,
-  { event, project, actor, payload }: WebhookEvent
+  { event, project, actor, payload }: WebhookEvent,
+  delivery?: { id: string; replyId: number; lease: number }
 ): Promise<WebhookDeliveryResult> {
   const started = Date.now();
   const bodyObj = buildPayload(webhook.payload_format, {
@@ -145,6 +146,7 @@ export async function deliverSingleWebhook(
     'User-Agent': 'Tasklog-Webhook/2.0',
     'X-Tasklog-Event': event,
   };
+  if (delivery) headers['X-Tasklog-Delivery'] = delivery.id;
   if (webhook.secret) {
     const sig = await hmacSha256Hex(webhook.secret, bodyStr);
     headers['X-Tasklog-Signature-256'] = `sha256=${sig}`;
@@ -189,6 +191,21 @@ export async function deliverSingleWebhook(
       .orderBy(desc(webhookDeliveries.id))
       .limit(1)
       .offset(49);
+    // A committed delivery log and removal from the retry queue must never diverge.
+    const complete = delivery
+      ? [
+          db
+            .delete(pendingReplyWebhooks)
+            .where(
+              and(
+                eq(pendingReplyWebhooks.reply_id, delivery.replyId),
+                eq(pendingReplyWebhooks.webhook_id, webhook.id),
+                eq(pendingReplyWebhooks.delivery_id, delivery.id),
+                eq(pendingReplyWebhooks.lease_until, delivery.lease)
+              )
+            ),
+        ]
+      : [];
     await db.batch([
       db
         .update(projectWebhooks)
@@ -196,6 +213,7 @@ export async function deliverSingleWebhook(
         .where(eq(projectWebhooks.id, webhook.id)),
       db.insert(webhookDeliveries).values({
         webhook_id: webhook.id,
+        delivery_id: delivery?.id,
         event,
         status_code: statusCode,
         ok: ok ? 1 : 0,
@@ -206,6 +224,7 @@ export async function deliverSingleWebhook(
       db
         .delete(webhookDeliveries)
         .where(and(eq(webhookDeliveries.webhook_id, webhook.id), lt(webhookDeliveries.id, sql`coalesce(${fiftieth}, 0)`))),
+      ...complete,
     ]);
   } catch (err) {
     console.error('Failed to record webhook delivery:', err);

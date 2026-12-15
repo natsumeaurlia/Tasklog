@@ -2,7 +2,7 @@ import { sql, type SQL } from 'drizzle-orm';
 import type { BackgroundContext } from './db.ts';
 import { orm } from './orm.ts';
 import { pendingReplyWebhooks } from './schema.ts';
-import type { AuthUser, Env, ProjectWebhookRow } from './types.ts';
+import type { Env, ProjectWebhookRow } from './types.ts';
 import { deliverSingleWebhook } from './webhooks.ts';
 
 const subscribed = `h.active = 1 AND EXISTS (
@@ -13,48 +13,67 @@ const subscribed = `h.active = 1 AND EXISTS (
 /** Capture just the subscriptions active when the public reply commits. */
 export function queueReplyWebhooks(db: D1Database, projectId: number, replyId: SQL, guard: SQL) {
   return orm(db).insert(pendingReplyWebhooks).select(sql`
-    SELECT ${replyId}, h.id, 0 FROM project_webhooks h
+    SELECT ${replyId}, h.id, 0, lower(hex(randomblob(16))), 0 FROM project_webhooks h
     WHERE h.project_id = ${projectId} AND ${sql.raw(subscribed)} AND ${guard}`);
 }
 
-/** Both the first request and an HTTP retry can start work that was interrupted after commit. */
-export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, replyId: number, actor: AuthUser) {
+type Hook = ProjectWebhookRow & {
+  project_key: string;
+  project_name: string;
+  issue_id: number;
+  issue_key: string;
+  summary: string;
+  status_name: string | null;
+  content: string;
+  reply_id: number;
+  delivery_id: string;
+  actor_id: number;
+  user_id: string;
+  actor_name: string;
+};
+
+/** The scheduled worker and HTTP retries use the same exclusive claim. */
+export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, replyId?: number) {
   const now = Date.now();
   const lease = now + 60_000;
   const [claimed, hooks] = await env.DB.batch([
     env.DB.prepare(
-      `UPDATE pending_reply_webhooks SET lease_until = ?
-      WHERE reply_id = ? AND lease_until <= ? RETURNING webhook_id`
-    ).bind(lease, replyId, now),
+      `UPDATE pending_reply_webhooks SET lease_until = ?, attempts = attempts + 1
+       WHERE rowid IN (
+         SELECT rowid FROM pending_reply_webhooks
+         WHERE lease_until <= ? AND attempts < 3 ${replyId === undefined ? '' : 'AND reply_id = ?'}
+         ORDER BY lease_until, rowid LIMIT 20
+       ) RETURNING reply_id, webhook_id, delivery_id`
+    ).bind(lease, now, ...(replyId === undefined ? [] : [replyId])),
     env.DB.prepare(
       `SELECT h.*, p.project_key, p.name AS project_name, i.id AS issue_id, i.issue_key, i.summary,
-        s.name AS status_name, c.content
+        s.name AS status_name, c.content, w.reply_id, w.delivery_id, u.id AS actor_id, u.user_id, u.name AS actor_name
       FROM pending_reply_webhooks w JOIN project_webhooks h ON h.id = w.webhook_id
-      JOIN issue_comments c ON c.id = w.reply_id AND c.is_internal = 0 AND c.created_by = ?
+      JOIN issue_comments c ON c.id = w.reply_id AND c.is_internal = 0
+      JOIN users u ON u.id = c.created_by
       JOIN issues i ON i.id = c.issue_id AND i.project_id = h.project_id
       JOIN projects p ON p.id = h.project_id LEFT JOIN statuses s ON s.id = i.status_id
-      WHERE w.reply_id = ? AND ${subscribed}`
-    ).bind(actor.id, replyId),
+      WHERE w.lease_until = ? AND ${subscribed}`
+    ).bind(lease),
   ]);
   if (!claimed.results.length) return;
-  type Hook = ProjectWebhookRow & {
-    project_key: string;
-    project_name: string;
-    issue_id: number;
-    issue_key: string;
-    summary: string;
-    status_name: string | null;
-    content: string;
-  };
-  const active = new Map((hooks.results as Hook[]).map((h) => [h.id, h]));
+  const active = new Map((hooks.results as Hook[]).map((h) => [h.delivery_id, h]));
   const work = Promise.all(
-    (claimed.results as { webhook_id: number }[]).map(async ({ webhook_id }) => {
-      const hook = active.get(webhook_id);
-      if (hook) {
-        await deliverSingleWebhook(env, hook, {
+    (claimed.results as { reply_id: number; webhook_id: number; delivery_id: string }[]).map(async (row) => {
+      const hook = active.get(row.delivery_id);
+      if (!hook) {
+        await env.DB.prepare('DELETE FROM pending_reply_webhooks WHERE reply_id = ? AND webhook_id = ? AND lease_until = ?')
+          .bind(row.reply_id, row.webhook_id, lease)
+          .run();
+        return;
+      }
+      await deliverSingleWebhook(
+        env,
+        hook,
+        {
           event: 'issue.commented',
           project: { id: hook.project_id, project_key: hook.project_key, name: hook.project_name },
-          actor,
+          actor: { id: hook.actor_id, user_id: hook.user_id, name: hook.actor_name },
           payload: {
             issue_id: hook.issue_id,
             issue_key: hook.issue_key,
@@ -62,13 +81,11 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
             change_log: [],
             status_name: hook.status_name ?? '未設定',
             comment: hook.content,
+            comment_id: hook.reply_id,
           },
-        });
-      }
-      // The ordinary webhook delivery log owns the outcome of an attempted request, including errors.
-      await env.DB.prepare('DELETE FROM pending_reply_webhooks WHERE reply_id = ? AND webhook_id = ? AND lease_until = ?')
-        .bind(replyId, webhook_id, lease)
-        .run();
+        },
+        { id: hook.delivery_id, replyId: hook.reply_id, lease }
+      );
     })
   );
   if (ctx?.waitUntil) ctx.waitUntil(work);

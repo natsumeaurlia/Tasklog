@@ -1,5 +1,8 @@
 import { and, eq, exists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { recordAuditLog } from '#server/audit.ts';
+import { sha256Hex } from '#server/auth.ts';
+import { emailNotifiedUsers } from '#server/db.ts';
 import { dispatchReplyWebhooks } from '#server/comment-reply-webhooks.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
@@ -7,7 +10,7 @@ import { applyIssueUpdate, requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
 import { orm } from '#server/orm.ts';
 import { visibleInternalWhere, visibleProjectsWhere } from '#server/projects.ts';
-import { commentInboxReplies, issueComments, notifications } from '#server/schema.ts';
+import { commentInboxReplies, commentReplyRequests, issueComments, notifications } from '#server/schema.ts';
 
 export const POST = defineHandler(async (c) => {
   const { denied, user, issue, role } = await requireIssue(c);
@@ -15,9 +18,11 @@ export const POST = defineHandler(async (c) => {
   const commentId = Number(digitsParam(c, 'id'));
   if (!commentId || user.link || user.connector) return apiNotFound(c);
   const { env, ctx, url, request } = apiContext(c);
-  const { content, notification_id: id, last_reply_id: previous, is_internal: internal } = await parseBody(request);
+  const { content, notification_id: id, last_reply_id: previous, request_id: requestId, is_internal: internal } = await parseBody(request);
   if (typeof content !== 'string' || !content.trim()) return error('返信を入力してください', 400, 'INVALID_REPLY');
   if (
+    typeof requestId !== 'string' ||
+    !/^[a-z0-9-]{7,64}$/i.test(requestId) ||
     typeof id !== 'number' ||
     !Number.isSafeInteger(id) ||
     id < 1 ||
@@ -26,15 +31,24 @@ export const POST = defineHandler(async (c) => {
     previous < 0 ||
     typeof internal !== 'boolean'
   ) {
-    return error('返信元の通知と公開範囲を確認してください', 400, 'INVALID_REPLY');
+    return error('返信ID・返信元の通知・公開範囲を確認してください', 400, 'INVALID_REPLY');
   }
 
   const db = orm(env.DB);
+  const fingerprint = await sha256Hex(JSON.stringify([user.id, issue.id, commentId, previous, internal, content.trim()]));
   const target = db
-    .select({ replyId: commentInboxReplies.reply_id })
+    .select({
+      replyId: sql<number | null>`${commentInboxReplies.reply_id}`.as('last_reply_id'),
+      savedId: commentReplyRequests.reply_id,
+      fingerprint: commentReplyRequests.fingerprint,
+    })
     .from(notifications)
     .innerJoin(issueComments, eq(issueComments.id, notifications.comment_id))
     .leftJoin(commentInboxReplies, eq(commentInboxReplies.notification_id, notifications.id))
+    .leftJoin(
+      commentReplyRequests,
+      and(eq(commentReplyRequests.notification_id, notifications.id), eq(commentReplyRequests.request_id, requestId))
+    )
     .where(
       and(
         eq(notifications.id, id),
@@ -58,16 +72,32 @@ export const POST = defineHandler(async (c) => {
       db
         .select()
         .from(target.as('card'))
-        .where(sql`coalesce(reply_id, 0) = ${replyId}`)
+        .where(sql`coalesce(last_reply_id, 0) = ${replyId}`)
     );
   const finish = async (replyId: number, readVersion: number) => {
-    if (!internal) await dispatchReplyWebhooks(env, ctx, replyId, user);
+    await emailNotifiedUsers(
+      env,
+      ctx,
+      {
+        sender: user,
+        origin: url.origin,
+        issueKey: issue.issue_key,
+        summary: issue.summary,
+        commentText: content.trim(),
+        projectId: issue.project_id,
+        excludeGuests: internal,
+        reason: 'comment',
+      },
+      { replyId }
+    );
+    if (!internal) await dispatchReplyWebhooks(env, ctx, replyId);
     return json({ commentId: replyId, read_version: readVersion });
   };
-  if ((original.replyId ?? 0) !== previous) {
-    // A receipt includes the activity and in-app notifications. A retry may still need to
-    // mark the card read again if another client made it unread after the first attempt.
-    const replyId = original.replyId ?? 0;
+  const conflict = () => error('返信が変更または削除されています。再読み込みしてください', 409, 'CONFLICT');
+  if (original.savedId !== null) {
+    // The request survives deletion. Only a retry of the same, still-current reply can mark this card read.
+    const replyId = original.savedId;
+    if (original.fingerprint !== fingerprint || original.replyId !== replyId) return conflict();
     const sameReply = exists(
       db
         .select()
@@ -94,12 +124,23 @@ export const POST = defineHandler(async (c) => {
       await reindexIssue(env.DB, issue.id);
       return finish(replyId, saved.read_version);
     }
-    return error('別の返信があります。再読み込みしてください', 409, 'CONFLICT');
+    return conflict();
   }
+  if ((original.replyId ?? 0) !== previous) return conflict();
 
   const result = await applyIssueUpdate(env, ctx, user, issue, { comment: content, is_internal: internal }, url.origin, role, {
     notificationId: id,
+    requestId,
+    fingerprint,
     guard: matchesReply(previous),
+    onCreated: () =>
+      recordAuditLog(env.DB, {
+        user,
+        request,
+        category: 'issue',
+        action: 'コメントに返信',
+        target: `${issue.issue_key} / コメント #${commentId}`,
+      }),
   });
   if (result.error !== null) return error(result.error, result.conflict ? 409 : (result.status ?? 400), result.code ?? 'ERROR');
   if (result.commentId === null || result.readVersion === undefined) return error('返信の保存を確認できません', 409, 'CONFLICT');

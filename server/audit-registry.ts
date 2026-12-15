@@ -141,11 +141,6 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/issues/:key/comments': issueEntry('コメントを追加', (s) => `${issueOf(s)} / ${numbered('コメント', s.result?.commentId)}`),
   'PATCH /api/issues/:key/comments/:id': issueEntry('コメントを編集', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
   'DELETE /api/issues/:key/comments/:id': issueEntry('コメントを削除', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
-  'POST /api/issues/:key/comments/:id/reply': issueEntry('コメントに返信', (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`),
-  'POST /api/issues/:key/comments/:id/reaction': issueEntry(
-    'コメントのリアクションを変更',
-    (s) => `${issueOf(s)} / ${numbered('コメント', s.params.id)}`
-  ),
   'POST /api/issues/:key/relations': issueEntry('関連課題を追加', (s) => `${issueOf(s)} / 関連 ${text(s.result?.related?.issue_key)}`),
   'DELETE /api/issues/:key/relations/:id': issueEntry('関連課題を削除', (s) => `${issueOf(s)} / ${numbered('関連', s.params.id)}`),
   'POST /api/issues/:key/checklists': issueEntry(
@@ -321,6 +316,8 @@ const NOT_FOUND_ONLY = 'only ever answers 404';
 
 /** State-changing routes the middleware does not log, each with the reason. */
 export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
+  'POST /api/issues/:key/comments/:id/reply': RECORDS_ITS_OWN,
+  'POST /api/issues/:key/comments/:id/reaction': RECORDS_ITS_OWN,
   'PATCH /api/org': RECORDS_ITS_OWN,
   'PATCH /api/space': RECORDS_ITS_OWN,
   'POST /api/org/scim-token': RECORDS_ITS_OWN,

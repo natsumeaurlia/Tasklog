@@ -169,6 +169,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   let filter: Filter = 'unread';
   let cards: Card[] = [];
   let before: number | null = null;
+  let replyRequestId = '';
   let last: { card: Card; changed: boolean; sent?: Reaction; undoId?: string } | null = null;
   let selected: Reaction | undefined;
   let unread = 0;
@@ -268,7 +269,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
         </div>
         <div class="md-body">${renderMarkdown(card.content, { allowExternalImages: false })}</div>
         ${card.reply_id ? `<a class="inbox-reacted" href="/view/${encodeURIComponent(card.issue_key)}?comment=${card.reply_id}">返信済み ${icon('externalLink', 13)}</a>` : ''}
-        ${isReaction(card.my_reaction) ? `<div class="inbox-reacted"><span role="img" aria-label="${REACTIONS[card.my_reaction]}" title="${REACTIONS[card.my_reaction]}">${card.my_reaction}</span> 送信済み</div>` : ''}
+        ${isReaction(card.my_reaction) ? `<div class="inbox-reacted"><span role="img" aria-label="${REACTIONS[card.my_reaction]}">${card.my_reaction}</span> 送信済み</div>` : ''}
       </article>`;
     const article = stack.querySelector('article')!;
     article.querySelectorAll('a').forEach((a) => {
@@ -306,7 +307,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           `
           <a href="/view/${encodeURIComponent(row.issue_key)}?comment=${Number(row.comment_id)}" target="_blank" rel="noopener">
             <div>${avatarHtml(row.sender_name, safeColor(row.sender_color))}
-              <strong>${esc(row.sender_name)}</strong><span role="img" aria-label="${REACTIONS[row.emoji]}" title="${REACTIONS[row.emoji]}">${row.emoji}</span>
+              <strong>${esc(row.sender_name)}</strong><span role="img" aria-label="${REACTIONS[row.emoji]}">${row.emoji}</span>
               <time title="${esc(formatDateTime(row.responded_at))}">${esc(formatRelativeTimeJa(row.responded_at))}</time>
             </div>
             <strong>${esc(row.issue_key)}　${esc(row.issue_summary)} ${icon('externalLink', 12)}</strong>
@@ -376,7 +377,13 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
       if (content) {
         const saved = await api(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
           method: 'POST',
-          body: { content, is_internal: Boolean(card.is_internal), notification_id: card.id, last_reply_id: card.reply_id ?? 0 },
+          body: {
+            content,
+            request_id: replyRequestId,
+            is_internal: Boolean(card.is_internal),
+            notification_id: card.id,
+            last_reply_id: card.reply_id ?? 0,
+          },
         });
         card.reply_id = saved.commentId;
         card.read_version = saved.read_version;
@@ -456,6 +463,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   readButton.onclick = () => advance(true);
   controls.querySelector<HTMLButtonElement>('[data-unread]')!.onclick = () => advance(false);
   reply.onclick = () => {
+    replyRequestId = crypto.getRandomValues(new Uint32Array(4)).join('-');
     form.hidden = false;
     form.querySelector('label')!.textContent = cards.at(0)?.is_internal ? '社内メモで返信（ゲストには非公開）' : '課題にコメントを追加';
     updateControls();

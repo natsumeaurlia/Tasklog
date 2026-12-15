@@ -93,6 +93,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.equal(writes.length, 0);
     assert.equal($('.inbox-card').dataset.right, EMOJI.thanks);
     assert.equal($('[aria-label="ありがとう"]').textContent, EMOJI.thanks);
+    assert.equal(document.querySelector('.reaction-option[title]'), null);
     key('ArrowRight');
     key('ArrowRight');
     await tick();
@@ -106,7 +107,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     const path = '/api/issues/TASK-2/comments/12/reaction';
     const undoId = (writes.at(-1)!.body as { undo_id: string }).undo_id;
     assert.ok(undoId);
-    assert.deepEqual(writes, [
+    assert.deepEqual(writes.slice(), [
       { path, body: { emoji: EMOJI.thanks, notification_id: 2, is_read: true, if_emoji: 'none' } },
       { path, body: { emoji: 'none', notification_id: 2, is_read: false, if_emoji: EMOJI.thanks, if_read_version: 7, undo_id: undoId } },
     ]);
@@ -119,7 +120,12 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     assert.equal($('#inbox-text').value, '確認しました');
     assert.equal($('.inbox-error').textContent, '保存失敗');
     await click('.inbox-reply [type="submit"]');
-    const reply = { path: replyPath, body: { content: '確認しました', is_internal: true, notification_id: 1, last_reply_id: 0 } };
+    const request_id = (writes.at(-1)!.body as { request_id: string }).request_id;
+    assert.match(request_id, /^[a-z0-9-]{7,64}$/i);
+    const reply = {
+      path: replyPath,
+      body: { request_id, content: '確認しました', is_internal: true, notification_id: 1, last_reply_id: 0 },
+    };
     assert.deepEqual(writes.slice(2), [reply, reply]);
     assert.match($('.inbox-empty').textContent, /未読のコメントが1件/);
     await click('[data-filter="responses"]');

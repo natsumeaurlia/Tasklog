@@ -292,7 +292,7 @@ export async function emailNotifiedUsers(
   env: Env,
   ctx: BackgroundContext,
   input: NotifyAndEmailInput,
-  recipients: number[]
+  recipients: number[] | { replyId: number }
 ): Promise<NotificationEmailOutcome[]> {
   const {
     sender,
@@ -305,29 +305,40 @@ export async function emailNotifiedUsers(
     reason,
     reasonFor,
   } = notificationTargets(input);
-  const mailRecipients = recipients.filter((id) => id !== sender?.id);
-  if (mailRecipients.length === 0) return [];
+  const ids = Array.isArray(recipients) ? recipients.filter((id) => id !== sender?.id) : null;
+  if (ids?.length === 0) return [];
 
   const sendJob = (async () => {
+    const pending = Array.isArray(recipients) ? null : recipients.replyId;
+    const candidates =
+      pending === null
+        ? sql`SELECT value FROM json_each(${JSON.stringify(ids)})`
+        : sql`SELECT user_id FROM notifications WHERE comment_id = ${pending} AND reply_email_pending = 1`;
     const active = rawBatchItem(
       env.DB,
       orm(env.DB)
         .select({ id: users.id, email: users.email, email_notifications: users.email_notifications })
         .from(users)
-        .where(
-          and(
-            sql`${users.id} IN (SELECT value FROM json_each(${JSON.stringify(mailRecipients)}))`,
-            eq(users.status, 'active'),
-            recipientAccess(input.projectId, input.excludeGuests)
-          )
-        )
+        .where(and(sql`${users.id} IN (${candidates})`, eq(users.status, 'active'), recipientAccess(input.projectId, input.excludeGuests)))
     );
-    const [activeRecipients, org] = await env.DB.batch([active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')]);
+    // Claim only after recipient and mail configuration lookups succeed in this same transaction.
+    // Once handed to the mail provider a send is not retried on a lost HTTP response.
+    const statements = [active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')];
+    if (pending !== null)
+      statements.push(
+        env.DB.prepare(
+          'UPDATE notifications SET reply_email_pending = 0 WHERE comment_id = ? AND reply_email_pending = 1 RETURNING user_id, reason'
+        ).bind(pending)
+      );
+    const results = await env.DB.batch(statements);
+    const [activeRecipients, org] = results;
+    const claimed = results.at(2)?.results as { user_id: number; reason: string }[] | undefined;
+    const claimedReasons = new Map(claimed?.map((row) => [row.user_id, row.reason]));
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
     return Promise.all(
       active
         .rows(activeRecipients)
-        .filter((u) => u.email && u.email_notifications !== 0)
+        .filter((u) => u.email && u.email_notifications !== 0 && u.id !== sender?.id && (pending === null || claimedReasons.has(u.id)))
         .map(async (u) => ({
           userId: u.id,
           ...(await sendNotificationEmail(
@@ -342,7 +353,7 @@ export async function emailNotifiedUsers(
               commentText,
               changes,
               actorName: sender?.name || 'Tasklog',
-              reason: reasonFor(u.id) ?? reason,
+              reason: claimedReasons.get(u.id) ?? reasonFor(u.id) ?? reason,
             },
             mailOrg
           )),

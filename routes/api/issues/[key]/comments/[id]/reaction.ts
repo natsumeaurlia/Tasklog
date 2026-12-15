@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import { sha256Hex } from '#server/auth.ts';
 import { apiNotFound, digitsParam } from '#server/context.ts';
-import { notifiableUserIds } from '#server/db.ts';
+import { recordAuditLog } from '#server/audit.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { requireIssue, visibleCommentsSql } from '#server/issues.ts';
 import { isReaction } from '../../../../../../spec/comment-reactions.ts';
@@ -97,14 +97,7 @@ export const POST = defineHandler(async (c) => {
   if (changed && emoji === 'none') {
     writes.push(db.prepare(`DELETE FROM comment_reactions WHERE user_id = ? AND comment_id IN (${allowed})`).bind(user.id, ...params));
   } else if (changed) {
-    const recipients = await notifiableUserIds(db, {
-      userIds: [comment.created_by],
-      senderId: user.id,
-      projectId: issue.project_id,
-      issueId: issue.id,
-      reason: 'reaction',
-      excludeGuests: Boolean(comment.is_internal),
-    });
+    const recipient = comment.created_by === user.id ? null : comment.created_by;
     // Replacing the row moves an updated choice to the top of the author's responses.
     writes.push(
       db
@@ -112,7 +105,7 @@ export const POST = defineHandler(async (c) => {
           `INSERT OR REPLACE INTO comment_reactions (comment_id, user_id, emoji, recipient_id, responded_at)
          SELECT ?, ?, ?, ?, datetime('now') WHERE EXISTS (${allowed})`
         )
-        .bind(id, user.id, emoji, recipients.at(0) ?? null, ...params)
+        .bind(id, user.id, emoji, recipient, ...params)
     );
   }
   if (receipt) {
@@ -127,5 +120,14 @@ export const POST = defineHandler(async (c) => {
     writes.push(db.prepare('SELECT read_version FROM notifications WHERE id = ? AND user_id = ?').bind(notificationId, user.id));
   const results = await db.batch<{ read_version: number }>(writes);
   if (!results[0].results.length) return stale();
+  if (changed) {
+    await recordAuditLog(db, {
+      user,
+      request: c.req.raw,
+      category: 'issue',
+      action: 'コメントのリアクションを変更',
+      target: `${issue.issue_key} / コメント #${id}`,
+    });
+  }
   return json({ ok: true, read_version: notificationId ? results.at(-1)!.results[0].read_version : undefined });
 });
