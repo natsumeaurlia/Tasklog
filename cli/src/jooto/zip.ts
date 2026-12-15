@@ -393,7 +393,7 @@ async function walk(root: string, prefix = ''): Promise<ExportEntry[]> {
   return out;
 }
 
-/** Opens the organisation export: a `.zip`, or the folder it was unpacked to. */
+/** Opens an organisation ZIP, its unpacked folder, or a standalone SQLite file. */
 export async function openExport(input: string): Promise<ExportArchive> {
   const folder = async () => new FolderArchive(input, await walk(input));
   let handle: FileHandle;

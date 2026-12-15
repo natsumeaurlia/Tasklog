@@ -150,14 +150,16 @@ export function profileFor(schema: Schema): SqliteProfile {
       // on whatever project it was. Each is one pass with window functions, as activities may have no index on task_id.
       taskTimes: !activities
         ? null
-        : `SELECT t.task_id, t.created_at, t.updated_at, c.creator_id FROM (
-                  SELECT task_id, MIN(created_at) AS created_at, MAX(created_at) AS updated_at
-                    FROM activities WHERE board_id = ?1 AND task_id IS NOT NULL GROUP BY task_id
-                ) t LEFT JOIN (
-                  SELECT task_id, sender_id AS creator_id,
-                         ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at, id) AS rn
-                    FROM activities WHERE task_id IN (SELECT task_id FROM activities WHERE board_id = ?1)
-                ) c ON c.task_id = t.task_id AND c.rn = 1`,
+        : `WITH project_times AS (
+             SELECT task_id, MIN(created_at) AS created_at, MAX(created_at) AS updated_at
+               FROM activities WHERE board_id = ? AND task_id IS NOT NULL GROUP BY task_id
+           ), senders AS (
+             SELECT task_id, sender_id AS creator_id,
+                    ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY created_at, id) AS rn
+               FROM activities WHERE task_id IN (SELECT task_id FROM project_times)
+           )
+           SELECT t.task_id, t.created_at, t.updated_at, c.creator_id
+             FROM project_times t LEFT JOIN senders c ON c.task_id = t.task_id AND c.rn = 1`,
     },
     isTimed: (value) => /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value),
     attachmentPaths: ({ id, file_name }) => [`${id}/${file_name}`, `${id}_${file_name}`, file_name],

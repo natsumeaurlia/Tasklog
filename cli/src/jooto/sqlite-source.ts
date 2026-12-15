@@ -468,7 +468,7 @@ class SqliteSource implements JootoSource {
   }
 }
 
-/** Opens an organisation export (a ZIP or the folder it unpacks to) and checks that its database has a known shape. */
+/** Opens an organisation export (ZIP, unpacked folder or SQLite file) and checks that its database has a known shape. */
 export async function openExportSource(input: string, options: { timeZone: string; loadSqlite: LoadSqlite }): Promise<JootoSource> {
   const sqlite = await options.loadSqlite();
   const archive = await openExport(input);
