@@ -240,6 +240,18 @@ describe('geometry, port routing and anchors', () => {
     });
   });
 
+  test('flags blocked port segments including the final segment, and ignores inherited hidden obstacles', () => {
+    for (const x of [158, 320]) {
+      const wall: BoxShape = { id: 'e_wall', kind: 'rect', box: [x, 35, 2, 10] };
+      const blocked = { ...page, elements: [...page.elements, wall] };
+      expect(routeConnector(line, blocked).needsReview).toBe(true);
+      expect(measurePage(blocked).needsReview.has(line.id)).toBe(true);
+      const invisible = { ...page, elements: [...page.elements, { ...group, hidden: true }, { ...wall, parentId: group.id }] };
+      expect(routeConnector(line, invisible).needsReview).toBe(false);
+      expect(measurePage(invisible).needsReview.has(line.id)).toBe(false);
+    }
+  });
+
   test('visible manifests share routed bounds with the editor, including labels and inherited visibility', () => {
     const wall: Shape = { id: 'e_wall', kind: 'rect', box: [220, 0, 40, 80] };
     const label = { ...line, text: '確認後に送信' };

@@ -324,6 +324,7 @@ describe('Cloudflare update Worker', () => {
       await f.approve();
       if (failure === 'revoked') await f.run();
       else if (failure === 'withdrawn') await assert.rejects(f.run(), /Release unavailable/);
+      else if (failure === 'missingRoom') await assert.rejects(f.run(), /Diagram room binding changed/);
       else await assert.rejects(f.run());
       assert.equal(f.job().status, 'failed');
       assert.deepEqual(f.switches, []);

@@ -128,10 +128,10 @@ function elbows(keys: Point[]): Point[] {
 }
 
 // Obstacle intervals are open: the border already includes the 8-unit clearance.
-type Obstacle = { left: number; top: number; right: number; bottom: number };
+type Obstacle = { id: string; left: number; top: number; right: number; bottom: number };
 function obstacle(shape: BoxShape): Obstacle {
   const [x, y, w, h] = rotatedBounds(shape);
-  return { left: x - 8, top: y - 8, right: x + w + 8, bottom: y + h + 8 };
+  return { id: shape.id, left: x - 8, top: y - 8, right: x + w + 8, bottom: y + h + 8 };
 }
 
 function stub(end: End, point: Point, byId: ReadonlyMap<string, Shape>): Point {
@@ -145,12 +145,12 @@ function stub(end: End, point: Point, byId: ReadonlyMap<string, Shape>): Point {
   return Math.abs(dx) >= Math.abs(dy) ? [dx < 0 ? bounds.left : bounds.right, point[1]] : [point[0], dy < 0 ? bounds.top : bounds.bottom];
 }
 
-function clear(a: Point, b: Point, obstacles: Obstacle[]) {
+function clear(a: Point, b: Point, obstacles: Obstacle[], own?: string) {
   const left = Math.min(a[0], b[0]),
     right = Math.max(a[0], b[0]);
   const top = Math.min(a[1], b[1]),
     bottom = Math.max(a[1], b[1]);
-  return !obstacles.some((box) => left < box.right && right > box.left && top < box.bottom && bottom > box.top);
+  return !obstacles.some((box) => box.id !== own && left < box.right && right > box.left && top < box.bottom && bottom > box.top);
 }
 
 /** Preserve explicit waypoints by simplifying one leg at a time. */
@@ -209,7 +209,7 @@ function findLeg(start: Point, end: Point, obstacles: Obstacle[]): Point[] | nul
   return null;
 }
 
-export function routeConnector(connector: Connector, source: Sources, avoidObstacles = true): Path {
+export function routeConnector(connector: Connector, source: Sources, avoidObstacles = true, inheritedHidden?: ReadonlySet<string>): Path {
   const byId = shapesOf(source);
   const from = resolveEnd(connector.from, byId),
     to = resolveEnd(connector.to, byId);
@@ -221,8 +221,8 @@ export function routeConnector(connector: Connector, source: Sources, avoidObsta
   if (!avoidObstacles || connector.via.length > 64) return fallback();
   const obstacles: Obstacle[] = [];
   for (const shape of byId.values()) {
-    let hidden = shape.hidden;
-    let parent = shape.parentId ? byId.get(shape.parentId) : undefined;
+    let hidden = inheritedHidden?.has(shape.id) ?? shape.hidden;
+    let parent = !inheritedHidden && shape.parentId ? byId.get(shape.parentId) : undefined;
     while (!hidden && parent) {
       hidden = parent.hidden;
       parent = parent.parentId ? byId.get(parent.parentId) : undefined;
@@ -234,6 +234,12 @@ export function routeConnector(connector: Connector, source: Sources, avoidObsta
   const last = keys.length - 1;
   keys[0] = stub(connector.from, from, byId);
   keys[last] = stub(connector.to, to, byId);
+  // Each short segment can cross its own port's clearance, but no other obstacle.
+  if (
+    ('id' in connector.from && !clear(from, keys[0], obstacles, connector.from.id)) ||
+    ('id' in connector.to && !clear(keys[last], to, obstacles, connector.to.id))
+  )
+    return fallback();
   const result: Point[] = [];
   for (let i = 1; i <= last; i++) {
     const leg = findLeg(keys[i - 1], keys[i], obstacles);
@@ -435,7 +441,7 @@ export function measurePage(page: Page, padding = 40) {
         if (overlaps(area, boxes.get(other.id)!)) inputs.set(other.id, other);
         if (inputs.size > 48) return { points: simple.points, needsReview: true };
       }
-      const result = routeConnector(link, inputs);
+      const result = routeConnector(link, inputs, true, hidden);
       const expanded = join(area, pad(pointBounds(result.points), 8));
       if (result.needsReview || area.every((n, i) => Math.abs(expanded[i] - n) < 0.001)) return result;
       area = pad(expanded, 48);
