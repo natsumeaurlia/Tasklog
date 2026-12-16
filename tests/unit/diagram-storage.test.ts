@@ -864,6 +864,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     next.pages[0].elements[0].id = 'e_2';
     const { payload } = await f.stage(id, next);
     expect((await f.post(path + '/revisions', { ...payload, base_rev: 1 })).status).toBe(201);
+    expect((await f.post(path + '/links', { anchor_id: old, issue_id, role: 'bug' })).status).toBe(422);
     const fresh = await position(2, 'e_2');
     const page = await f.post(path + '/anchors', { rev: 2, target: { kind: 'page', pageId: 'p_1' } });
     const third = (await page.json<{ anchor_id: string }>()).anchor_id;

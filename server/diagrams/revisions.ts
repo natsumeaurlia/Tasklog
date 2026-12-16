@@ -1,3 +1,4 @@
+import { containsBounds, type AnchorTarget } from '../../spec/diagrams/anchor.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
 import type { Scene } from '../../spec/diagrams/scene.ts';
 import { fitsThumbnail } from '../../spec/diagrams/thumbnail.ts';
@@ -56,6 +57,20 @@ export function getRevision(db: D1Database, id: string, rev: number) {
 
 export async function requireRevision(db: D1Database, id: string, rev: number) {
   return (await getRevision(db, id, rev)) ?? unavailable();
+}
+
+/** A historical anchor remains readable but is not necessarily a valid
+ * destination for a new link or issue on the current revision. */
+export async function checkRevisionTarget(storage: R2Bucket, revision: Revision, target: AnchorTarget) {
+  if (target.kind === 'whole') return;
+  const manifest = await readManifest(storage, revision);
+  const page = manifest.pages.find((p) => p.pageId === target.pageId);
+  if (
+    !page ||
+    (target.kind === 'element' && !page.elements.some((e) => e.id === target.elementId)) ||
+    (target.kind === 'region' && !containsBounds(page.worldBounds, target.bounds))
+  )
+    invalid('図の参照先がこの版にありません');
 }
 
 export function headConflict(d: Diagram): never {

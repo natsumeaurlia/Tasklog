@@ -17,8 +17,8 @@ import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { MAX_DIAGRAM_REFERENCES } from './mentions.ts';
 import { issueEffectWrites, runDiagramIssueEffects } from './issue-effects.ts';
 import { priorResult, receipt, type Receipt } from './requests.ts';
-import { requireRevision } from './revisions.ts';
-import { readManifest, sha256 } from './storage.ts';
+import { checkRevisionTarget, requireRevision } from './revisions.ts';
+import { sha256 } from './storage.ts';
 
 const inputSchema = v.strictObject({
   anchor_id: v.pipe(v.string(), v.minLength(1)),
@@ -163,12 +163,8 @@ async function createLinkedIssue(
   if (!parsed.success || (rev !== undefined && parsed.output.kind !== 'element')) return invalid('対象の図形を選択してください');
   // A single-anchor request may omit rev; validate it against the current head
   // so an anchor whose element was deleted cannot create a dead issue link.
-  if (parsed.output.kind === 'element' && project.created_rev !== head) {
-    const target = parsed.output;
-    const manifest = await readManifest(env.STORAGE, await requireRevision(env.DB, id, head));
-    const page = manifest.pages.find((p) => p.pageId === target.pageId);
-    if (!page?.elements.some((e) => e.id === target.elementId)) return invalid('対象の図形が現在の版にありません');
-  }
+  if (parsed.output.kind !== 'whole' && project.created_rev !== head)
+    await checkRevisionTarget(env.STORAGE, await requireRevision(env.DB, id, head), parsed.output);
   // Resolve only the key in this project; loading an entire parent issue
   // would also load comments and record a visit to it.
   if (

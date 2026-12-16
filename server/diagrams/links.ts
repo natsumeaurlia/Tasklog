@@ -1,3 +1,5 @@
+import { parseAnchorTarget } from '../../spec/diagrams/anchor.ts';
+import { checkRevisionTarget, type Revision } from './revisions.ts';
 import { visibleCommentsSql } from '../issues.ts';
 import { visibleInternalSql, visibleJoinedProject } from '../projects.ts';
 import type { AuthUser, UserRole } from '../types.ts';
@@ -113,12 +115,28 @@ export async function diagramLinks(
 }
 
 export async function linkDiagramIssue(
-  db: D1Database,
+  { DB: db, STORAGE: storage }: Pick<DiagramContext['env'], 'DB' | 'STORAGE'>,
   diagramId: string,
   actor: AuthUser,
   input: { anchor: string; issue_id: number; role: string }
 ): Promise<{ id: string; created: boolean } | null> {
   if (!roles.includes(input.role as LinkRole)) return null;
+  let checkedHead: number | null = null;
+  if (input.anchor !== 'whole') {
+    const row = await db
+      .prepare(
+        `SELECT r.*,a.target_json,a.created_rev
+       FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
+       JOIN diagram_anchors a ON a.diagram_id=scope.diagram_id AND a.id=?
+       JOIN diagram_revisions r ON r.diagram_id=scope.diagram_id AND r.rev=scope.head
+       WHERE scope.diagram_id=? AND i.id=? AND scope.role IN ('owner','editor')`
+      )
+      .bind(actor.id, actor.id, input.anchor, diagramId, input.issue_id)
+      .first<Revision & { target_json: string; created_rev: number }>();
+    if (!row || row.created_rev > row.rev) return null;
+    if (row.created_rev !== row.rev) await checkRevisionTarget(storage, row, parseAnchorTarget(JSON.parse(row.target_json)));
+    checkedHead = row.rev;
+  }
   const id = 'l_' + crypto.randomUUID();
   const insert = db
     .prepare(
@@ -127,9 +145,10 @@ export async function linkDiagramIssue(
      FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
      JOIN diagram_anchors anchor ON anchor.diagram_id=scope.diagram_id AND anchor.id=?
      WHERE scope.diagram_id=? AND i.id=? AND scope.role IN ('owner','editor')
+       AND (? IS NULL OR scope.head=?)
      ON CONFLICT(diagram_id,anchor_id,issue_id,role) DO NOTHING`
     )
-    .bind(id, input.role, actor.id, actor.id, actor.id, input.anchor, diagramId, input.issue_id);
+    .bind(id, input.role, actor.id, actor.id, actor.id, input.anchor, diagramId, input.issue_id, checkedHead, checkedHead);
   const read = db
     .prepare(
       `SELECT l.id FROM diagram_issue_links l JOIN issues i ON i.id=l.issue_id ${linkScope}

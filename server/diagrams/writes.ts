@@ -1,5 +1,5 @@
 import * as v from 'valibot';
-import { anchorTargetSchema, containsBounds } from '../../spec/diagrams/anchor.ts';
+import { anchorTargetSchema } from '../../spec/diagrams/anchor.ts';
 import { json } from '../http.ts';
 import { DIAGRAM_ISSUE_SCOPE, diagramAccess, diagramInfo, spacePermission } from './access.ts';
 import { inputBody, nameField, numberParam, visibleDiagram, type DiagramContext } from './api.ts';
@@ -9,6 +9,7 @@ import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
 import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
 import {
   attachBlobs,
+  checkRevisionTarget,
   editableDiagram,
   headConflict,
   requireRevision,
@@ -18,7 +19,7 @@ import {
   wholeAnchor,
 } from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
-import { blobId, manifestId, objectKey, readBlob, readManifest, sha256, storeBlob } from './storage.ts';
+import { blobId, manifestId, objectKey, readBlob, sha256, storeBlob } from './storage.ts';
 
 const saveSchema = v.strictObject({
   base_rev: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
@@ -72,16 +73,7 @@ async function checkedTarget({ env, id }: DiagramContext, rev: number, value: un
   const result = v.safeParse(anchorTargetSchema, value, { abortEarly: true });
   if (!result.success) return invalid('図の参照先が正しくありません');
   const target = result.output;
-  if (target.kind !== 'whole') {
-    const manifest = await readManifest(env.STORAGE, revision);
-    const page = manifest.pages.find((p) => p.pageId === target.pageId);
-    if (
-      !page ||
-      (target.kind === 'element' && !page.elements.some((e) => e.id === target.elementId)) ||
-      (target.kind === 'region' && !containsBounds(page.worldBounds, target.bounds))
-    )
-      return invalid('図の参照先がこの版にありません');
-  }
+  await checkRevisionTarget(env.STORAGE, revision, target);
   return target;
 }
 
