@@ -101,7 +101,7 @@ export async function setRevisionPreview(ctx: DiagramContext) {
   if (prior) return json(prior);
   const revision = await requireRevision(env.DB, id, rev);
   if (!revision.preview_pending || revision.room_seq !== seq) throw new DiagramError('この版のプレビューは確定できません', 409, 'CONFLICT');
-  if ((seq === null || body.source_sha256 !== undefined) && body.source_sha256 !== revision.sha256) return invalid();
+  if (body.source_sha256 === undefined || body.source_sha256 !== revision.sha256) return invalid();
   if (!files) await validateGrants(env.DB, id, user.id, [manifest]);
   const before = await readManifest(env.STORAGE, revision);
   const next = manifestValue(await revisionBytes(env.STORAGE, id, manifest, files));

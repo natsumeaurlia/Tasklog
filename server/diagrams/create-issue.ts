@@ -157,17 +157,15 @@ async function createLinkedIssue(
     (issue.project_key !== undefined && issue.project_key !== project.project_key)
   )
     return invalid('同じプロジェクトに課題を作成してください');
-  if (rev !== undefined) {
-    const parsed = v.safeParse(anchorTargetSchema, JSON.parse(project.target_json));
-    if (!parsed.success || parsed.output.kind !== 'element') return invalid('対象の図形を選択してください');
-    // A reused anchor may have outlived its shape. New anchors have already
-    // been checked against this immutable revision by the anchors route.
-    if (project.created_rev !== rev) {
-      const target = parsed.output;
-      const manifest = await readManifest(env.STORAGE, await requireRevision(env.DB, id, rev));
-      const page = manifest.pages.find((p) => p.pageId === target.pageId);
-      if (!page?.elements.some((e) => e.id === target.elementId)) return invalid('対象の図形が現在の版にありません');
-    }
+  const parsed = v.safeParse(anchorTargetSchema, JSON.parse(project.target_json));
+  if (!parsed.success || (rev !== undefined && parsed.output.kind !== 'element')) return invalid('対象の図形を選択してください');
+  // A single-anchor request may omit rev; validate it against the current head
+  // so an anchor whose element was deleted cannot create a dead issue link.
+  if (parsed.output.kind === 'element' && project.created_rev !== head) {
+    const target = parsed.output;
+    const manifest = await readManifest(env.STORAGE, await requireRevision(env.DB, id, head));
+    const page = manifest.pages.find((p) => p.pageId === target.pageId);
+    if (!page?.elements.some((e) => e.id === target.elementId)) return invalid('対象の図形が現在の版にありません');
   }
   // Resolve only the key in this project; loading an entire parent issue
   // would also load comments and record a visit to it.

@@ -140,14 +140,14 @@ export async function getDiagram(ctx: DiagramContext) {
         }
       : {}),
   };
-  const fallback = !url.searchParams.has('rev') ? await previousRoomPreview(env.DB, env.STORAGE, r) : undefined;
+  const fallback = !d.archived_at && !url.searchParams.has('rev') ? await previousRoomPreview(env.DB, env.STORAGE, r) : undefined;
   const pages = data.pages.map((page) => ({
     page_id: page.pageId,
     name: page.name,
     world_bounds: page.worldBounds,
     pixel_width: page.pixelWidth,
     pixel_height: page.pixelHeight,
-    preview_url: page.previewId ? blobUrl(id, rev, page.previewId) : null,
+    preview_url: d.archived_at ? null : page.previewId ? blobUrl(id, rev, page.previewId) : null,
     previous_preview: fallback?.urls.has(page.pageId) ? { url: fallback.urls.get(page.pageId), rev: fallback.rev } : undefined,
   }));
   return json({

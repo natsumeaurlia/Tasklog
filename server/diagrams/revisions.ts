@@ -320,15 +320,19 @@ export async function restoreRevision(
   requestId: string,
   base: number,
   from: number,
-  pause: Pause
+  pause: Pause,
+  expectedEpoch?: number
 ) {
   if (!d.canEdit) return forbidden();
-  const hash = await sha256(JSON.stringify(['restore', d.id, actor, base, from]));
+  const hash = await sha256(JSON.stringify(['restore', d.id, actor, base, from, expectedEpoch]));
   const request = { diagramId: d.id, actor, requestId, hash };
   const prior = await priorRevision(db, request);
   if (prior) return prior;
-  if (base !== d.head) return headConflict(d);
+  if (base !== d.head || (expectedEpoch !== undefined && expectedEpoch !== d.epoch)) return headConflict(d);
   const old = await requireRevision(db, d.id, from);
+  if (d.write_mode === 'single' && old.preview_pending) {
+    throw new DiagramError('未確定プレビューの版は単独編集では復元できません', 409, 'CONFLICT');
+  }
   const snapshot = await validateSnapshot(db, storage, d, actor, blobId('source', old.sha256), manifestId(old), old);
   // Pausing a room can publish a checkpoint and advance the head.
   const run = async ({ rev }: { rev: number }) =>

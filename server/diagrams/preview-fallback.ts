@@ -1,14 +1,19 @@
 import type { Revision } from './revisions.ts';
-import { DiagramError } from './errors.ts';
 import { blobUrl, readManifest } from './storage.ts';
 
 /** A pending room revision may refer to one previous ready preview of the same authorized diagram. */
 export async function previousRoomPreview(db: D1Database, storage: R2Bucket, current: Revision) {
   if (!current.preview_pending || current.rev <= 1) return;
-  const previous = await db
-    .prepare(`SELECT * FROM diagram_revisions WHERE diagram_id=? AND rev<? AND preview_pending=0 ORDER BY rev DESC LIMIT 1`)
-    .bind(current.diagram_id, current.rev)
-    .first<Revision>();
+  let previous: Revision | null;
+  try {
+    previous = await db
+      .prepare(`SELECT * FROM diagram_revisions WHERE diagram_id=? AND rev<? AND preview_pending=0 ORDER BY rev DESC LIMIT 1`)
+      .bind(current.diagram_id, current.rev)
+      .first<Revision>();
+  } catch (err) {
+    console.error('図の旧版プレビューを検索できません', err instanceof Error ? err.name : 'Error');
+    return;
+  }
   if (!previous) return;
   try {
     const manifest = await readManifest(storage, previous);
@@ -27,6 +32,6 @@ export async function previousRoomPreview(db: D1Database, storage: R2Bucket, cur
     };
   } catch (err) {
     // An unavailable old image must not hide the available current source.
-    if (!(err instanceof DiagramError)) throw err;
+    console.error('図の旧版プレビューを読み込めません', err instanceof Error ? err.name : 'Error');
   }
 }

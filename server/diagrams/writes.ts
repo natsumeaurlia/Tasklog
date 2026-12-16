@@ -28,8 +28,7 @@ const saveSchema = v.strictObject({
       v.string(),
       v.trim(),
       v.minLength(1),
-      v.maxLength(200),
-      v.check((s) => !s.includes('\u0000'))
+      v.check((s) => Array.from(s).length <= 200 && !s.includes('\u0000'))
     )
   ),
   source_blob: v.string(),
@@ -51,10 +50,20 @@ export async function restore(ctx: DiagramContext) {
   const body = await inputBody(ctx);
   const base = numberParam(body.base_rev, true);
   const from = numberParam(body.from_rev);
-  const result = await restoreRevision(env.DB, env.STORAGE, d, user.id, key, base, from, async (run) => {
-    if (!hasDiagramRooms(env)) throw new DiagramError('共同編集の接続を確認してください', 503, 'ROOM_UNAVAILABLE');
-    return withRoomPaused(env, id, user.id, d.epoch, run, key);
-  });
+  const result = await restoreRevision(
+    env.DB,
+    env.STORAGE,
+    d,
+    user.id,
+    key,
+    base,
+    from,
+    async (run) => {
+      if (!hasDiagramRooms(env)) throw new DiagramError('共同編集の接続を確認してください', 503, 'ROOM_UNAVAILABLE');
+      return withRoomPaused(env, id, user.id, d.epoch, run, key);
+    },
+    body.epoch === undefined ? undefined : numberParam(body.epoch)
+  );
   return json(result, 201);
 }
 
@@ -90,7 +99,8 @@ export async function anchor(ctx: DiagramContext) {
     `INSERT INTO diagram_anchors(diagram_id,id,target_json,created_rev)
     SELECT id,?,?,? FROM diagrams WHERE id=? AND archived_at IS NULL
       AND ${spacePermission('comment', 'diagrams.space_id')}
-    ON CONFLICT(diagram_id,id) DO UPDATE SET target_json=excluded.target_json WHERE target_json=excluded.target_json`
+    ON CONFLICT(diagram_id,id) DO UPDATE SET created_rev=min(created_rev,excluded.created_rev)
+      WHERE target_json=excluded.target_json`
   ).bind(anchor_id, normalized, rev, id, user.id);
   return json(await applyOnce(env.DB, token, [stmt], { anchor_id }), 201);
 }

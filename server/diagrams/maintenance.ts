@@ -53,6 +53,7 @@ export async function revisionCandidates(db: D1Database, id: string, before = Nu
       AND NOT EXISTS (SELECT 1 FROM diagram_anchors a WHERE a.diagram_id=r.diagram_id AND a.created_rev=r.rev)
       AND NOT EXISTS (SELECT 1 FROM diagram_mentions m WHERE m.diagram_id=r.diagram_id AND m.pinned_rev=r.rev)
       AND NOT EXISTS (SELECT 1 FROM diagram_threads t WHERE t.diagram_id=r.diagram_id AND t.rev=r.rev)
+      AND NOT EXISTS (SELECT 1 FROM diagram_votes v WHERE v.diagram_id=r.diagram_id AND v.rev=r.rev)
       ${protectCrops}
     ORDER BY r.rev DESC LIMIT 100`
     )

@@ -522,6 +522,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     const advanced = await f.post(path + '/revisions', { ...payload, base_rev: 1 });
     expect(advanced.status).toBe(201);
     const restore = { base_rev: 2, from_rev: 1 };
+    expect((await f.post(path + '/restore', { ...restore, epoch: 99 })).status).toBe(409);
     const restoreKey = crypto.randomUUID();
     for (let attempt = 0; attempt < 2; attempt++) {
       const res = await f.post(path + '/restore', restore, f.actor, restoreKey);
@@ -852,6 +853,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     };
     expect((await f.get(blobUrl(id, 1, thumbnail))).status).toBe(404);
     expect((await f.post(path + '/preview', { ...body, through_seq: 4 })).status).toBe(409);
+    expect((await f.post(path + '/preview', { ...body, source_sha256: undefined })).status).toBe(422);
     manifest.pages[0].worldBounds[0] += 1;
     const altered = await f.upload(id, 'manifest', encode(manifest));
     expect((await f.post(path + '/preview', { ...body, manifest_blob: altered })).status).toBe(422);
@@ -897,6 +899,29 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
       expect(new Uint8Array(await (await f.get(detail.revision.source_url)).arrayBuffer())).toEqual(new Uint8Array(bytes));
     }
   });
+  test('only a confirmed admin deletion takes over suspended owners without sharing their personal drawings with existing teams', async () => {
+    const f = await fixture();
+    const original = await f.create();
+    const personal = await f.create({ personal: true, title: '管理者の個人図' }, f.admin);
+    const { space } = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();
+    const team = await f.create({ space_id: space.id, title: '共有図' });
+    expect((await f.call('PUT', '/api/diagram-spaces/' + space.id + '/members/' + f.other, { role: 'viewer' })).status).toBe(200);
+    f.sqlite.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.actor);
+    const path = '/api/org/users/' + f.actor;
+    const take = path + '?transfer_diagrams_to=' + f.admin;
+    expect((await f.call('DELETE', path, undefined, f.admin)).status).toBe(409);
+    expect((await f.call('DELETE', path + '?transfer_diagrams_to=' + f.other, undefined, f.admin)).status).toBe(409);
+    expect((await f.call('DELETE', take, undefined, f.other)).status).toBe(403);
+    expect(await diagramAccess(f.db, original.id, f.admin)).toBeNull();
+    expect((await f.call('DELETE', take, undefined, f.admin)).status).toBe(200);
+    expect(f.sqlite.prepare('SELECT id FROM users WHERE id=?').get(f.actor)).toBeUndefined();
+    expect((await diagramAccess(f.db, original.id, f.admin))?.kind).toBe('team');
+    expect((await diagramAccess(f.db, personal.id, f.admin))?.kind).toBe('personal');
+    expect(await diagramAccess(f.db, original.id, f.other)).toBeNull();
+    expect((await diagramAccess(f.db, team.id, f.admin))?.canManage).toBe(true);
+    expect((await diagramAccess(f.db, team.id, f.other))?.canEdit).toBe(false);
+  });
+
   test('owner transfer protects the old account from partial deletion and removes implicit access', async () => {
     const f = await fixture();
     const original = await f.create();
