@@ -1,4 +1,4 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { nowSql } from './http.ts';
 import { orm } from './orm.ts';
 import { auditLogs } from './schema.ts';
@@ -53,29 +53,36 @@ export function requestLocation(request: Request | null): string {
   return [cf.city, cf.country].filter((part) => typeof part === 'string' && part !== '').join(', ');
 }
 
-export async function recordAuditLog(
-  db: D1Database,
-  { user = null, action, category = 'general', target = '', details = {}, request = null }: AuditLogInput
-): Promise<void> {
+function auditValues({ user = null, action, category = 'general', target = '', details = {}, request = null }: AuditLogInput) {
+  const ip = request?.headers.get('CF-Connecting-IP') || request?.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '127.0.0.1';
+  return {
+    actor_id: user?.id || null,
+    actor_name: cut(user?.name || 'System'),
+    actor_email: cut(user?.email || ''),
+    action: cut(action),
+    category: cut(category),
+    // Some callers pass a request field as is, so the target can be a number (AI chat's projectKey).
+    target: cut(String(target)),
+    // Bound as is: details that serialize to undefined fail as before instead of storing the default '{}'.
+    details_json: sql`${sql.param(JSON.stringify(details))}`,
+    ip_address: ip,
+    user_agent: cut(request?.headers.get('User-Agent') ?? ''),
+    location: requestLocation(request),
+    created_at: nowSql(),
+  };
+}
+
+/** The guard is evaluated in the same batch as the write being audited. */
+export function guardedAuditLog(db: D1Database, input: AuditLogInput, guard: SQL) {
+  const row = auditValues(input);
+  return orm(db).insert(auditLogs).select(sql`SELECT NULL, ${row.actor_id}, ${row.actor_name}, ${row.actor_email},
+    ${row.action}, ${row.category}, ${row.target}, ${row.details_json}, ${row.ip_address}, ${row.created_at},
+    ${row.user_agent}, ${row.location} WHERE ${guard}`);
+}
+
+export async function recordAuditLog(db: D1Database, input: AuditLogInput): Promise<void> {
   try {
-    const ip = request?.headers.get('CF-Connecting-IP') || request?.headers.get('X-Forwarded-For')?.split(',')[0]?.trim() || '127.0.0.1';
-    await orm(db)
-      .insert(auditLogs)
-      .values({
-        actor_id: user?.id || null,
-        actor_name: cut(user?.name || 'System'),
-        actor_email: cut(user?.email || ''),
-        action: cut(action),
-        category: cut(category),
-        // Some callers pass a request field as is, so the target can be a number (AI chat's projectKey).
-        target: cut(String(target)),
-        // Bound as is: details that serialize to undefined fail as before instead of storing the default '{}'.
-        details_json: sql`${sql.param(JSON.stringify(details))}`,
-        ip_address: ip,
-        user_agent: cut(request?.headers.get('User-Agent') ?? ''),
-        location: requestLocation(request),
-        created_at: nowSql(),
-      });
+    await orm(db).insert(auditLogs).values(auditValues(input));
   } catch (err) {
     console.error('Failed to record audit log:', err);
   }

@@ -1,3 +1,4 @@
+import { REACTIONS } from './comment-reactions.ts';
 import type { Field, FieldType, Fields, Group, Lookup, Method, Operation } from './types.ts';
 
 const f = (type: FieldType, description: string, extra?: Partial<Field>): Field =>
@@ -455,13 +456,49 @@ const SECTIONS = [
       },
       cli: 'notification list',
       tool: 'list_notifications',
-      list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'sender_name', 'created_at'),
+      list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'comment_id', 'sender_name', 'created_at'),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
       description: '自分宛ての通知は既読でも成功する。他の人宛ての通知や存在しない ID には 404 を返す。',
       params: { notification: id('お知らせ') },
       cli: 'notification read',
       tool: 'mark_notification_read',
+    }),
+    post('notifications.unread', '/api/notifications/{notification}/unread', '自分のお知らせを未読に戻す', {
+      params: { notification: id('お知らせ') },
+      cli: 'notification unread',
+      tool: 'mark_notification_unread',
+    }),
+    pj('GET', 'notifications.comments', '/comment-notifications', 'プロジェクト内の自分宛てのコメント通知を取得する', {
+      description:
+        'お知らせと既読状態を共有。スヌーズ中と本文のない変更履歴を除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。担当と確認を同時に依頼された場合も review_requested は 1。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
+      query: {
+        notification_id: int('自分宛ての通知を1件再取得する。指定時は filter と before を無視し、既読・未読の両方を対象とする'),
+        filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read'] }),
+        before: int('前のページの nextBefore を指定すると、その通知IDより古いものを返す'),
+        limit: int('取得件数（既定10、最大20）。0 のときはプロジェクト内の未読・要確認件数と、ベルの未読総数だけを返す'),
+      },
+      cli: 'notification comments',
+      tool: 'list_comment_notifications',
+      list: ls(
+        'notifications',
+        'id',
+        'is_read',
+        'issue_key',
+        'issue_summary',
+        'comment_id',
+        'my_reaction',
+        'sender_name',
+        'content',
+        'created_at'
+      ),
+    }),
+    pj('GET', 'notifications.responses', '/comment-reactions', '自分のコメントに届いた応答を取得する', {
+      description: '各人の最新の応答を新しい順に20件まで返す。通常のお知らせの未読数には含まれない。',
+      query: { before: int('前のページの nextBefore を指定すると、その応答IDより古いものを返す') },
+      cli: 'notification responses',
+      tool: 'list_comment_responses',
+      list: ls('reactions', 'id', 'issue_key', 'comment_id', 'sender_name', 'emoji', 'label', 'content', 'responded_at'),
     }),
     post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
       cli: 'notification read-all',
@@ -833,6 +870,39 @@ const SECTIONS = [
       tool: 'update_comment',
     }),
     del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),
+    post(
+      'comments.reply',
+      `${ISS}/comments/{comment}/reply`,
+      '自分宛てのコメント通知に返信する。新規保存時に既読にし、同じ返信の再送時はその後の既読・未読操作を維持する',
+      {
+        params: P_COMMENT,
+        body: {
+          notification_id: reqInt('自分の通知ID'),
+          request_id: reqStr('返信ごとの識別子（英数字とハイフンで7〜64文字）。同じ返信の再送には同じ値を使う'),
+          if_read_version: int('新規返信の保存時に照合するカード取得時の read_version。再送時は同じ値を使う'),
+          last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
+          content: reqStr('返信本文'),
+          is_internal: bool('元コメントと同じ公開範囲', { required: true }),
+        },
+      }
+    ),
+    post('comments.react', `${ISS}/comments/{comment}/reaction`, 'コメントへの自分のリアクションを設定・解除する', {
+      params: P_COMMENT,
+      body: {
+        emoji: reqStr(
+          Object.entries(REACTIONS)
+            .map(([emoji, label]) => emoji + label)
+            .join('、') + '。none で解除。keep は既読状態だけを変更し、notification_id と is_read が必須',
+          { enum: [...Object.keys(REACTIONS), 'none', 'keep'] }
+        ),
+        notification_id: int('自分のコメント通知ID（正の整数）。keep または is_read 指定時は必須'),
+        if_read_version: int('カード取得時の read_version。notification_id が必要。request_id または undo_id 指定時は必須'),
+        request_id: str('スワイプの識別子（英数字とハイフンで7〜64文字）。再送には同じ値を使う。undo_id と併用不可'),
+        undo_id: str('取り消し操作の識別子（英数字とハイフンで7〜64文字）。if_read_version が必要。再送には同じ値を使う'),
+        is_read: bool('既読状態（真偽値）。keep または notification_id 指定時は必須'),
+        if_emoji: str('変更前の応答。未設定なら none', { enum: [...Object.keys(REACTIONS), 'none'] }),
+      },
+    }),
     post('relations.create', `${ISS}/relations`, '関連課題を追加する', {
       params: IS,
       body: {

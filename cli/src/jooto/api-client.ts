@@ -1,5 +1,6 @@
 import * as v from 'valibot';
 import { UsageError } from '../../../spec/client.ts';
+import { dig } from '../../../spec/values.ts';
 import type { Io } from '../io.ts';
 
 export type JootoFetch = (url: URL, init: RequestInit) => Promise<Response>;
@@ -74,7 +75,7 @@ export function jootoApi(io: Pick<Io, 'env' | 'sleep'>, request: JootoFetch = fe
       if (archived !== undefined) params.set('archived', String(archived));
       const data = await json(`${path}?${params.toString()}`);
       const info = v.safeParse(pageInfo, data);
-      const rows = v.safeParse(v.array(schema), (data as Record<string, unknown> | null)?.[name]);
+      const rows = v.safeParse(v.array(schema), dig(data, name));
       if (!info.success || !rows.success) throw invalid(path);
       const { page: current, per_page: size, total, total_pages: pages } = info.output;
       if (current !== undefined && current !== page) throw invalid(path);
@@ -114,9 +115,10 @@ export function jootoApi(io: Pick<Io, 'env' | 'sleep'>, request: JootoFetch = fe
     let offset = 0;
     try {
       for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (offset + value.length > size) throw invalid(path);
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        const value: unknown = chunk.value;
+        if (!(value instanceof Uint8Array) || offset + value.length > size) throw invalid(path);
         bytes.set(value, offset);
         offset += value.length;
       }

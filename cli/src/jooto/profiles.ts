@@ -200,12 +200,16 @@ export function readSchema(db: DatabaseSync): Schema {
   const schema: Schema = new Map();
   const tables = db
     .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name")
-    .all() as { name: string }[];
+    .all();
   for (const { name } of tables) {
-    const columns = db.prepare(`PRAGMA table_info(${quoteName(name)})`).all() as { name: string; type: string }[];
+    if (typeof name !== 'string') throw new Error('テーブル名を取得できません');
+    const columns = db.prepare(`PRAGMA table_info(${quoteName(name)})`).all();
     schema.set(
       name,
-      columns.map((column) => ({ name: column.name, type: column.type }))
+      columns.map((column) => {
+        if (typeof column.name !== 'string' || typeof column.type !== 'string') throw new Error(`カラム情報を取得できません: ${name}`);
+        return { name: column.name, type: column.type };
+      })
     );
   }
   return schema;
