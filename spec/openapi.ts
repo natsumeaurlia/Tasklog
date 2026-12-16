@@ -1,4 +1,5 @@
 /** Builds the OpenAPI 3.1 document of the API from the catalogue. */
+import { mapValues } from 'es-toolkit';
 import { GROUPS, OPERATIONS } from './operations.ts';
 import type { Field, Fields, Operation } from './types.ts';
 
@@ -50,7 +51,7 @@ function requestBodyOf(op: Operation): Record<string, unknown> | undefined {
     .map(([name]) => name);
   const schema: Record<string, unknown> = {
     type: 'object',
-    properties: Object.fromEntries(Object.entries(op.body).map(([name, field]) => [name, schemaOf(field)])),
+    properties: mapValues(op.body, schemaOf),
   };
   if (required.length > 0) schema.required = required;
   return { required: required.length > 0, content: { 'application/json': { schema } } };

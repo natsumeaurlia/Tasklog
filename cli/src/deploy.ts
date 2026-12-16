@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { UsageError } from '../../spec/client.ts';
+import { dig, isRecord } from '../../spec/values.ts';
 import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { configPath } from './config.ts';
@@ -115,7 +116,6 @@ interface Job {
   supportsUpdates?: boolean;
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isText = (value: unknown): value is string => typeof value === 'string' && value !== '';
 /** A jurisdiction that is not text cannot be passed on, and the name of a bucket alone points at another bucket. */
 const isBinding = (value: unknown): value is Binding =>
@@ -128,15 +128,6 @@ function parse(text: string): unknown {
   } catch {
     return undefined;
   }
-}
-
-function dig(value: unknown, ...keys: (string | number)[]): unknown {
-  let found = value;
-  for (const key of keys) {
-    if (typeof found !== 'object' || found === null) return undefined;
-    found = (found as Record<string | number, unknown>)[key];
-  }
-  return found;
 }
 
 /**

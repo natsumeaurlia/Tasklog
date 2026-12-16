@@ -459,6 +459,7 @@ const SECTIONS = [
       list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'comment_id', 'sender_name', 'created_at'),
     }),
     post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
+      description: '自分宛ての通知は既読でも成功する。他の人宛ての通知や存在しない ID には 404 を返す。',
       params: { notification: id('お知らせ') },
       cli: 'notification read',
       tool: 'mark_notification_read',
@@ -733,7 +734,10 @@ const SECTIONS = [
       body: {
         name: str('Webhook 名'),
         url: str('送信先 URL'),
-        secret: str('署名に使うシークレット'),
+        secret: str(
+          '署名用シークレット。省略で維持し、JSON の null または空文字列で消去する。CLI の --secret "" は消去、--secret null は文字列の設定',
+          { nullable: true }
+        ),
         payload_format: str('ペイロードの形式', { enum: WEBHOOK_FORMATS }),
         events: list(WEBHOOK_EVENTS),
         active: bool('有効にする'),
@@ -1150,7 +1154,7 @@ const SECTIONS = [
       list: ls('repos', 'id', 'owner', 'repo', 'default_branch', 'auto_close_issues', 'has_token', 'has_webhook_secret'),
     }),
     pj('POST', 'repos.create', '/git/repos', 'プロジェクトに GitHub リポジトリを連携する', {
-      description: '1つのプロジェクトに複数のリポジトリを、また同じリポジトリを複数のプロジェクトに連携できる。',
+      description: '同じリポジトリを複数のプロジェクトに連携できる。同一プロジェクトへの再登録は大文字小文字を区別せず 409 を返す。',
       body: {
         full_name: str('owner/repo 形式、または GitHub の URL', { arg: 'repository', positional: true }),
         owner: str('リポジトリのオーナー（full_name の代わりに owner と repo で指定する場合）', { apiOnly: true }),
@@ -1301,6 +1305,9 @@ const SECTIONS = [
       body: {
         format: str('バンドル形式（tasklog-export-v1 または tasklog-space-export-v1）'),
         project: obj('単体インポート時のプロジェクト定義'),
+        import_request_id: str(
+          '任意の UUID v4。送信結果を照合するため、新しいプロジェクトの ID と組み合わせたハッシュを Wiki の Home に追記する（一括の場合は projects の各要素に指定）'
+        ),
         projects: f('object[]', '複数プロジェクト一括インポート時のバンドル配列'),
         users: f('object[]', 'エクスポート元ユーザーの一覧'),
         space_admins: f('object[]', 'プロジェクトメンバー外のスペース管理者の一覧（一括インポートでは projects の各要素に置く）'),

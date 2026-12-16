@@ -29,7 +29,7 @@ export const PATCH = defineHandler(async (c) => {
   const nextUrl = body.url !== undefined ? String(body.url).trim() : existing.url;
   if (!isValidHttpUrl(nextUrl)) return error('有効なURL (https://...) を入力してください', 400);
   const nextName = body.name !== undefined ? String(body.name).trim() || existing.name : existing.name;
-  const nextSecret = body.secret !== undefined ? String(body.secret).trim() : existing.secret;
+  const nextSecret = body.secret !== undefined ? String(body.secret ?? '').trim() : existing.secret;
   const nextFormat = ['json', 'slack', 'discord'].includes(body.payload_format) ? body.payload_format : existing.payload_format;
   let nextEvents = existing.events_json;
   if (body.events !== undefined) {

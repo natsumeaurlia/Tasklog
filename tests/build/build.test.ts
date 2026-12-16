@@ -1,5 +1,9 @@
 import { beforeAll, describe, it, setDefaultTimeout } from 'bun:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import installer from '../../deploy/cloudflare/package.json' with { type: 'json' };
+import template from '../../deploy/cloudflare/wrangler.json' with { type: 'json' };
 import { OPERATIONS } from '../../spec/operations.ts';
 import { VERSION } from '../../spec/version.ts';
 import { SERVER_HOOK_TIMEOUT_MS, previewServer } from '../helpers/server.ts';
@@ -13,6 +17,19 @@ describe('production build', () => {
   beforeAll(async () => {
     baseUrl = await previewServer();
   }, SERVER_HOOK_TIMEOUT_MS);
+
+  it('keeps the Deploy to Cloudflare template compatible with the Worker shipped in the CLI', () => {
+    const worker = JSON.parse(readFileSync(join(import.meta.dirname, '../../dist/ssr/wrangler.json'), 'utf8'));
+    const server = 'node_modules/tasklog-cli/dist/server';
+    assert.equal(installer.dependencies['tasklog-cli'], VERSION);
+    assert.equal(template.main, `${server}/ssr/${worker.main}`);
+    assert.deepEqual(template.assets, { ...worker.assets, directory: `${server}/client` });
+    for (const key of ['compatibility_date', 'compatibility_flags', 'no_bundle', 'rules', 'ai', 'vars'] as const) {
+      assert.deepEqual(template[key], worker[key], key);
+    }
+    assert.equal(template.d1_databases[0].binding, worker.d1_databases[0].binding);
+    assert.equal(template.r2_buckets[0].binding, worker.r2_buckets[0].binding);
+  });
 
   it('serves the SPA shell with its bundled stylesheet and script', async () => {
     const page = await fetch(`${baseUrl}/`);

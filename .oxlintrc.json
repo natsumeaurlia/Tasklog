@@ -21,6 +21,15 @@
   },
   "overrides": [
     {
+      "files": ["cli/**", "spec/**"],
+      "rules": {
+        "typescript/no-unsafe-type-assertion": "error",
+        "typescript/no-unsafe-assignment": "error",
+        "typescript/no-unsafe-argument": "error",
+        "typescript/no-unsafe-return": "error"
+      }
+    },
+    {
       "files": ["routes/api/**"],
       "rules": {
         "tasklog/use-route-guard": [

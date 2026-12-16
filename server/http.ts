@@ -1,4 +1,7 @@
+import { asText } from '../spec/values.ts';
 import type { RequestBody } from './types.ts';
+
+export { asText };
 
 export function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(data), {
@@ -83,13 +86,6 @@ export function extractMentions(text: string | null | undefined): string[] {
     matches.push(m[1]);
   }
   return [...new Set(matches)];
-}
-
-/** Converts a primitive value to text; nullish values and objects become `''` instead of `[object Object]`. */
-export function asText(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
-  return '';
 }
 
 // A spreadsheet runs a text cell that starts with one of these as a formula, but reads a plain number as a number.

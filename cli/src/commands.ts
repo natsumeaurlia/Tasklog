@@ -1,5 +1,6 @@
 import { UsageError, argumentsOf, callOperation, selectFields, valueAt } from '../../spec/client.ts';
 import { OPERATIONS } from '../../spec/operations.ts';
+import { isRecord } from '../../spec/values.ts';
 import type { Operation } from '../../spec/types.ts';
 import { flagOn, parseArgs } from './args.ts';
 import type { FlagSpec, Parsed } from './args.ts';
@@ -88,7 +89,8 @@ function printResult(op: Operation, data: unknown, parsed: Parsed, io: Io): void
     io.err('該当するデータはありません');
     return;
   }
-  io.out(renderTable(rows, all ? Object.keys(rows[0] as object) : (fields ?? op.list.columns)));
+  const columns = all && isRecord(rows[0]) ? Object.keys(rows[0]) : (fields ?? op.list.columns);
+  io.out(renderTable(rows, columns));
   const total = valueAt(data, 'total');
   if (typeof total === 'number' && total > rows.length) io.err(`全 ${total} 件のうち ${rows.length} 件を表示しています`);
 }

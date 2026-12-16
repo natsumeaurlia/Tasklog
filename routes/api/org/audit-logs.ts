@@ -90,10 +90,10 @@ function parseAuditQuery(search: URLSearchParams): AuditQuery | string {
 
   const q = (search.get('q') ?? '').trim();
   if (q) {
-    const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
     const { actor_name, actor_email, action, target, ip_address, location } = auditLogs;
     const columns = [actor_name, actor_email, action, target, ip_address, location];
-    where.push(or(...columns.map((col) => sql`${col} LIKE ${like} ESCAPE '\\'`)));
+    // Keep LIKE's ASCII case folding without D1's 50-byte pattern limit.
+    where.push(or(...columns.map((col) => sql`instr(lower(${col}), lower(${q})) > 0`)));
   }
 
   const limit = integerParam(search, 'limit', DEFAULT_LIMIT, 1, MAX_LIMIT);

@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { UsageError } from '../../spec/client.ts';
 import { fetchFrom, httpTransport } from './http.ts';
@@ -109,15 +110,14 @@ export function terminalIo(): Io {
   return {
     env: process.env,
     out: (text) => void process.stdout.write(`${process.stdout.isTTY ? printable(text) : text}\n`),
+    writeLine: (text) =>
+      new Promise<void>((resolve, reject) => {
+        process.stdout.write(`${process.stdout.isTTY ? printable(text) : text}\n`, (error) => (error ? reject(error) : resolve()));
+      }),
     err: (text) => void process.stderr.write(`${process.stderr.isTTY ? printable(text) : text}\n`),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     canPrompt: Boolean(process.stdin.isTTY && (process.stdout.isTTY || process.stderr.isTTY)),
-    async readInput() {
-      let text = '';
-      process.stdin.setEncoding('utf8');
-      for await (const chunk of process.stdin) text += chunk as string;
-      return text;
-    },
+    readInput: () => text(process.stdin),
     inputLines: () => createInterface({ input: process.stdin, crlfDelay: Infinity }),
     ask,
     connect: httpTransport,

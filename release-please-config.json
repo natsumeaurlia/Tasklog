@@ -1,11 +1,15 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "pull-request-header": "リリース前に差分を確認し、実行承認待ちなら「Approve workflows to run」を選択してください。最新のコミットで CI と CodeQL が通ってからマージしてください。",
   "packages": {
     ".": {
       "release-type": "node",
       "initial-version": "2.0.0",
       "include-component-in-tag": false,
-      "extra-files": [{ "type": "json", "path": "cli/package.json", "jsonpath": "$.version" }]
+      "extra-files": [
+        { "type": "json", "path": "cli/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "deploy/cloudflare/package.json", "jsonpath": "$.dependencies['tasklog-cli']" }
+      ]
     }
   }
 }

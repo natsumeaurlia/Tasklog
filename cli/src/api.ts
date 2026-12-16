@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { UsageError } from '../../spec/client.ts';
 import type { ApiRequest } from '../../spec/client.ts';
+import { isRecord } from '../../spec/values.ts';
 import type { Method } from '../../spec/types.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { requireConnection } from './config.ts';
@@ -16,14 +17,14 @@ const HELP = [
   '  -X, --method <メソッド>   HTTP メソッド。省略時は GET、ボディがあれば POST',
   '  -f, --field <名前>=<値>   文字列のパラメーター。GET ではクエリ、それ以外では JSON ボディに入る',
   '  -F, --typed <名前>=<値>   値を JSON として解釈するパラメーター（数値、true / false、null、配列、オブジェクト）',
-  '      --input <ファイル>    JSON ボディをファイルから読み込む（- で標準入力）',
+  '      --input <ファイル>    JSON オブジェクトをファイルから読み込む（- で標準入力）',
   '',
   '例:',
   '  tasklog api /api/projects/TASK/issues -f statusId=not_closed',
   '  tasklog api -X PATCH /api/issues/TASK-12 -F status_id=3 -f comment=対応しました',
 ].join('\n');
 
-const METHODS: readonly string[] = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'];
+const METHODS: readonly Method[] = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'];
 
 function splitPair(pair: string, flag: string): [string, string] {
   const equals = pair.indexOf('=');
@@ -40,11 +41,14 @@ function typedValue(text: string): unknown {
 }
 
 function parseInput(text: string): Record<string, unknown> {
+  let input: unknown;
   try {
-    return JSON.parse(text) as Record<string, unknown>;
+    input = JSON.parse(text);
   } catch {
     throw new UsageError('--input の内容が JSON として正しくありません');
   }
+  if (!isRecord(input)) throw new UsageError('--input には JSON オブジェクトを指定してください');
+  return input;
 }
 
 export async function api(argv: readonly string[], io: Io): Promise<number> {
@@ -74,14 +78,14 @@ export async function api(argv: readonly string[], io: Io): Promise<number> {
   }
   const input = flagValue(parsed, 'input');
   const hasBody = input !== undefined || Object.keys(fields).length > 0;
-  const method = (flagValue(parsed, 'method') ?? (input === undefined ? 'GET' : 'POST')).toUpperCase();
-  if (!METHODS.includes(method))
-    throw new UsageError(`使えないメソッドです: ${method}。${METHODS.join(' / ')} のいずれかを指定してください`);
+  const requested = (flagValue(parsed, 'method') ?? (input === undefined ? 'GET' : 'POST')).toUpperCase();
+  const method = METHODS.find((candidate) => candidate === requested);
+  if (!method) throw new UsageError(`使えないメソッドです: ${requested}。${METHODS.join(' / ')} のいずれかを指定してください`);
 
   const url = new URL(target.startsWith('/') ? target : `/api/${target}`, 'http://tasklog.invalid');
   if (url.host !== 'tasklog.invalid' || !url.pathname.startsWith('/api/'))
     throw new UsageError(`API のパスは /api/ で始めてください: ${target}`);
-  const request: ApiRequest = { method: method as Method, path: url.pathname, query: Object.fromEntries(url.searchParams) };
+  const request: ApiRequest = { method, path: url.pathname, query: Object.fromEntries(url.searchParams) };
   if (method === 'GET') {
     for (const [name, value] of Object.entries(fields)) request.query[name] = typeof value === 'string' ? value : JSON.stringify(value);
   } else if (hasBody) {

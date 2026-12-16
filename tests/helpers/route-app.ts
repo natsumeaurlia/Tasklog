@@ -53,7 +53,11 @@ export interface RouteApp {
  * URL pattern their file path maps to (`routes/api/issues/[key]/comments/index.ts` is
  * `/api/issues/:key/comments`).
  */
-export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { origin = 'http://localhost:8787' } = {}): RouteApp {
+export function createRouteApp(
+  env: Env,
+  routes: Record<string, RouteModule>,
+  { origin = 'http://localhost:8787' } = {}
+): RouteApp & { fetch(request: Request): Promise<Response> } {
   const app = new Hono();
   app.use(apiMiddleware as unknown as MiddlewareHandler);
   for (const [pattern, module] of Object.entries(routes)) {
@@ -66,6 +70,11 @@ export function createRouteApp(env: Env, routes: Record<string, RouteModule>, { 
   const executionCtx = { waitUntil: (promise: Promise<unknown>) => background.waitUntil(promise), passThroughOnException() {}, props: {} };
 
   return {
+    async fetch(request) {
+      const response = await app.fetch(request, env, executionCtx);
+      await background.flush();
+      return response;
+    },
     async request(path, options = {}) {
       const headers = { ...options.headers };
       let body: URLSearchParams | FormData | string | undefined;

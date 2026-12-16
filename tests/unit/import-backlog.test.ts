@@ -284,6 +284,21 @@ function createRichBacklogFetch(opts: { wikiForbidden?: boolean } = {}) {
 }
 
 describe('tasklog import backlog CLI', () => {
+  it('deduplicates project keys before a dry run and prefers flags over the environment', async () => {
+    const args = ['import', 'backlog', '-d', 'example.backlog.com', '--dry-run', '--json', '--target-key', 'MOVED'];
+    for (const { flags, keys } of [
+      { flags: ['-p', ' PROJ, ,PROJ', '-p', 'PROJ'], keys: 'OLD' },
+      { flags: [], keys: ' PROJ, ,PROJ' },
+    ]) {
+      const result = await runCli([...args, ...flags], {
+        env: { BACKLOG_API_KEY: 'bkey', BACKLOG_PROJECT_KEY: keys },
+        deps: { fetch: createRichBacklogFetch().fetchMock },
+      });
+      assert.equal(result.code, 0, result.err);
+      assert.partialDeepStrictEqual(JSON.parse(result.out), { mode: 'dry-run', exported: [{ project_key: 'MOVED', comments: 120 }] });
+    }
+  });
+
   it('prints help, validates flags/domains/out-path and checks Tasklog auth before touching Backlog', async () => {
     const helpText = (await runCli(['import', 'backlog', '--help'])).out;
     assert.ok(helpText.includes('--invite-role'));
@@ -1024,20 +1039,9 @@ describe('tasklog import backlog CLI', () => {
       ['P2', 'P3']
     );
 
-    // Fresh workspace for --dry-run and --all-projects --include-archived multi-project import.
+    // Fresh workspace for --all-projects --include-archived multi-project import.
     const fresh = await setupWorkspace();
     const { fetchMock } = createRichBacklogFetch();
-    assert.equal(
-      JSON.parse(
-        (
-          await runCli(['import', 'backlog', '-d', 'example.backlog.com', '-p', 'PROJ', '--dry-run', '--json'], {
-            env: { BACKLOG_API_KEY: 'bkey' },
-            deps: { fetch: fetchMock },
-          })
-        ).out
-      ).mode,
-      'dry-run'
-    );
     const spaceRes = await runCli(
       ['import', 'backlog', '-d', 'example.backlog.com', '--all-projects', '--include-archived', '--no-comments', '--json'],
       {

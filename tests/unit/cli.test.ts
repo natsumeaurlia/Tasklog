@@ -6,7 +6,7 @@ import type { IncomingHttpHeaders, Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { flagOn, parseArgs } from '../../cli/src/args.ts';
-import { fetchFrom, httpTransport } from '../../cli/src/http.ts';
+import { ConnectionError, fetchFrom, httpTransport } from '../../cli/src/http.ts';
 import type { Connection, Io } from '../../cli/src/io.ts';
 import { main } from '../../cli/src/main.ts';
 import { describe as describeValue, displayWidth, renderTable } from '../../cli/src/output.ts';
@@ -404,6 +404,80 @@ describe('tasklog CLI: commands', () => {
     assert.deepEqual([result.code, result.out, result.err], [1, '', 'エラー: 課題が見つかりません（404 NOT_FOUND）']);
   });
 
+  it('stops before writing when a name resolves to a malformed id', async () => {
+    const result = await run(['issue', 'create', 'TASK', '--summary', '件名', '--status', '完了'], {
+      respond: () => ({ status: 200, data: { ...PROJECT, statuses: [{ id: '4', name: '完了' }] } }),
+    });
+    assert.equal(result.code, 1, result.err);
+    assert.match(result.err, /INVALID_RESPONSE/);
+    assert.deepEqual(
+      result.requests.map((request) => request.method),
+      ['GET']
+    );
+  });
+
+  it('refuses a non-object JSON body before sending a request', async () => {
+    const body = await run(['api', '/api/projects', '--input', '-'], { input: '[1, 2]' });
+    assert.deepEqual([body.code, body.requests], [2, []]);
+  });
+
+  it('rejects malformed config even when the project is supplied', async () => {
+    const file = path.join(scratch, 'invalid-config.json');
+    for (const data of [{ project: { name: 'TASK' } }, []]) {
+      fs.writeFileSync(file, JSON.stringify(data));
+      const config = await run(['issue', 'list', 'TASK'], { env: { TASKLOG_CONFIG: file } });
+      assert.deepEqual([config.code, config.requests], [2, []]);
+    }
+  });
+
+  it('keeps the complete upload response in JSON output and rejects an invalid issue before uploading', async () => {
+    const file = path.join(scratch, 'example.txt');
+    fs.writeFileSync(file, 'example');
+    const args = ['file', 'upload', file, '--issue', 'TASK-1', '--json'];
+    const invalid = await run(args, { respond: () => ({ status: 200, data: { issue: { project_key: 'TASK' } } }) });
+    assert.equal(invalid.code, 1);
+    assert.deepEqual(
+      invalid.requests.map((request) => request.method),
+      ['GET']
+    );
+
+    const data = { attachment: { id: 5, filename: 'example.txt', size_bytes: 7 }, extra: true };
+    const uploaded = await run(args, {
+      respond: ({ method }) =>
+        method === 'GET' ? { status: 200, data: { issue: { id: 1, project_key: 'TASK' } } } : { status: 201, data },
+    });
+    assert.equal(uploaded.code, 0, uploaded.err);
+    assert.equal(uploaded.requests.at(-1)?.body?.issue_id, 1);
+    assert.deepEqual(JSON.parse(uploaded.out), data);
+  });
+
+  it('reports the saved, unconfirmed and unsent files when one upload cannot be confirmed', async () => {
+    const files = ['a', 'b', 'c'].map((name) => {
+      const file = path.join(scratch, `${name}.txt`);
+      fs.writeFileSync(file, name);
+      return file;
+    });
+    const args = ['file', 'upload', '-p', 'TASK', ...files, '--json'];
+    const respond = (request: ApiRequest) =>
+      request.path.endsWith('/files/upload')
+        ? { status: 201, data: { attachment: request.body?.filename === 'b.txt' ? null : { id: 5, filename: 'a.txt' } } }
+        : undefined;
+    const partial = await run(args, { respond });
+    assert.equal(partial.code, 1);
+    assert.equal(partial.requests.length, 2);
+    assert.deepEqual(JSON.parse(partial.out), {
+      uploaded: [{ attachment: { id: 5, filename: 'a.txt' } }],
+      unconfirmed: files[1],
+      not_sent: [files[2]],
+    });
+    assert.match(partial.err, /未送信のファイル: .*c\.txt/);
+
+    const text = await run(['file', 'upload', '-p', 'TASK', ...files], { respond });
+    assert.equal(text.code, 1);
+    assert.equal(text.out, 'アップロードしました: a.txt（ID 5）');
+    assert.match(text.err, /b\.txt/);
+  });
+
   it('calls any endpoint with tasklog api', async () => {
     const read = await run(['api', 'projects/TASK/issues?sort=updated', '-f', 'statusId=not_closed'], { respond: listIssues });
     assert.deepEqual(read.requests, [
@@ -441,6 +515,17 @@ describe('tasklog CLI: commands', () => {
 
 describe('tasklog CLI: login', () => {
   const env = { TASKLOG_CONFIG: path.join(scratch, 'login', 'config.json'), TASKLOG_URL: '', TASKLOG_API_KEY: '' };
+
+  it('does not save a login if the server returns a malformed user', async () => {
+    const file = path.join(scratch, 'malformed-user.json');
+    const result = await run(['auth', 'login', '--url', 'tasklog.test', '--with-token'], {
+      env: { ...env, TASKLOG_CONFIG: file },
+      input: 'test-key',
+      respond: () => ({ status: 200, data: { user: {} } }),
+    });
+    assert.equal(result.code, 1);
+    assert.equal(fs.existsSync(file), false);
+  });
 
   it('saves a checked key where only its owner can read it, and uses it afterwards', async () => {
     const rejected = await run(['auth', 'login', '--url', 'tasklog.test', '--with-token'], {
@@ -804,6 +889,10 @@ describe('tasklog CLI: HTTP', () => {
         return !/secret|part|next/.test(err.message);
       });
       await assert.rejects(send('GET', '/loop'), /redirect count exceeded/);
+      await assert.rejects(
+        httpTransport({ url: server.url, apiKey: 'pk_example\nother' })({ method: 'GET', path: '/next', query: {} }),
+        (err: Error) => err instanceof ConnectionError && /サーバーに接続できません/.test(err.message)
+      );
 
       const { io, errors } = realIo('redirect', { readInput: () => Promise.resolve('pk_secret\n') });
       assert.equal(await main(['auth', 'login', '--url', server.url, '--with-token'], io), 1);
@@ -925,6 +1014,15 @@ describe('tasklog CLI: output', () => {
       renderTable([{ key: 'A', nested: { n: 1 } }], ['key', 'toString', 'nested']),
       `KEY  TOSTRING  NESTED\nA${' '.repeat(14)}{"n":1}`
     );
+  });
+
+  it('prints scalar values and skips unsupported cells without calling their string converters', () => {
+    assert.equal(
+      renderTable([{ values: [0, false, 12n, null, 'ok'], other: Symbol() }], ['values', 'other']).split('\n')[1],
+      '0, false, 12, , ok'
+    );
+    assert.equal(describeValue(false), 'false');
+    assert.equal(describeValue(undefined), '');
   });
 
   it('describes an answer as indented text and leaves empty values out', () => {

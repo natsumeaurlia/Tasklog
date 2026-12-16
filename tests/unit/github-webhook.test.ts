@@ -82,6 +82,17 @@ const mergedPullRequest = (number: number, base: string) => ({
   },
 });
 
+it('rejects duplicate repository links in the same project regardless of case', async () => {
+  const { link, links } = await workspace({ GITHUB_WEBHOOK_SECRET: 'deploy-secret' });
+  const original = links('TASK');
+  for (const body of [{ owner: 'tasklog-demo', repo: 'tasklog' }, { full_name: REPO.toUpperCase() }]) {
+    const res = await link('TASK', 'admin', body);
+    assert.equal(res.status, 409);
+    assert.equal(res.data.error.code, 'CONFLICT');
+  }
+  assert.deepEqual(links('TASK'), original);
+});
+
 describe('linking a GitHub repository without its own webhook secret', () => {
   it('is refused for a project administrator, so the deployment-wide secret cannot bring them the events of another project', async () => {
     const { app, sqlite, link, links, received } = await workspace({ GITHUB_WEBHOOK_SECRET: 'deploy-secret' });
@@ -167,6 +178,29 @@ describe('a GitHub delivery that no secret verifies', () => {
     }
     assert.deepEqual(received(), []);
   });
+});
+
+describe('closing an issue from GitHub', () => {
+  for (const table of ['issue_comments', 'activities']) {
+    it(`rolls back a failed ${table} insert and records the change on retry`, async () => {
+      const { app, sqlite, statusOf, received } = await workspace({ GITHUB_WEBHOOK_SECRET: 'deploy-secret' });
+      const send = () => deliver(app, 'push', push('fixes TASK-3'), 'deploy-secret');
+      const comments = sqlite.prepare("SELECT id, change_log_json FROM issue_comments WHERE content LIKE '%fixes TASK-3%'");
+      sqlite.exec(`CREATE TRIGGER fail_insert BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'test failure'); END`);
+      assert.equal((await send()).status, 500);
+      assert.equal(statusOf('TASK-3'), '処理中');
+      assert.deepEqual(comments.all(), []);
+      assert.deepEqual(received(), []);
+
+      sqlite.exec('DROP TRIGGER fail_insert');
+      assert.equal((await send()).status, 200);
+      assert.equal(statusOf('TASK-3'), '完了');
+      const rows = comments.all();
+      assert.equal(rows.length, 1);
+      assert.equal(JSON.parse(String(rows[0].change_log_json))[0].field, 'status_id');
+      assert.ok(sqlite.prepare('SELECT 1 FROM activities WHERE type = 2 AND comment_id = ?').get(rows[0].id));
+    });
+  }
 });
 
 describe('a merged pull request', () => {

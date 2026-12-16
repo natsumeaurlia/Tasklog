@@ -1,16 +1,19 @@
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import * as v from 'valibot';
 import { UsageError } from '../../spec/client.ts';
+import { isRecord } from '../../spec/values.ts';
 import type { Connection, Io } from './io.ts';
 
 /** What `tasklog auth login` saves. */
-export interface Config {
-  url?: string;
-  apiKey?: string;
-  /** The project used when a command names none. */
-  project?: string;
-}
+const Config = v.pipe(
+  v.string(),
+  v.parseJson(),
+  v.check(isRecord),
+  v.partial(v.object({ url: v.string(), apiKey: v.string(), project: v.string() }))
+);
+export type Config = v.InferOutput<typeof Config>;
 
 type Env = Io['env'];
 
@@ -25,14 +28,12 @@ export function loadConfig(env: Env): Config {
   try {
     text = readFileSync(file, 'utf8');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {};
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') return {};
     throw err;
   }
-  try {
-    return JSON.parse(text) as Config;
-  } catch {
-    throw new UsageError(`設定ファイルを読み込めません（JSON として正しくありません）: ${file}`);
-  }
+  const result = v.safeParse(Config, text);
+  if (!result.success) throw new UsageError(`設定ファイルの形式が正しくありません: ${file}`);
+  return result.output;
 }
 
 /** The file holds an API key, so only its owner may read it. */
