@@ -19,6 +19,23 @@
   pointer-events: none;
 }
 
+.diagram-preview-surface img:focus-visible {
+  outline: 3px solid var(--brand-primary);
+  outline-offset: -3px;
+}
+[data-preview-cursor] {
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  translate: -50% -50%;
+  border-radius: 50%;
+  border: 3px solid var(--brand-primary);
+  box-shadow:
+    0 0 0 2px white,
+    inset 0 0 0 2px white;
+  z-index: 1;
+}
+
 [data-diagram-focus] {
   position: absolute;
   outline: 2px solid var(--brand-primary);

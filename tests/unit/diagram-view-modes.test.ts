@@ -822,19 +822,62 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('selects a shape or region from the keyboard using the same review target as a click', async () => {
+    for (const edit of [true, false]) {
+      await withViewer(
+        ({ path }) => {
+          if (path.endsWith('/manifest')) return { pages: [{ pageId: 'p_a', elements: [{ id: 'e_next', bounds: [155, 75, 10, 10] }] }] };
+          if (path.endsWith('/anchors')) return { anchor_id: 'a_keyboard' };
+          return { items: [], messages: [] };
+        },
+        async ({ window, show, get, calls, click }) => {
+          await show('?mode=review');
+          await until(() => window.document.querySelector('[data-new-thread]'));
+          const img = get('.diagram-preview img');
+          assert.equal(img.tabIndex, 0);
+          Object.assign(img, { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 200 }) });
+          img.focus();
+          const key = (key: string) => img.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+          key('ArrowRight');
+          assert.ok(window.document.querySelector('[data-preview-cursor]'));
+          key('Enter');
+          await until(() => window.document.querySelector('[data-diagram-focus]'));
+          assert.ok(!window.document.querySelector('[data-preview-cursor]'));
+          Object.assign(get('[data-new-thread] textarea'), { value: '確認' });
+          click('[data-new-thread] button');
+          await until(() => calls.some((r) => r.method === 'POST' && r.path.endsWith('/threads')));
+          assert.deepEqual(calls.find((r) => r.path.endsWith('/anchors'))?.body, {
+            rev: 5,
+            target: edit
+              ? { kind: 'element', pageId: 'p_a', elementId: 'e_next' }
+              : { kind: 'region', pageId: 'p_a', bounds: [150, 70, 20, 20] },
+          });
+          if (!edit) assert.ok(!calls.some((r) => r.path.includes('/blobs/')));
+        },
+        edit
+      );
+    }
+  });
+
   it('discards responses after switching mode and does not fetch later cursors after leaving progress', async () => {
-    let resolve!: (value: unknown) => void;
-    const pending = new Promise((r) => {
-      resolve = r;
-    });
+    const body = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const response = Response.json({ items: [issue(9, 'a_9', 1, 7)], next_cursor: 'later' });
+    const read = response.json.bind(response);
+    response.json = async <T>() => {
+      reading.resolve();
+      await body.promise;
+      return read<T>();
+    };
     await withViewer(
-      ({ path }) => (path.endsWith('/issues') ? pending : { items: [], messages: [] }),
+      ({ path }) => (path.endsWith('/issues') ? response : { items: [], messages: [] }),
       async ({ window, calls, show, get, click }) => {
         await show('?mode=progress');
-        await until(() => calls.some((r) => r.path.endsWith('/issues')));
+        await reading.promise;
         click('[data-review]');
-        resolve({ items: [issue(9, 'a_9', 1, 7)], next_cursor: 'later' });
         await until(() => window.document.querySelector('[data-new-thread]'));
+        body.resolve();
+        await pause();
         assert.doesNotMatch(get('[data-inspector]').textContent ?? '', /DEMO-9/);
         assert.ok(!calls.some((r) => r.path.includes('later') || r.path.endsWith('/resolve')));
       }

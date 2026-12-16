@@ -355,7 +355,7 @@ export function mountDiagramModes(
     return mode === 'review' ? capabilities.can_comment : mode === 'links' && !pinned && capabilities.can_edit;
   }
 
-  async function clickPreview(event: MouseEvent) {
+  async function clickPreview(event: Pick<MouseEvent, 'clientX' | 'clientY'>) {
     if (!page || !img || !revision) return;
     const edit = mode === 'diagram' && diagram.format === 'scene' && !pinned && capabilities.can_edit && !!revision.manifest_url;
     if (!edit && !canSelect()) return;
@@ -396,15 +396,54 @@ export function mountDiagramModes(
     }
   }
 
-  if (img)
-    img.onclick = (event) => {
-      const picking = clickPreview(event);
-      const request = clickGeneration;
-      void picking.catch((e: unknown) => {
-        if (request === resolvingClick) resolvingClick = -1;
-        if (!signal.aborted) toast(e instanceof Error ? e.message : '位置を選択できません。', 'error');
-      });
+  const cursor = document.createElement('span');
+  cursor.dataset.previewCursor = '';
+  cursor.setAttribute('aria-hidden', 'true');
+  let cursorX = 0.5,
+    cursorY = 0.5;
+  function resetCursor() {
+    cursor.remove();
+    cursorX = cursorY = 0.5;
+    showSelection();
+  }
+  function pick(event: Pick<MouseEvent, 'clientX' | 'clientY'>) {
+    resetCursor();
+    const picking = clickPreview(event);
+    const request = clickGeneration;
+    void picking.catch((e: unknown) => {
+      if (request === resolvingClick) resolvingClick = -1;
+      if (!signal.aborted && request === clickGeneration) toast(e instanceof Error ? e.message : '位置を選択できません。', 'error');
+    });
+  }
+  if (img) {
+    img.onclick = pick;
+    img.onblur = resetCursor;
+    img.onkeydown = (event) => {
+      if (img.tabIndex < 0 || !layer || event.altKey || event.ctrlKey || event.metaKey) return;
+      const box = img.getBoundingClientRect();
+      if (!box.width || !box.height) return;
+      if (event.key === 'Escape') return resetCursor();
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        if (!event.repeat) pick({ clientX: box.left + cursorX * box.width, clientY: box.top + cursorY * box.height });
+        return;
+      }
+      const dx = Number(event.key === 'ArrowRight') - Number(event.key === 'ArrowLeft');
+      const dy = Number(event.key === 'ArrowDown') - Number(event.key === 'ArrowUp');
+      if (!dx && !dy) return;
+      event.preventDefault();
+      ++clickGeneration;
+      const step = event.shiftKey ? 1 : 10;
+      cursorX = Math.max(0, Math.min(1, cursorX + (dx * step) / box.width));
+      cursorY = Math.max(0, Math.min(1, cursorY + (dy * step) / box.height));
+      cursor.style.left = cursorX * 100 + '%';
+      cursor.style.top = cursorY * 100 + '%';
+      if (!cursor.isConnected) layer.append(cursor);
+      const hint = sidebar.querySelector('[data-selection-hint]');
+      if (hint)
+        hint.textContent = `左から${Math.round(cursorX * 100)}%、上から${Math.round(cursorY * 100)}%。Enterで選択、Shift＋矢印で微調整できます。`;
     };
+  }
 
   function setOption(key: DisplayOption, value: boolean) {
     data[key] = value;
@@ -433,12 +472,23 @@ export function mountDiagramModes(
       url.searchParams.set('mode', mode);
       link.dataset.nav = link.href = url.pathname + url.search;
     }
-    if (img)
+    if (img) {
+      resetCursor();
       img.title = canSelect()
         ? 'クリックして対象の図形・範囲を選択'
         : mode === 'diagram' && diagram.format === 'scene' && capabilities.can_edit && !pinned && revision?.manifest_url
           ? '図形をクリックして編集画面でフォーカス'
           : '';
+      if (img.title) {
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
+        img.setAttribute('aria-label', img.alt + '。矢印キーで位置を移動、Enterで' + (canSelect() ? '選択' : '編集'));
+      } else {
+        img.removeAttribute('tabindex');
+        img.removeAttribute('role');
+        img.removeAttribute('aria-label');
+      }
+    }
     sidebar.hidden = mode === 'diagram';
     sidebar.setAttribute('aria-label', modes[mode][1]);
     sidebar.replaceChildren();
@@ -458,7 +508,7 @@ export function mountDiagramModes(
         'beforeend',
         `<div class="diagram-selection">
         <div><span>${mode === 'review' ? '指摘する場所' : '紐付ける場所'}</span><strong data-selection aria-live="polite"></strong>
-        <button type="button" data-reset>図全体に戻す</button></div><p data-selection-hint></p></div>`
+        <button type="button" data-reset>図全体に戻す</button></div><p data-selection-hint aria-live="polite"></p></div>`
       );
       showSelection();
       sidebar.querySelector<HTMLButtonElement>('[data-reset]')!.onclick = () => select('whole');
