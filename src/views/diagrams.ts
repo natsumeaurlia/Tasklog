@@ -408,21 +408,14 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       return;
     }
     const detail = document.createElement('section');
-    detail.className = 'diagrams-page';
+    detail.className = 'diagrams-page diagrams-stack';
     const scope = imported.format;
     detail.innerHTML = `<header class="diagrams-header"><div><h1>${esc(title)}</h1><p>${esc(scope)} ・ ${imported.scene.pages.length}ページ ・ 保存先　${esc(destination)}</p></div></header>
       <div class="diagrams-bar"><button class="btn btn-primary" type="button" data-keep disabled>原本のまま保存</button>
       ${scope === 'drawio' ? '<button class="btn" type="button" data-convert disabled>標準図に変換して複製</button>' : ''}
       <a href="${esc(listHref)}" data-nav="${esc(listHref)}">一覧へ</a></div>
       <p role="status" class="diagram-notice">${
-        imported.warnings.length
-          ? esc(
-              imported.warnings
-                .slice(0, 8)
-                .map((w) => w.reason)
-                .join('、')
-            )
-          : '読込できました。'
+        imported.warnings.length ? esc([...new Set(imported.warnings.map((w) => w.reason))].slice(0, 8).join('、')) : '読込できました。'
       }</p>
       <div data-preview></div>`;
     host.replaceChildren(detail);

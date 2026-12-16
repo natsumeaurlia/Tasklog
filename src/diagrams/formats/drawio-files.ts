@@ -16,10 +16,12 @@ const message = (error: unknown) => (error instanceof Error ? error.message : '�
 
 /** Local-only file exchange. No frame or editor protocol is loaded here. */
 export function drawioReview(host: HTMLElement, imported: DiagramImport, signal: AbortSignal) {
+  host.classList.add('diagrams-stack');
   host.innerHTML = `<p>原本のプレビューには、draw.ioから書き出したPNGを各ページに追加してください。画像なしでも原本を保存できます。</p>
     <div class="diagrams-bar">
-      <label>ページ <select data-page></select></label>
-      <label>このページのPNG（任意）<input type="file" accept=".png,image/png" data-png-file></label>
+      <label>ページ <select class="form-control" data-page></select></label>
+      <button class="btn" type="button" data-pick>PNGを選ぶ</button>
+      <input type="file" hidden accept=".png,image/png" data-png-file>
       <button class="btn" type="button" data-remove>PNGを外す</button>
       <span role="status"></span>
     </div>
@@ -106,6 +108,7 @@ export function drawioReview(host: HTMLElement, imported: DiagramImport, signal:
     file.value = '';
     show();
   };
+  host.querySelector<HTMLButtonElement>('[data-pick]')!.onclick = () => file.click();
   remove.onclick = () => {
     files.delete(select.selectedIndex);
     show();
@@ -181,9 +184,10 @@ export function replaceDrawio(host: HTMLElement, detail: DiagramDetail, signal: 
   const { diagram, revision, capabilities } = detail;
   if (diagram.format !== 'drawio' || revision?.rev !== diagram.head || !capabilities.can_edit || !capabilities.can_read_source) return;
   const section = document.createElement('section');
+  section.className = 'diagrams-stack';
   section.innerHTML = `<h2>draw.ioファイルで新しい版を保存</h2>
     <p>版${diagram.head}は履歴に残ります。元のページIDと一致しない参照は自動で移しません。</p>
-    <label>原本（.drawio / .xml）<input type="file" accept=".drawio,.xml"></label>
+    <label class="diagrams-bar">原本（.drawio / .xml）<input type="file" accept=".drawio,.xml"></label>
     <p role="status"></p><div data-review></div>
     <div class="diagrams-bar"><button class="btn btn-primary" disabled type="button" data-submit>新しい版として保存</button>
       <button class="btn" type="button" data-cancel>キャンセル</button></div>`;

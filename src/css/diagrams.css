@@ -127,6 +127,14 @@
   }
 }
 
+/* A grid gap would also space the empty status and review placeholders. Margins collapse through them. */
+.diagrams-stack > :not(:first-child) {
+  margin-top: 12px;
+}
+.diagrams-bar select.form-control {
+  width: auto;
+}
+
 .diagrams-compare {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
