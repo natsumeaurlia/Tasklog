@@ -111,9 +111,12 @@ async function claim(run: Run, job: Job) {
       .where(and(pending, exists(db.select({ id: install.id }).from(install).where(eq(install.runner_id, runnerId)))));
   return claimed;
 }
-async function checkMigrations({ db }: Run, names: string[]) {
-  const applied = await db.select().from(migrations).orderBy(migrations.name);
-  if (applied.length !== names.length || applied.some((row, i) => row.name !== names[i])) throw new Error('移行履歴が一致しません');
+// An attempt that stopped or was restored leaves some of the release's migrations applied. The next one continues from there.
+async function pendingMigrations({ db }: Run, required: string[], names: string[]) {
+  const applied = (await db.select().from(migrations)).map((row) => row.name);
+  if (!required.every((name) => applied.includes(name)) || !applied.every((name) => names.includes(name)))
+    throw new Error('移行履歴が一致しません');
+  return names.filter((name) => !applied.includes(name));
 }
 
 async function candidateId(db: Run['db'], source: Installation, release: Release) {
@@ -235,7 +238,7 @@ export async function tick(
     )
       throw new Error('更新候補が一致しません');
     await worker.check(source.worker_version);
-    await checkMigrations(target, names);
+    await pendingMigrations(target, names, release.names);
     if (!(await healthy(origin, source.worker_version, before))) throw new Error('配備先の動作を確認できません');
     const bundle = await downloadBundle(release);
     if (!job) {
@@ -243,7 +246,7 @@ export async function tick(
       return;
     }
     const uploaded = await worker.upload(bundle);
-    await checkMigrations(target, names);
+    const pending = await pendingMigrations(target, names, release.names);
     await worker.check(source.worker_version);
     // Claim the switch after the last Cloudflare read, immediately before the deployment POST.
     reason = 'permission';
@@ -255,7 +258,7 @@ export async function tick(
     if (!ready.length) throw new Error('切り替えできません');
     switching = true;
     reason = 'migrate';
-    for (const name of release.names.filter((name) => !names.includes(name)))
+    for (const name of pending)
       await DB.batch([
         ...bundle.migrations[name].map((statement) => DB.prepare(statement)),
         DB.prepare('INSERT INTO d1_migrations (name) VALUES (?)').bind(name),
@@ -264,11 +267,11 @@ export async function tick(
     await worker.switchTo(uploaded);
     await finish('verifying');
     if (await verify(sleep, worker, origin, uploaded, release)) {
-      await checkMigrations(target, release.names);
+      await pendingMigrations(target, release.names, release.names);
       await finish('done');
       return;
     }
-    await checkMigrations(target, release.names);
+    await pendingMigrations(target, release.names, release.names);
     await worker.check(uploaded);
     await worker.switchTo(source.worker_version);
     if (!(await verify(sleep, worker, origin, source.worker_version, before))) throw new Error('復旧を確認できません');

@@ -48,6 +48,7 @@ function statements(sql: string) {
     const text = next.sourceSQL;
     if (!sql.startsWith(text)) throw new Error('Unsupported migration text');
     next.run();
+    if (scratch.isTransaction) throw new Error('D1 rejects transaction statements');
     found.push(text.trim());
     sql = sql.slice(text.length);
   }

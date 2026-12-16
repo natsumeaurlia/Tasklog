@@ -113,15 +113,17 @@ async function fixture(failure?: Failure) {
   Object.assign(BUILD, before);
   sqlite.prepare('INSERT INTO update_operators VALUES(?)').run(actor);
   sqlite.prepare("INSERT INTO update_install(id,runner_id,worker_version,build_id) VALUES(1,'updater','original',?)").run(before.buildId);
-  sqlite.exec("CREATE TABLE d1_migrations(name TEXT); INSERT INTO d1_migrations VALUES('one.sql')");
-  if (failure === 'db') sqlite.exec("INSERT INTO d1_migrations VALUES ('two.sql')");
+  sqlite.exec(`CREATE TABLE d1_migrations(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);
+    INSERT INTO d1_migrations(name) VALUES('one.sql')`);
+  if (failure === 'db') sqlite.exec("INSERT INTO d1_migrations(name) VALUES ('two.sql')");
   const migrating = !!failure?.startsWith('minor');
   const next = migrating ? { ...after, version: '3.10.0' } : after;
   const archive = JSON.stringify({
     ...bundle,
     migrations: {
       'one.sql': ['SELECT * FROM an_applied_migration_never_runs_again'],
-      'two.sql': ['CREATE TABLE two(id INTEGER)', `INSERT INTO ${failure === 'minorBadSql' ? 'missing' : 'two'} VALUES (1)`],
+      'two.sql': ['CREATE TABLE two(id INTEGER)', 'INSERT INTO two VALUES (1)'],
+      'three.sql': [failure === 'minorBadSql' ? 'INSERT INTO missing VALUES (1)' : 'CREATE TABLE three(id INTEGER)'],
     },
   });
   const payload = JSON.stringify({
@@ -129,7 +131,7 @@ async function fixture(failure?: Failure) {
     ...next,
     commit: 'a'.repeat(40),
     migrations: 'sql',
-    names: failure === 'renamed' ? ['two.sql'] : migrating ? ['one.sql', 'two.sql'] : ['one.sql'],
+    names: failure === 'renamed' ? ['two.sql'] : migrating ? ['one.sql', 'two.sql', 'three.sql'] : ['one.sql'],
     model: 'model',
     from: failure === 'manual' ? null : before.version,
     integrity: await digest(new TextEncoder().encode(archive)),
@@ -273,7 +275,7 @@ async function fixture(failure?: Failure) {
     installed: () => sqlite.prepare('SELECT * FROM update_install').get()!,
     migrations: () =>
       sqlite
-        .prepare('SELECT name FROM d1_migrations')
+        .prepare('SELECT name FROM d1_migrations ORDER BY id')
         .all()
         .map((row) => row.name),
     job: () => sqlite.prepare('SELECT * FROM update_jobs').get()!,
@@ -311,7 +313,7 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.job().status, 'done');
     assert.deepEqual(f.switches, ['uploaded']);
   });
-  it('offers the newest release of the same major, migrates before taking traffic and keeps the migration on a restore', async () => {
+  it('offers the newest release of the same major, migrates before taking traffic and keeps the migrations on a restore', async () => {
     for (const failure of ['minor', 'minorHealth'] as const) {
       const f = await fixture(failure);
       await f.run();
@@ -319,18 +321,20 @@ describe('Cloudflare update Worker', () => {
       await f.run();
       assert.equal(f.job().status, failure === 'minor' ? 'done' : 'restored');
       assert.deepEqual(f.switches, failure === 'minor' ? ['uploaded'] : ['uploaded', 'original']);
-      assert.deepEqual(f.migrations(), ['one.sql', 'two.sql']);
+      assert.deepEqual(f.migrations(), ['one.sql', 'two.sql', 'three.sql']);
     }
   });
-  it('holds without taking traffic when a migration fails and leaves that file unapplied', async () => {
+  it('holds without taking traffic when a migration fails, and a later check accepts the files already applied', async () => {
     const f = await fixture('minorBadSql');
     await f.run();
     await f.approve();
     await assert.rejects(f.run(), /missing/);
     assert.deepEqual([f.job().status, f.job().reason], ['unknown', 'migrate']);
     assert.deepEqual(f.switches, []);
-    assert.deepEqual(f.migrations(), ['one.sql']);
-    assert.equal(f.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='two'").get()!.n, 0);
+    assert.deepEqual(f.migrations(), ['one.sql', 'two.sql']);
+    f.sqlite.exec("UPDATE update_jobs SET status='failed'; UPDATE update_install SET checked_at=NULL");
+    await f.run();
+    assert.equal(f.installed().reason, null);
   });
   it('uploads raw bytes for single-file sessions and passes the completion token to the version', async () => {
     const f = await fixture('single');
