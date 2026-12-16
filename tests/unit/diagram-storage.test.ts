@@ -16,6 +16,7 @@ import type { Scene } from '../../spec/diagrams/scene.ts';
 import { diagramTemplates, templateFields } from '../../spec/diagrams/templates.ts';
 import { diagramAccess, roomAccess, ownsDiagramSpace } from '../../server/diagrams/access.ts';
 import {
+  checkPreviews,
   checkRoomManifestSize,
   commitRoomCheckpoint,
   editableDiagram,
@@ -45,7 +46,7 @@ const scene: Scene = {
 const encode = (data: unknown) => new TextEncoder().encode(typeof data === 'string' ? data : JSON.stringify(data));
 const headers = (requestId: string) => ({ 'Idempotency-Key': requestId });
 
-function previewPng(width: number, height: number, level = 6) {
+function previewPng(width: number, height: number, level = 6, encoded?: Buffer) {
   function chunk(name: string, payload: Buffer) {
     const bytes = Buffer.concat([Buffer.alloc(4), Buffer.from(name), payload, Buffer.alloc(4)]);
     bytes.writeUInt32BE(payload.length, 0);
@@ -57,7 +58,7 @@ function previewPng(width: number, height: number, level = 6) {
   header.writeUInt32BE(height, 4);
   header[8] = 8;
   header[9] = 2;
-  const pixels = deflateSync(Buffer.alloc((width * 3 + 1) * height), { level });
+  const pixels = encoded ?? deflateSync(Buffer.alloc((width * 3 + 1) * height), { level });
   return Uint8Array.from(Buffer.concat([png.subarray(0, 8), chunk('IHDR', header), chunk('IDAT', pixels), chunk('IEND', Buffer.alloc(0))]));
 }
 
@@ -1077,6 +1078,30 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect(await roomAccess(f.db, id, f.actor)).toBeNull();
     expect(await commitRoomCheckpoint(f.db, f.storage, checkpoint)).toEqual(published);
     await assert.rejects(commitRoomCheckpoint(f.db, f.storage, { ...checkpoint, requestId: crypto.randomUUID() }));
+  });
+
+  test('requires decodable preview and thumbnail scanlines, including in a bundle', async () => {
+    const f = await fixture();
+    const valid = 'b_p_' + (await sha256(png));
+    const badCrc = previewPng(1, 1);
+    badCrc[29] ^= 1;
+    for (const bytes of [
+      badCrc,
+      previewPng(1, 1, 6, Buffer.from([1])),
+      previewPng(1, 1, 6, deflateSync(Buffer.from([5, 0, 0, 0]))),
+      previewPng(1, 1, 6, deflateSync(Buffer.alloc(5))),
+      previewPng(1, 1, 6, deflateSync(Buffer.alloc(3))),
+    ]) {
+      const bad = 'b_p_' + (await sha256(bytes));
+      const files = new Map([
+        [bad, bytes],
+        [valid, png],
+      ]);
+      for (const ids of [{ previewId: bad }, { previewId: valid, thumbnailId: bad }]) {
+        const page = { ...manifestFor(scene, valid).pages[0], ...ids };
+        await assert.rejects(checkPreviews(f.storage, 'd_input', [page], false, files), { status: 422 });
+      }
+    }
   });
 
   test('rejects an invalid draw.io page or envelope before storing a source', async () => {

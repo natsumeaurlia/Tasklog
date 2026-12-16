@@ -5,6 +5,7 @@ import { fitsThumbnail } from '../../spec/diagrams/thumbnail.ts';
 import { nextUpdatedAt } from '../http.ts';
 import type { diagramRevisions } from '../schema.ts';
 import { diagramAccess, editable, CAN_EDIT_DIAGRAM, VISIBLE_SPACES, type Diagram, type DiagramAccess, type SpaceRole } from './access.ts';
+import { validatePngData } from './png-data.ts';
 import { revisionBytes, storeBundle, type Bundle } from './bundle.ts';
 import { DiagramError, forbidden, invalid, mismatchedRequest, missingObject, tooLarge, unavailable } from './errors.ts';
 import {
@@ -242,6 +243,7 @@ export async function checkPreviews(storage: R2Bucket, id: string, pages: Manife
     if (prior) return prior;
     const data = await revisionBytes(storage, id, blob, files);
     const result = { ...pngSize(data), bytes: data.length };
+    await validatePngData(data, result);
     checked.set(blob, result);
     return result;
   }

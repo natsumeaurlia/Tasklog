@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import { insidePixels, MAX_PUBLIC_SOURCE_PIXELS, MAX_PUBLIC_CROP_PIXELS, type CropRegion } from '../../spec/diagrams/public-region.ts';
 import { invalid, tooLarge } from './errors.ts';
+import { pngData } from './png-data.ts';
 import { pngSize, type ManifestPage } from './storage.ts';
 
 type Raster = Pick<ManifestPage, 'worldBounds' | 'pixelWidth' | 'pixelHeight'>;
@@ -20,27 +21,7 @@ export function cropPixels(page: Raster, region: CropRegion) {
 }
 
 function decodeData(bytes: Uint8Array, expected: number): Buffer {
-  const png = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const parts: Buffer[] = [];
-  let ended = false;
-  let count = 0;
-  // pngSize has already checked boundaries, the leading IHDR and the terminal IEND.
-  for (let offset = 8; offset < png.length;) {
-    if (++count > 4096) return tooLarge();
-    const end = offset + 8 + png.readUInt32BE(offset);
-    const type = png.toString('latin1', offset + 4, offset + 8);
-    if (crc32(png.subarray(offset + 4, end)) !== png.readUInt32BE(end)) return invalid();
-    if (type === 'IDAT') {
-      if (ended) return invalid();
-      parts.push(png.subarray(offset + 8, end));
-    } else {
-      if (parts.length) ended = true;
-      // Unsupported transparency, animation and critical extensions must never be silently reinterpreted.
-      if (/^(?:tRNS|eXIf|acTL|fcTL|fdAT)$/.test(type) || (/^[A-Z]/.test(type) && !/^(?:IHDR|IEND|PLTE)$/.test(type)))
-        return invalid('静止画のRGBまたはRGBAのPNGを使用してください');
-    }
-    offset = end + 4;
-  }
+  const parts = pngData(bytes, true);
   let raw: Buffer;
   try {
     raw = inflateSync(Buffer.concat(parts), { maxOutputLength: expected });
