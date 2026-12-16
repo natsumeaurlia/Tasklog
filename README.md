@@ -2,7 +2,7 @@
 
 自分の Cloudflare アカウント（Workers、D1、R2）で動かすセルフホスト型のプロジェクト管理ツールです。同じ課題を一覧・ボード・ガントチャートで扱えます。
 
-[主な機能](#主な機能) · [クイックスタート](#クイックスタート) · [ドキュメント](#ドキュメント) · [ローカルで試す](#ローカルで試す)
+[クイックスタート](#クイックスタート) · [主な機能](#主な機能) · [ドキュメント](#ドキュメント) · [ローカルで試す](#ローカルで試す)
 
 <table>
   <tr>
@@ -14,6 +14,31 @@
     <td width="50%"><img src="docs/media/screen-detail.webp" alt="課題の詳細画面" /><br />課題の詳細画面</td>
   </tr>
 </table>
+
+## クイックスタート
+
+事前に[R2 を有効化](https://developers.cloudflare.com/r2/get-started/)した Cloudflare アカウントが必要です。無料枠を超えると利用料が発生する場合があります（[Cloudflare Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/)）。ブラウザと CLI のどちらか一つを選んで導入してください。
+
+### ブラウザから新規インストール
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/natsumeaurlia/Tasklog/tree/main/deploy/cloudflare)
+
+GitHub または GitLab アカウントを使い、新規の Worker・D1・R2 を作成します。自分で生成して保管したランダムな文字列を `SETUP_TOKEN` に設定し、公開後にその値で最初の管理者を登録します。
+
+[ブラウザからの導入手順](deploy/cloudflare/README.md)
+
+### CLI からインストール・更新
+
+Node.js 22 以降が必要です（macOS・Linux 対応、Windows は WSL を使用）。
+
+```bash
+npx wrangler login
+npx tasklog-cli@latest deploy
+```
+
+初回の対話実行で表示された `url` を開き、一度だけ表示される `token` で最初の管理者を登録します。
+
+[非対話での実行手順](docs/deployment.md)
 
 ## 主な機能
 
@@ -89,31 +114,6 @@
 - Jooto の CSV からは CLI で新規プロジェクトを作り、リストを状態、タスクを課題として取り込めます。
 
 [機能の詳細](docs/features.md)
-
-## クイックスタート
-
-事前に[R2 を有効化](https://developers.cloudflare.com/r2/get-started/)した Cloudflare アカウントが必要です。無料枠を超えると利用料が発生する場合があります（[Cloudflare Workers の料金](https://developers.cloudflare.com/workers/platform/pricing/)）。ブラウザと CLI のどちらか一つを選んで導入してください。
-
-### ブラウザから新規インストール
-
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/natsumeaurlia/Tasklog/tree/main/deploy/cloudflare)
-
-GitHub または GitLab アカウントを使い、新規の Worker・D1・R2 を作成します。自分で生成して保管したランダムな文字列を `SETUP_TOKEN` に設定し、公開後にその値で最初の管理者を登録します。
-
-[ブラウザからの導入手順](deploy/cloudflare/README.md)
-
-### CLI からインストール・更新
-
-Node.js 22 以降が必要です（macOS・Linux 対応、Windows は WSL を使用）。
-
-```bash
-npx wrangler login
-npx tasklog-cli@latest deploy
-```
-
-初回の対話実行で表示された `url` を開き、一度だけ表示される `token` で最初の管理者を登録します。
-
-[非対話での実行手順](docs/deployment.md)
 
 ## ドキュメント
 
