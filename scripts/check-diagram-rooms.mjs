@@ -677,6 +677,9 @@ async function checkRoomBrowser() {
       assert.equal(embeds.items[0].rev, 2);
       assert.equal(embeds.items[0].preview_revision, 1);
       assert.equal(embeds.items[0].preview_url, detail.pages[0].preview_url);
+      assert.deepEqual(embeds.items[0].world_bounds, detail.pages[0].world_bounds);
+      assert.equal(embeds.items[0].pixel_width, detail.pages[0].pixel_width);
+      assert.equal(embeds.items[0].pixel_height, detail.pages[0].pixel_height);
       assert.equal(embeds.items[1].preview_url, null);
       assert.equal(embeds.items[1].preview_revision, undefined);
       await peer.goto(base + '/diagrams/d_local');

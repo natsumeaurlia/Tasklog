@@ -1376,7 +1376,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       const pageId = 'pageId' in target ? target.pageId : editor.getScene().pages[0]?.id;
       if (pageId)
         void editor
-          .getPreview(pageId)
+          .getPreview(pageId, undefined, 12_000_000)
           .then(({ blob }) => {
             if (stillHere()) download(blob, (committedTitle.trim() || lastSaveTitle) + '.png');
           })

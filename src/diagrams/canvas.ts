@@ -49,7 +49,7 @@ export interface CanvasAdapter {
   zoom(point: Point, factor: number): void;
   focus(bounds: Box): void;
   hitHandle(point: Point, margin: number): Handle | undefined;
-  getPreview(page: Page): Promise<Preview>;
+  getPreview(page: Page, maxPixels?: number): Promise<Preview>;
   dispose(): void;
 }
 
@@ -408,8 +408,8 @@ export function mountCanvas(
       if (state.readOnly) return;
       return controls(index, state.selected, view.zoom).find((handle) => distance(toScreen(handle.point), point) <= margin)?.handle;
     },
-    getPreview(page) {
-      return renderPreview(page === index.page ? index : new PageIndex(page), options.loadImage);
+    getPreview(page, maxPixels) {
+      return renderPreview(page === index.page ? index : new PageIndex(page), options.loadImage, undefined, 2, maxPixels);
     },
     dispose() {
       disposed = true;

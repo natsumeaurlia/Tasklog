@@ -109,56 +109,71 @@ export const POST = defineHandler(async (c) => {
   )
     .bind(JSON.stringify(items), user.id)
     .all<Revision & { position: number; title: string; head: number; role: SpaceRole; target_json: string | null }>();
-  const revisions = new Map(rows.results.map((row) => [row.position, row]));
-  let last: { key: string; manifest: Awaited<ReturnType<typeof readManifest>> } | undefined;
-  for (const [index, item] of items.entries()) {
-    const revision = revisions.get(index);
-    if (!revision) {
-      out.push(unavailable);
+  // Group the authorized rows instead of retaining up to fifty decoded
+  // manifests at once. The output positions still follow the input order.
+  const groups = new Map<string, typeof rows.results>();
+  for (const row of rows.results) {
+    const group = groups.get(row.manifest_key);
+    if (group) group.push(row);
+    else groups.set(row.manifest_key, [row]);
+  }
+  for (const group of groups.values()) {
+    let manifest: Awaited<ReturnType<typeof readManifest>>;
+    try {
+      manifest = await readManifest(env.STORAGE, group[0]);
+    } catch (err) {
+      console.warn('図の表示データを取得できません', err instanceof Error ? err.name : 'Error');
       continue;
     }
-    const { rev, head, title, role } = revision;
-    if (last?.key !== revision.manifest_key) {
-      last = { key: revision.manifest_key, manifest: await readManifest(env.STORAGE, revision) };
-    }
-    const { manifest } = last;
-    let page = manifest.pages.at(0);
-    let focus;
-    if (revision.target_json !== null) {
-      const target = parseAnchorTarget(JSON.parse(revision.target_json));
-      if ('pageId' in target) page = manifest.pages.find((p) => p.pageId === target.pageId);
-      if (target.kind === 'region') focus = target.bounds;
-      if (target.kind === 'element') focus = page?.elements.find((entry) => entry.id === target.elementId)?.bounds;
-      if (!page || (target.kind === 'element' && !focus)) {
-        const history = await lastVisible(env.DB, env.STORAGE, revision, target, budget);
-        const allowed = await diagramAccess(env.DB, item.id, user.id);
-        out.push(allowed ? { state: 'detached', rev, head, ...history } : unavailable);
-        continue;
+    let fallback: ReturnType<typeof previousRoomPreview> | undefined;
+    for (const revision of group) {
+      const { position, rev, head, title, role } = revision;
+      const item = items[position];
+      try {
+        const target = revision.target_json === null ? { kind: 'whole' as const } : parseAnchorTarget(JSON.parse(revision.target_json));
+        const page = 'pageId' in target ? manifest.pages.find((p) => p.pageId === target.pageId) : manifest.pages.at(0);
+        const current = target.kind === 'element' ? page?.elements.find((entry) => entry.id === target.elementId)?.bounds : undefined;
+        if (!page || (target.kind === 'element' && !current)) {
+          if (target.kind === 'whole') continue;
+          const history = await lastVisible(env.DB, env.STORAGE, revision, target, budget);
+          const allowed = await diagramAccess(env.DB, item.id, user.id);
+          if (allowed) out[position] = { state: 'detached', rev, head, ...history };
+          continue;
+        }
+        if (!item.rev && !page.previewId) fallback ??= previousRoomPreview(env.DB, env.STORAGE, revision);
+        const previous = !item.rev && !page.previewId ? await fallback : undefined;
+        const prior = previous?.pages.get(page.pageId);
+        const display = prior ?? page;
+        const imageRev = prior && previous ? previous.rev : rev;
+        const focus =
+          target.kind === 'region'
+            ? target.bounds
+            : target.kind === 'element'
+              ? prior
+                ? prior.elements.find((entry) => entry.id === target.elementId)?.bounds
+                : current
+              : undefined;
+        out[position] = {
+          state: 'ok',
+          title,
+          rev,
+          head,
+          page_id: page.pageId,
+          preview_url: display.previewId ? blobUrl(item.id, imageRev, display.previewId) : null,
+          thumbnail_url: display.thumbnailId ? blobUrl(item.id, imageRev, display.thumbnailId) : null,
+          preview_revision: prior ? imageRev : undefined,
+          preview_pending: !!revision.preview_pending,
+          render_preview: revision.preview_pending && revision.room_seq === null && editable(role) ? true : undefined,
+          world_bounds: display.worldBounds,
+          pixel_width: display.pixelWidth,
+          pixel_height: display.pixelHeight,
+          focus,
+          can_edit: editable(role),
+        };
+      } catch (err) {
+        console.warn('図の参照を取得できません', err instanceof Error ? err.name : 'Error');
       }
     }
-    if (!page) {
-      out.push(unavailable);
-      continue;
-    }
-    const previous = !item.rev ? await previousRoomPreview(env.DB, env.STORAGE, revision) : undefined;
-    const previousUrl = previous?.urls.get(page.pageId);
-    out.push({
-      state: 'ok',
-      title,
-      rev,
-      head,
-      page_id: page.pageId,
-      preview_url: page.previewId ? blobUrl(item.id, rev, page.previewId) : (previousUrl ?? null),
-      thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : (previous?.thumbnails.get(page.pageId) ?? null),
-      preview_revision: previousUrl ? previous?.rev : undefined,
-      preview_pending: !!revision.preview_pending,
-      render_preview: revision.preview_pending && revision.room_seq === null && editable(role) ? true : undefined,
-      world_bounds: page.worldBounds,
-      pixel_width: page.pixelWidth,
-      pixel_height: page.pixelHeight,
-      focus,
-      can_edit: editable(role),
-    });
   }
-  return json({ items: positions.map((index) => out[index]) }, 200, { 'Cache-Control': 'private, no-store' });
+  return json({ items: positions.map((index) => out[index] ?? unavailable) }, 200, { 'Cache-Control': 'private, no-store' });
 });

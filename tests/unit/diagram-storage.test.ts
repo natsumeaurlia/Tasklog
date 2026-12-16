@@ -375,6 +375,33 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.post(path, form)).status).toBe(201);
   });
 
+  test('a missing manifest affects only its own entries and interleaved anchors share a single read', async () => {
+    const f = await fixture();
+    const good = await f.create();
+    const missing = await f.create();
+    for (const { id } of [good, missing]) {
+      expect((await f.post(root + '/' + id + '/revisions', (await bundled(id)).form)).status).toBe(201);
+    }
+    const absent = await getRevision(f.db, missing.id, 1);
+    const read = f.bucket.get.bind(f.bucket);
+    const reads: string[] = [];
+    f.bucket.get = (...args) => {
+      reads.push(args[0]);
+      if (args[0] === absent?.manifest_key) throw new Error('R2 unavailable');
+      return read(...args);
+    };
+    const reply = await f.post(root + '/resolve', {
+      items: [{ id: good.id }, { id: missing.id }, { id: good.id, anchor_id: 'whole' }, { id: missing.id, rev: 1 }],
+    });
+    assert.equal(reply.status, 200);
+    const { items } = await reply.json<{ items: { state: string }[] }>();
+    assert.deepEqual(
+      items.map((m) => m.state),
+      ['ok', 'unavailable', 'ok', 'unavailable']
+    );
+    assert.equal(reads.length, 2);
+  });
+
   test('fifty diagram references use bounded D1 calls and keep visibility and occurrence order', async () => {
     const f = await fixture();
     const { id } = await f.create();

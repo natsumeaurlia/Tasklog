@@ -370,13 +370,18 @@ scenario('A05: older appearances are paged; loss of access during a history read
   const original = (await readDiagram(id, 1)).revision;
   const historical = objectKey(id, original.manifest_blob);
   const read = f.bucket.get.bind(f.bucket);
+  let revoked = false;
   f.bucket.get = async (...args) => {
     const result = await read(...args);
-    if (args[0] === historical) f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.guest);
+    if (args[0] === historical) {
+      const removed = f.sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(f.project, f.guest);
+      revoked = removed.changes === 1;
+    }
     return result;
   };
   f.as(f.guest);
   const response = await write(root + '/resolve', { items: [{ id, anchor_id, rev: 2 }] });
+  expect(revoked).toBe(true);
   expect(response.items).toEqual([{ state: 'unavailable' }]);
 });
 

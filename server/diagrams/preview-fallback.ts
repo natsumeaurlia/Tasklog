@@ -19,14 +19,10 @@ export async function previousRoomPreview(db: D1Database, storage: R2Bucket, cur
     const manifest = await readManifest(storage, previous);
     return {
       rev: previous.rev,
+      pages: new Map(manifest.pages.map((page) => [page.pageId, page])),
       urls: new Map(
         manifest.pages.flatMap((page) =>
           page.previewId ? ([[page.pageId, blobUrl(current.diagram_id, previous.rev, page.previewId)]] as const) : []
-        )
-      ),
-      thumbnails: new Map(
-        manifest.pages.flatMap((page) =>
-          page.thumbnailId ? ([[page.pageId, blobUrl(current.diagram_id, previous.rev, page.thumbnailId)]] as const) : []
         )
       ),
     };

@@ -1,3 +1,4 @@
+import { previewSize } from '../../spec/diagrams/public-region.ts';
 import { angle, linkLabel } from '../../spec/diagrams/geometry.ts';
 import { DEFAULT_STYLE } from '../../spec/diagrams/scene.ts';
 import type { Box, Point, Shape, Style } from '../../spec/diagrams/scene.ts';
@@ -311,13 +312,17 @@ async function encodePng(canvas: HTMLCanvasElement, limit: number) {
   }
 }
 
-export async function renderPreview(index: PageIndex, load?: ImageLoader, requestedBounds?: Box, scale = 2): Promise<Preview> {
+export async function renderPreview(
+  index: PageIndex,
+  load?: ImageLoader,
+  requestedBounds?: Box,
+  scale = 2,
+  maxPixels?: number
+): Promise<Preview> {
   const { bounds: all, elements } = previewBounds(index);
   const bounds = requestedBounds ?? all;
   const [left, top, w, h] = bounds;
-  const factor = Math.min(scale, 4096 / w, 4096 / h, Math.sqrt(12_000_000 / (w * h)));
-  const width = Math.max(1, Math.round(w * factor)),
-    height = Math.max(1, Math.round(h * factor));
+  const { factor, width, height } = previewSize(w, h, scale, maxPixels);
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;

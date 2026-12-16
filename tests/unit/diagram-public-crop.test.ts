@@ -4,6 +4,7 @@ import { Buffer } from 'node:buffer';
 import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
+import { insidePixels, previewSize, MAX_PUBLIC_SOURCE_PIXELS } from '../../spec/diagrams/public-region.ts';
 import { cropPng } from '../../server/diagrams/png-crop.ts';
 import { blobId, objectKey, sha256, type BlobPurpose } from '../../server/diagrams/storage.ts';
 import { createBackgroundContext, createMemoryBucket } from '../helpers/memory-db.ts';
@@ -316,4 +317,26 @@ describe('A16: fixed-revision PNG shares', () => {
     assert.equal((await f.publish()).status, 409);
     assert.deepEqual((await f.raw(root)).body.items, []);
   });
+});
+
+it('shares only full pixels, including decimal edges that would round up in binary arithmetic', () => {
+  const crop = (x: number, w: number) => insidePixels([0, 0, 4, 4], 4, 4, [x, 0, w, 1]);
+  assert.deepEqual(crop(1, 1), { left: 1, top: 0, width: 1, height: 1 });
+  assert.equal(crop(1, 0.9999999999999999), null);
+  assert.equal(crop(1.0000000000000002, 1), null);
+  assert.deepEqual(insidePixels([-0.1, 0, 0.4, 4], 4, 4, [0, 0, 0.1, 1]), { left: 1, top: 0, width: 1, height: 1 });
+  assert.deepEqual(insidePixels([0, 0, 4e-7, 4], 4, 4, [1e-7, 0, 1e-7, 1]), { left: 1, top: 0, width: 1, height: 1 });
+});
+
+it('keeps stored previews within the crop decoder limit while preserving local PNG exports', () => {
+  for (const [w, h] of [
+    [1200, 900],
+    [1300, 1301],
+    [8192, 1024],
+    [1000, 6000],
+  ]) {
+    const { width, height } = previewSize(w, h, 2);
+    assert.ok(width * height <= MAX_PUBLIC_SOURCE_PIXELS && Math.max(width, height) <= 4096);
+  }
+  assert.equal(previewSize(1200, 900, 2, 12_000_000).width, 2400);
 });

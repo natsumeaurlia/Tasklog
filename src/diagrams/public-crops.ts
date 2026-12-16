@@ -176,9 +176,13 @@ export async function mountPublicCrops(container: HTMLElement, diagramId: string
       start: [x, y],
     } = drag;
     const [a, b] = point(event);
-    const region = [Math.min(x, a), Math.min(y, b), Math.abs(a - x), Math.abs(b - y)];
+    const up = (value: number) => Math.ceil(value * 1e6) / 1e6;
+    const down = (value: number) => Math.floor(value * 1e6) / 1e6;
+    const left = up(Math.min(x, a)),
+      top = up(Math.min(y, b));
+    const region = [left, top, down(Math.max(a, x) - left), down(Math.max(b, y) - top)];
     inputs.forEach((field, i) => {
-      field.value = String(Number(region[i].toFixed(6)));
+      field.value = String(region[i]);
     });
     update();
   };

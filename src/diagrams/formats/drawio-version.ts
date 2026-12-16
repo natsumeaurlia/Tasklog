@@ -1,4 +1,4 @@
-import { MAX_PUBLIC_SOURCE_PIXELS } from '../../../spec/diagrams/public-region.ts';
+import { previewSize } from '../../../spec/diagrams/public-region.ts';
 import {
   blobPath,
   commitDiagramRevision,
@@ -30,9 +30,9 @@ export async function drawioPreview(file: Blob): Promise<DrawioPreview> {
   const bitmap = await createImageBitmap(file.slice(0, file.size, 'image/png'));
   const canvas = document.createElement('canvas');
   try {
-    const scale = Math.min(1, 4096 / w, 4096 / h, Math.sqrt(MAX_PUBLIC_SOURCE_PIXELS / (w * h)));
-    const width = (canvas.width = Math.max(1, Math.floor(w * scale)));
-    const height = (canvas.height = Math.max(1, Math.floor(h * scale)));
+    const { width, height } = previewSize(w, h, 1);
+    canvas.width = width;
+    canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('プレビューを作成できません。');
     ctx.drawImage(bitmap, 0, 0, width, height);

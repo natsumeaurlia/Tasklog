@@ -53,7 +53,7 @@ export interface DiagramEditor {
   getScene(): Scene;
   getTarget(): AnchorTarget;
   getSelection(): { pageId: string; ids: string[] };
-  getPreview(pageId: string, source?: Scene): Promise<Preview>;
+  getPreview(pageId: string, source?: Scene, maxPixels?: number): Promise<Preview>;
   focus(target: AnchorTarget): void;
   setReadOnly(value: boolean): void;
   applyRemote(scene: Scene): void;
@@ -706,10 +706,10 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     getScene: () => structuredClone(scene),
     getTarget: target,
     getSelection: () => ({ pageId: canvas.index.page.id, ids: readOnly ? [] : selected.slice() }),
-    getPreview(pageId, source = scene) {
+    getPreview(pageId, source = scene, maxPixels) {
       const page = source.pages.find((p) => p.id === pageId);
       if (!page) return Promise.reject(new Error('ページが見つかりません。'));
-      return canvas.getPreview(page);
+      return canvas.getPreview(page, maxPixels);
     },
     flush,
     focus(anchor) {
