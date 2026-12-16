@@ -20,7 +20,8 @@ export interface DrawioPreview {
 
 /** draw.io can place the entire file inside a PNG. Only re-encoded pixels may reach preview-only readers. */
 export async function drawioPreview(file: Blob): Promise<DrawioPreview> {
-  if (file.size < 57 || file.size > DRAWIO_LIMIT) throw new Error('10 MiB以下のPNG画像を選択してください。');
+  if (file.size > DRAWIO_LIMIT) throw new Error('PNGは10 MiB以下の画像を選択してください。');
+  if (file.size < 57) throw new Error('画像を読み込めません。別のPNGを選択してください。');
   const header = new Uint8Array(await file.slice(0, 24).arrayBuffer());
   const view = new DataView(header.buffer);
   if (!isPng(header) || view.getUint32(8) !== 13 || view.getUint32(12) !== 0x49484452) throw new Error('PNG画像を選択してください。');

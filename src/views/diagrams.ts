@@ -33,6 +33,7 @@ import { openTemplateLibrary } from '../diagrams/template-library.ts';
 import { paintTemplates } from '../diagrams/template-previews.ts';
 import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
 import '../css/diagrams.css';
+import '../diagrams/import.css';
 
 interface Options {
   id?: string;
@@ -408,24 +409,39 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       return;
     }
     const detail = document.createElement('section');
-    detail.className = 'diagrams-page diagrams-stack';
+    detail.className = 'diagrams-page diagram-import';
     const scope = imported.format;
-    detail.innerHTML = `<header class="diagrams-header"><div><h1>${esc(title)}</h1><p>${esc(scope)} ・ ${imported.scene.pages.length}ページ ・ 保存先　${esc(destination)}</p></div></header>
-      <div class="diagrams-bar"><button class="btn btn-primary" type="button" data-keep disabled>原本のまま保存</button>
-      ${scope === 'drawio' ? '<button class="btn" type="button" data-convert disabled>標準図に変換して複製</button>' : ''}
-      <a href="${esc(listHref)}" data-nav="${esc(listHref)}">一覧へ</a></div>
-      <p role="status" class="diagram-notice">${
-        imported.warnings.length ? esc([...new Set(imported.warnings.map((w) => w.reason))].slice(0, 8).join('、')) : '読込できました。'
-      }</p>
+    const drawio = scope === 'drawio';
+    detail.innerHTML = `<a class="diagram-back" href="${esc(listHref)}" data-nav="${esc(listHref)}">${icon('chevronLeft')}作図ボード</a>
+      <header class="diagrams-header">
+        <div><h1>${esc(title)}</h1>
+          <p>${drawio ? 'draw.io' : 'Mermaid'} ・ ${imported.scene.pages.length}ページ ・ 保存先　${esc(destination)}</p>
+        </div>
+        <div class="diagram-import-actions">
+          <div class="diagrams-bar">
+            <button class="btn${drawio ? '' : ' btn-primary'}" type="button" data-keep disabled>${icon('file')}${drawio ? '原本だけ保存' : '原本のまま保存'}</button>
+            ${drawio ? `<button class="btn btn-primary" type="button" data-convert disabled>${icon('edit')}変換して編集</button>` : ''}
+          </div>
+          ${drawio ? '<p>変換すると、原本と編集用の標準図を別々に保存します。</p>' : ''}
+        </div>
+      </header>
+      <p role="status" class="diagram-notice"></p>
+      <p role="alert"></p>
       <div data-preview></div>`;
     host.replaceChildren(detail);
     const notice = detail.querySelector<HTMLElement>('.diagram-notice')!;
+    const error = detail.querySelector<HTMLElement>('[role=alert]')!;
     const preview = detail.querySelector<HTMLElement>('[data-preview]')!;
+    const actions = detail.querySelectorAll<HTMLButtonElement>('[data-keep], [data-convert]');
+    function enableActions(ready: boolean) {
+      for (const button of actions) button.disabled = !ready;
+    }
     const reservation = crypto.randomUUID();
     let startImport: (convert: boolean) => Promise<void>;
     if (scope === 'mermaid') {
       const { prepareMermaidSnapshot, publishMermaidSnapshot } = await import('../diagrams/mermaid-share.ts');
       const snapshot = await prepareMermaidSnapshot(imported, preview);
+      enableActions(true);
       const saveKey = crypto.randomUUID();
       let diagram: DiagramInfo | undefined;
       startImport = async () => {
@@ -437,31 +453,51 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
     } else {
       const { drawioReview } = await import('../diagrams/formats/drawio-files.ts');
       if (!stillHere()) return;
-      const review = drawioReview(preview, imported, signal);
+      const review = drawioReview(preview, imported, signal, enableActions);
       const copyReservation = crypto.randomUUID();
+      let originalId: string | undefined;
       startImport = async (convert) => {
-        const snapshot = review.snapshot();
-        const original = await reserveDiagram(title, 'drawio', saveProjectId, false, reservation);
-        // A retry after publication (e.g. when converting assets failed) must not append a duplicate revision.
-        if (!original.head) await snapshot(original);
+        if (!originalId) {
+          const snapshot = review.snapshot();
+          const original = await reserveDiagram(title, 'drawio', saveProjectId, false, reservation);
+          // A retry after publication must not append a duplicate revision.
+          if (!original.head) await snapshot(original);
+          originalId = original.id;
+        }
         if (!stillHere()) return;
         if (convert) {
-          const copy = await reserveDiagram(title.slice(0, 196) + '（変換）', 'scene', saveProjectId, false, copyReservation);
-          if (!copy.head) await review.copyTo(copy);
-          if (stillHere()) navigate(diagramHref(copy.id) + '/edit');
-        } else navigate(diagramHref(original.id));
+          notice.textContent = '原本を保存しました。標準図を作成中…';
+          try {
+            const copy = await reserveDiagram(title.slice(0, 196) + '（変換）', 'scene', saveProjectId, false, copyReservation);
+            if (!copy.head) await review.copyTo(copy);
+            if (stillHere()) navigate(diagramHref(copy.id) + '/edit');
+          } catch (cause) {
+            review.lockOriginal();
+            detail.querySelector('[data-keep]')!.textContent = '保存済みの原本を開く';
+            throw new Error('原本は保存済みです。標準図の保存を確認できませんでした。' + message(cause), { cause });
+          }
+        } else navigate(diagramHref(originalId));
         review.release();
       };
     }
     if (!stillHere()) return;
-    const actions = detail.querySelectorAll<HTMLButtonElement>('[data-keep], [data-convert]');
     for (const button of actions) {
-      button.disabled = false;
       button.onclick = () => {
-        for (const candidate of actions) candidate.disabled = true;
-        void startImport(button.hasAttribute('data-convert')).catch((e: unknown) => {
-          notice.textContent = message(e);
-          for (const candidate of actions) candidate.disabled = false;
+        const convert = button.hasAttribute('data-convert');
+        enableActions(false);
+        preview.inert = true;
+        button.setAttribute('aria-busy', 'true');
+        error.textContent = '';
+        notice.classList.add('is-saving');
+        notice.textContent = convert ? '原本と標準図を保存中…' : '原本を保存中…';
+        void startImport(convert).catch((e: unknown) => {
+          if (!stillHere()) return;
+          notice.textContent = '';
+          notice.classList.remove('is-saving');
+          error.textContent = message(e);
+          button.removeAttribute('aria-busy');
+          preview.inert = false;
+          enableActions(true);
         });
       };
     }
@@ -485,6 +521,16 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         : undefined;
     const shared = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at;
     const voteRevision = shared && (diagram.voting_enabled || capabilities.can_manage) ? revision?.rev : undefined;
+    const canReplaceDrawio =
+      !diagram.archived_at &&
+      capabilities.can_edit &&
+      capabilities.can_read_source &&
+      diagram.format === 'drawio' &&
+      revision?.rev === diagram.head &&
+      !params.has('rev');
+    const noPreview = canReplaceDrawio
+      ? '原本にプレビュー画像がありません。「ファイルで新しい版を保存」で、原本と各ページのPNGを選ぶと表示できます。'
+      : '表示用画像はまだありません。原本の保存状態は維持されています。';
     const moreActions = [
       !diagram.archived_at && capabilities.can_read_source && revision
         ? `<button type="button" class="btn" data-copy>${icon('copy')}複製</button>
@@ -503,7 +549,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       ${diagram.archived_at && capabilities.can_manage ? `<button type="button" class="btn btn-primary" data-archive>${icon('undo')}図を復元</button>` : ''}
       ${!diagram.archived_at && capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${icon('edit')}${revision && revision.rev < diagram.head ? '最新版で編集' : '図を編集'}</a>` : ''}
       ${detail.drawio_editor && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision && !diagram.archived_at ? `<a class="btn btn-primary" href="${esc(diagramsPath(diagram.id))}/drawio-editor" data-external-editor>${revision.rev < diagram.head ? '最新版を' : ''}draw.ioで編集（外部）</a>` : ''}
-      ${!diagram.archived_at && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision?.rev === diagram.head && !params.has('rev') ? '<button class="btn" type="button" data-reupload>ファイルで新しい版を保存</button>' : ''}
+      ${canReplaceDrawio ? '<button class="btn" type="button" data-reupload>ファイルで新しい版を保存</button>' : ''}
       ${!diagram.archived_at && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn btn-primary" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
       ${!diagram.archived_at ? `<button type="button" class="btn" data-history aria-haspopup="dialog" title="過去の版を開く・比較する">${icon('clock')}変更履歴</button>` : ''}
       ${!diagram.archived_at && revision ? `<button type="button" class="btn" data-subscription title="${detail.seen_rev != null ? 'クリックして購読を解除します' : '作図ボードの「購読中の更新」に表示します'}" aria-pressed="${detail.seen_rev != null}">${icon('bell')}<span>${detail.seen_rev != null ? '購読中' : '更新を購読'}</span></button>` : ''}
@@ -541,7 +587,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
               ? `<figure><img src="${esc(previousPreview.url)}" alt="ひとつ前の表示可能な版" decoding="async"><figcaption role="status">最新の版の画像を準備中。表示は版${previousPreview.rev}です。</figcaption></figure>`
               : revision?.preview_pending
                 ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
-                : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
+                : `<p>${noPreview}</p>`
       }</div>
       <aside data-inspector hidden aria-label="図の情報"></aside></div>
     </section>`;

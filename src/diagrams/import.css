@@ -1,0 +1,166 @@
+.diagram-import .diagram-back {
+  margin-bottom: 12px;
+}
+.diagram-import .diagrams-header {
+  gap: 16px;
+}
+.diagram-import-actions .diagrams-bar {
+  justify-content: flex-end;
+}
+.diagram-import-actions p {
+  font-size: 13px;
+  margin-top: 8px;
+}
+.diagram-import > .diagram-notice:empty,
+.diagram-import > [role='alert']:empty,
+.drawio-attachment p:empty {
+  display: none;
+}
+.diagram-import > .diagram-notice,
+.diagram-import > [role='alert'] {
+  margin-bottom: 14px;
+}
+.diagram-import > [role='alert'],
+.drawio-attachment [role='alert'] {
+  color: var(--danger);
+  font-weight: 600;
+}
+.drawio-notes {
+  margin-bottom: 14px;
+  color: #754611;
+  background: #fffaeb;
+  border: 1px solid #eed9ab;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.drawio-notes summary {
+  padding: 12px 16px;
+  cursor: pointer;
+  line-height: 1.7;
+}
+.drawio-notes strong {
+  margin-inline: 4px 10px;
+}
+.drawio-notes dl {
+  margin: 0 16px 14px;
+  max-height: 12rem;
+  overflow: auto;
+  border-top: 1px solid #eed9ab;
+  line-height: 1.7;
+}
+.drawio-notes dt {
+  margin-top: 10px;
+  font-weight: 600;
+}
+.drawio-notes dd {
+  margin: 2px 0;
+}
+.drawio-preview {
+  background: var(--surface);
+  border: 1px solid var(--border-light);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.drawio-toolbar,
+.drawio-attachment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px;
+}
+.drawio-toolbar {
+  border-bottom: 1px solid var(--border-light);
+}
+.drawio-toolbar h2 {
+  margin-right: auto;
+}
+.drawio-toolbar .form-control {
+  width: auto;
+  max-width: min(360px, 100%);
+}
+.drawio-toolbar .btn {
+  height: 30px;
+  padding-inline: 10px;
+}
+.drawio-preview .is-zoomed figure > div {
+  overflow: auto;
+  max-height: 60vh;
+}
+.drawio-preview .is-zoomed img {
+  max-width: none;
+  max-height: none;
+}
+.drawio-preview .diagrams-compare {
+  padding: clamp(12px, 2.5vw, 32px);
+  text-align: center;
+}
+.drawio-preview figure:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.drawio-preview figure > div {
+  margin-block: auto;
+}
+.drawio-preview figcaption {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.drawio-preview img {
+  display: block;
+  margin-inline: auto;
+  max-height: 54vh;
+  object-fit: contain;
+}
+.drawio-toolbar [data-page-name],
+.drawio-attachment p,
+.drawio-preview figcaption {
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.drawio-attachment {
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border-light);
+}
+.drawio-attachment strong + span {
+  margin-left: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.drawio-attachment strong ~ p {
+  margin-top: 4px;
+}
+.drawio-attachment > p {
+  flex-basis: 100%;
+}
+@media (max-width: 760px) {
+  .diagram-import-actions {
+    width: 100%;
+  }
+  .drawio-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+  }
+  .drawio-toolbar .btn {
+    grid-area: 1 / 2;
+  }
+  .drawio-toolbar .form-control,
+  .drawio-toolbar [data-page-name] {
+    grid-column: 1 / -1;
+    width: 100%;
+    max-width: 100%;
+  }
+  .diagram-import-actions .diagrams-bar {
+    justify-content: flex-start;
+  }
+  .drawio-toolbar,
+  .drawio-attachment {
+    padding: 14px;
+  }
+  .diagram-import-actions .btn {
+    flex: 1 1 auto;
+  }
+}

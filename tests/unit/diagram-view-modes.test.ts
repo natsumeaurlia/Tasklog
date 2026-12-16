@@ -956,6 +956,46 @@ describe('diagram generation from the board', () => {
     );
   });
 
+  it('groups draw.io changes in a single disclosure and keeps file errors next to the optional PNG', async () => {
+    await withViewer(
+      () => board,
+      async ({ window, show, get, click }) => {
+        await show('', 7, '');
+        const attach = (selector: string, file: File) => {
+          const input = get(selector);
+          Object.defineProperty(input, 'files', { value: [file], configurable: true });
+          input.dispatchEvent(new window.Event('change'));
+        };
+        const cells = Array.from(
+          { length: 6 },
+          (_, i) =>
+            `<mxCell id="c${i}" parent="1" vertex="1" style="rounded=1;shadow=1;dashed=1"><mxGeometry width="80" height="40"/></mxCell>`
+        ).join('');
+        const xml = `<mxfile><diagram name="受付" id="pg"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/>${cells}</root></mxGraphModel></diagram></mxfile>`;
+        attach('#diagram-open-file', new File([xml], '受付.drawio'));
+        await until(() => window.document.querySelector('[data-convert]:enabled'));
+        const notes = get('.drawio-notes');
+        assert.match(notes.textContent ?? '', /影を省略 6件、破線を省略 6件/);
+        assert.doesNotMatch(get('.diagram-import').textContent ?? '', /rounded|shadow|dashed|セルID|再現できない/);
+        assert.equal(get('[data-page]').hidden, true);
+        assert.equal(get('[data-original]').parentElement!.hidden, true);
+        click('.drawio-notes summary');
+        await until(() => notes.querySelector('dd'));
+        assert.equal(notes.querySelectorAll('dt').length, 2);
+        assert.match(notes.querySelector('dd')!.textContent ?? '', /受付.*pg.*c0、c1、c2、c3、c4、c5/);
+        attach('[data-png-file]', new File(['bad'], 'invalid.png'));
+        await until(() => get('.drawio-attachment [role=alert]').textContent);
+        assert.match(get('.drawio-attachment [role=alert]').textContent ?? '', /別のPNG/);
+        assert.equal(get('[data-keep]').matches(':disabled'), true);
+        assert.equal(get('[data-convert]').matches(':disabled'), true);
+        click('[data-remove]');
+        assert.equal(get('.drawio-attachment [role=alert]').textContent, '');
+        assert.equal(get('[data-keep]').matches(':disabled'), false);
+        assert.equal(get('[data-convert]').matches(':disabled'), false);
+      }
+    );
+  });
+
   it('keeps the import destination and ignores an earlier file that finishes late', async () => {
     const jobs: Array<(title: string) => void> = [];
     class ImportWorker {

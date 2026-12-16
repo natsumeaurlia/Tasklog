@@ -179,9 +179,9 @@ window.send({event:'init'});
     await page.locator('[data-converted] img').waitFor();
     const picker = page.locator('[data-png-file]');
     await picker.setInputFiles({ name: 'invalid.png', mimeType: 'image/png', buffer: Buffer.from('invalid') });
-    await page.locator('[data-original]').filter({ hasText: 'PNG画像' }).waitFor();
-    await page.locator('[data-submit]').click();
-    await page.locator('[data-drawio-files] p[role=status]').filter({ hasText: '選び直す' }).waitFor();
+    await page.locator('.drawio-attachment [role=alert]').filter({ hasText: '別のPNG' }).waitFor();
+    assert.ok(await page.locator('[data-original]').isHidden());
+    assert.ok(await page.locator('[data-submit]').isDisabled());
     assert.equal((await lookup()).diagram.head, 1);
     await picker.setInputFiles({ name: 'one.png', mimeType: 'image/png', buffer: pngWithXml() });
     await page.locator('[data-original] img').waitFor();
@@ -319,7 +319,14 @@ window.send({event:'init'});
     assert.equal((await lookup()).diagram.head, 4);
 
     // Conversion must persist an immediately reloadable, independent scene, not just a reserved blank diagram.
-    const compressed = deflateRawSync(encodeURIComponent(graph)).toString('base64');
+    const decorated = graph
+      .replace('vertex="1"', 'vertex="1" style="rounded=1"')
+      .replace(
+        '</root>',
+        '<mxCell id="link" parent="1" edge="1" source="x" style="startArrow=diamond;startFill=0;endArrow=block;">' +
+          '<mxGeometry><mxPoint as="targetPoint" x="260" y="40"/></mxGeometry></mxCell></root>'
+      );
+    const compressed = deflateRawSync(encodeURIComponent(decorated)).toString('base64');
     const pending =
       '<mxfile><diagram id="a" name="受付">' +
       compressed +
@@ -331,10 +338,41 @@ window.send({event:'init'});
     await page.goto(host + '/diagrams');
     await upload(page.locator('#diagram-open-file'), 'conversion.xml', pending);
     await page.locator('[data-converted] img').waitFor();
-    await page.locator('details summary').filter({ hasText: '変換時の注意点' }).click();
-    await page.locator('details pre').filter({ hasText: 'b / x /' }).waitFor();
+    const notes = page.locator('.drawio-notes');
+    assert.match(await notes.innerText(), /図形を長方形に変更 1件/);
+    assert.doesNotMatch(await notes.innerText(), /矢印|角丸|セルID/);
+    await notes.locator('summary').click();
+    await notes.locator('dd').filter({ hasText: 'ページID b' }).filter({ hasText: 'セルID x' }).waitFor();
+    await picker.setInputFiles({ name: 'first.png', mimeType: 'image/png', buffer: pngWithXml() });
+    await page.locator('[data-original] img').waitFor();
+    assert.ok(await page.locator('[data-convert]').isDisabled());
+    await page.locator('[data-page]').selectOption('1');
+    assert.ok(await page.locator('[data-original]').isHidden());
+    await page.locator('[data-page]').selectOption('0');
+    await page.locator('[data-original] img').waitFor();
+    await page.locator('[data-remove]').click();
+
+    // Only the converted copy fails. Retrying must reuse the already published original.
+    const reservations = [];
+    const reserve = async (route) => {
+      const request = route.request();
+      if (request.method() !== 'POST') return route.continue();
+      const { format } = request.postDataJSON();
+      reservations.push(format);
+      if (format === 'scene' && reservations.length === 2) {
+        return route.fulfill({ status: 503, json: { error: '再試行してください。' } });
+      }
+      return route.continue();
+    };
+    await page.route(host + '/api/diagrams', reserve);
+    await page.locator('[data-convert]').click();
+    await page.locator('.diagram-import > [role=alert]').filter({ hasText: '原本は保存済みです' }).waitFor();
+    assert.ok(await page.locator('[data-pick]').isDisabled());
+    assert.ok(await page.getByRole('button', { name: '保存済みの原本を開く' }).isEnabled());
     await page.locator('[data-convert]').click();
     await page.locator('[data-editor]').waitFor();
+    await page.unroute(host + '/api/diagrams', reserve);
+    assert.deepEqual(reservations, ['drawio', 'scene', 'scene']);
     const copyId = page.url().split('/').at(-2);
     const copy = await (await context.request.get(host + '/api/diagrams/' + copyId)).json();
     assert.equal(copy.diagram.format, 'scene');
@@ -345,6 +383,8 @@ window.send({event:'init'});
       scene.pages.map((p) => p.name),
       ['受付', '確認', '完了']
     );
+    assert.equal(scene.pages[0].elements[0].style.cornerRadius, 12);
+    assert.deepEqual(scene.pages[0].elements[1].style, { startArrow: 'diamond', startFill: false, endArrow: 'block' });
     const list = await (await context.request.get(host + '/api/diagrams?format=drawio')).json();
     const original = list.items.find((row) => row.title === 'conversion');
     assert.notEqual(original.id, copyId);
@@ -359,6 +399,11 @@ window.send({event:'init'});
     assert.equal(contacts.length, 3);
     await page.reload();
     await page.locator('[data-editor]').waitFor();
+    await page.getByRole('button', { name: '受付', exact: true }).click();
+    assert.equal(await page.getByLabel('角丸の半径', { exact: true }).inputValue(), '12');
+    await page.locator('.tld-layer').getByRole('button', { name: 'コネクタ', exact: true }).click();
+    assert.equal(await page.getByRole('combobox', { name: '始点の矢印' }).inputValue(), 'diamond');
+    assert.equal(await page.getByRole('combobox', { name: '終点の矢印' }).inputValue(), 'block');
     // Turning the deployment opt-in off blocks the dedicated route, without removing file exchange.
     await page.goto(editorPage);
     await page.locator('#start:enabled').waitFor();
