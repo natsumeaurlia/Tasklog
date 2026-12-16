@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { csrf } from 'hono/csrf';
 import { HTTPException } from 'hono/http-exception';
 import { secureHeaders } from 'hono/secure-headers';
+import { isDiagramBundle, MAX_BUNDLE_REQUEST_BYTES } from '../spec/diagrams/bundle.ts';
 import { DRAWIO_ORIGIN } from '../spec/diagrams/drawio.ts';
 import { error } from './http.ts';
 
@@ -25,8 +26,6 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const LARGE_BODY_PATH_RE = /^\/api\/(migration\/json\/import|diagrams\/[^/]+\/blobs|projects\/[^/]+\/(files\/upload|import\/csv))$/;
 /** Responses that carry a stored file rather than an app page, so they get no app CSP. */
 const ATTACHMENT_DOWNLOAD_RE = /^\/api\/(attachments\/[^/]+\/download|share\/files\/[^/]+\/items\/[^/]+)$/;
-const DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024;
-const LARGE_MAX_BODY_BYTES = 50 * 1024 * 1024;
 
 /** Paths probed by automated vulnerability scanners that never exist in Tasklog. */
 const BLOCKED_PROBE_PATH_RE =
@@ -81,15 +80,14 @@ const honoAttachmentHeaders = secureHeaders({
   ...BASE_SECURE_HEADER_OPTIONS,
 });
 
-const defaultBodyLimit = bodyLimit({
-  maxSize: DEFAULT_MAX_BODY_BYTES,
-  onError: () => error('リクエストサイズが大きすぎます（上限 2MB）', 413, 'PAYLOAD_TOO_LARGE'),
-});
+function requestLimit(maxBytes: number, message: string) {
+  const reject = () => error(message, 413, 'PAYLOAD_TOO_LARGE');
+  return { maxBytes, reject, limiter: bodyLimit({ maxSize: maxBytes, onError: reject }) };
+}
 
-const largeBodyLimit = bodyLimit({
-  maxSize: LARGE_MAX_BODY_BYTES,
-  onError: () => error('アップロードサイズが大きすぎます（上限 50MB）', 413, 'PAYLOAD_TOO_LARGE'),
-});
+const defaultBodyLimit = requestLimit(2 * 1024 * 1024, 'リクエストサイズが大きすぎます（上限 2MB）');
+const largeBodyLimit = requestLimit(50 * 1024 * 1024, 'アップロードサイズが大きすぎます（上限 50MB）');
+const diagramBodyLimit = requestLimit(MAX_BUNDLE_REQUEST_BYTES, '図の一括保存サイズが大きすぎます（ファイル合計の上限 4MB）');
 
 function isCsrfExemptPath(pathname: string): boolean {
   return (
@@ -178,11 +176,13 @@ async function enforceCsrf(c: Context, next: () => Promise<unknown>): Promise<Re
 }
 
 async function enforceBodyLimit(c: Context, pathname: string, next: () => Promise<unknown>): Promise<Response | undefined> {
-  const isLarge = LARGE_BODY_PATH_RE.test(pathname);
-  const limiter = isLarge ? largeBodyLimit : defaultBodyLimit;
-  const maxBytes = isLarge ? LARGE_MAX_BODY_BYTES : DEFAULT_MAX_BODY_BYTES;
   const raw = c.req.raw;
   if (!raw.body) return invokeNext(next);
+  const bundle =
+    raw.method === 'POST' &&
+    /^\/api\/diagrams\/[^/]+\/(revisions|preview)$/.test(pathname) &&
+    isDiagramBundle(raw.headers.get('Content-Type'));
+  const { limiter, maxBytes, reject } = bundle ? diagramBodyLimit : LARGE_BODY_PATH_RE.test(pathname) ? largeBodyLimit : defaultBodyLimit;
 
   // When Content-Length is known and non-chunked, Hono's bodyLimit checks the header without touching the stream.
   if (raw.headers.has('content-length') && !raw.headers.has('transfer-encoding')) {
@@ -200,11 +200,7 @@ async function enforceBodyLimit(c: Context, pathname: string, next: () => Promis
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel();
-      return error(
-        isLarge ? 'アップロードサイズが大きすぎます（上限 50MB）' : 'リクエストサイズが大きすぎます（上限 2MB）',
-        413,
-        'PAYLOAD_TOO_LARGE'
-      );
+      return reject();
     }
   }
   return invokeNext(next);

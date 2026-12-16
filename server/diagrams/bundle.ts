@@ -1,4 +1,4 @@
-import { MAX_BUNDLE_BYTES } from '../../spec/diagrams/bundle.ts';
+import { isDiagramBundle, MAX_BUNDLE_BYTES, MAX_BUNDLE_REQUEST_BYTES } from '../../spec/diagrams/bundle.ts';
 import { MAX_PAGES } from '../../spec/diagrams/scene.ts';
 import { inputBody, type DiagramContext } from './api.ts';
 import { invalid, tooLarge } from './errors.ts';
@@ -9,9 +9,9 @@ export type Bundle = Map<string, Uint8Array>;
 /** Only source, manifest and PNGs may travel with a save. Assets always require their own grants. */
 export async function revisionInput(ctx: DiagramContext): Promise<{ body: Record<string, unknown>; files?: Bundle }> {
   const type = ctx.request.headers.get('Content-Type') ?? '';
-  if (!/^multipart\/form-data\s*;/i.test(type)) return { body: await inputBody(ctx) };
+  if (!isDiagramBundle(type)) return { body: await inputBody(ctx) };
   // Bound the entire envelope before parsing, including chunked bodies and repeated fields.
-  const bytes = await limitedBytes(ctx.request, MAX_BUNDLE_BYTES + 128 * 1024);
+  const bytes = await limitedBytes(ctx.request, MAX_BUNDLE_REQUEST_BYTES);
   const files: Bundle = new Map();
   let body: unknown;
   let size = 0;

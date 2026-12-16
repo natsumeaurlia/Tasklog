@@ -92,9 +92,10 @@ function manifestFor(model: Scene, previewId: string): DiagramManifest {
 }
 
 // Use the browser's actual hash keys and multipart writer against the route.
+const client = '../../src/diagrams/client.ts';
+const { revisionUpload, revisionBody } = await import(client);
+
 async function bundled(id: string, model = scene, title = '受付フロー') {
-  const client = '../../src/diagrams/client.ts';
-  const { revisionUpload, revisionBody } = await import(client);
   const upload = revisionUpload(id);
   const preview = await upload.add('preview', new Blob([png]));
   const source_blob = await upload.add('source', new Blob([encode(model)]));
@@ -316,6 +317,50 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revisions').get()?.n).toBe(1);
     expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene);
     expect(new Uint8Array(await (await f.get(blobUrl(id, 1, preview))).arrayBuffer())).toEqual(png);
+  });
+
+  test('a multipart autosave above 2 MiB reaches storage without separate blob uploads', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const model = structuredClone(scene);
+    const shape = model.pages[0].elements[0];
+    assert.ok('text' in shape);
+    shape.text = '作図'.repeat(400_000);
+    const { form, source_blob } = await bundled(id, model);
+    const path = root + '/' + id;
+    const saved = await f.post(path + '/revisions', form);
+    expect(saved.status).toBe(201);
+    const source = await f.get(blobUrl(id, 1, source_blob));
+    expect(source.status).toBe(200);
+    expect(await sha256(await source.text())).toBe(await sha256(encode(model)));
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_blob_uploads').get()?.n).toBe(0);
+    expect((await f.post(path + '/revisions', model)).status).toBe(413);
+    expect((await f.post(path + '/threads', form)).status).toBe(413);
+  });
+
+  test('a pending preview accepts a PNG above 2 MiB and publishes it on the original revision', async () => {
+    const f = await fixture();
+    const page = { name: '受付', elements: scene.pages[0].elements };
+    const created = await f.post(root + '/compose', { title: '受付', personal: true, page });
+    expect(created.status).toBe(201);
+    const {
+      diagram: { id },
+    } = await created.json<CreateResult>();
+    const revision = await getRevision(f.db, id, 1);
+    assert.ok(revision?.preview_pending);
+    const upload = revisionUpload(id);
+    const bytes = previewPng(1024, 768, 0);
+    expect(bytes.byteLength).toBeGreaterThan(2 * 1024 * 1024);
+    const preview = await upload.add('preview', new Blob([bytes]));
+    const manifest = manifestFor(await revisionScene(f.db, f.storage, id, 1), preview);
+    Object.assign(manifest.pages[0], { pixelWidth: 1024, pixelHeight: 768 });
+    const manifest_blob = await upload.add('manifest', new Blob([encode(manifest)]));
+    const form = revisionBody({ rev: 1, through_seq: null, source_sha256: revision.sha256, manifest_blob }, await upload.finish());
+    expect((await f.post(root + '/' + id + '/preview', form)).status).toBe(200);
+    expect((await getRevision(f.db, id, 1))?.preview_pending).toBe(0);
+    const stored = await f.get(blobUrl(id, 1, preview));
+    expect(stored.status).toBe(200);
+    expect(await sha256(new Uint8Array(await stored.arrayBuffer()))).toBe(await sha256(bytes));
   });
 
   test('incomplete, corrupt, repeated, extra and over-budget parts cannot publish a snapshot', async () => {
