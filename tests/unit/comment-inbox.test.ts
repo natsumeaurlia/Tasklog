@@ -261,3 +261,84 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     window.close();
   }
 });
+
+it('shows non-comment notices in both views and pins privately with one versioned write', async () => {
+  const { window } = new JSDOM(
+    '<main class="app-shell"><div class="notification-switch"><button id="nav-notif-btn"></button><button id="nav-card-btn"></button></div></main>'
+  );
+  const { document, HTMLDialogElement } = window;
+  Object.assign(window, { matchMedia: () => ({ matches: true }) });
+  HTMLDialogElement.prototype.show = function () {
+    this.open = true;
+  };
+  const row = { ...card(3), comment_id: null, content: null, reason: 'assign', pinned: 0, completed: 0, work_version: 0 };
+  const writes: unknown[] = [];
+  const send = async (path: string, { method, body }: RequestInit) => {
+    if (method === 'POST') {
+      assert.ok(typeof body === 'string');
+      const input = JSON.parse(body);
+      writes.push({ path, input });
+      row.is_read = Number(input.is_read);
+      row.read_version++;
+      row.work_version++;
+      row.pinned = Number(input.pinned);
+      return Response.json({ read_version: row.read_version, work_version: row.work_version });
+    }
+    const count = 1 - row.is_read;
+    return Response.json({
+      unreadCount: count,
+      unreadNotifications: count,
+      attentionCount: 0,
+      notifications: count ? [row] : [],
+      nextBefore: null,
+    });
+  };
+  const globals = { window, document, HTMLDialogElement, fetch: send };
+  const saved = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+  const { state } = await import(apiPath);
+  const previous = state.unreadNotifications;
+  try {
+    await import(markdownPath);
+    Object.assign(globalThis, globals);
+    const { toggleGlobalInbox } = await import(viewPath);
+    const open = async (mode: string) => {
+      toggleGlobalInbox(mode, () => {});
+      await tick();
+    };
+    await open('list');
+    assert.match(document.querySelector('.inbox-item')!.textContent, /担当者に追加/);
+    assert.equal(document.querySelector('[data-answer]'), null);
+    await open('cards');
+    assert.ok(document.querySelector('.inbox-response-row')!.hidden);
+    const key = async (key: string) => {
+      document.querySelector('dialog')!.dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true }));
+      await tick();
+    };
+    await key('ArrowLeft');
+    assert.equal(writes.length, 0);
+    document.querySelector('.inbox-back')!.click();
+    await tick();
+    await key('ArrowUp');
+    assert.equal(state.unreadNotifications, 0);
+    assert.equal(document.querySelector('.inbox-show-work')!.textContent, '仕事を見る');
+    await key('z');
+    assert.equal(state.unreadNotifications, 1);
+    assert.deepEqual(writes, [
+      {
+        path: '/api/notifications/3/state',
+        input: { if_read_version: 0, is_read: true, if_work_version: 0, pinned: true, completed: false },
+      },
+      {
+        path: '/api/notifications/3/state',
+        input: { if_read_version: 1, is_read: false, if_work_version: 1, pinned: false, completed: false },
+      },
+    ]);
+  } finally {
+    state.unreadNotifications = previous;
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    }
+    window.close();
+  }
+});

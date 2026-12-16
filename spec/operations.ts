@@ -776,6 +776,38 @@ const SECTIONS = [
   ]),
 
   section('notification', 'お知らせ', '自分宛てのお知らせ。', [
+    get('notifications.inbox', '/api/notifications/inbox', 'プロジェクトを横断して自分のお知らせを取得する', {
+      description: 'スヌーズ中を除き、本文のない変更通知も含む。応答は未読数に含めない。',
+      query: {
+        project: str('プロジェクトキー。省略時はすべて'),
+        filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read', 'responses'] }),
+        before: int('前ページの nextBefore'),
+        limit: int('通知の取得件数（0〜20、既定10）。応答は20件固定'),
+        notification_id: int('指定した通知の最新状態を取得する。指定時は filter と before を無視する'),
+      },
+    }),
+    post('notifications.state', '/api/notifications/{notification}/state', '既読状態と自分の仕事を同時に変更する', {
+      description: 'ピン留め・対応済み・仕事のバージョンは3つ同時に指定する。課題や他のメンバーの状態は変更しない。',
+      params: { notification: id('お知らせ') },
+      body: {
+        is_read: bool('既読にする', { required: true }),
+        if_read_version: reqInt('既読状態のバージョン'),
+        pinned: bool('自分用のピン留め'),
+        completed: bool('自分の対応済み'),
+        if_work_version: int('仕事のバージョン'),
+      },
+    }),
+    get('dashboard.work', '/api/dashboard/work', '自分の番・ピン留め・相手待ち・対応済みの課題を取得する', {
+      query: { project: str('プロジェクトキー。省略時はすべて') },
+    }),
+    patch('dashboard.updateWork', '/api/dashboard/work', '自分の仕事の状態を変更する', {
+      body: {
+        issue_id: id('課題'),
+        pinned: bool('自分用のピン留め', { required: true }),
+        completed: bool('自分の対応済み', { required: true }),
+        if_work_version: reqInt('仕事のバージョン'),
+      },
+    }),
     get('notifications.list', '/api/notifications', '自分宛てのお知らせ（最新50件）を取得する', {
       query: {
         tab: str('表示タブ。省略時は active', { enum: ['active', 'snoozed', 'mentions'] }),
@@ -827,6 +859,7 @@ const SECTIONS = [
       list: ls('reactions', 'id', 'issue_key', 'comment_id', 'sender_name', 'emoji', 'label', 'content', 'responded_at'),
     }),
     post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
+      query: { project: str('対象のプロジェクトキー。省略時はすべて'), filter: str('対象の未読通知', { enum: ['unread', 'attention'] }) },
       cli: 'notification read-all',
       tool: 'mark_all_notifications_read',
     }),

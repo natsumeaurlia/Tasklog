@@ -581,7 +581,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           <a href="/" data-nav="/" class="space-logo-btn" title="${esc(state.space?.space_name || 'Tasklog')} ダッシュボード">
             <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="currentColor" /><path d="M8 7h16v4.5h-5.75V25h-4.5V11.5H8z" fill="#fff" /></svg>
           </a>
-          ${(diagramsEnabled || activeSidebar === 'releases') && !state.user?.link ? `<button type="button" class="icon-btn" id="compact-nav-toggle" aria-expanded="false" aria-label="ナビゲーションを開閉">${ICONS.menu}</button>` : ''}
+          ${!state.user?.link ? `<button type="button" class="icon-btn" id="compact-nav-toggle" aria-expanded="false" aria-label="ナビゲーションを開閉">${ICONS.menu}</button>` : ''}
           <a href="/" data-nav="/" class="topbar-nav-item ${location.pathname === '/' ? 'active' : ''}">ダッシュボード</a>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-projects-btn">プロジェクト</button></div>
           ${diagramsEnabled && !state.user?.link ? `<a href="/diagrams" data-nav="/diagrams" class="topbar-nav-item nav-diagrams" ${/^\/(?:projects\/[^/]+\/)?diagrams(?:\/|$)/.test(location.pathname) ? 'aria-current="page"' : ''}>${ICONS.diagram}作図ボード</a>` : ''}
@@ -607,11 +607,12 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           <div style="position:relative;">
             <button type="button" class="icon-btn" id="nav-watch-btn" title="ウォッチリスト" aria-label="ウォッチリスト">${ICONS.eye}</button>
           </div>
-          <div style="position:relative;">
-            <button type="button" class="icon-btn" id="nav-notif-btn" title="お知らせ" aria-label="お知らせ">
+          <div class="notification-switch">
+            <button type="button" class="icon-btn" id="nav-notif-btn" title="お知らせを一覧で見る" aria-label="お知らせ" aria-expanded="false">
               ${ICONS.bell}
               ${state.unreadNotifications > 0 ? `<span class="badge-dot">${state.unreadNotifications}</span>` : ''}
             </button>
+            <button type="button" class="icon-btn" id="nav-card-btn" title="お知らせをカードで見る" aria-label="お知らせをカードで見る" aria-expanded="false">${icon('cards', 18)}</button>
           </div>
           <button type="button" class="icon-btn" id="nav-help-btn" title="ヘルプ・ショートカット" aria-label="ヘルプ">${ICONS.help}</button>
           <div style="position:relative;">
@@ -1095,9 +1096,17 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     return '更新';
   };
 
-  appEl.querySelector<HTMLElement>('#nav-notif-btn')!.onclick = async (e: MouseEvent) => {
-    e.stopPropagation();
-    const anchor = (e.currentTarget as HTMLElement).parentElement!;
+  const bell = appEl.querySelector<HTMLButtonElement>('#nav-notif-btn')!;
+  const cards = appEl.querySelector<HTMLButtonElement>('#nav-card-btn')!;
+  const showInbox = async (mode: 'cards' | 'list') => {
+    closeDropdowns();
+    const { toggleGlobalInbox } = await import('./views/comment-inbox.ts');
+    if (bell.isConnected) toggleGlobalInbox(mode, manageNotifications);
+  };
+  bell.onclick = () => showInbox('list');
+  cards.onclick = () => showInbox('cards');
+  const manageNotifications = async () => {
+    const anchor = bell.parentElement!;
     if (openDropdownId === 'notif') {
       closeDropdowns();
       return;

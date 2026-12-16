@@ -1,3 +1,4 @@
+import { mountPersonalWork } from './personal-work.ts';
 import {
   api,
   state,
@@ -218,6 +219,7 @@ export async function renderDashboard(container: HTMLElement) {
   let mySearchOpen = false;
   let mySearchQ = '';
   const newSince = startFeedVisit('dashboard');
+  let work: HTMLElement | undefined;
   let data: ApiData;
 
   function renderProjects() {
@@ -363,6 +365,7 @@ export async function renderDashboard(container: HTMLElement) {
 
       <div class="dashboard-grid">
         <div class="flex" style="flex-direction:column;gap:22px;">
+          <section id="personal-work" aria-label="自分の仕事"></section>
           <!-- Projects Section -->
           <section>
             <div class="bl-section-head">
@@ -434,6 +437,12 @@ export async function renderDashboard(container: HTMLElement) {
         </section>
       </div>
     `;
+    const slot = container.querySelector<HTMLElement>('#personal-work')!;
+    if (work) slot.replaceWith(work);
+    else {
+      work = slot;
+      mountPersonalWork(work);
+    }
     renderProjects();
     renderMyIssues();
     // A filter rebuilt while being typed in gets its focus and selection back, or the next keys would run page shortcuts ("p").

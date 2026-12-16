@@ -107,6 +107,19 @@ export const notifications = sqliteTable('notifications', {
   review_requested: integer().notNull().default(0),
 });
 
+export const personalWork = sqliteTable(
+  'personal_work',
+  {
+    user_id: integer().notNull(),
+    issue_id: integer().notNull(),
+    pinned: integer().notNull().default(0),
+    completed: integer().notNull().default(0),
+    version: integer().notNull().default(1),
+    updated_at: text().notNull().default(now),
+  },
+  (t) => [primaryKey({ columns: [t.user_id, t.issue_id] })]
+);
+
 export const notificationSnoozes = sqliteTable('notification_snoozes', {
   notification_id: integer().primaryKey(),
   user_id: integer().notNull(),

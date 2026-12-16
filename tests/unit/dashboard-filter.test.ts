@@ -17,7 +17,10 @@ async function openDashboard() {
   const { window } = new JSDOM('<main></main>');
   Object.assign(globalThis, { window, document: window.document, localStorage: { getItem: () => null, setItem() {} } });
   const waiting: (() => void)[] = [];
-  globalThis.fetch = (() => new Promise((resolve) => waiting.push(() => resolve(Response.json(DATA))))) as unknown as typeof fetch;
+  globalThis.fetch = ((path: string) =>
+    path === '/api/dashboard/work'
+      ? Promise.resolve(Response.json({ issues: [] }))
+      : new Promise((resolve) => waiting.push(() => resolve(Response.json(DATA))))) as unknown as typeof fetch;
   const land = async () => (waiting.shift()!(), await tick());
   const main = window.document.querySelector('main')!;
   (await import(dashboardModulePath)).renderDashboard(main);

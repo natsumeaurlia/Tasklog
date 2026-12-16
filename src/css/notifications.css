@@ -325,3 +325,75 @@
   border-color: #393939;
   color: #ffffff;
 }
+
+.notification-switch {
+  display: flex;
+  align-items: center;
+  position: relative;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  border-radius: 9px;
+}
+.notification-switch > .icon-btn {
+  height: 30px;
+  width: 34px;
+  border-radius: 6px;
+  position: relative;
+}
+.notification-switch > .icon-btn[aria-expanded='true'] {
+  background: var(--brand-tint);
+  color: var(--link);
+}
+.notification-switch .badge-dot {
+  right: -3px;
+  top: -6px;
+  z-index: 1;
+}
+@media (max-width: 590px) {
+  .app-shell .topbar {
+    padding: 0 7px;
+    gap: 3px;
+  }
+  .app-shell .topbar-left,
+  .app-shell .topbar-right {
+    gap: 0;
+  }
+  .app-shell .space-logo-btn {
+    margin-right: 0;
+  }
+  .app-shell .topbar-plus-btn {
+    margin-left: 3px;
+  }
+  .notification-switch > .icon-btn {
+    width: 33px;
+  }
+}
+@media (max-width: 415px) {
+  .app-shell .topbar-right > .icon-btn,
+  .app-shell .topbar-right > div:not(.notification-switch) > .icon-btn {
+    width: 29px;
+  }
+  .app-shell .topbar-right > .cmd-palette-trigger {
+    width: 30px;
+    padding-inline: 3px;
+  }
+  .app-shell .topbar-right > .user-menu-btn,
+  .app-shell .topbar-right .user-menu-btn {
+    padding-inline: 3px;
+  }
+}
+@media (max-width: 345px) {
+  .app-shell .topbar-right > .icon-btn,
+  .app-shell .topbar-right > div:not(.notification-switch) > .icon-btn {
+    width: 25px;
+    padding: 2px;
+  }
+  .app-shell .topbar-right .user-menu-btn > span:last-child {
+    display: none;
+  }
+  .app-shell .topbar-right > .cmd-palette-trigger {
+    width: 27px;
+  }
+}

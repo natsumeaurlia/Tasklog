@@ -395,17 +395,17 @@ textarea:focus-visible {
 #compact-nav-toggle {
   display: none;
 }
-@media (max-width: 1340px) {
-  .topbar:has(.nav-diagrams) .space-pill-btn span {
+@media (max-width: 1400px) {
+  .topbar:has(#compact-nav-toggle) .space-pill-btn span {
     display: none;
   }
 }
-@media (max-width: 1180px) {
-  .topbar:has(.nav-diagrams) .global-search input {
-    width: 160px;
+@media (max-width: 1280px) {
+  .topbar:has(#compact-nav-toggle) .global-search input {
+    max-width: clamp(140px, 100vw - 990px, 245px);
   }
 }
-@media (max-width: 1100px) {
+@media (max-width: 1160px) {
   #compact-nav-toggle {
     display: inline-flex;
   }
@@ -426,8 +426,8 @@ textarea:focus-visible {
     padding-block: 6px;
   }
 }
-@media (max-width: 370px) {
-  .topbar:has(#compact-nav-toggle[aria-expanded='false']) .topbar-right > :has(#nav-notif-btn) {
+@media (max-width: 350px) {
+  .topbar:has(#compact-nav-toggle[aria-expanded='false']) #nav-cmd-palette-btn {
     display: none;
   }
 }
@@ -564,6 +564,12 @@ textarea:focus-visible {
   font-size: 12px;
   cursor: pointer;
   text-decoration: none;
+}
+.space-pill-btn span {
+  max-width: 128px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .space-pill-btn:hover {
   background: rgba(0, 0, 0, 0.06);

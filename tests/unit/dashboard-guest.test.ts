@@ -16,7 +16,8 @@ async function openDashboard(role: string) {
   const { window } = new JSDOM('<main></main>');
   Object.assign(globalThis, { window, document: window.document, localStorage: { getItem: () => null, setItem() {} } });
   (await import(apiModulePath)).state.user = { id: 1, role };
-  globalThis.fetch = (async () => Response.json(DATA)) as unknown as typeof fetch;
+  globalThis.fetch = (async (url: string) =>
+    Response.json(url === '/api/dashboard/work' ? { issues: [] } : DATA)) as unknown as typeof fetch;
   const main = window.document.querySelector('main')!;
   await (await import(dashboardModulePath)).renderDashboard(main);
   return main;
