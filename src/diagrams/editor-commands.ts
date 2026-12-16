@@ -229,6 +229,9 @@ export function transform(index: PageIndex, ids: Iterable<string>, source: Box, 
   const out: Shape[] = [];
   for (const id of index.descendants(ids)) {
     const shape = index.byId.get(id)!;
+    // descendants() intentionally expands containers; enforce the same
+    // inherited lock boundary after expansion as selection does.
+    if (index.locked.has(id) || index.hidden.has(id)) continue;
     if (shape.kind === 'connector') out.push({ ...shape, from: end(shape.from), to: end(shape.to), via: shape.via.map(point) });
     else if (shape.kind === 'pen') out.push({ ...shape, points: shape.points.map(point) });
     else {

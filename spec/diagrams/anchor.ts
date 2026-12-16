@@ -9,9 +9,12 @@ export const anchorTargetSchema = v.variant('kind', [
   v.strictObject({
     kind: v.literal('region'),
     pageId: pageIdSchema,
+    // Coordinates themselves are bounded by boxSchema.  The page-boundary
+    // check belongs to resolve/write time, where the page's actual extent is
+    // available; a valid page may extend past the coordinate origin limit.
     bounds: v.pipe(
       boxSchema,
-      v.check(([x, y, w, h]) => x + w <= MAX_COORDINATE && y + h <= MAX_COORDINATE)
+      v.check(([x, y]) => x < MAX_COORDINATE && y < MAX_COORDINATE)
     ),
   }),
 ]);

@@ -48,10 +48,12 @@ export function openDiagramPicker(
           const button = root.querySelector<HTMLButtonElement>('[data-insert]')!;
           button.onclick = () => {
             button.disabled = true;
+            const selectedSeq = seq;
+            const fixedSelection = root.querySelector<HTMLInputElement>('input[name=fixed]')?.checked === true;
+            const rev = detail.revision?.rev ?? item.head;
             void (async () => {
               const q = new URLSearchParams({ view: 'embed' });
               const page = root.querySelector<HTMLSelectElement>('select[name=page]')!.value;
-              const rev = detail.revision?.rev ?? item.head;
               if (page) {
                 const reply: { anchor_id: string } = await api('/api/diagrams/' + encodeURIComponent(item.id) + '/anchors', {
                   method: 'POST',
@@ -60,8 +62,8 @@ export function openDiagramPicker(
                 });
                 q.set('anchor', reply.anchor_id);
               }
-              if (root.querySelector<HTMLInputElement>('input[name=fixed]')?.checked && rev) q.set('rev', String(rev));
-              if (!dialog.isConnected) return;
+              if (fixedSelection && rev) q.set('rev', String(rev));
+              if (!dialog.isConnected || selectedSeq !== seq) return;
               const title = item.title.replace(/[\\[\]\\\n\r]/g, ' ');
               insert(`\n\n[${title}](/diagrams/${encodeURIComponent(item.id)}?${q})\n\n`);
               close();

@@ -57,6 +57,7 @@ export interface DiagramEditor {
   focus(target: AnchorTarget): void;
   setReadOnly(value: boolean): void;
   applyRemote(scene: Scene): void;
+  retryImages(): void;
   setPresence(peers: Cursor[]): void;
   updatePresence(peer: { actor: number; pageId: string; point: Point; selectedIds: string[] }): void;
   flush(): boolean;
@@ -293,11 +294,18 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     const shape = canvas.index.byId.get(id);
     if (!shape || canvas.index.hidden.has(id) || canvas.index.locked.has(id)) return;
     select([id]);
-    inline = editLabel(stage, canvas, shape, (value) => {
+    inline = editLabel(stage, canvas, shape, (value, originalText) => {
       inline = undefined;
       overlay();
       const current = canvas.index.byId.get(id);
       if (!current || value === undefined || current.kind === 'image' || current.kind === 'pen' || value === (current.text ?? '')) return;
+      // Do not let a stale local control overwrite a remote text change.
+      if (canvas.index.locked.has(id) || canvas.index.hidden.has(id)) return;
+      if (
+        (current.text ?? '') !== originalText &&
+        !window.confirm('編集中に別の人が文字を変更しました。自分が入力した文字で上書きしますか？')
+      )
+        return;
       commitPage(editPage(canvas.index.page, [{ ...current, text: value }]));
     });
     overlay();
@@ -734,6 +742,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       tool = 'select';
       render();
     },
+    retryImages: () => canvas.retryImages(),
     applyRemote(next) {
       const parsed = parseScene(next);
       const pageId = canvas.index.page.id;

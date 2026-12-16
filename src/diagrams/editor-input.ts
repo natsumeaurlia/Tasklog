@@ -1,3 +1,4 @@
+import { angle } from '../../spec/diagrams/geometry.ts';
 import type { Shape } from '../../spec/diagrams/scene.ts';
 import { isImeComposing } from '../ime.ts';
 import type { CanvasAdapter } from './canvas.ts';
@@ -15,13 +16,14 @@ export function editLabel(
   stage: HTMLElement,
   canvas: CanvasAdapter,
   shape: Shape,
-  complete: (value?: string) => void
+  complete: (value: string | undefined, original: string) => void
 ): InlineEdit | undefined {
   if (shape.kind === 'image' || shape.kind === 'pen' || shape.kind === 'group') return;
   const input = document.createElement('textarea');
   input.className = 'tld-edit';
   input.setAttribute('aria-label', '図形の文字を編集');
   input.value = shape.text ?? '';
+  let original = input.value;
   input.spellcheck = false;
   input.style.fontFamily = labelFont;
   let composing = false,
@@ -33,13 +35,30 @@ export function editLabel(
     const box = textBox(item, canvas.index.paths.get(item.id));
     if (!box) return;
     const [x, y, w, h] = box;
-    const [left, top] = canvas.toScreen([x, y]);
+    // A remote edit arrives through position(). If the local control is still
+    // untouched, mirror it; never replace text the user has started editing.
+    if (!composing && input.value === original && 'text' in item) {
+      original = item.text ?? '';
+      if (input.value !== original) input.value = original;
+    }
+    let centerX = x + w / 2,
+      centerY = y + h / 2;
+    if ('box' in item && item.rotation) {
+      const [cos, sin] = angle(item.rotation);
+      const cx = item.box[0] + item.box[2] / 2,
+        cy = item.box[1] + item.box[3] / 2;
+      const dx = centerX - cx,
+        dy = centerY - cy;
+      centerX = cx + dx * cos - dy * sin;
+      centerY = cy + dx * sin + dy * cos;
+    }
+    const [left, top] = canvas.toScreen([centerX, centerY]);
     const z = canvas.view.zoom;
     const font = Math.max(12, Math.min(256, (item.style?.fontSize ?? 16) * z));
     const width = Math.max(88, w * z),
       height = Math.max(32, h * z);
-    input.style.left = left + (w * z - width) / 2 + 'px';
-    input.style.top = top + (h * z - height) / 2 + 'px';
+    input.style.left = left - width / 2 + 'px';
+    input.style.top = top - height / 2 + 'px';
     input.style.width = width + 'px';
     input.style.height = height + 'px';
     input.style.fontSize = font + 'px';
@@ -53,7 +72,7 @@ export function editLabel(
     if (save && composing) return false;
     ended = true;
     input.remove();
-    complete(save ? input.value : undefined);
+    complete(save && input.value !== original ? input.value : undefined, original);
     return true;
   }
   input.onfocus = () => {

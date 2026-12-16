@@ -370,6 +370,17 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
       // Local literals and parsed network shapes can have different key order.
       if (JSON.stringify(parse(shapeSchema, previous)) !== JSON.stringify(latest.get(id))) return cancel();
     }
+    // Freeze the drag target set. A child inserted into a dragged container
+    // after pointer-down must not be picked up by transform() at pointer-up.
+    if (drag) {
+      for (const shape of next.elements) {
+        let parent = shape.parentId;
+        while (parent) {
+          if (drag.affected.has(parent) && !drag.affected.has(shape.id)) return cancel();
+          parent = latest.get(parent)?.parentId;
+        }
+      }
+    }
     // No stale hover or drag preview may read a port that no longer exists.
     events.feedback({});
   }

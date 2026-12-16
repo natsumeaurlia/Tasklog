@@ -1,4 +1,4 @@
-import { portPoint, screenToWorld, worldToScreen } from '../../spec/diagrams/geometry.ts';
+import { angle, portPoint, screenToWorld, worldToScreen } from '../../spec/diagrams/geometry.ts';
 import type { Box, Page, Point, Shape } from '../../spec/diagrams/scene.ts';
 import { center, clampZoom, distance, PageIndex, ports, rotate, simplePath, zoomAt } from './editor-geometry.ts';
 import type { BoxShape, Snap, View } from './editor-geometry.ts';
@@ -39,6 +39,7 @@ export interface CanvasAdapter {
   readonly view: View;
   readonly size: Point;
   load(page: Page): void;
+  retryImages(): void;
   patch(changed: Shape[], removed: string[]): void;
   overlay(next: Overlay): void;
   beforeDraw(task: () => void): void;
@@ -120,7 +121,8 @@ function outline(ctx: CanvasRenderingContext2D, box: Box, rotation: number, view
   ctx.save();
   if (rotation) {
     ctx.translate(cx, cy);
-    ctx.rotate((rotation * Math.PI) / 180);
+    const [cos, sin] = angle(rotation);
+    ctx.rotate(Math.atan2(sin, cos));
     ctx.translate(-cx, -cy);
   }
   const screen: Box = [...worldToScreen([x, y], view.zoom, view.pan), w * view.zoom, h * view.zoom];
@@ -352,10 +354,12 @@ export function mountCanvas(
   }
   function load(page: Page) {
     if (index.page.id !== page.id) images.clear();
+    images.setPage(page.elements);
     index = new PageIndex(page);
     loadIcons(page);
     invalidate();
   }
+  images.setPage(initial.elements);
   loadIcons(initial);
   schedule();
   return {
@@ -373,6 +377,10 @@ export function mountCanvas(
     setView,
     focus,
     load,
+    retryImages() {
+      images.retryFailed();
+      invalidate();
+    },
     patch(changed, removed) {
       const shapes = new Map(index.byId);
       for (const id of removed) shapes.delete(id);

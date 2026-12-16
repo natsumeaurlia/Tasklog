@@ -84,11 +84,11 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         !detail.diagram.archived_at &&
         detail.capabilities.can_edit &&
         revision?.preview_pending &&
-        revision.room_seq === null
+        (!options.edit || detail.diagram.write_mode === 'single' || revision.room_seq === null)
       ) {
         const generate = async () => {
           const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');
-          await finishRevisionPreview(id, revision.rev, null, signal);
+          await finishRevisionPreview(id, revision.rev, revision.room_seq ?? null, signal);
           if (!options.edit && stillHere()) detail = await readDiagram(id, atRevision);
         };
         const rendered = generate().catch(() => {
@@ -1318,8 +1318,8 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       const roomId = info.id;
       let previewJob: Promise<void> = Promise.resolve();
       let newestRequested = 0;
-      function queueRoomPreview(rev: number, throughSeq: number) {
-        if (rev <= newestRequested || !stillHere()) return;
+      function queueRoomPreview(rev: number, throughSeq: number, attempt = 0) {
+        if (rev < newestRequested || (rev === newestRequested && !attempt) || !stillHere()) return;
         newestRequested = rev;
         previewJob = previewJob
           .then(async () => {
@@ -1329,8 +1329,14 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
           })
           .catch((e: unknown) => {
             if (!stillHere()) return;
-            if (newestRequested === rev) newestRequested = 0;
-            console.error('保存版の表示用画像を生成できません', e);
+            if (newestRequested !== rev) return;
+            if (attempt < 2) {
+              const retry = window.setTimeout(() => queueRoomPreview(rev, throughSeq, attempt + 1), 1000 * (attempt + 1));
+              signal.addEventListener('abort', () => clearTimeout(retry), { once: true });
+            } else {
+              newestRequested = 0;
+              console.error('保存版の表示用画像を生成できません', e);
+            }
           });
       }
       const { connectRoom } = await import('../diagrams/sync.ts');
@@ -1362,6 +1368,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         },
         onCheckpoint: (rev, throughSeq, renderPreview) => {
           base = Math.max(base, rev);
+          editor.retryImages();
           if (renderPreview) queueRoomPreview(rev, throughSeq);
         },
         onPresence: (presence) => editor.updatePresence(presence),

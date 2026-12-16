@@ -207,6 +207,23 @@ describe('diagram templates', () => {
 });
 
 describe('diagram editor input', () => {
+  it('follows successive remote label edits until the local user starts typing', async () => {
+    await withDom(({ document, KeyboardEvent }, changes, editor) => {
+      const stage = document.querySelector('.tld-stage')!;
+      stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      const field = document.querySelector('textarea.tld-edit')!;
+      const remote = editor.getScene();
+      for (const text of ['先の変更', '続きの変更']) {
+        const shape = remote.pages[0].elements[0];
+        if ('text' in shape) shape.text = text;
+        editor.applyRemote(remote);
+        assert.equal(field.value, text);
+      }
+      field.blur();
+      assert.equal(changes.length, 0);
+      assert.deepEqual(editor.getScene(), remote);
+    });
+  });
   it('preserves the zoom label node when a gesture does not change the displayed percentage', async () => {
     await withDom(({ document, WheelEvent }, changes) => {
       const stage = document.querySelector('.tld-stage')!;

@@ -313,6 +313,8 @@ function renderResetPasswordScreen() {
 }
 
 async function signOut() {
+  disposeDiagrams?.();
+  disposeDiagrams = undefined;
   await api('/api/auth/logout', { method: 'POST' });
   state.canUpdate = false;
   state.user = null;

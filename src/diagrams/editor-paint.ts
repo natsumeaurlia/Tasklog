@@ -1,4 +1,4 @@
-import { linkLabel } from '../../spec/diagrams/geometry.ts';
+import { angle, linkLabel } from '../../spec/diagrams/geometry.ts';
 import { DEFAULT_STYLE } from '../../spec/diagrams/scene.ts';
 import type { Box, Point, Shape, Style } from '../../spec/diagrams/scene.ts';
 import { center, iconBoxes, PageIndex } from './editor-geometry.ts';
@@ -40,6 +40,20 @@ export async function readImage(blob: Blob, maxSize = 2048) {
 // including in-flight work that finishes after the old page has been released.
 export function imagePool(load: ImageLoader | undefined, invalidate: () => void, error: (message: string) => void) {
   const cache = new Map<string, { bitmap?: ImageBitmap; size: number; pending: boolean; failed?: boolean }>();
+  // Divide a 16-megapixel budget across the page. Evicting visible images on
+  // every repaint would otherwise cause a fetch/decode loop on a dense canvas.
+  let maxSize = 2048;
+  function setPage(elements: Shape[]) {
+    const ids = new Set<string>();
+    for (const item of elements) if (item.kind === 'image') ids.add(item.assetId);
+    maxSize = Math.min(2048, Math.floor(Math.sqrt((16 * 1024 * 1024) / Math.max(1, ids.size))));
+    for (const [id, entry] of cache) {
+      if (!ids.has(id) || entry.size > maxSize) {
+        entry.bitmap?.close();
+        cache.delete(id);
+      }
+    }
+  }
   const queue: (() => Promise<void>)[] = [];
   let active = 0;
   function pump() {
@@ -59,8 +73,10 @@ export function imagePool(load: ImageLoader | undefined, invalidate: () => void,
       entry = { size: 0, pending: false };
       cache.set(id, entry);
     }
-    const size = Math.min(2048, Math.max(128, 2 ** Math.ceil(Math.log2(desired))));
-    if (entry.pending || entry.failed || entry.size >= size) return entry.bitmap;
+    const size = Math.min(maxSize, Math.max(128, 2 ** Math.ceil(Math.log2(desired))));
+    if (entry.pending || entry.failed || entry.size >= size) {
+      return entry.bitmap;
+    }
     entry.pending = true;
     const current = entry;
     queue.push(async () => {
@@ -74,6 +90,10 @@ export function imagePool(load: ImageLoader | undefined, invalidate: () => void,
         current.bitmap?.close();
         current.bitmap = image;
         current.size = size;
+        if (size > maxSize) {
+          image.close();
+          cache.delete(id);
+        }
         invalidate();
       } catch (cause) {
         if (cache.get(id) === current) {
@@ -90,6 +110,10 @@ export function imagePool(load: ImageLoader | undefined, invalidate: () => void,
 
   return {
     get,
+    setPage,
+    retryFailed() {
+      for (const entry of cache.values()) entry.failed = false;
+    },
     clear() {
       queue.length = 0;
       for (const entry of cache.values()) entry.bitmap?.close();
@@ -193,7 +217,8 @@ export function paint(ctx: Context, shape: Shape, path?: Point[], image?: ImageB
     const [cx, cy] = center(shape.box);
     if (shape.rotation) {
       ctx.translate(cx, cy);
-      ctx.rotate((shape.rotation * Math.PI) / 180);
+      const [cos, sin] = angle(shape.rotation);
+      ctx.rotate(Math.atan2(sin, cos));
       ctx.translate(-cx, -cy);
     }
     if (shape.kind === 'image') {

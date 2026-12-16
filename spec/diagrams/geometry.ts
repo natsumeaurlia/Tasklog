@@ -46,7 +46,7 @@ export function connectorIndex(page: Page): Map<string, Set<string>> {
   return links;
 }
 
-function angle(degrees = 0): Point {
+export function angle(degrees = 0): Point {
   const radians = ((degrees % 360) * Math.PI) / 180;
   const s = Math.sin(radians);
   const c = Math.cos(radians);
@@ -221,7 +221,13 @@ export function routeConnector(connector: Connector, source: Sources, avoidObsta
   if (!avoidObstacles || connector.via.length > 64) return fallback();
   const obstacles: Obstacle[] = [];
   for (const shape of byId.values()) {
-    if (!('box' in shape) || shape.hidden || shape.kind === 'group' || shape.kind === 'frame') continue;
+    let hidden = shape.hidden;
+    let parent = shape.parentId ? byId.get(shape.parentId) : undefined;
+    while (!hidden && parent) {
+      hidden = parent.hidden;
+      parent = parent.parentId ? byId.get(parent.parentId) : undefined;
+    }
+    if (!('box' in shape) || hidden || shape.kind === 'group' || shape.kind === 'frame') continue;
     obstacles.push(obstacle(shape));
     if (obstacles.length > 48) return fallback();
   }
@@ -318,6 +324,7 @@ export function shapeBounds(shape: Shape, source?: Sources): Box {
 export class GeometryGrid {
   private readonly cells = new Map<string, number[]>();
   private readonly overflow: number[] = [];
+  private readonly indexed = new Set<number>();
 
   private keys([x, y, w, h]: Box, limit = 256) {
     const x1 = Math.floor(x / 384),
@@ -331,6 +338,7 @@ export class GeometryGrid {
   }
 
   add(box: Box, index: number) {
+    this.indexed.add(index);
     const keys = this.keys(box);
     if (!keys) this.overflow.push(index);
     else
@@ -342,9 +350,12 @@ export class GeometryGrid {
   }
 
   /** Route searches can stop on a dense tile without sorting every shape first. */
-  *candidates(box: Box, all: Shape[]) {
+  *candidates(box: Box, _all: Shape[]) {
     const keys = this.keys(box);
-    if (!keys) yield* all.keys();
+    // A wide corridor must not turn into a full-page scan.  `add` is only
+    // called for routable obstacles, so the indexed set is the complete
+    // candidate universe even when the query spans too many cells.
+    if (!keys) yield* [...this.indexed].sort((a, b) => a - b);
     else yield* this.indices(keys);
   }
 
