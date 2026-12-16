@@ -17,8 +17,8 @@ export const GET = defineHandler(async (c) => {
        JOIN projects p ON p.id = i.project_id
        LEFT JOIN statuses st ON st.id = i.status_id
        WHERE ${ASSIGNED_TO_USER}
-         AND COALESCE(st.is_closed, 0) = 0 AND i.due_date != '' AND ${visible.sql} ${ids}
-       ORDER BY i.due_date ASC`,
+         AND COALESCE(st.is_closed, 0) = 0 AND i.due_date != '' AND ${visible.sql} ${ids}`,
+    pageOrder: 'i.due_date ASC, i.issue_key ASC',
     candidates: assignmentCandidates(user),
     params: [user.id, user.id, ...visible.params],
     limit: 100,

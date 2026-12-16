@@ -20,6 +20,7 @@ type GanttIssue = Pick<
   IssueRow,
   | 'id'
   | 'project_id'
+  | 'key_id'
   | 'issue_key'
   | 'parent_issue_id'
   | 'summary'
@@ -141,7 +142,7 @@ export const GET = defineHandler(async (c) => {
     where.push('COALESCE(st.is_closed, 0) = 0');
   }
 
-  const columns = `i.id, i.project_id, i.issue_key, i.parent_issue_id, i.summary, i.start_date, i.due_date, i.start_time, i.due_time,
+  const columns = `i.id, i.project_id, i.key_id, i.issue_key, i.parent_issue_id, i.summary, i.start_date, i.due_date, i.start_time, i.due_time,
               i.estimated_hours, i.actual_hours, i.priority_id,
               p.project_key, p.name as project_name, p.icon_color as project_color,
               st.id as status_id, st.name as status_name, st.color as status_color, st.is_closed,
@@ -163,10 +164,11 @@ export const GET = defineHandler(async (c) => {
       select: (ids) => {
         const from = ids ? FROM_ISSUES : FROM_PROJECTS;
         return `SELECT ${orderBy ? columns : 'COUNT(*) AS c'} ${from} ${orderBy ? joins : countJoins}
-          WHERE ${where.join(' AND ')} ${ids} AND ${condition} ${orderBy ? 'ORDER BY ' + orderBy : ''}`;
+          WHERE ${where.join(' AND ')} ${ids} AND ${condition}`;
       },
       params,
       candidates,
+      pageOrder: orderBy,
       limit,
     });
     return env.DB.prepare(query.sql).bind(...query.params);
@@ -174,10 +176,10 @@ export const GET = defineHandler(async (c) => {
   const stmts: D1PreparedStatement[] = [
     selectBars(
       dated,
-      'p.id ASC, COALESCE(i.parent_issue_id, i.id) ASC, CASE WHEN i.parent_issue_id IS NULL THEN 0 ELSE 1 END ASC, i.key_id ASC',
+      'i.project_id ASC, COALESCE(i.parent_issue_id, i.id) ASC, CASE WHEN i.parent_issue_id IS NULL THEN 0 ELSE 1 END ASC, i.key_id ASC',
       MAX_BARS + 1
     ),
-    selectBars(`NOT ${dated}`, 'p.id ASC, i.key_id ASC', MAX_UNDATED),
+    selectBars(`NOT ${dated}`, 'i.project_id ASC, i.key_id ASC', MAX_UNDATED),
     selectBars(`NOT ${dated}`),
   ];
   if (projectKeys.length > 0) {
@@ -200,7 +202,7 @@ export const GET = defineHandler(async (c) => {
   const allShown = [...datedIssues, ...undatedIssues];
   const childCountMap = new Map<number, number>();
   let items: GanttChecklistItem[] = [];
-  let hydratedAll: Omit<HydratedIssue<GanttIssue>, 'assignee_handle'>[] = [];
+  let hydratedAll: Omit<HydratedIssue<GanttIssue>, 'assignee_handle' | 'key_id'>[] = [];
   if (allShown.length > 0) {
     const allShownIdsJson = JSON.stringify(allShown.map((i) => i.id));
     const includeItems = withItems && datedIssues.length > 0;
@@ -217,7 +219,7 @@ export const GET = defineHandler(async (c) => {
     if (includeItems) items = itemRes.results as GanttChecklistItem[];
     for (const issue of allShown) issue.child_count = childCountMap.get(issue.id) ?? 0;
     hydratedAll = (await applyPeopleHydration(env.DB, allShown, [roleRes, ballRes, null])).map(
-      ({ assignee_handle: _handle, ...rest }) => rest
+      ({ assignee_handle: _handle, key_id: _sort, ...rest }) => rest
     );
   }
   const hydratedDated = hydratedAll.slice(0, datedIssues.length);

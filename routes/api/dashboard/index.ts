@@ -160,7 +160,7 @@ export const GET = defineHandler(async (c) => {
   }
 
   const mine = selectIssueRows({
-    select: (ids) => `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time,
+    select: (ids) => `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time, i.updated_at,
               i.due_time, i.assignee_id, i.category_id,
               ${CATEGORIES_JSON_COLUMN},
               p.project_key, p.name as project_name,
@@ -169,8 +169,8 @@ export const GET = defineHandler(async (c) => {
        ${myFilter === 'assigned' && !ids ? FROM_PROJECTS : myFrom + ' JOIN projects p ON p.id=i.project_id'}
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
-       WHERE ${issueWhere.join(' AND ')} ${ids}
-       ORDER BY CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC`,
+       WHERE ${issueWhere.join(' AND ')} ${ids}`,
+    pageOrder: `CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC, i.id DESC`,
     params: issueParams,
     candidates: myFilter === 'assigned' ? candidates : undefined,
     limit: 50,
@@ -243,7 +243,11 @@ export const GET = defineHandler(async (c) => {
             ? createdCnt
             : watchingCnt;
 
-  const myIssues = await hydrateIssuesWithPeople(env.DB, myIssuesRes.results as MyIssueItem[]);
+  const page = myIssuesRes.results as (MyIssueItem & { updated_at: string })[];
+  const myIssues = await hydrateIssuesWithPeople(
+    env.DB,
+    page.map(({ updated_at: _sort, ...issue }) => issue)
+  );
   const reviewCount = reviewingCnt.c || 0;
   const ballCount = ballHolderCnt.c || 0;
 

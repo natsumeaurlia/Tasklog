@@ -7,6 +7,7 @@ import { ASSIGNED_ISSUE_IDS } from '../../server/issue-selection.ts';
 import { hashPassword, sha256Hex, verifyHmacSha256 } from '../../server/auth.ts';
 import type { Env } from '../../server/types.ts';
 import * as bootstrapRoute from '../../routes/api/bootstrap.ts';
+import * as calendarRoute from '../../routes/api/dashboard/calendar.ics.ts';
 import * as dashboardRoute from '../../routes/api/dashboard/index.ts';
 import * as projectsRoute from '../../routes/api/projects/index.ts';
 import * as homeRoute from '../../routes/api/projects/[key]/home.ts';
@@ -96,6 +97,50 @@ describe('D1 query optimization & index plans', () => {
       [1, 520, 520],
       [3, 0, 0],
     ]);
+  });
+
+  it('returns ordered dashboard, calendar and gantt pages on both sides of the assignment probe', async () => {
+    const { DB, sqlite } = createMemoryDb();
+    sqlite.exec(`
+      INSERT INTO users(id, user_id, email, name, password_hash, role) VALUES (1,'owner','a@example.invalid','A','h','admin');
+      INSERT INTO projects(id, project_key, name) VALUES (1,'ONE','One');
+      INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by,due_date,due_time) VALUES
+        (1,1,3,'ONE-3','C',1,1,'2026-05-02',''),
+        (2,1,1,'ONE-1','A',1,1,'2026-05-01','14:00'),
+        (3,1,2,'ONE-2','B',1,1,'2026-05-01','09:00');
+      UPDATE issues SET parent_issue_id=3 WHERE id=2;
+      PRAGMA reverse_unordered_selects=ON;
+    `);
+    const app = createRouteApp({ DB } as unknown as Env, {
+      '/api/dashboard': dashboardRoute,
+      '/api/dashboard/calendar.ics': calendarRoute,
+      '/api/gantt': ganttRoute,
+    });
+    const headers = { 'X-API-Key': issueApiKey(sqlite, 1) };
+    async function verify() {
+      const dash = await app.request('/api/dashboard?myFilter=assigned', { headers });
+      assert.equal(dash.status, 200);
+      assert.deepEqual(
+        dash.data.myIssues.slice(0, 3).map((row: { id: number }) => row.id),
+        [3, 2, 1]
+      );
+      assert.ok(!('updated_at' in dash.data.myIssues[0]));
+      const cal = await app.request('/api/dashboard/calendar.ics', { headers });
+      assert.equal(cal.status, 200);
+      assert.match(cal.data, /UID:ONE-1@.*UID:ONE-2@.*UID:ONE-3@/s);
+      const bars = await app.request('/api/gantt?assigneeId=me', { headers });
+      assert.equal(bars.status, 200);
+      assert.deepEqual(
+        bars.data.issues.map((row: { id: number }) => row.id),
+        [1, 3, 2]
+      );
+      assert.ok(!('key_id' in bars.data.issues[0]));
+    }
+    await verify();
+    sqlite.exec(`WITH RECURSIVE seq(n) AS (VALUES(4) UNION ALL SELECT n+1 FROM seq WHERE n<510)
+      INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by)
+        SELECT n,1,n,'ONE-'||n,'Task '||n,1,1 FROM seq;`);
+    await verify();
   });
 
   it('uses composite/covering/expression indexes instead of full scans or temp B-trees', () => {

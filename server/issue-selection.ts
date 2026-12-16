@@ -45,26 +45,32 @@ export function selectIssueRows({
   candidates,
   limit,
   offset = 0,
+  pageOrder,
 }: {
   select: (restriction: string) => string;
   params: IssueQuery['params'];
   candidates?: IssueQuery;
   limit?: number;
   offset?: number;
+  /** SQL over projected columns of i. Omit for aggregates and ID sets sorted by a caller's outer query. */
+  pageOrder?: string;
 }): IssueQuery {
+  const order = pageOrder ? ' ORDER BY ' + pageOrder : '';
   // Both plans and the probe must fit in D1's 100-parameter budget.
   if (!candidates || 2 * (params.length + candidates.params.length + 2) > 100) {
-    const sql = select('');
+    const sql = select('') + order;
     return limit === undefined ? { sql, params } : { sql: sql + ' LIMIT ? OFFSET ?', params: [...params, limit, offset] };
   }
   const branch = (small: boolean) => `SELECT * FROM (
-    ${select(small ? `AND i.id IN (${candidates.sql})` : '')}
+    ${select(small ? `AND i.id IN (${candidates.sql})` : '')}${order}
     LIMIT CASE WHEN (SELECT fits FROM probe) = ${small ? 1 : 0} THEN ? ELSE 0 END OFFSET ?
   )`;
   const page = [limit ?? 1, offset];
+  // UNION ALL does not promise the order of its inputs. Reorder only the bounded result page.
+  const union = `${branch(true)} UNION ALL ${branch(false)}`;
   return {
     sql: `WITH probe(fits) AS MATERIALIZED (SELECT NOT EXISTS (${candidates.sql} LIMIT 1 OFFSET ${CANDIDATE_LIMIT}))
-           ${branch(true)} UNION ALL ${branch(false)}`,
+           ${order ? `SELECT * FROM (${union}) i${order}` : union}`,
     params: [...candidates.params, ...params, ...candidates.params, ...page, ...params, ...page],
   };
 }
