@@ -4,8 +4,8 @@ import { apiContext, apiNotFound, digitsParam, rawParam } from '#server/context.
 import { json, error, extractIssueKeys, safeJsonParse } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
 import { featureDisabled, requireProject } from '#server/projects.ts';
-import { githubEvents, githubRepos, spaceSettings } from '#server/schema.ts';
-import type { Env, GithubRepoRow } from '#server/types.ts';
+import { githubEvents, githubRepos } from '#server/schema.ts';
+import { githubFetch, resolveToken } from '#server/github.ts';
 
 interface GithubPullItem {
   number?: number;
@@ -29,54 +29,8 @@ interface GithubCommitItem {
   author?: { login?: string; avatar_url?: string } | null;
 }
 
-type GithubResult = { ok: false; status: number; error: string } | { ok: true; status: number; data: unknown };
-
 const RESOURCES = ['pulls', 'commits', 'branches', 'tags', 'contents'];
 const GITHUB_API = 'https://api.github.com';
-const MAX_REDIRECTS = 3;
-
-async function githubFetch(path: string, token: string): Promise<GithubResult> {
-  const headers: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'Tasklog-Worker/1.0',
-    'X-GitHub-Api-Version': '2022-11-28',
-  };
-  if (token) headers.Authorization = `Bearer ${token}`;
-  // GitHub answers for a renamed repository with a redirect to its address by id. The token follows a redirect only
-  // inside the GitHub API, so no other host ever receives it.
-  let target = new URL(`${GITHUB_API}${path}`);
-  for (let hop = 0; ; hop++) {
-    const res = await fetch(target, { headers, redirect: 'manual' });
-    const location = res.status >= 300 && res.status < 400 ? res.headers.get('Location') : null;
-    if (location) {
-      const next = new URL(location, target);
-      if (next.origin !== GITHUB_API || hop === MAX_REDIRECTS) {
-        return { ok: false, status: res.status, error: 'GitHub API の外へのリダイレクトには従いません' };
-      }
-      target = next;
-      continue;
-    }
-    if (!res.ok) {
-      const text = await res.text();
-      return { ok: false, status: res.status, error: text.slice(0, 300) };
-    }
-    return { ok: true, status: res.status, data: await res.json() };
-  }
-}
-
-async function resolveToken(env: Env, repoRow: GithubRepoRow): Promise<string> {
-  if (repoRow.access_token) return repoRow.access_token;
-  // The space-wide token reads every repository its owner can. A project administrator can link any repository by name,
-  // so only a link a space administrator made gets it.
-  if (!repoRow.space_credentials) return '';
-  const space = await orm(env.DB)
-    .select({ github_default_token: spaceSettings.github_default_token })
-    .from(spaceSettings)
-    .where(eq(spaceSettings.id, 1))
-    .get();
-  if (space?.github_default_token) return space.github_default_token;
-  return env.GITHUB_TOKEN || '';
-}
 
 // Live GitHub API proxy for a connected repo: /repos/:id/(pulls|commits|branches|tags|contents).
 // Sign-in and the project are checked before the path, so an unknown resource answers 401 or the project 404 first.

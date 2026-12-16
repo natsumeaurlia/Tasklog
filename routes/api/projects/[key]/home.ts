@@ -1,5 +1,6 @@
 import { and, count, eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { dailyRemaining, type Log } from '#server/burndown.ts';
 import { apiContext } from '#server/context.ts';
 import { buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
@@ -7,9 +8,9 @@ import { diagramsEnabled } from '#server/diagrams/access.ts';
 import { publicCropIds } from '#server/diagrams/public-crop.ts';
 import { json, safeJsonParse } from '#server/http.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { isGuestRole, requireProject } from '#server/projects.ts';
+import { hidesInternal, isGuestRole, requireProject } from '#server/projects.ts';
 import { issueCategories, issues } from '#server/schema.ts';
-import type { CategoryRow, MilestoneRow, ProjectMemberRow, StatusRow, UserRow } from '#server/types.ts';
+import type { CategoryRow, MilestoneRow, ProjectMemberRow, ProjectRow, StatusRow, UserRow } from '#server/types.ts';
 
 type StatusStat = Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'> & { count: number };
 type MilestoneStat = Pick<MilestoneRow, 'id' | 'name' | 'start_date' | 'release_due_date'> & {
@@ -28,105 +29,55 @@ type Burndown = {
   series: { date: string; remaining: number }[];
 };
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-// A start date imported or stored before dates were checked can lie any number of years back.
-const MAX_BURNDOWN_DAYS = 730;
-
-/**
- * The burndown of the milestone in progress: the first one with a start and a release date that is not over,
- * or else the last one that ended. An issue counts from the day it was added until the day a status change
- * closed it; an issue without status changes stays in the state it has now.
- */
+/** Prefer an active milestone with open work, then the next dated plan or the last one that ended. */
 async function buildBurndown(
   db: D1Database,
   statuses: Pick<StatusRow, 'id' | 'name' | 'color' | 'is_closed'>[],
   milestones: MilestoneStat[],
-  guest: boolean
-): Promise<Burndown | null> {
+  guest: boolean,
+  releaseProject?: Pick<ProjectRow, 'id' | 'git_enabled'>
+): Promise<{ burndown: Burndown | null; releases?: unknown[] }> {
   const today = new Date().toISOString().slice(0, 10);
   const dated = milestones.filter((m) => m.start_date && m.release_due_date && m.start_date <= m.release_due_date);
-  const milestone = dated.find((m) => m.release_due_date! >= today) ?? dated.at(-1);
-  if (!milestone || Number(milestone.total_count) === 0) return null;
-
-  const { results: issues } = await db
-    .prepare(
-      'SELECT i.id, i.created_at, COALESCE(s.is_closed, 0) AS is_closed FROM issues i LEFT JOIN statuses s ON s.id = i.status_id WHERE i.milestone_id = ?'
-    )
-    .bind(milestone.id)
-    .all<{ id: number; created_at: string; is_closed: number }>();
-  if (issues.length === 0) return null;
-
-  const closedById = new Map(statuses.map((st) => [st.id, st.is_closed === 1]));
-  const closedByName = new Map(statuses.map((st) => [st.name, st.is_closed === 1]));
-  const isClosedEntry = (id: unknown, name: unknown): boolean =>
-    typeof id === 'number' && closedById.has(id) ? closedById.get(id)! : (closedByName.get(String(name)) ?? false);
-  const { results: logs } = await db
-    .prepare(
-      `SELECT issue_id, created_at, change_log_json FROM issue_comments
-       WHERE issue_id IN (SELECT value FROM json_each(?)) AND change_log_json LIKE '%"status_id"%' ${guest ? 'AND is_internal = 0' : ''}
-       ORDER BY created_at ASC, id ASC`
-    )
-    .bind(JSON.stringify(issues.map((i) => i.id)))
-    .all<{ issue_id: number; created_at: string; change_log_json: string }>();
-
-  // Each issue's closed state over time: the state before its first status change, then the state after each one.
-  const timelines = new Map<number, { initiallyClosed: boolean; changes: { day: string; closed: boolean }[] }>();
-  for (const issue of issues) timelines.set(issue.id, { initiallyClosed: issue.is_closed === 1, changes: [] });
-  for (const log of logs) {
-    const timeline = timelines.get(log.issue_id);
-    const entry = (
-      safeJsonParse(log.change_log_json, []) as {
-        field?: string;
-        old?: unknown;
-        new?: unknown;
-        old_id?: unknown;
-        new_id?: unknown;
-      }[]
-    ).find((e) => e.field === 'status_id');
-    if (!timeline || !entry) continue;
-    if (timeline.changes.length === 0) timeline.initiallyClosed = isClosedEntry(entry.old_id, entry.old);
-    timeline.changes.push({ day: log.created_at.slice(0, 10), closed: isClosedEntry(entry.new_id, entry.new) });
-  }
-
-  const last = milestone.release_due_date! < today ? milestone.release_due_date! : today;
-  const end = Date.parse(last);
-  const days: string[] = [];
-  for (let t = Math.max(Date.parse(milestone.start_date!), end - MAX_BURNDOWN_DAYS * DAY_MS); t <= end; t += DAY_MS) {
-    days.push(new Date(t).toISOString().slice(0, 10));
-  }
-  // Every check compares the days as strings, and a day past year 9999 or before year 0 is out of string order.
-  const sorted = days.toSorted();
-  const dayIndex = (day: string) => {
-    let [lo, hi] = [0, sorted.length];
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (sorted[mid] < day) lo = mid + 1;
-      else hi = mid;
-    }
-    return lo;
-  };
-  const delta = Array.from({ length: sorted.length + 1 }, () => 0);
-  for (const issue of issues) {
-    const created = dayIndex(issue.created_at.slice(0, 10));
-    const { initiallyClosed, changes } = timelines.get(issue.id)!;
-    // A day takes the state of the last listed change made by then, so a change holds until a later-listed one applies.
-    let until = sorted.length;
-    for (const change of [{ day: '', closed: initiallyClosed }, ...changes].reverse()) {
-      const from = Math.max(dayIndex(change.day), created);
-      if (!change.closed && from < until) {
-        delta[from]++;
-        delta[until]--;
-      }
-      until = Math.min(until, from);
-    }
-  }
-  let remaining = 0;
-  const remainingOn = new Map(sorted.map((day, index) => [day, (remaining += delta[index])]));
-  const series = days.map((date) => ({ date, remaining: remainingOn.get(date)! }));
-
+  const milestone =
+    dated.find((m) => m.start_date! <= today && m.release_due_date! >= today && m.total_count > Number(m.closed_count)) ??
+    dated.find((m) => m.release_due_date! >= today && m.total_count > 0) ??
+    dated.at(-1);
+  if (!milestone) return { burndown: null };
+  const [items, history, markers] = await db.batch([
+    db
+      .prepare(
+        `SELECT i.id,i.created_at,COALESCE(s.is_closed,0) AS is_closed FROM issues i
+      LEFT JOIN statuses s ON s.id=i.status_id WHERE i.milestone_id=?`
+      )
+      .bind(milestone.id),
+    db
+      .prepare(
+        `SELECT issue_id,created_at,change_log_json FROM issue_comments
+      WHERE issue_id IN (SELECT id FROM issues WHERE milestone_id=?) AND instr(change_log_json,'"status_id"')>0
+      ${guest ? 'AND is_internal=0' : ''} ORDER BY created_at,id`
+      )
+      .bind(milestone.id),
+    ...(releaseProject
+      ? [
+          db
+            .prepare(
+              `SELECT id,tag,published_at,milestone_id,json_array_length(snapshot_json,'$.open') AS remaining
+      FROM project_releases WHERE milestone_id=? AND project_id=? AND (? OR repo_id IS NULL)
+      ORDER BY published_at DESC,id DESC LIMIT 50`
+            )
+            .bind(milestone.id, releaseProject.id, Number(Boolean(releaseProject.git_enabled))),
+        ]
+      : []),
+  ]);
+  const releases = releaseProject ? { releases: markers.results } : {};
+  const issues = items.results as { id: number; created_at: string; is_closed: number }[];
+  if (!issues.length) return { burndown: null, ...releases };
+  const logs = history.results as Log[];
+  const series = dailyRemaining(milestone, today, statuses, issues, logs);
   const total = issues.length;
   const closed = issues.filter((i) => i.is_closed === 1).length;
-  return { milestone, total, remaining: total - closed, closed, series };
+  return { burndown: { milestone, total, remaining: total - closed, closed, series }, ...releases };
 }
 
 // Project Home summary
@@ -135,6 +86,7 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, project, role } = await requireProject(c);
   if (denied) return denied;
   const guest = isGuestRole(user, role);
+  const showReleases = !user.link && !hidesInternal(user, role) && project.chart_enabled;
   const guestActJoin = guest
     ? 'LEFT JOIN issue_comments cm_vis ON cm_vis.id = a.comment_id LEFT JOIN wikis w_vis ON w_vis.id = a.wiki_id'
     : '';
@@ -253,7 +205,11 @@ export const GET = defineHandler(async (c) => {
     return { ...cat, total_count: counts?.total || 0, closed_count: counts?.closed || 0 };
   });
 
-  const burndown = project.chart_enabled ? await buildBurndown(env.DB, rawStatuses, msList, guest) : null;
+  const selected = url.searchParams.get('milestoneId');
+  const scope = selected ? msList.filter((m) => m.id === Number(selected)) : msList;
+  const chart = project.chart_enabled
+    ? await buildBurndown(env.DB, rawStatuses, scope, guest, showReleases ? project : undefined)
+    : { burndown: null };
 
   return json({
     project,
@@ -265,7 +221,7 @@ export const GET = defineHandler(async (c) => {
     ...(user.link && diagramsEnabled(env)
       ? { diagram_crops: await publicCropIds(env.DB, { kind: 'project', id: user.link.id, projectId: project.id }) }
       : {}),
-    burndown,
+    ...chart,
     activities: (activitiesRes.results as ActivityFeedRow[]).map((a) => ({
       ...a,
       content: safeJsonParse(a.content_json, {}),

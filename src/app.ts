@@ -544,6 +544,9 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         ...(proj.files_enabled !== 0
           ? [{ id: 'files', label: 'ファイル', icon: ICONS.files, href: `/projects/${proj.project_key}/files` }]
           : []),
+        ...(!state.user?.link && state.user?.role !== 'guest' && proj.my_role !== 'guest'
+          ? [{ id: 'releases', label: 'リリース', icon: ICONS.package, href: `/projects/${proj.project_key}/releases` }]
+          : []),
         ...(proj.git_enabled !== 0 ? [{ id: 'git', label: 'Git', icon: ICONS.git, href: `/projects/${proj.project_key}/git` }] : []),
         ...(canManageProject(proj)
           ? [{ id: 'settings', label: 'プロジェクト設定', icon: ICONS.settings, href: `/projects/${proj.project_key}/settings` }]
@@ -578,7 +581,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           <a href="/" data-nav="/" class="space-logo-btn" title="${esc(state.space?.space_name || 'Tasklog')} ダッシュボード">
             <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="currentColor" /><path d="M8 7h16v4.5h-5.75V25h-4.5V11.5H8z" fill="#fff" /></svg>
           </a>
-          ${diagramsEnabled && !state.user?.link ? `<button type="button" class="icon-btn" id="compact-nav-toggle" aria-expanded="false" aria-label="ナビゲーションを開閉">${ICONS.menu}</button>` : ''}
+          ${(diagramsEnabled || activeSidebar === 'releases') && !state.user?.link ? `<button type="button" class="icon-btn" id="compact-nav-toggle" aria-expanded="false" aria-label="ナビゲーションを開閉">${ICONS.menu}</button>` : ''}
           <a href="/" data-nav="/" class="topbar-nav-item ${location.pathname === '/' ? 'active' : ''}">ダッシュボード</a>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-projects-btn">プロジェクト</button></div>
           ${diagramsEnabled && !state.user?.link ? `<a href="/diagrams" data-nav="/diagrams" class="topbar-nav-item nav-diagrams" ${/^\/(?:projects\/[^/]+\/)?diagrams(?:\/|$)/.test(location.pathname) ? 'aria-current="page"' : ''}>${ICONS.diagram}作図ボード</a>` : ''}
@@ -1410,6 +1413,7 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
   docs: async (c, k) => (await import('./views/documents.ts')).renderDocuments(c, k),
   wiki: async (c, k) => (await import('./views/wiki.ts')).renderWiki(c, k),
   files: async (c, k) => (await import('./views/files.ts')).renderFiles(c, k),
+  releases: async (c, k) => (await import('./views/releases.ts')).renderReleases(c, k),
   git: async (c, k) => (await import('./views/git.ts')).renderGit(c, k),
 };
 
@@ -1677,6 +1681,7 @@ async function route() {
         wiki: 'wiki',
         files: 'files',
         git: 'git',
+        releases: 'releases',
         settings: 'settings',
       };
       const content = buildShell(meta, sidebarMap[section] || 'home', { flush: section === 'settings' });

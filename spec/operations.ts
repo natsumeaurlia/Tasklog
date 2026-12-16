@@ -883,9 +883,47 @@ const SECTIONS = [
     }),
     pj('DELETE', 'projects.delete', '', 'プロジェクトを、課題や Wiki ごと削除する', { cli: 'project delete' }),
     pj('GET', 'projects.home', '/home', 'プロジェクトホーム（状態別の件数、マイルストーンの進捗、バーンダウン、最近の更新）を取得する', {
-      query: { activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }) },
+      query: {
+        milestoneId: int('バーンダウンを表示するマイルストーンのID', { arg: 'milestone_id' }),
+        activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }),
+      },
       cli: 'project home',
       tool: 'get_project_home',
+    }),
+    pj('GET', 'releases.list', '/releases', '公開日時の新しい順にリリースを50件取得する', {
+      query: { offset: int('先頭から読み飛ばす件数') },
+      cli: 'release list',
+      tool: 'list_releases',
+      list: ls('releases', 'id', 'tag', 'published_at', 'milestone_name', 'remaining', 'total'),
+    }),
+    pj('GET', 'releases.get', '/releases/{release}', 'リリースの収録課題・PRと、公開時のバーンダウンを取得する', {
+      params: { project, release: reqStr('リリースのID') },
+      cli: 'release view',
+      tool: 'get_release',
+    }),
+    pj('POST', 'releases.create', '/releases', '手動でリリースを記録するか、GitHub の正式版をタグで取り込む', {
+      description:
+        'プロジェクト管理者用。リポジトリを指定すると公開日時・ノート・収録課題は GitHub から取り込む。課題の状態や予定は変更しない。',
+      body: {
+        tag: reqStr('タグ名（例: v3.3.1）'),
+        repo_id: int('連携済み GitHub リポジトリのID'),
+        milestone_id: int('マイルストーンのID。省略時はタグから自動選択、0 は紐付けなし'),
+        published_at: str('手動登録の公開日時（タイムゾーン付き ISO 8601）。省略時は現在'),
+        issue_keys: str('手動登録の課題キー（カンマ区切り）'),
+        notes: str('手動登録のリリースノート（8000文字まで）'),
+      },
+      cli: 'release add',
+      tool: 'create_release',
+    }),
+    pj('PATCH', 'releases.update', '/releases/{release}', 'リリースに紐付けるマイルストーンを変更する（管理者用）', {
+      params: { project, release: reqStr('リリースのID') },
+      body: { milestone_id: reqInt('マイルストーンのID。0 で紐付けを解除') },
+      cli: 'release edit',
+      tool: 'update_release',
+    }),
+    pj('DELETE', 'releases.delete', '/releases/{release}', 'リリースの記録だけを Tasklog から削除する（管理者用）', {
+      params: { project, release: reqStr('リリースのID') },
+      cli: 'release delete',
     }),
     pj('POST', 'projects.pin', '/pin', 'プロジェクトのピン留めを切り替える'),
     pj('GET', 'projects.shares.list', '/shares', 'プロジェクトの共有リンクの一覧を取得する', {

@@ -7,6 +7,7 @@ import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
 import type { ChangeLogEntry } from '#server/issues.ts';
 import { orm } from '#server/orm.ts';
+import { receiveRelease } from '#server/releases.ts';
 import { activities, issueComments, issues } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -37,6 +38,7 @@ interface GithubWebhookPayload {
   pusher?: { name?: string };
   commits?: GithubCommitPayload[];
   pull_request?: GithubPullRequestPayload;
+  release?: unknown;
 }
 
 function safeGithubUrl(raw: unknown): string {
@@ -93,6 +95,11 @@ export const POST = defineHandler(async (c) => {
       .bind(repoRow.project_id)
       .first<{ git_enabled: number }>();
     if (!gitEnabled?.git_enabled) continue;
+
+    if (eventName === 'release') {
+      if (payload.action === 'published' && (await receiveRelease(env, repoRow, payload.release, ctx))) processed++;
+      continue;
+    }
 
     const closedStatus = await env.DB.prepare(
       'SELECT id, name FROM statuses WHERE project_id = ? AND is_closed = 1 ORDER BY display_order DESC LIMIT 1'

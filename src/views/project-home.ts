@@ -1,54 +1,45 @@
 import { api, bindStarButtons, esc, formatDateShort, ICONS, openAiDrawer, safeColor, type ApiData } from '../api.ts';
 import { bindSharedCropRetries, sharedCropImages } from '../diagrams/shared-crop-images.ts';
+import { burndownChart, releasePath } from './burndown.ts';
 import { ACT_FILTER_LABELS, bindActivityFilterMenu, renderActivityList, startFeedVisit } from './dashboard.ts';
 
-function renderBurndownSvg(burndown: ApiData): string {
-  if (!burndown || !burndown.total) {
-    return `
-      <div style="padding:14px 4px;font-size:12px;color:#555;">
-        <div>現在進行中のマイルストーンはありません。</div>
-        <div class="text-xs text-muted mt-2">マイルストーンに開始日・リリース予定日と課題を設定するとバーンダウンチャートが表示されます。</div>
-      </div>
-    `;
-  }
-  const { milestone, total, remaining, closed } = burndown;
-  const series: { date: string; remaining: number }[] = burndown.series || [];
-  const pctDone = total > 0 ? Math.round((closed / total) * 100) : 0;
-  const top = Math.max(total, ...series.map((p) => p.remaining));
-  const startMs = Date.parse(milestone.start_date);
-  const spanDays = Math.max(1, Math.round((Date.parse(milestone.release_due_date) - startMs) / 86400000));
-  const x = (date: string) => 28 + Math.round(((Date.parse(date) - startMs) / 86400000 / spanDays) * 258);
-  const y = (count: number) => 102 - Math.round((count / Math.max(1, top)) * 84);
-  const points = series.map((p) => `${x(p.date)},${y(p.remaining)}`).join(' ');
-  const lastPoint = series.at(-1);
-  return `
-    <div>
-      <div class="flex justify-between items-center text-xs mb-2">
-        <strong style="color:var(--link);">${esc(milestone.name)}</strong>
-        <span class="text-muted">残 ${remaining} / 計 ${total}件 (${pctDone}%完了)</span>
-      </div>
-      <svg viewBox="0 0 300 120" style="width:100%;height:120px;display:block;" role="img" aria-label="${esc(milestone.name)} のバーンダウンチャート">
-        <line x1="28" y1="18" x2="28" y2="102" stroke="#dcdcdc" stroke-width="1"/>
-        <line x1="28" y1="102" x2="286" y2="102" stroke="#dcdcdc" stroke-width="1"/>
-        <line x1="28" y1="60" x2="286" y2="60" stroke="#efefef" stroke-width="1"/>
-        <line x1="28" y1="${y(total)}" x2="286" y2="102" stroke="#c2c6d3" stroke-width="1.5" stroke-dasharray="4 3"/>
-        ${series.length > 1 ? `<polyline points="${points}" fill="none" style="stroke:var(--brand-primary)" stroke-width="2.4"/>` : ''}
-        ${lastPoint ? `<circle cx="${x(lastPoint.date)}" cy="${y(lastPoint.remaining)}" r="4" style="fill:var(--brand-primary)"><title>${esc(lastPoint.date)} 残 ${lastPoint.remaining}件</title></circle>` : ''}
-        <text x="24" y="${y(top) + 3}" text-anchor="end" font-size="9" fill="#888">${top}</text>
-        <text x="24" y="105" text-anchor="end" font-size="9" fill="#888">0</text>
-        <text x="28" y="116" font-size="9" fill="#888">${esc(formatDateShort(milestone.start_date))}</text>
-        <text x="286" y="116" text-anchor="end" font-size="9" fill="#888">${esc(formatDateShort(milestone.release_due_date))}</text>
-      </svg>
-    </div>
-  `;
+function homeChart(data: ApiData, projectKey: string, selected: string) {
+  const chart = data.burndown;
+  const milestoneId = Number(selected || chart?.milestone.id);
+  const choices = data.milestoneStats.filter((m: ApiData) => m.start_date && m.release_due_date && m.start_date <= m.release_due_date);
+  const releases = (data.releases ?? []).filter((r: ApiData) => r.milestone_id === milestoneId);
+  const picker = choices.length
+    ? `<select class="form-control" id="home-burndown-plan" aria-label="バーンダウンのマイルストーン">
+    <option value="">進行中のマイルストーンを自動選択</option>
+    ${choices.map((m: ApiData) => `<option value="${m.id}" ${milestoneId === m.id ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}
+  </select>`
+    : '';
+  const history = releases
+    .map((r: ApiData) => {
+      const href = esc(releasePath(projectKey, r.id));
+      return `<a href="${href}" data-nav="${href}" class="flex items-center justify-between gap-2 text-xs" style="padding:8px 0;border-top:1px solid var(--border-light);overflow-wrap:anywhere">
+      <strong>${ICONS.package} ${esc(r.tag)}</strong> <span>${esc(formatDateShort(r.published_at))} 公開時 残り ${r.remaining} 件 ${ICONS.chevronRight}</span></a>`;
+    })
+    .join('');
+  const graph = chart
+    ? `<div class="text-xs text-muted mt-2 flex justify-between"><span>残り <strong>${chart.remaining}</strong> 件</span><span>${chart.closed} / ${chart.total} 件完了</span></div>
+    ${burndownChart(chart, releases, true)}${releases.length ? '<div class="text-xs text-muted">公開日と日別の残件数（UTC）</div>' : ''}`
+    : '<p class="text-xs text-muted mt-2">開始日・リリース予定日と課題のあるマイルストーンを選ぶと、推移を確認できます。</p>';
+  return picker + graph + history;
 }
 
 export async function renderProjectHome(container: HTMLElement, projectKey: string) {
   let activityFilter = 'all';
+  let milestoneId = new URLSearchParams(location.search).get('milestoneId') ?? '';
+  let request = 0;
   const newSince = startFeedVisit(`project:${projectKey}`);
 
   async function load() {
-    const data = await api(`/api/projects/${encodeURIComponent(projectKey)}/home?activityFilter=${activityFilter}`);
+    const seq = ++request;
+    const query = new URLSearchParams({ activityFilter });
+    if (milestoneId) query.set('milestoneId', milestoneId);
+    const data = await api(`/api/projects/${encodeURIComponent(projectKey)}/home?${query}`);
+    if (seq !== request) return;
     const totalIssues = data.statusStats.reduce((sum: number, s: ApiData) => sum + Number(s.count || 0), 0);
     const closedIssues = data.statusStats
       .filter((s: ApiData) => s.is_closed)
@@ -157,7 +148,7 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
               <strong style="font-size:14px;">バーンダウンチャート</strong>
             </div>
             <div class="card card-body" style="padding:12px 14px;">
-              ${renderBurndownSvg(data.burndown)}
+              ${homeChart(data, projectKey, milestoneId)}
             </div>
           </section>`
               : ''
@@ -185,6 +176,12 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
       </div>
     `;
 
+    const picker = container.querySelector<HTMLSelectElement>('#home-burndown-plan');
+    if (picker)
+      picker.onchange = () => {
+        milestoneId = picker.value;
+        void load();
+      };
     bindSharedCropRetries(container);
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#ph-act-filter-btn')!, activityFilter, (next) => {
       activityFilter = next;

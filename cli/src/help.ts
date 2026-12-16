@@ -17,6 +17,7 @@ export const NOUNS: Readonly<Record<string, string>> = {
   member: 'プロジェクトのメンバー',
   category: 'カテゴリー',
   milestone: 'マイルストーン',
+  release: 'リリース',
   status: '状態',
   'issue-type': '種別',
   webhook: 'Webhook',

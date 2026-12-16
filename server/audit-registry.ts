@@ -258,6 +258,9 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
     target: (s) => inProject(s, numbered('共有リンク', s.params.id)),
   },
 
+  'POST /api/projects/:key/releases': proj('リリースを登録', (s) => inProject(s, text(s.result?.release?.tag))),
+  'PATCH /api/projects/:key/releases/:id': proj('リリースのマイルストーンを変更', (s) => inProject(s, text(s.result?.release?.tag))),
+  'DELETE /api/projects/:key/releases/:id': proj('リリースを削除', (s) => inProject(s, text(s.result?.release?.tag))),
   'POST /api/projects/:key/git/repos': {
     category: 'git',
     action: 'Gitリポジトリを連携',

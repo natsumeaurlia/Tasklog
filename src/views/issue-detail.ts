@@ -29,6 +29,7 @@ import {
   toggleAnchoredMenu,
 } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
+import { releasePath } from './burndown.ts';
 import { isConflictError, openConflictModal } from '../conflict-modal.ts';
 import {
   createDraftSession,
@@ -559,6 +560,20 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 ['ボール持ち', renderBallPillHtml(i)],
                 ['カテゴリー', categoryNamesHtml(i)],
                 ['マイルストーン', esc(i.milestone_name || '')],
+                ...(data.releases?.length
+                  ? [
+                      [
+                        '収録リリース',
+                        data.releases
+                          .map((r: ApiData) => {
+                            const href = esc(releasePath(i.project_key, r.id));
+                            const title = (r.repo ? r.owner + '/' + r.repo + ' · ' : '') + formatDateTime(r.published_at);
+                            return `<a href="${href}" data-nav="${href}" title="${esc(title)}" style="overflow-wrap:anywhere">${ICONS.package} ${esc(r.tag)}</a>`;
+                          })
+                          .join(' '),
+                      ],
+                    ]
+                  : []),
                 ['予定時間', i.estimated_hours != null ? `${esc(i.estimated_hours)} h` : ''],
                 ['実績時間', i.actual_hours != null ? `${esc(i.actual_hours)} h` : ''],
                 ['完了理由', i.resolution_id != null ? esc(state.resolutions.find((r) => r.id === i.resolution_id)?.name || '') : ''],
