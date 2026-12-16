@@ -6,6 +6,7 @@ import type { MailSkipReason } from '#server/email.ts';
 import { json, error, parseBody } from '#server/http.ts';
 
 const SKIPPED: Record<MailSkipReason, [status: number, code: string]> = {
+  not_pending: [409, 'EMAIL_NOT_PENDING'],
   missing_recipient: [400, 'EMAIL_NO_RECIPIENT'],
   domain_blocked: [422, 'EMAIL_DOMAIN_BLOCKED'],
   no_provider_configured: [503, 'EMAIL_NOT_CONFIGURED'],

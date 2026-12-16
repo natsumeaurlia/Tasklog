@@ -96,6 +96,15 @@ export const notifications = sqliteTable('notifications', {
   is_read: integer().notNull().default(0),
   sender_id: integer(),
   created_at: text().notNull().default(now),
+  read_version: integer().notNull().default(0),
+  inbox_action: text(),
+  reply_email_pending: integer().notNull().default(0),
+  reply_email_claim: text(),
+  reply_email_origin: text(),
+  reply_email_due: integer(),
+  reply_email_attempts: integer().notNull().default(0),
+  reply_email_key: text(),
+  review_requested: integer().notNull().default(0),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {
@@ -426,6 +435,7 @@ export const webhookDeliveries = sqliteTable('webhook_deliveries', {
   response_excerpt: text().default(''),
   duration_ms: integer().default(0),
   created_at: text().notNull().default(now),
+  delivery_id: text(),
 });
 
 export const recurringIssues = sqliteTable('recurring_issues', {
@@ -557,6 +567,49 @@ export const issueComments = sqliteTable('issue_comments', {
   is_internal: integer().notNull().default(0),
   guest_author_name: text().notNull().default(''),
 });
+
+export const commentReactions = sqliteTable(
+  'comment_reactions',
+  {
+    comment_id: integer().notNull(),
+    user_id: integer().notNull(),
+    emoji: text().notNull(),
+    recipient_id: integer(),
+    responded_at: text(),
+  },
+  (t) => [primaryKey({ columns: [t.comment_id, t.user_id] })]
+);
+
+export const commentInboxReplies = sqliteTable('comment_inbox_replies', {
+  notification_id: integer().primaryKey(),
+  reply_id: integer().notNull(),
+});
+
+export const commentReplyRequests = sqliteTable(
+  'comment_reply_requests',
+  {
+    notification_id: integer().notNull(),
+    request_id: text().notNull(),
+    fingerprint: text().notNull(),
+    reply_id: integer().notNull(),
+    read_version: integer(),
+  },
+  (t) => [primaryKey({ columns: [t.notification_id, t.request_id] })]
+);
+
+export const pendingReplyWebhooks = sqliteTable(
+  'pending_reply_webhooks',
+  {
+    reply_id: integer().notNull(),
+    webhook_id: integer().notNull(),
+    lease_until: integer().notNull().default(0),
+    delivery_id: text(),
+    attempts: integer().notNull().default(0),
+    request_body: text(),
+    posted_content: text(),
+  },
+  (t) => [primaryKey({ columns: [t.reply_id, t.webhook_id] })]
+);
 
 export const issueNotificationMutes = sqliteTable(
   'issue_notification_mutes',

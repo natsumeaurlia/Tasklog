@@ -381,7 +381,9 @@ export async function renderProjectSettings(
                             ${
                               w.last_status
                                 ? `<span style="color:${w.last_status >= 200 && w.last_status < 300 ? '#00836b' : '#d9383a'};font-weight:700;">HTTP ${w.last_status}</span>`
-                                : '<span class="text-muted">未送信</span>'
+                                : w.last_error
+                                  ? `<span style="color:#d9383a;" title="${esc(w.last_error)}">結果不明</span>`
+                                  : '<span class="text-muted">未送信</span>'
                             }
                           </td>
                           <td>
@@ -672,7 +674,7 @@ tasklog import jooto tasks.csv -o site.json</code></pre>
             ? `<table class="data-table"><thead><tr><th>日時</th><th>イベント</th><th>結果</th><th>応答時間</th></tr></thead><tbody>${list
                 .map(
                   (d: ApiData) =>
-                    `<tr><td class="text-xs">${esc(formatDateTime(d.created_at))}</td><td><code>${esc(d.event)}</code></td><td style="color:${d.ok ? '#00836b' : '#d9383a'};font-weight:700;">HTTP ${d.status_code}</td><td class="text-xs">${d.duration_ms}ms</td></tr>`
+                    `<tr><td class="text-xs">${esc(formatDateTime(d.created_at))}</td><td><code>${esc(d.event)}</code></td><td style="color:${d.ok ? '#00836b' : '#d9383a'};font-weight:700;">${d.status_code ? `HTTP ${d.status_code}` : esc(d.response_excerpt || '結果不明')}${!d.status_code && d.delivery_id ? `<br><code>${esc(d.delivery_id)}</code>` : ''}</td><td class="text-xs">${d.duration_ms}ms</td></tr>`
                 )
                 .join('')}</tbody></table>`
             : '<div class="empty-state">送信履歴はまだありません</div>'

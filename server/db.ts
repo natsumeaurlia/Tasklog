@@ -1,12 +1,12 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { nowSql } from './http.ts';
 import { sendNotificationEmail } from './email.ts';
 import type { EmailSendResult, MailChange } from './email.ts';
 import { upsertSearchIndex } from './jp-search.ts';
 import { filterNotifiableUsers } from './notification-prefs.ts';
-import { insertEach, orm } from './orm.ts';
-import { activities, issueTypes, projects, wikiRevisions, wikis } from './schema.ts';
-import type { Env, ProjectRow, UserRow } from './types.ts';
+import { insertEach, orm, rawBatchItem } from './orm.ts';
+import { activities, issueTypes, projects, users, wikiRevisions, wikis } from './schema.ts';
+import type { Env, ProjectRow } from './types.ts';
 
 export interface ActivityInput {
   projectId: number | null;
@@ -21,6 +21,8 @@ export interface ActivityInput {
 export interface NotifyInput {
   userIds?: (number | null | undefined)[];
   senderId?: number | null;
+  /** A connected assistant writes as its owner. The owner can still have an in-app notification. */
+  notifySenderInApp?: boolean;
   projectId?: number | null;
   issueId?: number | null;
   commentId?: number | null;
@@ -28,6 +30,8 @@ export interface NotifyInput {
   /** What happened, for everyone `reasonFor` does not name otherwise: create, update or comment. */
   reason?: string;
   reasonFor?: (userId: number) => string | undefined;
+  /** Newly requested reviewers, even when another reason takes precedence. */
+  reviewerIds?: number[];
   /** Exclude space guests and project-level guests (used for internal-only notes). */
   excludeGuests?: boolean;
 }
@@ -47,8 +51,6 @@ export interface NotifyAndEmailInput extends Omit<NotifyInput, 'senderId' | 'rea
   assigneeId?: number | null;
   /** Users newly added as assignees are told so. */
   assignedIds?: number[];
-  /** Users newly added as reviewers are told so. */
-  reviewerIds?: number[];
   /** The user newly given the ball is told so. */
   ballHolderId?: number | null;
 }
@@ -175,58 +177,58 @@ export async function recordActivity(
   return res.meta.last_row_id || null;
 }
 
-async function notifyUsers(
+// Use the live membership at each delivery boundary, including for internal notes.
+export function recipientAccess(projectId: number | null = null, excludeGuests = false) {
+  return and(
+    excludeGuests ? sql`${users.role} != 'guest'` : undefined,
+    projectId === null
+      ? undefined
+      : sql`(${users.role} = 'admin' OR EXISTS (
+      SELECT 1 FROM project_members pm WHERE pm.project_id = ${projectId} AND pm.user_id = ${users.id}
+      ${excludeGuests ? sql`AND pm.role != 'guest'` : sql``}))`
+  );
+}
+
+async function notifiableUserIds(
   db: D1Database,
   {
     userIds = [],
     senderId = null,
+    notifySenderInApp = false,
     projectId = null,
     issueId = null,
-    commentId = null,
-    activityId = null,
     reason = 'mention',
     reasonFor,
     excludeGuests = false,
   }: NotifyInput
 ): Promise<number[]> {
-  const named = [...new Set(userIds.filter((id) => id && id !== senderId))] as number[];
+  const named = [...new Set(userIds.filter((id) => id && (notifySenderInApp || id !== senderId)))] as number[];
   if (named.length === 0) return [];
-  // A notification shows the issue's key and summary, so someone who cannot open the project is not told.
-  // Internal notes additionally exclude guest users at both the space and project levels.
-  let accessible: number[];
-  if (projectId === null) {
-    accessible = excludeGuests
-      ? (
-          await db
-            .prepare("SELECT u.id FROM users u WHERE u.id IN (SELECT value FROM json_each(?)) AND u.role != 'guest'")
-            .bind(JSON.stringify(named))
-            .all<{ id: number }>()
-        ).results.map((row) => row.id)
-      : named;
-  } else {
-    const guestClause = excludeGuests ? "AND u.role != 'guest'" : '';
-    const memberGuestClause = excludeGuests ? "AND pm.role != 'guest'" : '';
-    accessible = (
-      await db
-        .prepare(
-          `SELECT u.id FROM users u WHERE u.id IN (SELECT value FROM json_each(?)) ${guestClause} AND (u.role = 'admin'
-             OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = ? AND pm.user_id = u.id ${memberGuestClause}))`
-        )
-        .bind(JSON.stringify(named), projectId)
-        .all<{ id: number }>()
-    ).results.map((row) => row.id);
-  }
-  const unique = await filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
+  const access = recipientAccess(projectId, excludeGuests);
+  const accessible = access
+    ? (
+        await orm(db)
+          .select({ id: users.id })
+          .from(users)
+          .where(and(sql`${users.id} IN (SELECT value FROM json_each(${JSON.stringify(named)}))`, access))
+      ).map((row) => row.id)
+    : named;
+  return filterNotifiableUsers(db, { userIds: accessible, issueId, reason, reasonFor });
+}
+
+async function notifyUsers(db: D1Database, input: NotifyInput): Promise<number[]> {
+  const unique = await notifiableUserIds(db, input);
   if (unique.length === 0) return [];
+  const { senderId = null, projectId = null, issueId = null, commentId = null, activityId = null, reason = 'mention', reasonFor } = input;
   const now = nowSql();
   const res = await db.batch(
     unique.map((uid) =>
       db
         .prepare(
-          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at)
+          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at, review_requested)
            SELECT u.id, ?, ?, ?, ?, ?, 0,
                   CASE WHEN ? IS NULL OR EXISTS (SELECT 1 FROM users s WHERE s.id = ?) THEN ? ELSE NULL END,
-                  ?
+                  ?, ?
              FROM users u
             WHERE u.id = ?
               AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?))
@@ -245,6 +247,7 @@ async function notifyUsers(
           senderId,
           senderId,
           now,
+          Number(input.reviewerIds?.includes(uid) ?? false),
           uid,
           projectId,
           projectId,
@@ -260,35 +263,8 @@ async function notifyUsers(
   return res.flatMap((r) => (r.results as { user_id: number }[]).map((row) => row.user_id));
 }
 
-/**
- * Creates in-app notifications and mails the recipients who opted into email alerts.
- * Each recipient is told why they hear about it: a mention, being made assignee, or `reason` for everyone else.
- */
-export async function notifyUsersAndEmail(
-  env: Env,
-  ctx: BackgroundContext,
-  {
-    userIds = [],
-    sender = null,
-    origin,
-    projectId = null,
-    issueId = null,
-    issueKey = '',
-    summary = '',
-    description = '',
-    commentId = null,
-    commentText = '',
-    changes = [],
-    activityId = null,
-    reason = 'update',
-    mentionedIds = [],
-    assigneeId = null,
-    excludeGuests = false,
-    assignedIds = [],
-    reviewerIds = [],
-    ballHolderId = null,
-  }: NotifyAndEmailInput
-): Promise<NotificationEmailOutcome[]> {
+export function notificationTargets(input: NotifyAndEmailInput) {
+  const { mentionedIds = [], ballHolderId, assigneeId, assignedIds = [], reviewerIds = [] } = input;
   const reasonFor = (uid: number) =>
     mentionedIds.includes(uid)
       ? 'mention'
@@ -299,34 +275,38 @@ export async function notifyUsersAndEmail(
           : reviewerIds.includes(uid)
             ? 'review'
             : undefined;
-  const recipients = await notifyUsers(env.DB, {
-    userIds,
-    senderId: sender?.id || null,
-    projectId,
-    issueId,
-    commentId,
-    activityId,
-    reason,
-    reasonFor,
-    excludeGuests,
-  });
-  if (recipients.length === 0) return [];
+  return { ...input, senderId: input.sender?.id || null, reason: input.reason ?? 'update', reasonFor };
+}
+
+/** Creates in-app notifications and mails the recipients who opted into email alerts. */
+export async function notifyUsersAndEmail(
+  env: Env,
+  ctx: BackgroundContext,
+  input: NotifyAndEmailInput
+): Promise<NotificationEmailOutcome[]> {
+  const targets = notificationTargets(input);
+  const recipients = await notifyUsers(env.DB, targets);
+  const { sender, origin, issueKey = '', summary = '', description = '', commentText = '', changes = [], reason, reasonFor } = targets;
+  const ids = recipients.filter((id) => id !== sender?.id);
+  if (!ids.length) return [];
 
   const sendJob = (async () => {
-    const [{ results: activeRecipients }, org] = await env.DB.batch([
-      env.DB.prepare(
-        `SELECT id, email, email_notifications FROM users
-         WHERE id IN (SELECT value FROM json_each(?)) AND status = 'active'`
-      ).bind(JSON.stringify(recipients)),
-      env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
-    ]);
+    const candidates = sql`SELECT value FROM json_each(${JSON.stringify(ids)})`;
+    const active = rawBatchItem(
+      env.DB,
+      orm(env.DB)
+        .select({ id: users.id, email: users.email, email_notifications: users.email_notifications })
+        .from(users)
+        .where(and(sql`${users.id} IN (${candidates})`, eq(users.status, 'active'), recipientAccess(input.projectId, input.excludeGuests)))
+    );
+    const [activeRecipients, org] = await env.DB.batch([active.statement, env.DB.prepare('SELECT * FROM org_settings WHERE id = 1')]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
     return Promise.all(
-      (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[])
+      active
+        .rows(activeRecipients)
         .filter((u) => u.email && u.email_notifications !== 0)
-        .map(async (u) => ({
-          userId: u.id,
-          ...(await sendNotificationEmail(
+        .map(async (u) => {
+          const outcome = await sendNotificationEmail(
             env,
             env.DB,
             {
@@ -341,8 +321,9 @@ export async function notifyUsersAndEmail(
               reason: reasonFor(u.id) ?? reason,
             },
             mailOrg
-          )),
-        }))
+          );
+          return { userId: u.id, ...outcome };
+        })
     );
   })();
 

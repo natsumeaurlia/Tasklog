@@ -13,11 +13,11 @@ import type { Env, OrgSettingsRow } from './types.ts';
  */
 export type MailProvider = 'dev-inbox' | 'cloudflare-email' | 'void-platform' | 'resend';
 
-export type MailSkipReason = 'missing_recipient' | 'domain_blocked' | 'no_provider_configured' | 'no_sender_configured';
+export type MailSkipReason = 'not_pending' | 'missing_recipient' | 'domain_blocked' | 'no_provider_configured' | 'no_sender_configured';
 
 /** A skipped mail was never handed to a provider; `detail` says why, in words an admin can act on. */
 export type EmailSendResult =
-  { skipped: true; reason: MailSkipReason; detail: string } | { sent: boolean; provider: MailProvider; error?: string };
+  { skipped: true; reason: MailSkipReason; detail: string } | { sent: boolean; provider: MailProvider; error?: string; rejected?: boolean };
 
 type MailEnv = Pick<Env, 'RESEND_API_KEY' | 'SEND_EMAIL'>;
 type MailOrgSettings = Pick<OrgSettingsRow, 'email_provider' | 'resend_api_key' | 'resend_from'>;
@@ -121,6 +121,8 @@ export interface MailInput {
   text: string;
 }
 
+type MailClaim = (provider: MailProvider, message: string) => Promise<false | { idempotencyKey?: string }>;
+
 const sanitizeHeader = (value: string): string => value.replace(/[\r\n\0]+/g, ' ').trim();
 
 /**
@@ -131,7 +133,8 @@ export async function sendMail(
   env: MailEnv,
   db: D1Database,
   { toEmail, subject, text }: MailInput,
-  preloadedOrg?: OrgSettingsRow | null
+  preloadedOrg?: OrgSettingsRow | null,
+  claim?: MailClaim
 ): Promise<EmailSendResult> {
   if (!toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const safeSubject = sanitizeHeader(subject);
@@ -149,18 +152,30 @@ export async function sendMail(
 
   const transport = await resolveMailTransport(env, org);
   if (!transport.ready) return { skipped: true, reason: transport.reason, detail: transport.problem };
+  const delivery = claim ? await claim(transport.provider, JSON.stringify([transport.from, toEmail, safeSubject, text])) : {};
+  if (!delivery) return { skipped: true, reason: 'not_pending', detail: '送信対象の通知がありません。' };
   if (transport.provider === 'resend') {
-    return sendViaResend(org?.resend_api_key || env.RESEND_API_KEY || '', transport.from!, { toEmail, subject: safeSubject, text });
+    return sendViaResend(
+      org?.resend_api_key || env.RESEND_API_KEY || '',
+      transport.from!,
+      { toEmail, subject: safeSubject, text },
+      delivery.idempotencyKey
+    );
   }
 
-  const result = await sendEmail({ from: transport.from, to: toEmail, subject: safeSubject, text });
+  const result = await sendEmail({ from: transport.from, to: toEmail, subject: safeSubject, text, ...delivery });
   if (result.ok) return { sent: true, provider: transport.provider };
   const failure = firstFailure(result);
   if (failure.code === 'BINDING_MISSING') {
     return { skipped: true, reason: 'no_provider_configured', detail: `メール送信が設定されていません。${VOID_EMAIL_SETUP_STEPS}` };
   }
   console.error(`sendEmail failed for ${toEmail}: ${failure.code} ${failure.message}`);
-  return { sent: false, provider: transport.provider, error: `${VOID_ERROR_HINTS[failure.code]} (${failure.code}: ${failure.message})` };
+  return {
+    sent: false,
+    provider: transport.provider,
+    rejected: failure.code === 'QUOTA_EXCEEDED',
+    error: `${VOID_ERROR_HINTS[failure.code]} (${failure.code}: ${failure.message})`,
+  };
 }
 
 function firstFailure(result: Exclude<SendEmailResult, { ok: true }>): SendEmailError {
@@ -185,18 +200,28 @@ const VOID_ERROR_HINTS: Record<SendEmailErrorCode, string> = {
 async function sendViaResend(
   apiKey: string,
   from: string,
-  { toEmail, subject, text }: MailInput & { toEmail: string }
+  { toEmail, subject, text }: MailInput & { toEmail: string },
+  idempotencyKey?: string
 ): Promise<EmailSendResult> {
   try {
     const res = await fetch('https://api.resend.com/emails', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      },
       body: JSON.stringify({ from, to: [toEmail], subject, text }),
       signal: AbortSignal.timeout(8000),
     });
     if (res.ok) return { sent: true, provider: 'resend' };
     const detail = await res.text().catch(() => '');
-    return { sent: false, provider: 'resend', error: `Resend が送信を受け付けませんでした (HTTP ${res.status}): ${detail.slice(0, 180)}` };
+    return {
+      sent: false,
+      provider: 'resend',
+      rejected: res.status === 429,
+      error: `Resend が送信を受け付けませんでした (HTTP ${res.status}): ${detail.slice(0, 180)}`,
+    };
   } catch (err) {
     return { sent: false, provider: 'resend', error: `Resend に接続できませんでした: ${(err as Error).message}` };
   }
@@ -314,10 +339,11 @@ export async function sendNotificationEmail(
   env: MailEnv,
   db: D1Database,
   input: NotificationEmailInput,
-  preloadedOrg?: OrgSettingsRow | null
+  preloadedOrg?: OrgSettingsRow | null,
+  claim?: MailClaim
 ): Promise<EmailSendResult> {
   if (!input.toEmail) return { skipped: true, reason: 'missing_recipient', detail: '送信先のメールアドレスがありません。' };
   const org = preloadedOrg === undefined ? await readMailSettings(db) : preloadedOrg;
   const { subject, text } = buildNotificationEmail(org, input);
-  return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org);
+  return sendMail(env, db, { toEmail: input.toEmail, subject, text }, org, claim);
 }

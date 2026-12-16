@@ -3,6 +3,10 @@ import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
   state,
+  setUnreadNotifications,
+  beginUnreadRequest,
+  isCurrentUnreadSession,
+  resetUnreadNotifications,
   esc,
   safeColor,
   toast,
@@ -289,6 +293,7 @@ function renderResetPasswordScreen() {
     history.replaceState({}, '', '/');
     state.canUpdate = false;
     state.user = null;
+    resetUnreadNotifications(0);
     void renderAuthScreen(notice);
   };
   appEl.querySelector<HTMLElement>('#reset-back')!.onclick = () => leave();
@@ -316,7 +321,7 @@ async function signOut() {
   state.projectMeta = null;
   state.currentProject = null;
   state.pendingUsers = 0;
-  state.unreadNotifications = 0;
+  resetUnreadNotifications(0);
   await clearAiIfLoaded();
   mfaSetupRequired = false;
   closeDropdowns();
@@ -657,7 +662,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 <form class="subheader-quick-search" id="proj-quick-search-form" style="display:none;">
                   <input id="proj-quick-search-input" placeholder="このプロジェクトの課題を検索..." />
                 </form>
-                <button type="button" class="btn-circle" id="proj-quick-search-toggle" title="プロジェクト内を検索" aria-label="プロジェクト内を検索">${ICONS.search}</button>
+                <button type="button" class="btn-circle" id="proj-quick-search-toggle" aria-expanded="false" title="プロジェクト内を検索" aria-label="プロジェクト内を検索">${ICONS.search}</button>
               </div>
             </div>
           `
@@ -693,8 +698,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   const collapseBtn = appEl.querySelector<HTMLElement>('#sidebar-collapse-btn');
   if (collapseBtn) {
     collapseBtn.onclick = () => {
-      state.sidebarCollapsed = !state.sidebarCollapsed;
-      appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed', state.sidebarCollapsed);
+      state.sidebarCollapsed = appEl.querySelector('#project-sidebar')!.classList.toggle('collapsed');
       if (!state.sidebarCollapsed && versionRow?.querySelector('.update-expand') && !versionRow.querySelector('.update-patch'))
         showUpdates(versionRow);
     };
@@ -708,6 +712,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
     qToggle.onclick = () => {
       const open = qForm.style.display !== 'none';
       qForm.style.display = open ? 'none' : 'inline-flex';
+      qToggle.setAttribute('aria-expanded', String(!open));
       if (!open) qInput!.focus();
     };
     qForm.onsubmit = (e: SubmitEvent) => {
@@ -1049,28 +1054,12 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
   };
 
   // Dropdown: Notifications
-  const syncNotifBadge = () => {
-    const btn = appEl.querySelector<HTMLElement>('#nav-notif-btn');
-    if (!btn) return;
-    const existing = btn.querySelector('.badge-dot');
-    if (state.unreadNotifications > 0) {
-      if (existing) {
-        existing.textContent = String(state.unreadNotifications);
-      } else {
-        const dot = document.createElement('span');
-        dot.className = 'badge-dot';
-        dot.textContent = String(state.unreadNotifications);
-        btn.appendChild(dot);
-      }
-    } else if (existing) {
-      existing.remove();
-    }
-  };
-
   const notifReasonLabel = (reason: string): string => {
     if (reason === 'mention') return 'メンション';
     if (reason === 'assign') return '担当';
     if (reason === 'comment') return 'コメント';
+    if (reason === 'review') return '確認依頼';
+    if (reason === 'ball') return 'ボール持ち';
     if (reason === 'create') return '新規作成';
     return '更新';
   };
@@ -1135,16 +1124,17 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
             list.length
               ? list
                   .map((n: ApiData) => {
-                    const href = n.issue_key ? `/view/${encodeURIComponent(n.issue_key)}` : '/';
+                    const focus = n.comment_id ? `?comment=${Number(n.comment_id)}` : '';
+                    const href = n.issue_key ? `/view/${encodeURIComponent(n.issue_key)}${focus}` : '/';
                     const snoozeOpen = openSnoozeId === n.id;
-                    const reasonCls = n.reason === 'mention' ? 'reason-mention' : n.reason === 'assign' ? 'reason-assign' : '';
+                    const reasonCls = ['mention', 'assign'].includes(n.reason) ? `reason-${n.reason}` : '';
                     return `
                       <div class="notif-item ${n.is_read ? '' : 'unread'}">
                         <a href="${href}" data-nav="${href}" ${n.is_read ? '' : `data-unread-notif="${n.id}"`} class="notif-item-link">
                           ${avatarHtml(n.sender_name || 'S', n.sender_color || '#4655C4', 'avatar-sm')}
                           <div class="notif-item-body">
                             <div class="notif-item-meta">
-                              <span class="notif-sender">${esc(n.sender_name || 'System')}</span>
+                              <span class="notif-sender">${n.via_connector ? 'AI連携 · ' : ''}${esc(n.sender_name || 'System')}</span>
                               <span class="notif-reason-badge ${reasonCls}">${esc(notifReasonLabel(String(n.reason || 'update')))}</span>
                               <span class="notif-time">${esc(formatRelativeTimeJa(n.created_at))}</span>
                             </div>
@@ -1189,11 +1179,8 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
 
       menu.querySelectorAll<HTMLElement>('[data-unread-notif]').forEach((item) => {
         item.addEventListener('click', () => {
-          api(`/api/notifications/${item.dataset.unreadNotif}/read`, { method: 'POST' }).catch((err: ApiError) =>
-            toast(err.message, 'error')
-          );
-          state.unreadNotifications = Math.max(0, state.unreadNotifications - 1);
-          syncNotifBadge();
+          const id = item.dataset.unreadNotif;
+          if (id) void markNotificationRead(id).catch((err: ApiError) => toast(err.message, 'error'));
         });
       });
 
@@ -1202,7 +1189,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         readAllBtn.onclick = async (ev: MouseEvent) => {
           ev.stopPropagation();
           try {
-            await api('/api/notifications/read-all', { method: 'POST' });
+            await markNotificationRead();
             toast('すべて既読にしました');
             await fetchTab(activeTab);
           } catch (err) {
@@ -1307,13 +1294,14 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
 
     const fetchTab = async (tab: 'active' | 'mentions' | 'snoozed') => {
       activeTab = tab;
+      const order = beginUnreadRequest();
       try {
         const data = await api(`/api/notifications?tab=${encodeURIComponent(tab)}`);
         if (openDropdownId !== 'notif' || !menu.isConnected) return;
         latestData = data;
         currentMode = data.mode === 'mentions_only' ? 'mentions_only' : 'all';
-        state.unreadNotifications = Number(data.unreadCount || 0);
-        syncNotifBadge();
+        setUnreadNotifications(Number(data.unreadCount || 0), order);
+        refreshCommentCount();
         renderPanel();
       } catch (err) {
         toast((err as ApiError).message, 'error');
@@ -1603,7 +1591,7 @@ async function route() {
       state.projectMeta = meta;
       state.currentProject = meta.project;
       const content = buildShell(meta, 'issues');
-      await renderIssueDetail(content, issueKey);
+      await renderIssueDetail(content, issueKey, Number(sp.get('comment')));
       return;
     }
 
@@ -1686,7 +1674,7 @@ async function bootstrap() {
     state.needsSetup = me.needsSetup;
     state.ssoEnabled = !!me.ssoEnabled;
     state.ssoProviderName = me.ssoProviderName || 'SSO';
-    state.unreadNotifications = me.unreadNotifications || 0;
+    resetUnreadNotifications(me.unreadNotifications || 0);
     state.pendingUsers = me.pendingUsers || 0;
     document.body.dataset.ai = me.aiAvailable && !me.user?.link ? 'on' : 'off';
     passwordMinLength = me.passwordMinLength || 8;
@@ -1774,6 +1762,42 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 
+async function refreshBellCount() {
+  const order = beginUnreadRequest();
+  try {
+    const data = await api('/api/notifications?tab=active');
+    setUnreadNotifications(Number(data.unreadCount || 0), order);
+  } catch (err) {
+    console.warn('未読件数を更新できませんでした', (err as ApiError).status);
+  }
+}
+
+async function markNotificationRead(id?: string) {
+  const previous = state.unreadNotifications;
+  const order = beginUnreadRequest();
+  setUnreadNotifications(id ? previous - 1 : 0, order);
+  try {
+    await api(id ? `/api/notifications/${id}/read` : '/api/notifications/read-all', { method: 'POST' });
+  } catch (err) {
+    setUnreadNotifications(previous, order);
+    throw err;
+  } finally {
+    // Navigation may replace the inbox trigger before the acknowledgement arrives.
+    if (isCurrentUnreadSession(order)) {
+      const trigger = document.getElementById('comment-inbox-trigger');
+      if (trigger) trigger.dispatchEvent(new Event('refresh'));
+      else void refreshBellCount();
+    }
+  }
+}
+
+function refreshCommentCount() {
+  if (!document.querySelector('dialog.comment-inbox[open]')) {
+    document.getElementById('comment-inbox-trigger')?.dispatchEvent(new Event('refresh'));
+  }
+}
+
+window.addEventListener('focus', refreshCommentCount);
 window.addEventListener('popstate', route);
 window.addEventListener('hashchange', route);
 window.addEventListener('tasklog:navigate', route);

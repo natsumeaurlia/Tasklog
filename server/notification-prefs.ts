@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql, type SQL } from 'drizzle-orm';
 import { union } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
 import { orm } from './orm.ts';
@@ -224,11 +224,21 @@ export interface FilterNotifiableInput {
   reasonFor?: (userId: number) => string | undefined;
 }
 
-/**
- * Applies per-issue mutes and per-user notification mode:
- * - Issue mute suppresses every notification for that issue except a direct `@mention` (`reason === 'mention'`).
- * - User `mentions_only` mode suppresses notifications except direct `@mention` (`'mention'`) or direct assignment (`'assign'`).
- */
+/** Apply the same preferences to the users row at insert time and just before sending a reply email. */
+export function wantsReplyNotification(issueId: number, reason: SQL) {
+  return sql`(${reason} = 'mention' OR (
+    NOT EXISTS (SELECT 1 FROM issue_notification_mutes m WHERE m.issue_id = ${issueId} AND m.user_id = users.id)
+    AND (${reason} IN ('assign', 'ball')
+      OR NOT EXISTS (SELECT 1 FROM user_notification_prefs p WHERE p.user_id = users.id AND p.mode = 'mentions_only'))
+  ))`;
+}
+
+export function allowsNotification(reason: string, muted: boolean, mentionsOnly: boolean) {
+  if (reason === 'mention') return true;
+  if (muted) return false;
+  return !mentionsOnly || reason === 'assign' || reason === 'ball';
+}
+
 export async function filterNotifiableUsers(
   d1: D1Database,
   { userIds, issueId, reason, reasonFor }: FilterNotifiableInput
@@ -255,12 +265,5 @@ export async function filterNotifiableUsers(
   const mentionsOnlyUsers = new Set(mentionsOnlyRows.map((r) => r.user_id));
   const mutedUsers = new Set(mutedRows.map((r) => r.user_id));
 
-  return userIds.filter((uid) => {
-    const effectiveReason = reasonFor?.(uid) ?? reason;
-    if (mutedUsers.has(uid) && effectiveReason !== 'mention') return false;
-    if (mentionsOnlyUsers.has(uid) && effectiveReason !== 'mention' && effectiveReason !== 'assign' && effectiveReason !== 'ball') {
-      return false;
-    }
-    return true;
-  });
+  return userIds.filter((uid) => allowsNotification(reasonFor?.(uid) ?? reason, mutedUsers.has(uid), mentionsOnlyUsers.has(uid)));
 }

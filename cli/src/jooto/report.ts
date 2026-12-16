@@ -1,3 +1,4 @@
+import { keys } from 'remeda';
 import { estimateRows } from '../../../importers/jooto/estimate.ts';
 import type { ImportCounts } from '../../../importers/jooto/estimate.ts';
 import type { ClosedReason } from '../../../importers/jooto/to-bundle.ts';
@@ -31,7 +32,7 @@ export function skippedByReason(
   filter: (reason: SkipReason) => boolean = () => true
 ): { reason: SkipReason; files: string[] }[] {
   const out: { reason: SkipReason; files: string[] }[] = [];
-  for (const reason of Object.keys(SKIP_TEXT) as SkipReason[]) {
+  for (const reason of keys(SKIP_TEXT)) {
     if (!filter(reason)) continue;
     const files = skipped.filter((skip) => skip.reason === reason).map((skip) => skip.attachment.filename);
     if (files.length > 0) out.push({ reason, files });

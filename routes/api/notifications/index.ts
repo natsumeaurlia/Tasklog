@@ -4,9 +4,9 @@ import { requireAuth } from '#server/auth.ts';
 import { error, json } from '#server/http.ts';
 import { parseNotificationTab } from '#server/notification-prefs.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
-import { visibleProjects } from '#server/projects.ts';
 import { userNotificationPrefs as prefs } from '#server/schema.ts';
 import type { NotificationMode, NotificationRow } from '#server/types.ts';
+import { notificationScope } from '#server/users.ts';
 
 type NotificationListRow = NotificationRow & {
   project_key: string | null;
@@ -15,6 +15,7 @@ type NotificationListRow = NotificationRow & {
   issue_summary: string | null;
   sender_name: string | null;
   sender_color: string | null;
+  via_connector: number | null;
   snoozed_until: string | null;
   is_snoozed: number;
   is_issue_muted: number;
@@ -34,8 +35,7 @@ export const GET = defineHandler(async (c) => {
     return error('tab は active, snoozed, mentions のいずれかを指定してください', 400, 'INVALID_QUERY');
   }
 
-  const visible = visibleProjects(user, 'n.project_id');
-  const scope = `n.user_id = ? AND (n.project_id IS NULL OR ${visible.sql})`;
+  const { sql: scope, params } = notificationScope(user);
   const activeFilter = "(ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))";
   const snoozedFilter = "ns.snoozed_until IS NOT NULL AND ns.snoozed_until > datetime('now')";
 
@@ -48,8 +48,10 @@ export const GET = defineHandler(async (c) => {
   const prefQuery = rawBatchItem(c.env.DB, orm(c.env.DB).select({ mode: prefs.mode }).from(prefs).where(eq(prefs.user_id, user.id)));
   const [listRes, unreadRes, snoozedRes, prefRes] = await c.env.DB.batch([
     c.env.DB.prepare(
-      `SELECT n.*, p.project_key, p.name as project_name, i.issue_key, i.summary as issue_summary,
+      `SELECT n.id, n.user_id, n.project_id, n.issue_id, n.comment_id, n.activity_id, n.reason, n.is_read, n.sender_id, n.created_at, n.read_version,
+                p.project_key, p.name as project_name, i.issue_key, i.summary as issue_summary,
                 s.name as sender_name, s.avatar_color as sender_color,
+                CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END AS via_connector,
                 ns.snoozed_until as snoozed_until,
                 CASE WHEN ${snoozedFilter} THEN 1 ELSE 0 END as is_snoozed,
                 CASE WHEN im.issue_id IS NOT NULL THEN 1 ELSE 0 END as is_issue_muted
@@ -57,24 +59,25 @@ export const GET = defineHandler(async (c) => {
          LEFT JOIN projects p ON p.id = n.project_id
          LEFT JOIN issues i ON i.id = n.issue_id
          LEFT JOIN users s ON s.id = n.sender_id
+         LEFT JOIN activities a ON a.id = n.activity_id AND a.comment_id = n.comment_id
          LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
          LEFT JOIN issue_notification_mutes im ON im.issue_id = n.issue_id AND im.user_id = n.user_id
          WHERE ${scope} AND ${tabWhere}
          ORDER BY ${orderBy}
          LIMIT 50`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND n.is_read = 0 AND ${activeFilter}`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS c
        FROM notifications n
        JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
        WHERE ${scope} AND ${snoozedFilter}`
-    ).bind(user.id, ...visible.params),
+    ).bind(...params),
     prefQuery.statement,
   ]);
 

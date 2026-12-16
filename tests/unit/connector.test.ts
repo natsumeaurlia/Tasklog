@@ -1,6 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
+import { createEmailTestHarness } from 'void/email/testing';
+import { EMOJI } from '../../spec/comment-reactions.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { createSession } from '../../server/auth.ts';
 import { retryEvents } from '../../server/connector/events.ts';
@@ -287,6 +289,10 @@ describe('Tasklog AI connections', () => {
     assert.equal(read.issue.ball_holder_id, read.issue.reviewers[0].id);
     assert.equal(read.issue.assignee_id, h.userId);
     assert.equal(read.comments[0].content, '校正をお願いします');
+    const response = await h.post(`/api/issues/${key}/comments/${next.commentId}/reaction`, { emoji: EMOJI.checking }, h.headers);
+    assert.equal(response.status, 200);
+    const [reaction] = (await tool('get_issue', { issue: key })).comments[0].reactions;
+    assert.deepEqual([reaction.emoji, reaction.label], [EMOJI.checking, '確認中']);
     const { issues } = await tool('list_issues', { project: 'TASK', ball_holder: 'sato', reviewer: 'sato', keyword: '原稿' });
     assert.equal(issues.find((i: { issue_key: string }) => i.issue_key === key).ball_holder_name, read.issue.ball_holder_name);
     const cleared = await tool('update_issue', {
@@ -486,6 +492,42 @@ describe('Tasklog AI connections', () => {
     assert.equal((await tool('get_file', target)).filename, '最新.txt');
     await tool('delete_file', { ...target, confirm: '最新.txt' });
     await rejected('get_file', target);
+  });
+
+  it('delivers an assistant comment to the person who authorized it, without echoing their own reply', async () => {
+    const h = await setup();
+    const { tool } = await h.connect();
+    const created = await h.post('/api/projects/TASK/issues', { summary: '公開日を決める' }, h.headers);
+    const issue = created.data.issue.issue_key;
+    const inbox = () => h.app.request('/api/projects/TASK/comment-notifications?filter=attention', { headers: h.headers });
+    const email = createEmailTestHarness();
+    try {
+      await tool('update_issue', {
+        issue,
+        expected_updated_at: created.data.issue.updated_at,
+        ball_holder: 'me',
+        comment: '金曜日に公開してよいですか？',
+      });
+      assert.equal(email.messages.length, 0);
+    } finally {
+      email.dispose();
+    }
+    const question = (await inbox()).data;
+    assert.equal(question.unreadCount, 1);
+    assert.equal(question.notifications[0].content, '金曜日に公開してよいですか？');
+    assert.equal(question.notifications[0].via_connector, 1);
+    const bell = (await h.app.request('/api/notifications', { headers: h.headers })).data;
+    assert.equal(bell.unreadCount, 1);
+    assert.equal(bell.notifications[0].id, question.notifications[0].id);
+    assert.equal(bell.notifications[0].via_connector, 1);
+    const answered = await h.post('/api/issues/' + issue + '/comments', { content: '金曜日でお願いします。' }, h.headers);
+    assert.equal(answered.status, 200);
+    assert.equal((await inbox()).data.unreadCount, 1);
+    await tool('add_comment', { issue, body: '金曜日に公開します' });
+    assert.equal((await inbox()).data.unreadCount, 2);
+    await h.post('/api/issues/' + issue + '/mute', {}, h.headers);
+    await tool('add_comment', { issue, body: '準備中です' });
+    assert.equal((await inbox()).data.unreadCount, 2);
   });
 
   it('lets a subscribed assistant read a task created by a human and return a public comment to the board', async () => {
