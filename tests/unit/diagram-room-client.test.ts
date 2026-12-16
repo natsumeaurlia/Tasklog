@@ -22,6 +22,15 @@ type Operation = { opId: string; bytes: RoomBytes; created: number };
 class Box {
   pending: Operation[] = [];
   cached?: Scene;
+  rescued?: { scene: Scene; updated: number };
+  async isolate(ids: string[], draft: { scene: Scene; updated: number }) {
+    this.pending = this.pending.filter((item) => !ids.includes(item.opId));
+    this.rescued = draft;
+    this.cached = undefined;
+  }
+  async recovery() {
+    return this.rescued;
+  }
   barrier = Promise.resolve();
   async list() {
     return this.pending.slice();
@@ -164,6 +173,39 @@ describe('diagram room browser protocol', () => {
     assert.equal(second.outbox.pending.length, 1);
     second.room.dispose();
   });
+  it('waits for a second local edit queued behind a delayed acknowledgement before saving', async () => {
+    const f = await client();
+    await f.sync(newRoomDocument(initial()));
+    f.room.edit(initial('先の変更'));
+    await tick();
+    const first = f.ws.takeFrame();
+    const release = Promise.withResolvers<void>();
+    const remove = f.outbox.remove.bind(f.outbox);
+    f.outbox.remove = async (id) => {
+      await release.promise;
+      await remove(id);
+    };
+    f.ws.receive({ type: 'ack', opId: first.header.opId, seq: 1 });
+    await tick();
+    const savedLocally = Promise.withResolvers<void>();
+    f.outbox.barrier = savedLocally.promise;
+    f.room.edit(initial('保存前の変更'));
+    const saved = f.room.checkpoint();
+    release.resolve();
+    await tick();
+    assert.equal(f.status.at(-1), 'pending');
+    assert.equal(f.ws.sent.length, 0);
+    savedLocally.resolve();
+    await tick();
+    const last = f.ws.takeFrame();
+    f.ws.receive({ type: 'ack', opId: last.header.opId, seq: 2 });
+    await tick();
+    const checkpoint = f.ws.takeControl();
+    assert.equal(checkpoint.throughSeq, 2);
+    f.ws.receive({ type: 'checkpointed', requestId: checkpoint.requestId, rev: 1, throughSeq: 2 });
+    assert.deepEqual(await saved, { rev: 1, throughSeq: 2 });
+    f.room.dispose();
+  });
   it('automatically reconnects after a lost checkpoint and waits through new offline edits', async () => {
     const server = newRoomDocument(initial());
     const first = await client();
@@ -291,6 +333,14 @@ describe('diagram room browser protocol', () => {
     assert.deepEqual(expired.recovery, [initial('二手目')]);
     assert.equal(expired.ws.sent.length, 0);
     assert.equal(expired.scenes.length, 0);
+    assert.equal(first.outbox.pending.length, 0);
+    const reopened = await client(first.outbox);
+    await reopened.sync(server);
+    assert.equal(reopened.status.at(-1), 'synced');
+    assert.deepEqual(reopened.recovery, [initial('二手目')]);
+    assert.deepEqual(reopened.scenes.at(-1), readRoomScene(server));
+    assert.equal(reopened.ws.sent.length, 0);
+    reopened.room.dispose();
   });
   it('does not show cached content to the wrong account and stops on access loss', async () => {
     const first = await client();
@@ -308,6 +358,13 @@ describe('diagram room browser protocol', () => {
     assert.equal(next.scenes.length, 0);
     assert.equal(next.ws.sent.length, 0);
     assert.equal(next.recovery.length, 0);
+    const other = await client(new Box(), 8);
+    await other.sync(newRoomDocument(initial('別アカウント')));
+    assert.equal(other.status.at(-1), 'synced');
+    assert.deepEqual(other.scenes, [initial('別アカウント')]);
+    assert.deepEqual(other.recovery, []);
+    assert.equal(other.ws.sent.length, 0);
+    other.room.dispose();
   });
   it('suppresses solo and repeated presence without logging operations', async () => {
     const local = await client();

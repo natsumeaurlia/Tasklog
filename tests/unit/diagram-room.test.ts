@@ -284,7 +284,10 @@ describe('diagram room SQLite journal', () => {
     let log = store.wake();
     await log.load('d_a', 1, 0);
     const editor = replica(log);
-    await log.accept(1, crypto.randomUUID(), 1, rename(editor, '承認済'), validate);
+    const first = change(editor, (scene) => {
+      scene.pages[0].elements.push({ id: 'e_2', kind: 'note', box: [180, 0, 100, 100], text: '承認済' });
+    });
+    await log.accept(1, crypto.randomUUID(), 1, first, validate);
     store.revoked.add(1);
     await assert.rejects(log.checkpoint(1));
     assert.equal(store.commits.size, 0);
@@ -296,6 +299,56 @@ describe('diagram room SQLite journal', () => {
     const commit = store.commits.values().next().value;
     assert.equal(commit?.actor, 2);
     assert.equal(commit.scene.pages[0].name, '引継ぎ');
+    assert.deepEqual(
+      commit.scene.pages[0].elements.map((item) => item.id),
+      ['e_1', 'e_2']
+    );
+    store.sqlite.close();
+  });
+  it('requests an automatic checkpoint at exactly 100 accepted edits independently of wall time', async ()=>{
+    const store=fixture();
+    const log=store.wake();
+    await log.load('d_a',1,0);
+    const doc=replica(log);
+    for (let i=1;i<=100;i++) {
+      await log.accept(1, crypto.randomUUID(),1,rename(doc,String(i)),validate);
+      assert.equal(log.autoCheckpointDue,i===100);
+    }
+    assert.deepEqual(await log.checkpoint(1),{rev:1,throughSeq:100});
+    assert.equal(log.autoCheckpointDue,false);
+    store.sqlite.close();
+  });
+  it('recovers the first manual save with no pending edits before validating a new operation', async () => {
+    const store = fixture();
+    let log = store.wake();
+    await log.load('d_a', 1, 0);
+    store.loseD1();
+    const id = crypto.randomUUID();
+    await assert.rejects(log.checkpoint(1, id, 'manual'), /D1 response lost/);
+    assert.ok(store.alarm());
+    log = store.wake();
+    await log.load('d_a', 1, 1);
+    assert.equal(log.lastActor, undefined);
+    assert.equal(log.pendingActor, 1);
+    const recovered: number[] = [];
+    await assert.rejects(
+      log.accept(
+        2,
+        crypto.randomUUID(),
+        1,
+        rename(replica(log), '未確定'),
+        async () => {
+          throw new Error('rejected');
+        },
+        async (c) => {
+          recovered.push(c.rev);
+        }
+      ),
+      /rejected/
+    );
+    assert.deepEqual(recovered, [1]);
+    assert.deepEqual([...store.commits.keys()], [id]);
+    assert.equal(log.pendingActor, undefined);
     store.sqlite.close();
   });
   it('drains the old epoch before restoring and freezes writes even across hibernation', async () => {
@@ -306,12 +359,22 @@ describe('diagram room SQLite journal', () => {
     await log.accept(1, crypto.randomUUID(), 1, rename(editor, '履歴に残す'), validate);
     await assert.rejects(log.checkpoint(1, crypto.randomUUID(), 'manual', 2), InvalidOperation);
     const requestId = crypto.randomUUID();
-    assert.deepEqual(await log.pause(1, requestId), { rev: 1, throughSeq: 1 });
+    const paused = await log.pause(1, requestId);
+    assert.ok(paused && paused.expiresAt > Date.now() / 1000);
+    assert.equal(paused.rev, 1);
+    assert.equal(paused.throughSeq, 1);
+    assert.equal(await log.pause(2, crypto.randomUUID()), null);
     const old = rename(editor, '遅延');
     log = store.wake();
     await log.load('d_a', 1, 1);
     await assert.rejects(log.accept(1, crypto.randomUUID(), 1, old, validate), InvalidOperation);
+    store.sqlite.exec('UPDATE room_pauses SET expires=0');
+    assert.equal(log.paused, false);
+    const next = crypto.randomUUID();
+    assert.ok(await log.pause(2, next));
     await log.release(1, 1, requestId);
+    assert.equal(log.paused, true);
+    await log.release(1, 2, next);
     await log.load('d_a', 2, 2);
     await assert.rejects(log.accept(1, crypto.randomUUID(), 1, old, validate), InvalidOperation);
     assert.equal(store.commits.values().next().value?.scene.pages[0].name, '履歴に残す');
@@ -330,7 +393,8 @@ it('keeps rooms opt-in and forwards only server-issued identity after origin val
         async fetch(url: string, init: RequestInit) {
           assert.equal(id, 'd_a');
           calls.push(new URL(url).pathname);
-          if (init.headers) {
+          if (new URL(url).pathname === '/connect') {
+            assert.ok(init.headers);
             const headers = new Headers(init.headers);
             assert.equal(JSON.parse(headers.get('X-Diagram-Room')!).actor, 7);
             assert.equal(headers.get('Cookie'), null);
@@ -355,4 +419,39 @@ it('keeps rooms opt-in and forwards only server-issued identity after origin val
     /compare-and-swap lost/
   );
   assert.deepEqual(calls, ['/connect', '/pause', '/release']);
+});
+
+it('releases an uncertain pause using the same identity, and retries release without losing the original result', async () => {
+  const requests: { path: string; key: string }[] = [];
+  const id = crypto.randomUUID();
+  let lost = true;
+  const env = {
+    DIAGRAMS_REALTIME: '1',
+    DIAGRAM_ROOMS: {
+      idFromName: (s: string) => s,
+      get: () => ({
+        async fetch(url: string, init: RequestInit) {
+          const path = new URL(url).pathname;
+          assert.ok(typeof init.body === 'string');
+          requests.push({ path, key: JSON.parse(init.body).requestId });
+          if (path === '/pause') {
+            if (lost) throw new Error('lost pause');
+            return Response.json({ rev: 4, throughSeq: 9 });
+          }
+          if (requests.length === 2) throw new Error('lost release');
+          return new Response(null, { status: 204 });
+        },
+      }),
+    },
+  };
+  await assert.rejects(
+    withRoomPaused(env, 'd_a', 7, 2, async () => 0, id),
+    /lost pause/
+  );
+  assert.deepEqual(
+    requests,
+    ['/pause', '/release', '/release'].map((path) => ({ path, key: id }))
+  );
+  lost = false;
+  assert.equal(await withRoomPaused(env, 'd_a', 7, 2, async (c) => c.rev, id), 4);
 });

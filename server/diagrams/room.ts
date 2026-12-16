@@ -12,6 +12,7 @@ import { evaluateIpRestriction } from '../ip-guard.ts';
 import { CAN_EDIT_ROOM, roomAccess } from './access.ts';
 import { commitRoomCheckpoint, revisionScene } from './revisions.ts';
 import { validateSceneAssets } from './storage.ts';
+import { DiagramError } from './errors.ts';
 import { RoomLog, InvalidOperation } from './room-log.ts';
 
 type Bindings = { DB: D1Database; STORAGE: R2Bucket };
@@ -26,7 +27,7 @@ type Control = Partial<Presence> & {
   requestId?: string;
   throughSeq?: number;
 };
-type Admin = { diagramId: string; actor: number; epoch: number; requestId: string };
+type Admin = { diagramId: string; actor: number; epoch: number; requestId: string; expected?: { head: number; updated_at?: string } };
 
 function parseControl(text: string): Control {
   if (text.length > 16384) throw new InvalidOperation('Control too large');
@@ -45,7 +46,18 @@ function attachment(ws: RoomSocket): Identity {
 }
 
 function send(ws: RoomSocket, body: object) {
-  if (ws.readyState === 1) ws.send(body instanceof ArrayBuffer ? body : JSON.stringify(body));
+  if (ws.readyState !== 1) return;
+  try {
+    ws.send(body instanceof ArrayBuffer ? body : JSON.stringify(body));
+  } catch (err) {
+    console.warn('Diagram broadcast failed', err instanceof Error ? err.name : 'Error');
+    // Reconnect through sync rather than leaving a live peer with a missed update.
+    try {
+      ws.close(1011, 'Resync required');
+    } catch (closeError) {
+      console.warn('Diagram socket already closed', closeError instanceof Error ? closeError.name : 'Error');
+    }
+  }
 }
 
 function deny(ws: RoomSocket, epoch?: number) {
@@ -209,6 +221,8 @@ export class DiagramRoom {
         if (!access) return new Response(null, { status: 403 });
         await this.log.load(identity.diagramId, identity.epoch, access.head);
         if (this.log.paused) return new Response(null, { status: 409 });
+        if ((this.log.dirty || this.log.pendingActor) && (await this.state.storage.getAlarm()) === null)
+          await this.state.storage.setAlarm(Date.now() + 30000);
         const pair = new WebSocketPair();
         this.state.acceptWebSocket(pair[1]);
         pair[1].serializeAttachment({ ...identity, phase: 'new' });
@@ -232,8 +246,15 @@ export class DiagramRoom {
         const access = await roomAccess(this.env.DB, command.diagramId, command.actor);
         if (!access?.canEdit || access.format !== 'scene' || access.write_mode !== 'room' || access.epoch !== command.epoch)
           return new Response(null, { status: 409 });
+        if (
+          command.expected &&
+          (access.head !== command.expected.head ||
+            (command.expected.updated_at !== undefined && access.updated_at !== command.expected.updated_at))
+        )
+          return new Response(null, { status: 409 });
         await this.log.load(command.diagramId, command.epoch, access.head);
-        return Response.json(await this.log.pause(command.actor, command.requestId));
+        const checkpoint = await this.log.pause(command.actor, command.requestId);
+        return checkpoint ? Response.json(checkpoint) : new Response(null, { status: 409 });
       }
       return new Response(null, { status: 404 });
     });
@@ -285,14 +306,21 @@ export class DiagramRoom {
       return;
     }
     if (kind !== UPDATE || who.phase !== 'live' || !header.opId) throw new InvalidOperation('Unexpected frame');
-    const result = await this.log.accept(who.actor, header.opId, header.epoch, bytes, async (scene) => {
-      await validateSceneAssets(this.env.DB, who.diagramId, who.actor, scene);
-      if (!(await this.authorize(who, ws))) throw new InvalidOperation('Editing stopped');
-    });
+    const result = await this.log.accept(
+      who.actor,
+      header.opId,
+      header.epoch,
+      bytes,
+      async (scene) => {
+        await validateSceneAssets(this.env.DB, who.diagramId, who.actor, scene);
+        if (!(await this.authorize(who, ws))) throw new InvalidOperation('Editing stopped');
+      },
+      (saved) => this.announceCheckpoint(saved)
+    );
     // accept() completed both the SQLite transaction and storage.sync() before either send.
     send(ws, { type: 'ack', opId: header.opId, seq: result.seq });
     if (!result.duplicate) await this.broadcast(packFrame(UPDATE, { ...header, seq: result.seq }, bytes), ws);
-    if (this.log.dirty >= 100) await this.flush();
+    if (this.log.autoCheckpointDue) await this.flush();
   }
 
   webSocketMessage(ws: RoomSocket, message: string | ArrayBuffer) {
@@ -327,9 +355,19 @@ export class DiagramRoom {
     const snapshot = this.log.latest();
     if (!snapshot) return;
     await this.log.load(snapshot.diagram_id, snapshot.epoch, snapshot.rev);
-    const actor = this.log.lastActor;
+    const actor = this.log.pendingActor ?? this.log.lastActor;
     if (!actor) return;
-    const checkpoint = await this.log.checkpoint(actor);
+    let checkpoint;
+    try {
+      checkpoint = await this.log.checkpoint(actor);
+    } catch (err) {
+      if (!(err instanceof DiagramError && (err.code === 'FORBIDDEN' || err.code === 'NOT_FOUND'))) throw err;
+      // Only another currently authorized participant may commit the same log.
+      // With no eligible participant, keep the log and resume on connection.
+      const peer = (await this.recipients()).map(attachment).find((p) => p.actor !== actor);
+      if (!peer) return;
+      checkpoint = await this.log.checkpoint(peer.actor);
+    }
     await this.announceCheckpoint(checkpoint);
   }
 

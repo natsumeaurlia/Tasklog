@@ -45,6 +45,7 @@ type Commit = RequestIdentity &
     mode: Diagram['write_mode'];
     purpose: Revision['purpose'];
     roomSeq?: number;
+    expiresAt?: number;
     expectedUpdatedAt?: string;
     title?: string;
   };
@@ -143,9 +144,21 @@ async function commit(db: D1Database, current: Diagram, input: Commit): Promise<
   const add = db
     .prepare(
       `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,preview_pending,room_seq,created_by)
-    SELECT id,head+1,?,?,?,?,?,?,?,?,? FROM diagrams WHERE ${where}`
+    SELECT id,head+1,?,?,?,?,?,?,?,?,? FROM diagrams WHERE ${where}${input.expiresAt !== undefined ? ' AND unixepoch() < ?' : ''}`
     )
-    .bind(requestId, hash, objectKey(id, source), objectKey(id, manifest), sha, purpose, pending ? 1 : 0, roomSeq ?? null, actor, ...scope);
+    .bind(
+      requestId,
+      hash,
+      objectKey(id, source),
+      objectKey(id, manifest),
+      sha,
+      purpose,
+      pending ? 1 : 0,
+      roomSeq ?? null,
+      actor,
+      ...scope,
+      ...(input.expiresAt !== undefined ? [input.expiresAt] : [])
+    );
   const move = db
     .prepare(
       `UPDATE diagrams SET head=head+1,epoch=epoch+?,updated_at=?,title=COALESCE(?,title) WHERE ${where}
@@ -310,7 +323,9 @@ export async function saveRevision(
   return commit(db, d, { ...request, ...snapshot, baseRev, epoch, mode: 'single', purpose, title: input.title });
 }
 
-type Pause = (run: (checkpoint: { rev: number; throughSeq: number }) => Promise<RevisionResult>) => Promise<RevisionResult>;
+type Pause = (
+  run: (checkpoint: { rev: number; throughSeq: number; expiresAt?: number }) => Promise<RevisionResult>
+) => Promise<RevisionResult>;
 
 export async function restoreRevision(
   db: D1Database,
@@ -335,13 +350,14 @@ export async function restoreRevision(
   }
   const snapshot = await validateSnapshot(db, storage, d, actor, blobId('source', old.sha256), manifestId(old), old);
   // Pausing a room can publish a checkpoint and advance the head.
-  const run = async ({ rev }: { rev: number }) =>
+  const run = async ({ rev, expiresAt }: { rev: number; expiresAt?: number }) =>
     commit(db, d.write_mode === 'room' ? await editableDiagram(db, d.id, actor) : d, {
       ...request,
       ...snapshot,
       epoch: d.epoch,
       mode: d.write_mode,
       baseRev: rev,
+      expiresAt,
       purpose: 'restore',
       roomSeq: d.write_mode === 'room' ? 0 : undefined,
     });

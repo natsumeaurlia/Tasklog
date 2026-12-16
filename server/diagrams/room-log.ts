@@ -71,7 +71,9 @@ export class RoomLog {
     this.sql.exec('CREATE INDEX IF NOT EXISTS receipts_created ON receipts(created)');
     this.sql.exec(`CREATE TABLE IF NOT EXISTS batches(
       epoch INTEGER PRIMARY KEY, actor INTEGER NOT NULL, request_id TEXT NOT NULL, purpose TEXT NOT NULL, through_seq INTEGER NOT NULL)`);
-    this.sql.exec('CREATE TABLE IF NOT EXISTS fences(epoch INTEGER PRIMARY KEY, actor INTEGER NOT NULL, request_id TEXT NOT NULL)');
+    this.sql.exec(
+      'CREATE TABLE IF NOT EXISTS room_pauses(epoch INTEGER PRIMARY KEY, actor INTEGER NOT NULL, request_id TEXT NOT NULL, expires INTEGER NOT NULL)'
+    );
   }
 
   latest() {
@@ -98,11 +100,19 @@ export class RoomLog {
   get dirty() {
     return this.seq - this.live.snapshot.seq;
   }
+  get autoCheckpointDue() {
+    return this.dirty >= 100;
+  }
   get lastActor() {
     return this.sql
       .exec<{ actor: number }>('SELECT actor FROM updates WHERE epoch = ? ORDER BY seq DESC LIMIT 1', this.epoch)
       .toArray()
       .at(0)?.actor;
+  }
+
+  /** Actor/request retained by a durable checkpoint batch, even when no update row exists. */
+  get pendingActor() {
+    return this.batch(this.epoch)?.actor;
   }
 
   private async storeState(id: string, epoch: number, seq: number, doc: Y.Doc) {
@@ -158,30 +168,54 @@ export class RoomLog {
     return this.sql.exec<Batch>('SELECT actor,request_id,purpose,through_seq FROM batches WHERE epoch=?', epoch).toArray().at(0);
   }
 
+  private pauseRecord() {
+    return this.sql
+      .exec<{ actor: number; request_id: string; expires: number }>(
+        'SELECT actor,request_id,expires FROM room_pauses WHERE epoch=? AND expires>?',
+        this.epoch,
+        Date.now()
+      )
+      .toArray()
+      .at(0);
+  }
+
   get paused() {
-    return this.sql.exec('SELECT 1 FROM fences WHERE epoch=?', this.epoch).toArray().length > 0;
+    return !!this.pauseRecord();
   }
 
   async pause(actor: number, requestId: string) {
-    const fence = this.sql
-      .exec<{ actor: number; request_id: string }>('SELECT actor,request_id FROM fences WHERE epoch=?', this.epoch)
-      .toArray()
-      .at(0);
-    if (fence && (fence.actor !== actor || fence.request_id !== requestId)) throw new Error('Another switch is in progress');
+    const fence = this.pauseRecord();
+    if (fence && (fence.actor !== actor || fence.request_id !== requestId)) return null;
     const result = await this.checkpoint(actor);
+    // The D1 write is allowed only before the lease deadline. Keep an extra
+    // five seconds on the room side before accepting edits after a lost release.
+    const expires = fence?.expires ?? Date.now() + 65000;
     if (!fence) {
-      this.sql.exec('INSERT INTO fences(epoch,actor,request_id) VALUES(?,?,?)', this.epoch, actor, requestId);
+      this.sql.exec(
+        'INSERT OR REPLACE INTO room_pauses(epoch,actor,request_id,expires) VALUES(?,?,?,?)',
+        this.epoch,
+        actor,
+        requestId,
+        expires
+      );
       await this.storage.sync();
     }
-    return result;
+    return { ...result, expiresAt: Math.floor((expires - 5000) / 1000) };
   }
 
   async release(epoch: number, actor: number, requestId: string) {
-    this.sql.exec('DELETE FROM fences WHERE epoch=? AND actor=? AND request_id=?', epoch, actor, requestId);
+    this.sql.exec('DELETE FROM room_pauses WHERE epoch=? AND actor=? AND request_id=?', epoch, actor, requestId);
     await this.storage.sync();
   }
 
-  async accept(actor: number, opId: string, epoch: number, bytes: RoomBytes, validate: (scene: Scene) => Promise<void>) {
+  async accept(
+    actor: number,
+    opId: string,
+    epoch: number,
+    bytes: RoomBytes,
+    validate: (scene: Scene) => Promise<void>,
+    recovered?: (checkpoint: Checkpoint) => Promise<void>
+  ) {
     if (epoch !== this.epoch || this.paused || !validId(opId) || bytes.length > OP_LIMIT || !bytes.length)
       throw new InvalidOperation('Invalid operation');
     const hash = await digest(bytes);
@@ -193,7 +227,10 @@ export class RoomLog {
       if (receipt.digest !== hash) throw new InvalidOperation('Operation ID conflict');
       return { seq: receipt.seq, duplicate: true };
     }
-    if (this.batch(epoch)) await this.checkpoint(actor);
+    if (this.batch(epoch)) {
+      const saved = await this.checkpoint(actor);
+      await recovered?.(saved);
+    }
     let candidate: Y.Doc;
     let scene: Scene;
     try {
@@ -248,6 +285,8 @@ export class RoomLog {
     let batch = this.batch(this.epoch);
     if (!batch && !this.dirty && (this.rev > 0 || purpose === 'auto')) return { rev: this.rev, throughSeq: this.seq };
     if (!batch) {
+      // The first manual save can have no edits and therefore no update alarm.
+      if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(Date.now() + 30000);
       batch = { actor, request_id: requestId, purpose, through_seq: this.seq };
       this.sql.exec(
         'INSERT INTO batches(epoch,actor,request_id,purpose,through_seq) VALUES(?,?,?,?,?)',
@@ -299,7 +338,12 @@ export class RoomLog {
       throw err;
     }
     this.live.snapshot = { ...this.live.snapshot, rev, seq: this.seq, state_key: key };
-    await this.storage.deleteAlarm();
+    try {
+      await this.storage.deleteAlarm();
+    } catch (err) {
+      // The old alarm can safely fire and find no pending revision.
+      console.warn('Diagram checkpoint alarm cleanup pending', err instanceof Error ? err.name : 'Error');
+    }
     return { rev, throughSeq: this.seq };
   }
 }

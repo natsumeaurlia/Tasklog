@@ -710,10 +710,18 @@ async function checkRoomCorrectness(db) {
     seq++;
     assert.equal((await reopened.wait('ack')).seq, seq);
   }
-  const auto = await reopened.wait('checkpointed');
-  head++;
+  // The deterministic RoomLog test checks the exact 100-edit threshold.
+  // On a slow runner the real alarm may have checkpointed part of this burst.
+  // Drain through the last ACK before checking last-departure persistence.
+  let auto = await reopened.wait('checkpointed', 45000);
+  assert.equal(auto.rev, ++head);
+  while (auto.throughSeq < seq) {
+    const previous = auto.throughSeq;
+    auto = await reopened.wait('checkpointed', 45000);
+    assert.ok(auto.throughSeq > previous);
+    assert.equal(auto.rev, ++head);
+  }
   assert.equal(auto.throughSeq, seq);
-  assert.equal(auto.rev, head);
   addNote(reopened, 1101);
   assert.equal((await reopened.wait('ack')).seq, ++seq);
   for (const { socket } of [reopened, afterRestore, again, ...clients]) if (socket.readyState === 1) socket.close();

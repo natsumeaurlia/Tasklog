@@ -111,8 +111,8 @@ export async function diagramAccess(
 export async function roomAccess(db: D1Database, diagramId: string, userId: number) {
   const access = await diagramAccess(db, diagramId, userId);
   if (!access) return null;
-  const { head, epoch, write_mode, format, canEdit } = access;
-  return { head, epoch, write_mode, format, canEdit };
+  const { head, epoch, write_mode, format, canEdit, updated_at } = access;
+  return { head, epoch, write_mode, format, canEdit, updated_at };
 }
 
 /** Only these columns cross the wire. Internal access checks and object keys stay on the server. */

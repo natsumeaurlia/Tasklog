@@ -1,5 +1,6 @@
 import { getClientIp } from '../ip-guard.ts';
 import { error } from '../http.ts';
+import { DiagramError } from './errors.ts';
 
 interface RoomEnvironment {
   DIAGRAM_ROOMS?: DurableObjectNamespace;
@@ -42,6 +43,7 @@ export async function openRoom(
 export interface Checkpoint {
   rev: number;
   throughSeq: number;
+  expiresAt?: number;
 }
 
 function control(env: unknown, diagramId: string, command: string, input: object) {
@@ -54,9 +56,18 @@ export async function notifyRoomAccessChanged(env: unknown, diagramId: string): 
   if (!answer.ok) throw new Error('Diagram access refresh failed');
 }
 
-async function release(env: unknown, diagramId: string, identity: object) {
-  const response = await control(env, diagramId, 'release', identity);
-  if (!response.ok) throw new Error('Diagram pause could not be released');
+// A lost pause or release response must not mask the result of the catalog
+// transaction. The durable lease is a final backstop if the Worker is killed.
+export async function releaseRoom(env: unknown, diagramId: string, identity: object) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await control(env, diagramId, 'release', identity);
+      if (response.ok) return;
+    } catch (err) {
+      console.warn('Diagram pause release failed', err instanceof Error ? err.name : 'Error');
+    }
+  }
+  console.warn('Diagram pause cleanup deferred until the room lease expires');
 }
 
 /** Freeze accepted updates before the caller performs the head + epoch compare-and-swap. */
@@ -66,16 +77,17 @@ export async function withRoomPaused<T>(
   actor: number,
   epoch: number,
   callback: (checkpoint: Checkpoint) => Promise<T>,
-  requestId: string = crypto.randomUUID()
+  requestId: string = crypto.randomUUID(),
+  expected?: { head: number; updated_at?: string }
 ): Promise<T> {
+  if (!hasDiagramRooms(env)) throw new DiagramError('共同編集の接続を確認してください', 503, 'ROOM_UNAVAILABLE');
   const identity = { actor, epoch, requestId };
-  const result = await control(env, diagramId, 'pause', identity);
-  if (!result.ok) throw new Error('Diagram cannot be paused');
   try {
-    const checkpoint = await result.json<Checkpoint>();
-    return await callback(checkpoint);
+    const result = await control(env, diagramId, 'pause', { ...identity, expected });
+    if (result.status === 409) throw new DiagramError('図が更新されています。最新版を確認してください', 409, 'CONFLICT');
+    if (!result.ok) throw new DiagramError('共同編集を一時停止できませんでした', 503, 'ROOM_UNAVAILABLE');
+    return await callback(await result.json<Checkpoint>());
   } finally {
-    // An interrupted switch is fail-closed; the same server operation ID can resume it.
-    await release(env, diagramId, identity);
+    await releaseRoom(env, diagramId, identity);
   }
 }

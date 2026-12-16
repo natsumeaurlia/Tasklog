@@ -84,7 +84,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         !detail.diagram.archived_at &&
         detail.capabilities.can_edit &&
         revision?.preview_pending &&
-        (!options.edit || detail.diagram.write_mode === 'single' || revision.room_seq === null)
+        (atRevision !== undefined || detail.diagram.write_mode === 'single' || revision.room_seq === null)
       ) {
         const generate = async () => {
           const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');

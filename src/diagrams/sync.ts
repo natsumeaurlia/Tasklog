@@ -29,6 +29,8 @@ interface Outbox {
   save(operation: Operation, scene: Scene): Promise<void>;
   remove(opId: string): Promise<void>;
   draft(): Promise<Recovery | undefined>;
+  isolate(ids: string[], draft: Recovery): Promise<void>;
+  recovery(): Promise<Recovery | undefined>;
   close?(): Promise<void>;
 }
 
@@ -84,8 +86,28 @@ function roomOutbox(scope: Scope, origin: string): Outbox {
       });
     });
   }
+  const recoveryKey = key + ':recovery';
   return {
     close: async () => (await db).close(),
+    // The rejected update and its dependants cannot be applied to the same
+    // document again. Keep a separate copy even across a tab close.
+    isolate: (ids, draft) =>
+      run<void>('readwrite', (ops, drafts) => {
+        drafts.put(draft, recoveryKey);
+        const replay = new Set(ids);
+        const cursor = ops.index('scope').openCursor(key);
+        cursor.onsuccess = () => {
+          const row = cursor.result;
+          if (!row) return;
+          if (replay.has(row.value.opId)) row.delete();
+          row.continue();
+        };
+      }),
+    recovery: () =>
+      run<Recovery | undefined>('readonly', (_ops, drafts, done) => {
+        const row = drafts.get(recoveryKey);
+        row.onsuccess = () => done(row.result as Recovery | undefined);
+      }),
     list: () =>
       run<Operation[]>('readonly', (ops, _drafts, done) => {
         const result = ops.index('scope').getAll(key);
@@ -120,7 +142,7 @@ function roomOutbox(scope: Scope, origin: string): Outbox {
 export async function readRoomDraft(scope: Scope) {
   const outbox = roomOutbox(scope, location.origin);
   try {
-    return await outbox.draft();
+    return (await outbox.draft()) ?? (await outbox.recovery());
   } finally {
     await outbox.close?.();
   }
@@ -148,6 +170,7 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
   let stopped = false;
   let sent: string | undefined;
   let queue = Promise.resolve();
+  let persisting = 0;
   let wait:
     | {
         requestId: string;
@@ -172,7 +195,7 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
     wait = undefined;
   }
 
-  function stop(reason?: 'denied' | 'reset' | 'error') {
+  function stop(reason?: 'denied' | 'reset' | 'error', isolate = false) {
     if (stopped) return;
     stopped = true;
     if (retry !== undefined) clearTimeout(retry);
@@ -186,9 +209,12 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
     void queue
       .then(async () => {
         try {
-          if ((reason === 'reset' || reason === 'error') && options.onRecovery) {
+          if (reason === 'reset' || reason === 'error') {
             const draft = await outbox.draft();
-            if (draft) options.onRecovery(draft.scene);
+            if (draft) {
+              options.onRecovery?.(draft.scene);
+              if (isolate) await outbox.isolate([...pending.keys()], draft);
+            }
           }
         } finally {
           await outbox.close?.();
@@ -207,11 +233,12 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
     if (stopped || !synced || socket?.readyState !== 1 || sent) return;
     const operation = pending.values().next().value;
     if (operation) {
-      if (Date.now() - operation.created > RETRY_WINDOW || operation.bytes.length > OP_LIMIT) return stop('reset');
+      if (Date.now() - operation.created > RETRY_WINDOW || operation.bytes.length > OP_LIMIT) return stop('reset', true);
       sent = operation.opId;
       send(packFrame(UPDATE, { epoch: options.epoch, opId: sent, seq }, operation.bytes));
       return;
     }
+    if (persisting) return;
     report('synced');
     if (wait && wait.throughSeq === undefined) {
       wait.throughSeq = seq;
@@ -228,11 +255,15 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
     const operation = { opId: crypto.randomUUID(), created: Date.now(), bytes: Uint8Array.from(bytes) };
     const scene = readRoomScene(doc);
     report('pending');
+    persisting++;
     schedule(async () => {
-      // Send only after IndexedDB reports the transaction committed, never just request success.
-      await outbox.save(operation, scene);
-      if (stopped) return;
-      pending.set(operation.opId, operation);
+      // An ACK can reach pump() while this edit is still queued for IndexedDB.
+      try {
+        await outbox.save(operation, scene);
+        pending.set(operation.opId, operation);
+      } finally {
+        persisting--;
+      }
       pump();
     });
     if (source === history) options.onScene(scene);
@@ -245,7 +276,7 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
       if (!active || synced) return stop('error');
       Y.applyUpdate(doc, bytes, REMOTE);
       for (const op of pending.values()) {
-        if (Date.now() - op.created > RETRY_WINDOW || op.bytes.length > OP_LIMIT) return stop('reset');
+        if (Date.now() - op.created > RETRY_WINDOW || op.bytes.length > OP_LIMIT) return stop('reset', true);
         Y.applyUpdate(doc, op.bytes, REMOTE);
       }
       seq = header.seq;
@@ -273,10 +304,15 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
       case 'reset':
         return stop('reset');
       case 'invalid':
-        return stop('error');
+        return stop('error', true);
       case 'ready':
         if (message.epoch !== options.epoch) return stop('reset');
         if (message.actor !== options.userId || !message.permissions?.edit) return stop('denied');
+        if (!opened && options.onRecovery) {
+          const recovery = await outbox.recovery();
+          if (stopped) return;
+          if (recovery) options.onRecovery(recovery.scene);
+        }
         active = true;
         send(packFrame(SYNC, { epoch: options.epoch, seq }, Y.encodeStateVector(doc)));
         return;
@@ -337,8 +373,14 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
       schedule(async () => {
         if (stopped || socket !== ws) return;
         if (typeof event.data === 'string') await control(event.data);
-        else if (event.data instanceof ArrayBuffer) binary(event.data);
-        else stop('error');
+        else if (event.data instanceof ArrayBuffer) {
+          try {
+            binary(event.data);
+          } catch (err) {
+            console.warn('Diagram changes could not be merged', err instanceof Error ? err.name : 'Error');
+            stop('error', pending.size > 0);
+          }
+        } else stop('error');
       });
     };
     ws.onclose = (event) => {
@@ -357,9 +399,19 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
       }
       if (event.code === 4403) return stop('denied');
       if (event.code === 4409) return stop('reset');
-      if (event.code === 4400) return stop('error');
+      if (event.code === 4400) return stop('error', true);
       void retryConnection(checkAccess).catch(() => stop('error'));
     };
+  }
+
+  function applyHistory(action: 'undo' | 'redo') {
+    if (!opened || stopped) return;
+    try {
+      history[action]();
+    } catch (err) {
+      console.warn('Diagram history could not be applied', err instanceof Error ? err.name : 'Error');
+      stop('error');
+    }
   }
 
   report('connecting');
@@ -381,10 +433,10 @@ export function connectRoom(options: RoomOptions, transport: Transport = {}) {
       }
     },
     undo() {
-      if (opened && !stopped) history.undo();
+      applyHistory('undo');
     },
     redo() {
-      if (opened && !stopped) history.redo();
+      applyHistory('redo');
     },
     presence(p: Presence) {
       if (!synced || stopped || members < 2 || !validPresence(p)) return;

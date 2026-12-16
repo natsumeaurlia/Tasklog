@@ -3,7 +3,7 @@ import { capabilities, diagramAccess, diagramInfo, spacePermission, VISIBLE_SPAC
 import { inputBody, nameField, numberParam, pageSize, visibleDiagram, type DiagramContext } from './api.ts';
 import { canOpenDrawioEditor } from './drawio-editor.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
-import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
+import { hasDiagramRooms, withRoomPaused, releaseRoom } from './realtime.ts';
 import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
 import { headConflict, type Revision } from './revisions.ts';
 import { previousRoomPreview } from './preview-fallback.ts';
@@ -189,6 +189,8 @@ export async function patchDiagram(ctx: DiagramContext) {
   ]);
   const prior = await priorResult<{ id: string }>(env.DB, token);
   const transition = mode !== d.write_mode;
+  if (prior && body.archived === true && d.write_mode === 'room' && hasDiagramRooms(env))
+    await releaseRoom(env, id, { actor: user.id, epoch: d.epoch, requestId: key });
   if (!prior) {
     const expected = body.expected_updated_at ?? body.updated_at;
     if (
@@ -202,7 +204,7 @@ export async function patchDiagram(ctx: DiagramContext) {
       return invalid('共同編集の設定を確認してください');
     const archivedAt = hasArchive ? (body.archived ? (d.archived_at ?? nowSql()) : null) : d.archived_at;
     const pause = d.write_mode === 'room' && !d.archived_at && (transition || !!archivedAt);
-    const change = async ({ rev }: { rev: number }) => {
+    const change = async ({ rev, expiresAt }: { rev: number; expiresAt?: number }) => {
       const current = pause ? await visibleDiagram(ctx, true) : d;
       if (
         current.head !== rev ||
@@ -215,7 +217,7 @@ export async function patchDiagram(ctx: DiagramContext) {
       const permitted = spacePermission(manage ? 'manage' : 'edit', 'diagrams.space_id');
       const stmt = env.DB.prepare(
         `UPDATE diagrams SET title=?,archived_at=?,write_mode=?,voting_enabled=?,epoch=epoch+?,updated_at=?
-       WHERE id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND ${permitted}`
+       WHERE id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND ${permitted}${expiresAt !== undefined ? ' AND unixepoch() < ?' : ''}`
       ).bind(
         title,
         archivedAt,
@@ -228,11 +230,12 @@ export async function patchDiagram(ctx: DiagramContext) {
         d.epoch,
         d.write_mode,
         current.updated_at,
-        user.id
+        user.id,
+        ...(expiresAt !== undefined ? [expiresAt] : [])
       );
       return commitOnce(env.DB, token, [stmt], { id }, { current: diagramInfo(current) });
     };
-    if (pause) await withRoomPaused(env, id, user.id, d.epoch, change, key);
+    if (pause) await withRoomPaused(env, id, user.id, d.epoch, change, key, { head: d.head, updated_at: d.updated_at });
     else await change({ rev: d.head });
   }
   return json(info(await visibleDiagram(ctx, true)));

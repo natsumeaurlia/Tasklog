@@ -60,7 +60,7 @@ export async function restore(ctx: DiagramContext) {
     from,
     async (run) => {
       if (!hasDiagramRooms(env)) throw new DiagramError('共同編集の接続を確認してください', 503, 'ROOM_UNAVAILABLE');
-      return withRoomPaused(env, id, user.id, d.epoch, run, key);
+      return withRoomPaused(env, id, user.id, d.epoch, run, key, { head: base });
     },
     body.epoch === undefined ? undefined : numberParam(body.epoch)
   );
