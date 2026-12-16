@@ -214,31 +214,34 @@ export async function deliverSingleWebhook(
   return { webhook_id: webhook.id, status_code: statusCode, ok, response_excerpt: excerpt, duration_ms: durationMs };
 }
 
-type ProjectWebhookInput = { projectId: number; event: string; actor?: WebhookActor; payload?: WebhookEventPayload };
+type ProjectWebhookInput = { projectId: number; event: string; actor?: WebhookActor } & (
+  { payload?: WebhookEventPayload; payloads?: never } | { payloads: WebhookEventPayload[]; payload?: never }
+);
 
 /** Returns delivery outcomes to callers that must distinguish an unknown result from a successful send. */
 export async function deliverProjectWebhooks(
   env: Pick<Env, 'DB' | 'APP_URL'>,
-  { projectId, event, actor = null, payload = {} }: ProjectWebhookInput,
+  { projectId, event, actor = null, payload, payloads = [payload ?? {}] }: ProjectWebhookInput,
   beforeDelivery?: () => Promise<void>
 ): Promise<WebhookDeliveryResult[]> {
-  const [project, hooksRes] = await Promise.all([
-    orm(env.DB)
-      .select({ id: projects.id, project_key: projects.project_key, name: projects.name })
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .get(),
-    env.DB.prepare('SELECT * FROM project_webhooks WHERE project_id = ? AND active = 1').bind(projectId).all<ProjectWebhookRow>(),
-  ]);
-  const hooks = hooksRes.results;
-  if (hooks.length === 0) return [];
-  const matched = hooks.filter((h) => {
-    const events = safeJsonParse(h.events_json, []);
+  // A bulk action still sends one delivery per affected issue, but reads the
+  // active subscriptions and project once, including when there are no hooks.
+  const hooks = await orm(env.DB)
+    .select({ hook: projectWebhooks, project: { id: projects.id, project_key: projects.project_key, name: projects.name } })
+    .from(projectWebhooks)
+    .innerJoin(projects, eq(projects.id, projectWebhooks.project_id))
+    .where(and(eq(projectWebhooks.project_id, projectId), eq(projectWebhooks.active, 1)));
+  const matched = hooks.filter(({ hook }) => {
+    const events = safeJsonParse(hook.events_json, []);
     return events.includes('*') || events.includes(event);
   });
   if (matched.length === 0) return [];
   await beforeDelivery?.();
-  return Promise.all(matched.map((hook) => deliverSingleWebhook(env, hook, { event, project, actor, payload })));
+  return Promise.all(
+    payloads.flatMap((data) =>
+      matched.map(({ hook, project }) => deliverSingleWebhook(env, hook, { event, project, actor, payload: data }))
+    )
+  );
 }
 
 /**

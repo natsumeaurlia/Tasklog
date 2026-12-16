@@ -12,13 +12,14 @@ import * as issuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import * as filtersRoute from '../../routes/api/filters/index.ts';
 import * as projectRoute from '../../routes/api/projects/[key]/index.ts';
 import type { Env } from '../../server/types.ts';
-import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
+import { createMemoryBucket, createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
 async function workspace() {
   const { DB, sqlite } = createMemoryDb();
   await seedDemoDataIfEmpty({ DB });
-  const app = createRouteApp({ DB, APP_URL: 'http://localhost:8787' } as unknown as Env, {
+  const bucket = createMemoryBucket();
+  const app = createRouteApp({ DB, STORAGE: bucket, APP_URL: 'http://localhost:8787' } as unknown as Env, {
     '/api/projects/:key': projectRoute,
     '/api/projects/:key/custom-fields': customFieldsRoute,
     '/api/projects/:key/issues': issuesRoute,
@@ -33,7 +34,7 @@ async function workspace() {
   const as = (handle: string) => {
     return { 'X-API-Key': seededApiKey(sqlite, handle) };
   };
-  return { app, sqlite, as };
+  return { app, sqlite, as, bucket, queries: () => (DB as unknown as { _queries(): number })._queries() };
 }
 
 describe('custom fields', () => {
@@ -141,6 +142,76 @@ describe('custom fields', () => {
 });
 
 describe('bulk edit and batch create', () => {
+  it('limits bulk deletion to the project, queues files and sends one webhook per removed issue', async () => {
+    const { app, sqlite, as, bucket } = await workspace();
+    const targets = sqlite.prepare("SELECT id, project_id, issue_key FROM issues WHERE issue_key IN ('TASK-1','TASK-2','WEB-1')").all();
+    assert.equal(targets.length, 3);
+    for (const row of targets) {
+      const key = String(row.issue_key);
+      sqlite.prepare("INSERT INTO attachments(project_id,issue_id,filename,r2_key) VALUES(?,?,'file',?)").run(row.project_id, row.id, key);
+      await bucket.put(key, 'sample');
+      const index = sqlite
+        .prepare(
+          "INSERT OR REPLACE INTO search_index_meta(entity_type,entity_id,project_id,title,updated_at) VALUES('issue',?,?,?,'2026-01-01') RETURNING id"
+        )
+        .get(row.id, row.project_id, key)!;
+      sqlite.prepare("INSERT OR REPLACE INTO search_index_fts(rowid,title_tokens,body_tokens) VALUES(?,?,'')").run(index.id, key);
+    }
+    sqlite.exec(`INSERT INTO project_webhooks(project_id,name,url,payload_format,events_json)
+      SELECT id,'test','https://example.test/hook','json','["issue.deleted"]' FROM projects WHERE project_key='TASK'`);
+    const original = globalThis.fetch;
+    const sent: string[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      assert.ok(typeof init.body === 'string');
+      sent.push(JSON.parse(init.body).content.issue_key);
+      return new Response('ok');
+    }) as unknown as typeof fetch;
+    const headers = as('admin');
+    const issueIds = [...targets.map((row) => row.id), targets[0].id, 999999];
+    const remove = () => app.request('/api/projects/TASK/issues/bulk', { method: 'POST', headers, body: { action: 'delete', issueIds } });
+    try {
+      assert.deepEqual((await remove()).data, { deleted: 2 });
+      assert.deepEqual((await remove()).data, { deleted: 0 });
+    } finally {
+      globalThis.fetch = original;
+    }
+    assert.deepEqual(sent.sort(), ['TASK-1', 'TASK-2']);
+    assert.deepEqual([...bucket.objects.keys()], ['WEB-1']);
+    assert.equal(sqlite.prepare('SELECT count(*) n FROM pending_storage_deletes').get()?.n, 0);
+    assert.equal(sqlite.prepare('SELECT count(*) n FROM activities WHERE type=4').get()?.n, 2);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM search_index_meta WHERE title IN ('TASK-1','TASK-2')").get()?.n, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM search_index_fts WHERE title_tokens IN ('TASK-1','TASK-2')").get()?.n, 0);
+    assert.equal(sqlite.prepare("SELECT count(*) n FROM search_index_fts WHERE title_tokens='WEB-1'").get()?.n, 1);
+    assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(), []);
+  });
+
+  it('rolls back files and history on a failed deletion, and uses bounded calls on retry', async () => {
+    const { app, sqlite, as, bucket, queries } = await workspace();
+    const headers = as('admin');
+    sqlite.exec(`INSERT INTO attachments(project_id,issue_id,filename,r2_key)
+        SELECT project_id,id,'test.txt','retry' FROM issues WHERE issue_key='TASK-1';
+      CREATE TRIGGER test_fail_bulk BEFORE DELETE ON issues WHEN OLD.issue_key='TASK-2'
+        BEGIN SELECT RAISE(ABORT, 'synthetic rollback'); END;`);
+    await bucket.put('retry', 'original');
+    const issueIds = sqlite
+      .prepare("SELECT id FROM issues WHERE issue_key LIKE 'TASK-%'")
+      .all()
+      .map((row) => row.id);
+    const remove = () => app.request('/api/projects/TASK/issues/bulk', { method: 'POST', headers, body: { action: 'delete', issueIds } });
+    assert.equal((await remove()).status, 500);
+    assert.equal(sqlite.prepare('SELECT count(*) n FROM pending_storage_deletes').get()?.n, 0);
+    assert.equal(sqlite.prepare('SELECT count(*) n FROM activities WHERE type=4').get()?.n, 0);
+    assert.ok(bucket.objects.has('retry'));
+    sqlite.exec('DROP TRIGGER test_fail_bulk');
+    bucket.delete = async () => {
+      throw new Error('synthetic bucket outage');
+    };
+    const before = queries();
+    assert.deepEqual((await remove()).data, { deleted: issueIds.length });
+    assert.ok(queries() - before <= 9, 'bulk calls should not grow with the number of issues');
+    assert.equal(sqlite.prepare('SELECT r2_key FROM pending_storage_deletes').get()?.r2_key, 'retry');
+  });
+
   it('log each change like a single edit and report how many issues changed', async () => {
     const { app, sqlite, as } = await workspace();
     const admin = as('admin');
