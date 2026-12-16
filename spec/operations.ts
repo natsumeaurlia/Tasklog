@@ -1543,7 +1543,13 @@ const SECTIONS = [
       params: US,
       body: { role: reqStr('権限', { enum: ROLES }) },
     }),
-    del('org.deleteUser', ORG_U, 'ユーザーを削除する', { access: 'admin', params: US }),
+    del('org.deleteUser', ORG_U, 'ユーザーを削除する', {
+      access: 'admin',
+      params: US,
+      query: {
+        transfer_diagrams_to: int('図も引き継ぐことを確認した場合のみ、操作中の管理者本人のIDを指定する。個人図は独立したチームに移る'),
+      },
+    }),
     post('org.inviteUser', `${ORG_U}/invite`, '招待待ちユーザーへ新しい招待リンクを発行する', { access: 'admin', params: US }),
     del('org.resetUserMfa', `${ORG_U}/mfa`, '対象ユーザーの2段階認証を管理者権限でリセットする', { access: 'admin', params: US }),
     get('scim.listUsers', SCIM, 'SCIM 2.0: ユーザーの一覧を取得する', { description: SCIM_DESC, access: 'token' }),

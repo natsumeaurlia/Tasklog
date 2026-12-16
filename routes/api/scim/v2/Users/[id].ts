@@ -34,9 +34,12 @@ async function changeUser(c: CloudContext, read: (body: Record<string, unknown>)
   const changes = body && read(body);
   if (!changes) return scimError(400, 'The request body is not a valid SCIM request.', 'invalidSyntax');
   const refresh = changes.active === false && user.status === 'active' ? await snapshotRooms(apiContext(c), { user: user.id }) : undefined;
-  const updated = await updateUser(env.DB, user, changes, request);
-  if (!(updated instanceof Response)) refresh?.();
-  return updated instanceof Response ? updated : scimJson(userResource(updated, url.origin));
+  try {
+    const updated = await updateUser(env.DB, user, changes, request);
+    return updated instanceof Response ? updated : scimJson(userResource(updated, url.origin));
+  } finally {
+    refresh?.();
+  }
 }
 
 // SCIM 2.0 User resource: GET reads, PUT replaces, PATCH changes attributes (`active: false` deactivates), DELETE removes.
@@ -54,8 +57,10 @@ export const DELETE = defineHandler(async (c) => {
   const { denied, user } = await scimTarget(c);
   if (denied) return denied;
   const refresh = await snapshotRooms(apiContext(c), { user: user.id });
-  const error = await deleteUser(c.env.DB, user, c.req.raw);
-  if (error) return error;
-  refresh?.();
-  return new Response(null, { status: 204 });
+  try {
+    const error = await deleteUser(c.env.DB, user, c.req.raw);
+    return error ?? new Response(null, { status: 204 });
+  } finally {
+    refresh?.();
+  }
 });

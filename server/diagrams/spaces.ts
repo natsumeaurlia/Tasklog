@@ -141,7 +141,8 @@ export async function setMember(ctx: DiagramContext) {
         )
         .bind(id, role, target, user.id, id);
   const refresh = await snapshotRooms(ctx, { space: id });
-  const result = await applyOnce(db, token, [write], { space_id: id, user_id: target, role }, { onlyAfterChange: !remove });
+  const allowNoop = remove ? { sql: spacePermission('manageTeam', '?'), params: [user.id, id] } : undefined;
+  const result = await applyOnce(db, token, [write], { space_id: id, user_id: target, role }, { allowNoop });
   refresh?.();
   return remove ? new Response(null, { status: 204 }) : json({ member: result });
 }
@@ -193,7 +194,11 @@ export async function transferSpace(ctx: DiagramContext) {
   const owner = numberParam(body.owner_id);
   const token = await receipt(user.id, 'space.transfer', key, [id, owner, body.kind, body.confirm_transfer, body.name]);
   const replay = await priorResult<{ id: string; owner_id: number }>(db, token);
-  if (replay) return json(replay);
+  if (replay) {
+    const refresh = await snapshotRooms(ctx, { space: id });
+    refresh?.();
+    return json(replay);
+  }
   const current = await space(ctx, id);
   if (current.kind === 'project' || current.owner_id !== user.id || current.role !== 'owner') return forbidden();
   if (owner === user.id) return invalid('新しい所有者を指定してください');
@@ -219,4 +224,27 @@ export async function transferSpace(ctx: DiagramContext) {
   const result = await commitOnce(db, token, [write], { id, owner_id: owner }, { after: [tidy] });
   refresh?.();
   return json(result);
+}
+
+/** Only a confirmed administrator deletion can transfer these spaces. A personal
+ * space stays separate from all existing teams and the admin's own drawings. */
+export async function deleteOwnerWithHandoff(db: D1Database, owner: number, admin: number) {
+  const allowed = "EXISTS (SELECT 1 FROM users WHERE id=? AND role='admin' AND status='active' AND import_staging=0)";
+  const results = await db.batch([
+    db
+      .prepare(
+        `DELETE FROM diagram_members WHERE user_id=? AND space_id IN
+      (SELECT id FROM diagram_spaces WHERE owner_id=?) AND ${allowed}`
+      )
+      .bind(admin, owner, admin),
+    db
+      .prepare(
+        `UPDATE diagram_spaces SET name=CASE WHEN kind='personal' THEN ? ELSE name END,kind='team',owner_id=?
+      WHERE owner_id=? AND ${allowed}`
+      )
+      .bind('引き継いだ個人図 #' + owner, admin, owner, admin),
+    db.prepare(`UPDATE projects SET created_by=NULL WHERE created_by=? AND ${allowed}`).bind(owner, admin),
+    db.prepare(`DELETE FROM users WHERE id=? AND import_staging=0 AND ${allowed}`).bind(owner, admin),
+  ]);
+  return results[3].meta.changes === 1;
 }

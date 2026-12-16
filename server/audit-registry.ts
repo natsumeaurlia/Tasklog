@@ -109,15 +109,20 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/diagrams/:id/copy': proj('図を複製', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/preview': proj('図のプレビューを確定', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/restore': proj('図の版を復元', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
-  'PUT /api/diagrams/:id/revisions/:rev/votes/:anchor': proj('図の投票を更新', () => '図の投票'),
+  'PUT /api/diagrams/:id/revisions/:rev/votes/:anchor': proj(
+    '図の投票を更新',
+    (s) => `${numbered('図', s.params.id)} / ${numbered('版', s.params.rev)} / ${numbered('アンカー', s.params.anchor)}`
+  ),
   'POST /api/diagrams/:id/revisions': proj('図の版を保存', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'PATCH /api/diagram-spaces/:id': proj('図スペースの所有者を更新', (s) => numbered('図スペース', s.params.id)),
-  'POST /api/diagram-spaces': proj('共有スペースを作成', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
-  'PUT /api/diagram-spaces/:id/members/:userId': proj('図のメンバー権限を更新', (s) =>
-    numbered('図', s.params.id ?? s.result?.diagram?.id)
+  'POST /api/diagram-spaces': proj('共有スペースを作成', (s) => numbered('図スペース', s.result?.space?.id)),
+  'PUT /api/diagram-spaces/:id/members/:userId': proj(
+    '図のメンバー権限を更新',
+    (s) => `${numbered('図スペース', s.params.id)} / ${numbered('メンバー', s.params.userId)}`
   ),
-  'DELETE /api/diagram-spaces/:id/members/:userId': proj('図のメンバー権限を削除', (s) =>
-    numbered('図', s.params.id ?? s.result?.diagram?.id)
+  'DELETE /api/diagram-spaces/:id/members/:userId': proj(
+    '図のメンバー権限を削除',
+    (s) => `${numbered('図スペース', s.params.id)} / ${numbered('メンバー', s.params.userId)}`
   ),
   'POST /api/diagrams/:id/public-crops': proj('図の固定範囲を共有する', (s) => numbered('図', s.params.id)),
   'DELETE /api/diagrams/:id/public-crops/:cropId': proj('図の公開範囲を取り消す', (s) => numbered('図', s.params.id)),

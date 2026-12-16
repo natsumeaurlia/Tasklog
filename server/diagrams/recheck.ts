@@ -18,15 +18,31 @@ export async function snapshotRooms({ env, ctx }: Context, scope: Scope) {
       : 'project' in scope
         ? ['space_id IN (SELECT id FROM diagram_spaces WHERE project_id=?)', scope.project]
         : ['space_id=?', scope.space];
-  const { results } = await env.DB.prepare(
-    `SELECT id FROM diagrams
+  const list = () =>
+    env.DB.prepare(
+      `SELECT id FROM diagrams
     WHERE write_mode='room' AND archived_at IS NULL AND ${predicate}
     ORDER BY updated_at DESC, id DESC`
-  )
-    .bind(value)
-    .all<{ id: string }>();
+    )
+      .bind(value)
+      .all<{ id: string }>();
+  const { results } = await list();
   return () => {
-    if (results.length) ctx.waitUntil(refresh(env, results));
+    // A new room may have become editable between the snapshot and commit.
+    // Also notify the original rooms if the new lookup fails.
+    ctx.waitUntil(
+      (async () => {
+        const rooms = new Set(results.map(({ id }) => id));
+        try {
+          for (const { id } of (await list()).results) rooms.add(id);
+        } finally {
+          await refresh(
+            env,
+            Array.from(rooms, (id) => ({ id }))
+          );
+        }
+      })()
+    );
   };
 }
 

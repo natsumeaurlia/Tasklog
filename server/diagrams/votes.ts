@@ -65,6 +65,6 @@ export async function setVote(ctx: DiagramContext) {
       ).bind(id, rev, params.anchor, user.id, ...args);
   // Even an already-satisfied intent needs a receipt: replaying it after the
   // opposite intent must not undo the newer vote.
-  await applyOnce(env.DB, token, [change], { voted: body.voted }, { onlyAfterChange: false });
+  await applyOnce(env.DB, token, [change], { voted: body.voted }, { allowNoop: { sql: `EXISTS(SELECT 1 ${allowed})`, params: args } });
   return countVotes(ctx);
 }

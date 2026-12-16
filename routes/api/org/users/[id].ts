@@ -7,6 +7,7 @@ import { requireAdmin } from '#server/auth.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { ownsDiagramSpace } from '#server/diagrams/access.ts';
 import { snapshotRooms } from '#server/diagrams/recheck.ts';
+import { deleteOwnerWithHandoff } from '#server/diagrams/spaces.ts';
 import { describeMailResult } from '#server/email.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
@@ -101,11 +102,20 @@ export const DELETE = defineHandler(async (c) => {
     .bind(targetId)
     .first<Pick<UserRow, 'email'>>();
   if (!target) return error('ユーザーが見つかりません', 404, 'NOT_FOUND');
-  if (await ownsDiagramSpace(env.DB, targetId))
-    return error('このユーザーが所有する図のスペースを先に移管してください', 409, 'DIAGRAM_SPACE_OWNER');
+  const owned = await ownsDiagramSpace(env.DB, targetId);
+  if (owned && new URL(request.url).searchParams.get('transfer_diagrams_to') !== String(user.id))
+    return error('所有者本人が図のスペースを移管するか、削除時に管理者が引き継いでください', 409, 'DIAGRAM_SPACE_OWNER');
   const refresh = await snapshotRooms(apiContext(c), { user: targetId });
-  await deleteUserRow(env.DB, targetId);
+  if (owned) {
+    if (!(await deleteOwnerWithHandoff(env.DB, targetId, user.id))) return error('削除できませんでした', 409);
+  } else await deleteUserRow(env.DB, targetId);
   refresh?.();
-  await recordAuditLog(env.DB, { user, action: 'ユーザーを削除', category: 'user', target: target.email, request });
+  await recordAuditLog(env.DB, {
+    user,
+    action: owned ? '図の所有権を引き継いでユーザーを削除' : 'ユーザーを削除',
+    category: 'user',
+    target: target.email,
+    request,
+  });
   return json({ ok: true });
 });

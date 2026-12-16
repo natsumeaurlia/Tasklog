@@ -208,7 +208,19 @@ export async function revokeCrop(ctx: DiagramContext) {
     )`
     )
     .bind(cropId, id, project, id, user.id);
-  await applyOnce(db, token, [remove], { id: cropId }, { onlyAfterChange: false });
+  await applyOnce(
+    db,
+    token,
+    [remove],
+    { id: cropId },
+    {
+      allowNoop: {
+        sql: `NOT EXISTS (SELECT 1 FROM diagram_public_crops WHERE id=?) AND EXISTS (
+        SELECT 1 FROM diagrams d WHERE d.id=? AND d.archived_at IS NULL AND ${spacePermission('manage', 'd.space_id')})`,
+        params: [cropId, id, user.id],
+      },
+    }
+  );
   return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
 }
 
@@ -258,7 +270,7 @@ export function cropUnavailable() {
 export async function servePublicCrop(env: Env, request: Request, cropId: string, audience: Audience) {
   if (!diagramsEnabled(env) || !CROP_ID.test(cropId) || new URL(request.url).search) return cropUnavailable();
   const ip = clientRateKey(request);
-  const misses = await isRateLimited(env.DB, `share:miss:${ip}`, 30);
+  const misses = await isRateLimited(env.DB, `share:crop-miss:${ip}`, 30);
   if (!misses.allowed) return rateLimitError(misses.retryAfterSec);
   const reads = await consumeRateLimit(env.DB, { key: `share:crop:${ip}`, limit: 120, windowSec: 60 });
   if (!reads.allowed) return rateLimitError(reads.retryAfterSec);
@@ -269,7 +281,7 @@ export async function servePublicCrop(env: Env, request: Request, cropId: string
       .first<Pick<CropRow, 'diagram_id' | 'image_sha256'>>();
   const row = await lookup();
   if (!row) {
-    await consumeRateLimit(env.DB, { key: `share:miss:${ip}`, limit: 30, windowSec: 900 });
+    await consumeRateLimit(env.DB, { key: `share:crop-miss:${ip}`, limit: 30, windowSec: 900 });
     return cropUnavailable();
   }
   // Never read a source, preview, other page, or user-selected R2 key on the public path.

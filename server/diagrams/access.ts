@@ -141,5 +141,11 @@ export function capabilities({ canEdit, canComment, canManage, canReadSource }: 
 
 /** Prevent a partial account deletion before project authorship is cleared. */
 export async function ownsDiagramSpace(db: D1Database, userId: number): Promise<boolean> {
-  return !!(await db.prepare('SELECT 1 FROM diagram_spaces WHERE owner_id=? LIMIT 1').bind(userId).first());
+  try {
+    return !!(await db.prepare('SELECT 1 FROM diagram_spaces WHERE owner_id=? LIMIT 1').bind(userId).first());
+  } catch (err) {
+    // A deployment which has not installed diagrams yet cannot have an owner.
+    if (err instanceof Error && /no such table: (?:main\.)?diagram_spaces\b/i.test(err.message)) return false;
+    throw err;
+  }
 }

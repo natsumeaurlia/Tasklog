@@ -53,7 +53,7 @@ export async function setDiagramSubscription(ctx: DiagramContext) {
       );
   const token = await receipt(user.id, 'diagram.subscription', ctx.key, [id, subscribed]);
   // A retry of either intent must not reverse a later change by the viewer.
-  await applyOnce(env.DB, token, [change], { subscribed }, { onlyAfterChange: false });
+  await applyOnce(env.DB, token, [change], { subscribed }, { allowNoop: { sql: `EXISTS(${hasAccess})`, params: [user.id, id] } });
   await visibleDiagram(ctx);
   return json({ seen_rev: await diagramSubscription(env.DB, user.id, id) }, 200, privateResponse);
 }

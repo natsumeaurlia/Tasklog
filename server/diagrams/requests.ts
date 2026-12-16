@@ -24,13 +24,20 @@ export async function priorResult<T>(db: D1Database, { actor, op, key, hash }: R
   return JSON.parse(row.result_json) as T;
 }
 
-export function receiptStatement(db: D1Database, token: Receipt, result: unknown, onlyAfterChange = true) {
+type ReceiptOptions = {
+  // An idempotent no-op is successful only if the actor can still perform it.
+  allowNoop?: { sql: string; params: (string | number)[] };
+  after?: D1PreparedStatement[];
+  current?: unknown;
+};
+
+function receiptStatement(db: D1Database, token: Receipt, result: unknown, allowNoop?: ReceiptOptions['allowNoop']) {
   return db
     .prepare(
       `INSERT INTO diagram_requests (actor_id,op,request_id,request_hash,result_json)
-    SELECT ?,?,?,?,? ${onlyAfterChange ? 'WHERE changes()=1' : ''}`
+    SELECT ?,?,?,?,? WHERE changes()=1 ${allowNoop ? 'OR (' + allowNoop.sql + ')' : ''}`
     )
-    .bind(token.actor, token.op, token.key, token.hash, JSON.stringify(result));
+    .bind(token.actor, token.op, token.key, token.hash, JSON.stringify(result), ...(allowNoop?.params ?? []));
 }
 
 /** Put the receipt immediately after the conditional write, in the same transaction.
@@ -40,7 +47,7 @@ export async function applyOnce<T extends object>(
   token: Receipt,
   statements: D1PreparedStatement[],
   result: T,
-  options: { onlyAfterChange?: boolean; after?: D1PreparedStatement[]; current?: unknown } = {}
+  options: ReceiptOptions = {}
 ): Promise<T> {
   const prior = await priorResult<T>(db, token);
   if (prior) return prior;
@@ -53,9 +60,9 @@ export async function commitOnce<T extends object>(
   token: Receipt,
   statements: D1PreparedStatement[],
   result: T,
-  options: { onlyAfterChange?: boolean; after?: D1PreparedStatement[]; current?: unknown } = {}
+  options: ReceiptOptions = {}
 ): Promise<T> {
-  const record = receiptStatement(db, token, result, options.onlyAfterChange);
+  const record = receiptStatement(db, token, result, options.allowNoop);
   try {
     const batch = await db.batch([...statements, record, ...(options.after ?? [])]);
     if (batch[statements.length].meta.changes === 1) return result;

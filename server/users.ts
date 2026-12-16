@@ -2,6 +2,7 @@ import { BUILD } from '../spec/build.ts';
 import { updateOperator } from './updates.ts';
 import { count, eq, sql } from 'drizzle-orm';
 import { diagramsEnabled } from './diagrams/access.ts';
+import { hasDiagramRooms } from './diagrams/realtime.ts';
 import { aiAvailable } from './ai.ts';
 import { accountPolicyFromOrg } from './auth.ts';
 import type { ApiContext } from './context.ts';
@@ -26,7 +27,7 @@ export function validEmail(email: string | undefined): email is string {
 
 export const AVATAR_COLORS = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D6336C', '#E03131', '#E8590C', '#495057'];
 
-/** Deletes a user. `projects.created_by` is the one reference to users without ON DELETE, so it is cleared first. */
+/** Clear project authorship after checking for diagram space ownership. */
 export async function deleteUserRow(db: D1Database, userId: number): Promise<void> {
   const database = orm(db);
   await database.batch([
@@ -102,7 +103,7 @@ export async function bootstrapResponse({
     ssoProviderName: sso?.sso_provider_name || 'SSO',
     aiAvailable: aiAvailable(env, org),
     diagramsEnabled: diagramsEnabled(env),
-    diagramsRealtime: env.DIAGRAMS_MODE === 'room' || env.DIAGRAMS_REALTIME === '1' || env.DIAGRAMS_REALTIME === 'true',
+    diagramsRealtime: diagramsEnabled(env) && hasDiagramRooms(env),
     importProjectGuest: true,
     unreadNotifications,
     pendingUsers,

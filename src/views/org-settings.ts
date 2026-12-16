@@ -582,7 +582,27 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     container.querySelectorAll<HTMLElement>('[data-del-user]').forEach((btn) => {
       btn.onclick = async () => {
         if (!confirm('このユーザーを削除しますか？')) return;
-        await api(`/api/org/users/${btn.dataset.delUser}`, { method: 'DELETE' });
+        const path = '/api/org/users/' + btn.dataset.delUser;
+        try {
+          await api(path, { method: 'DELETE' });
+        } catch (err) {
+          if (!(err instanceof Error && 'code' in err && err.code === 'DIAGRAM_SPACE_OWNER')) {
+            toast((err as Error).message, 'error');
+            return;
+          }
+          if (
+            !confirm(
+              'このユーザーは図のスペースを所有しています。個人図はあなたのみが見られる別チームに移し、共有チームはメンバーを維持します。すべての所有権をあなたが引き継ぎ、ユーザーを削除しますか？'
+            )
+          )
+            return;
+          try {
+            await api(path + '?transfer_diagrams_to=' + state.user.id, { method: 'DELETE' });
+          } catch (retry) {
+            toast((retry as Error).message, 'error');
+            return;
+          }
+        }
         toast('ユーザーを削除しました');
         await load();
       };
