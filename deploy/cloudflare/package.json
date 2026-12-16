@@ -1,0 +1,26 @@
+{
+  "name": "tasklog-cloudflare",
+  "private": true,
+  "scripts": {
+    "deploy": "node deploy.mjs"
+  },
+  "dependencies": {
+    "tasklog-cli": "3.2.1"
+  },
+  "devDependencies": {
+    "wrangler": "4.173.1"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DB": {
+        "description": "課題やユーザーを保存します。新規インストールには未使用のデータベース名を指定してください。"
+      },
+      "STORAGE": {
+        "description": "添付ファイルを保存します。新規インストールには未使用のバケット名を指定してください。"
+      },
+      "SETUP_TOKEN": {
+        "description": "初回の管理者登録用です。パスワードマネージャーでランダムな文字列を生成し、Tasklog の登録画面で同じ値を入力してください。"
+      }
+    }
+  }
+}

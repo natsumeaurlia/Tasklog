@@ -64,6 +64,17 @@ tasklog file download 15 -o report.pdf
 # 横断検索、自分のダッシュボード
 tasklog search "決済"
 tasklog dashboard --json
+
+# Jooto の CSV を確認してから、新しいプロジェクトに取り込む
+tasklog import jooto tasks.csv --target-key SITE --dry-run
+tasklog import jooto tasks.csv --target-key SITE
+
+# Jooto 公開 API（環境変数 JOOTO_API_KEY）から読み取る場合
+tasklog import jooto --api --list-projects
+tasklog import jooto --api -p "サイト改修" --target-key SITE --dry-run
+
+# 組織情報の構成を端末上で確認（SQLite・ZIP は実験的対応、Node.js 22.13 以降）
+tasklog import jooto export.sqlite --inspect
 ```
 
 ## GitHub 連携

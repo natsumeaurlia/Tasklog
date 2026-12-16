@@ -46,6 +46,26 @@ export async function deleteStorageKeys(env: Pick<Env, 'STORAGE'>, keys: string[
   for (let i = 0; i < keys.length; i += 1000) await env.STORAGE.delete(keys.slice(i, i + 1000));
 }
 
+/**
+ * Only clean up a definitive SQLite rejection. After a transport failure the insert may still commit.
+ * D1 includes the SQLite result name in the message. Local node:sqlite sets the error code instead.
+ */
+export async function discardRejectedUpload(env: Pick<Env, 'DB' | 'STORAGE'>, key: string, cause: unknown): Promise<void> {
+  if (!(cause instanceof Error)) return;
+  if (!/\bSQLITE_[A-Z0-9_]+$/.test(cause.message) && !('code' in cause && cause.code === 'ERR_SQLITE_ERROR')) return;
+  try {
+    const queued = await orm(env.DB)
+      .insert(pendingStorageDeletes)
+      .select(sql`SELECT ${key} WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE r2_key=${key})`)
+      .onConflictDoNothing()
+      .returning();
+    if (queued.length) await flushStorageDeletes(env, [key]);
+  } catch (cleanupError) {
+    // Do not log the filename or replace the original insert error.
+    console.error('Could not clean up a rejected attachment upload', cleanupError instanceof Error ? cleanupError.name : 'Unknown error');
+  }
+}
+
 // Retain the R2 keys across the cascading delete, guarded by exactly the same condition as the owner.
 export async function deleteWithFiles(env: Pick<Env, 'DB' | 'STORAGE'>, owner: 'issue_id' | 'wiki_id' | 'id', id: number, guard?: SQL) {
   const db = orm(env.DB);

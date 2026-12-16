@@ -1,3 +1,4 @@
+import { importReceipt } from '../importers/receipt.ts';
 import { parseImportedChecklists } from './checklists.ts';
 import { DEFAULT_ISSUE_TYPES, DEFAULT_STATUSES } from './db.ts';
 import { isValidHexColor, nowSql, sanitizeProjectKey } from './http.ts';
@@ -537,6 +538,13 @@ export function validateBundleCategories(bundle: RequestBody): void {
 /** Validates bundle list shapes before creating a project or inviting users. */
 export function bundleListsError(bundle: unknown): string | null {
   if (!isRecord(bundle)) return 'プロジェクトの内容がありません';
+  const requestId = bundle.import_request_id;
+  if (
+    requestId !== undefined &&
+    (typeof requestId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(requestId))
+  ) {
+    return 'import_request_id は UUID v4 で指定してください';
+  }
   for (const key of [
     'users',
     'issueTypes',
@@ -939,8 +947,12 @@ export async function stageProjectImports(
   }
   const byName =
     importer.role === 'admin' ? await usersByUniqueName(db, [...links.invitedIds, ...links.reservedStagedIds]) : new Map<string, number>();
-  const projects = plans.map(({ bundle, projectKey, projName }, i) =>
-    populateImportedProject(db, importer, bundle, links, activeIds[i], projectKey, projName, byName)
+  const projects = await Promise.all(
+    plans.map(async ({ bundle, projectKey, projName }, i) => {
+      const projectId = activeIds[i];
+      const receipt = typeof bundle.import_request_id === 'string' ? await importReceipt(bundle.import_request_id, projectId) : null;
+      return populateImportedProject(db, importer, bundle, links, projectId, projectKey, projName, byName, receipt);
+    })
   );
   let steps = projects.map((project) => project.next());
   for (;;) {
@@ -968,7 +980,8 @@ function* populateImportedProject(
   projectId: number,
   projectKey: string,
   projName: string,
-  byName: Map<string, number>
+  byName: Map<string, number>,
+  receipt: string | null
 ): Generator<BatchStatement[], StagedImport, D1Result[]> {
   const userId = importer.id;
 
@@ -1345,10 +1358,11 @@ function* populateImportedProject(
   ];
 
   const wikiItems = (Array.isArray(bundle.wikis) ? bundle.wikis : []).filter(hasName);
+  const receiptLine = receipt ? `\n\n---\n\n${receipt}` : '';
   const wikiRows = wikiItems.map((w) => [
     projectId,
     String(w.name),
-    String(w.content || ''),
+    String(w.content || '') + (w.name === 'Home' ? receiptLine : ''),
     JSON.stringify(Array.isArray(w.tags) ? w.tags : []),
     1,
     parseBoolFlag(w.is_internal) ? 1 : 0,
@@ -1374,7 +1388,7 @@ function* populateImportedProject(
       bindSql(
         db,
         "INSERT OR IGNORE INTO wikis (project_id, name, content, tags_json, version, created_by, updated_by) VALUES (?, 'Home', ?, '[]', 1, ?, ?)",
-        [projectId, `# ${projName}\n\nインポートされたプロジェクトです。`, userId, userId]
+        [projectId, `# ${projName}\n\nインポートされたプロジェクトです。${receiptLine}`, userId, userId]
       )
     );
   }

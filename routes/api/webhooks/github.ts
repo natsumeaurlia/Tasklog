@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { verifyHmacSha256 } from '#server/auth.ts';
 import { commitIssueChange, dispatchEvents } from '#server/connector/events.ts';
@@ -7,7 +7,7 @@ import { recordActivity } from '#server/db.ts';
 import { json, error, nowSql, extractIssueKeys } from '#server/http.ts';
 import type { ChangeLogEntry } from '#server/issues.ts';
 import { orm } from '#server/orm.ts';
-import { issueComments, issues } from '#server/schema.ts';
+import { activities, issueComments, issues } from '#server/schema.ts';
 import type { GithubRepoRow, IssueRow, StatusRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
 
@@ -143,35 +143,38 @@ export const POST = defineHandler(async (c) => {
           event: close ? 'issue.updated' : 'issue.commented',
           payload: { issue_id: issue.id, issue_key: issue.issue_key, summary: issue.summary, comment: commentBody, change_log: changeLog },
         };
-        const {
-          results: [comment],
-          queued,
-        } = await commitIssueChange(env, change, [
-          db.insert(issueComments).values({
-            issue_id: issue.id,
-            content: commentBody,
-            change_log_json: JSON.stringify(changeLog),
-            created_at: now,
-            updated_at: now,
-          }),
-          ...(close ? [db.update(issues).set({ status_id: close.id, updated_at: now }).where(eq(issues.id, issue.id))] : []),
-        ]);
+        const insertComment = db.insert(issueComments).values({
+          issue_id: issue.id,
+          content: commentBody,
+          change_log_json: JSON.stringify(changeLog),
+          created_at: now,
+          updated_at: now,
+        });
         if (close) {
-          await recordActivity(env.DB, {
-            projectId: repoRow.project_id,
-            type: 2,
-            issueId: issue.id,
-            commentId: comment.meta.last_row_id,
-            content: {
-              issue_key: issue.issue_key,
-              summary: issue.summary,
-              comment: commentBody.slice(0, 140),
-              change_log: changeLog,
-              via: 'github',
-            },
-          });
+          const { queued } = await commitIssueChange(env, change, [
+            db.update(issues).set({ status_id: close.id, updated_at: now }).where(eq(issues.id, issue.id)),
+            insertComment,
+            db.insert(activities).values({
+              project_id: repoRow.project_id,
+              type: 2,
+              issue_id: issue.id,
+              // The preceding insert in this D1 batch created the comment.
+              comment_id: sql`last_insert_rowid()`,
+              content_json: JSON.stringify({
+                issue_key: issue.issue_key,
+                summary: issue.summary,
+                comment: commentBody.slice(0, 140),
+                change_log: changeLog,
+                via: 'github',
+              }),
+              created_at: now,
+            }),
+          ]);
           dispatchProjectWebhooks(env, ctx, { ...change, payload: { ...change.payload, status_name: close.name } }, queued);
-        } else dispatchEvents(env, ctx, queued);
+        } else {
+          const { queued } = await commitIssueChange(env, change, [insertComment]);
+          dispatchEvents(env, ctx, queued);
+        }
       }
       return linked;
     };

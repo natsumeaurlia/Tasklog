@@ -1,4 +1,4 @@
-import { marked, type Token, type Tokens } from 'marked';
+import { marked, type Token } from 'marked';
 
 export interface DiagramReference {
   id: string;
@@ -40,24 +40,23 @@ export function diagramRefs(markdown: string, origin: string): DiagramReference[
   const refs: DiagramReference[] = [];
   function findInline(tokens: Token[], standalone: boolean): void {
     for (const token of tokens) {
-      if (token.type === 'link') {
-        const link = token as Tokens.Link;
-        const ref = parseDiagramLink(link.href, origin);
+      if (token.type === 'link' && typeof token.href === 'string') {
+        const ref = parseDiagramLink(token.href, origin);
         if (ref) refs.push({ ...ref, view: standalone ? ref.view : 'link' });
         continue;
       }
       if (token.type === 'strong' || token.type === 'em' || token.type === 'del') {
-        findInline((token as Tokens.Strong).tokens, false);
+        findInline(token.tokens ?? [], false);
       }
     }
   }
   const tokens = marked.lexer(markdown.replaceAll(/(^|\n):::details[^\n]*\n|(^|\n):::[ \t]*(?=\n|$)/g, '$1$2\n\n'));
   for (const token of tokens) {
     if (token.type === 'paragraph') {
-      const entries = (token as Tokens.Paragraph).tokens;
+      const entries = token.tokens ?? [];
       findInline(entries, entries.length === 1 && entries[0]?.type === 'link');
     }
-    if (token.type === 'heading') findInline((token as Tokens.Heading).tokens, false);
+    if (token.type === 'heading') findInline(token.tokens ?? [], false);
   }
   return refs;
 }

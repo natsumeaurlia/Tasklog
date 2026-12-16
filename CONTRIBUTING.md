@@ -2,6 +2,8 @@
 
 Tasklog は 1 人のメンテナが空いた時間に保守している MIT ライセンスのオープンソースプロジェクトです。バグ修正や改善の Pull Request、GitHub Issues での不具合報告を歓迎します。大きな機能追加や設計変更は、実装前に Issue で方針を相談してください。
 
+脆弱性の報告は [Security Policy](SECURITY.md) の非公開窓口にお願いします。
+
 ## 開発環境のセットアップ
 
 - **Bun**: `package.json` の `packageManager` に記載されたバージョン（1.4 系）
@@ -14,6 +16,8 @@ bun run dev:seed  # 初期デモデータを投入して起動
 ```
 
 ## Pull Request 前のチェック
+
+主要な機能を追加するときは、利用者から見た動作を確かめる自動テストを同じ PR に含めてください。関連するテストは [tests/](tests/) にあります。
 
 CI ではフォーマット・Lint・型検査・ビルド・テストを実行します。手元では次のコマンドで確認してください。
 
@@ -45,4 +49,6 @@ bun run build     # 本番ビルド確認
 
 - TypeScript は `strict`・`noUnusedLocals`・`noUnusedParameters`・`verbatimModuleSyntax`・`erasableSyntaxOnly` を有効にしています。
 - `oxlint` は `typeAware: true`・`denyWarnings: true`・`reportUnusedDisableDirectives: "error"` で実行されます。`no-floating-promises`・`no-base-to-string`・`no-silent-catch` や、API ルート・CLI・仕様定義に対する `no-explicit-any` が有効です。
+- API 応答や設定ファイルの値は `unknown` で受け、使う項目を Valibot で検証します。検証後の型はスキーマから推論し、内部の関数に渡します。単純な値の判定と文字列化には `spec/values.ts` を使います。
+- `cli/` と `spec/` では、検証を省く型アサーションと、`any` からの安全でない代入・引数渡し・戻り値を `bun lint` でエラーにします。
 - 型エラーや Lint 警告を `oxlint-disable` や `@ts-ignore` で隠さず、原因を修正してください。
