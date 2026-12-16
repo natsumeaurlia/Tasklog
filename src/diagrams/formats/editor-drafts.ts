@@ -24,14 +24,19 @@ export function editorDrafts(actor: number, id: string) {
   // A restored snapshot can have come from another, still active tab. Never remove its newer work.
   async function removeRestored(row: DrawioDraft) {
     if (!row.key.startsWith(prefix)) throw new Error('退避データの保存先が違います。');
+    let removed = false;
     await transact('readwrite', (store) => {
       const read: IDBRequest<DrawioDraft | undefined> = store.get(row.key);
       read.onsuccess = () => {
         const current = read.result;
-        if (current?.changed === row.changed && current.xml === row.xml) store.delete(row.key);
+        if (current?.changed === row.changed && current.xml === row.xml && current.base === row.base && current.epoch === row.epoch) {
+          store.delete(row.key);
+          removed = true;
+        }
       };
       return read;
     });
+    return removed;
   }
   async function write(row: DrawioDraft) {
     if (!row.key.startsWith(prefix)) throw new Error('退避データの保存先が違います。');

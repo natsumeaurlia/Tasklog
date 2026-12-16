@@ -82,7 +82,7 @@ export function cellStyle(style: Map<string, string>, warn: Warn) {
     'startArrow',
     'endArrow',
     'sketch',
-  ].filter((key) => style.has(key) && style.get(key) !== '0');
+  ].filter((key) => style.has(key) && style.get(key) !== (key === 'opacity' ? '100' : '0'));
   if (omitted.length) warn('再現できない装飾: ' + omitted.join(', '));
   return result;
 }

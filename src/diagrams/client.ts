@@ -258,10 +258,12 @@ export async function commitDiagramRevision(
   title: string | undefined,
   key: string,
   purpose: 'auto' | 'manual' | 'import',
-  blobs: DiagramBlobs
+  blobs: DiagramBlobs,
+  signal?: AbortSignal
 ): Promise<number> {
   const result: { rev: number } = await api(diagramsPath(id) + '/revisions', {
     method: 'POST',
+    signal,
     headers: { 'Idempotency-Key': key },
     body: revisionBody(
       { base_rev, epoch, purpose, title, source_blob: blobs.source_blob, manifest_blob: blobs.manifest_blob },

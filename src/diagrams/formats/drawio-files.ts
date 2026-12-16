@@ -112,6 +112,7 @@ export function drawioReview(host: HTMLElement, imported: DiagramImport, signal:
   };
   select.onchange = show;
   show();
+  let pending: { id: string; head: number; epoch: number; images: File[]; update: ReturnType<typeof drawioVersion> } | undefined;
   function snapshot() {
     for (const [i, png] of files) {
       if (validations.get(png) === 'invalid') throw new Error(i + 1 + 'ページのPNGを選び直すか外してください。');
@@ -120,10 +121,23 @@ export function drawioReview(host: HTMLElement, imported: DiagramImport, signal:
     if (files.size && files.size !== pages.length) throw new Error('すべてのページにPNGを指定するか、PNGを外してください。');
     const ordered = files.size ? pages.map((_, i) => files.get(i)!) : [];
     return async (diagram: DiagramInfo, revision?: DiagramRevision) => {
-      const prior = revision ? await priorDrawioMapping(diagram.id, revision, signal) : undefined;
-      const update = drawioVersion(diagram, imported, 'import', signal, prior);
-      for (const [index, png] of ordered.entries()) await update.addPreview(index, await drawioPreview(png));
-      return update.commit();
+      const { id, head, epoch } = diagram;
+      if (
+        !pending ||
+        pending.id !== id ||
+        pending.head !== head ||
+        pending.epoch !== epoch ||
+        pending.images.length !== ordered.length ||
+        ordered.some((image, i) => image !== pending?.images[i])
+      ) {
+        const prior = revision ? await priorDrawioMapping(id, revision, signal) : undefined;
+        const update = drawioVersion(diagram, imported, 'import', signal, prior);
+        for (const [index, png] of ordered.entries()) await update.addPreview(index, await drawioPreview(png));
+        pending = { id, head, epoch, images: ordered, update };
+      }
+      const rev = await pending.update.commit();
+      pending = undefined;
+      return rev;
     };
   }
   /** Commit the independent copy before navigation. Merely reserving an empty scene loses the conversion on reload. */

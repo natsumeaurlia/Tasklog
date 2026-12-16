@@ -97,7 +97,13 @@ addEventListener('message', ev=>{
  if(ev.origin!==expected || ev.source!==parent) return;
  const msg=JSON.parse(ev.data);window.posts.push(msg);
  if(msg.action==='export'){
-  window.send({event:'export',format:'png',message:msg,data:'data:image/png;base64,${png}'});
+  const canvas=document.createElement('canvas');
+  canvas.width=msg.pageId==='a'?1:2;
+  canvas.height=1;
+  const context=canvas.getContext('2d');
+  context.fillStyle=msg.pageId==='a'?'red':'blue';
+  context.fillRect(0,0,canvas.width,1);
+  window.send({event:'export',format:'png',message:msg,data:canvas.toDataURL()});
  }
 });
 window.send({event:'init'});
@@ -143,6 +149,27 @@ window.send({event:'init'});
     assert.equal(contacts.length, 0);
     const id = page.url().split('/').at(-1);
     const lookup = async () => await (await context.request.get(host + '/api/diagrams/' + id)).json();
+    // The Worker commits both the original POST and its automatic retry, but neither response
+    // reaches the UI. The next explicit save must reuse its receipt.
+    const receipts = [];
+    const revisions = host + '/api/diagrams/' + id + '/revisions';
+    const loseReplies = async () => {
+      receipts.length = 0;
+      await page.route(revisions, async (route) => {
+        if (route.request().method() !== 'POST') return route.continue();
+        receipts.push(route.request().headers()['idempotency-key']);
+        const response = await route.fetch();
+        assert.equal(response.status(), 201);
+        if (receipts.length < 3) return route.fulfill({ status: 503, json: { error: { message: '応答が届きません' } } });
+        return route.fulfill({ response });
+      });
+    };
+    const checkReplay = async () => {
+      await page.unroute(revisions);
+      assert.equal(receipts.length, 3);
+      assert.ok(receipts[0]);
+      assert.equal(new Set(receipts).size, 1);
+    };
     let detail = await lookup();
     assert.equal(detail.diagram.head, 1);
     assert((await (await context.request.get(host + detail.revision.source_url)).body()).equals(Buffer.from(initial)));
@@ -158,8 +185,12 @@ window.send({event:'init'});
     assert.equal((await lookup()).diagram.head, 1);
     await picker.setInputFiles({ name: 'one.png', mimeType: 'image/png', buffer: pngWithXml() });
     await page.locator('[data-original] img').waitFor();
+    await loseReplies();
+    await page.locator('[data-submit]').click();
+    await page.locator('[data-drawio-files] p[role=status]').filter({ hasText: '応答が届きません' }).waitFor();
     await page.locator('[data-submit]').click();
     await page.locator('.diagram-preview img').waitFor();
+    await checkReplay();
     detail = await lookup();
     assert.equal(detail.diagram.head, 2);
     assert.equal(detail.pages.length, 1);
@@ -177,6 +208,17 @@ window.send({event:'init'});
     assert.equal(await page.locator('iframe').count(), 0);
     assert.equal(contacts.length, 0);
 
+    const access = host + '/api/diagrams/' + id;
+    await page.route(access, async (route) => {
+      if (!contacts.length) return route.continue();
+      return route.fulfill({ status: 503, json: { error: { message: '接続を再試行' } } });
+    });
+    await page.locator('#start').click();
+    await page.locator('#status').filter({ hasText: '接続を再試行' }).waitFor();
+    assert.equal(await page.locator('iframe').count(), 0);
+    assert.ok(await page.locator('#start').isEnabled());
+    assert.ok(await page.locator('#consent').isVisible());
+    await page.unroute(access);
     await page.locator('#start').click();
     const session = async (page) => {
       await page.locator('iframe').waitFor();
@@ -185,12 +227,17 @@ window.send({event:'init'});
       return frame;
     };
     const frame = await session(page);
-    assert.equal(contacts.length, 1);
+    assert.equal(contacts.length, 2);
     assert.equal(contacts[0].referrer, undefined);
     const load = await frame.evaluate(() => window.posts[0]);
     assert.deepEqual(load, { action: 'load', xml: fileOnly, autosave: 1 });
+    await loseReplies();
+    await frame.evaluate((xml) => send({ event: 'save', xml }), updated);
+    await page.locator('#status').filter({ hasText: '応答が届きません' }).waitFor();
+    assert.equal(await page.locator('iframe').evaluate((frame) => frame.inert), false);
     await frame.evaluate((xml) => send({ event: 'save', xml }), updated);
     await page.locator('#status').filter({ hasText: '版3を保存しました' }).waitFor();
+    await checkReplay();
     const posts = await frame.evaluate(() => window.posts);
     assert.deepEqual(
       posts.slice(1).map((p) => p.pageId),
@@ -201,10 +248,12 @@ window.send({event:'init'});
     assert.equal(detail.diagram.head, 3);
     assert.equal(detail.pages.length, 2);
     assert((await (await context.request.get(host + detail.revision.source_url)).body()).equals(Buffer.from(updated)));
-    for (const p of detail.pages) {
+    for (const [index, p] of detail.pages.entries()) {
       const file = await context.request.get(host + p.preview_url);
       assert.equal(file.status(), 200);
       assert.equal(file.headers()['content-type'], 'image/png');
+      assert.equal((await file.body()).readUInt32BE(16), index + 1);
+      assert.equal(p.pixel_width, index + 1);
     }
 
     await frame.evaluate((xml) => send({ event: 'autosave', xml }), draft);
@@ -238,13 +287,23 @@ window.send({event:'init'});
     await second.goto(editorPage);
     const restore = second.locator('#recovery').getByText('同意してこのXMLを復元');
     await restore.waitFor();
-    assert.equal(contacts.length, 1);
+    assert.equal(contacts.length, 2);
     assert.equal(await second.locator('iframe').count(), 0);
+    const stale = await context.newPage();
+    await stale.goto(editorPage);
+    const remove = stale.locator('#recovery').getByText('退避データを削除');
+    await remove.waitFor();
     await restore.click();
     const resumed = await session(second);
     assert.equal(await resumed.evaluate(() => window.posts[0].xml), draft);
     // A new edit in the first tab must survive successful recovery of the older snapshot in the second.
     await frame.evaluate((xml) => send({ event: 'autosave', xml }), newer);
+    await waitForDraft(newer);
+    stale.once('dialog', (dialog) => dialog.accept());
+    await remove.click();
+    await stale.locator('#status').filter({ hasText: '別のタブで変更' }).waitFor();
+    assert.ok(await remove.isVisible());
+    await stale.close();
     await waitForDraft(newer);
     await resumed.evaluate((xml) => send({ event: 'save', xml, exit: true }), draft);
     await second.locator('[data-external-editor]').waitFor();
@@ -252,7 +311,7 @@ window.send({event:'init'});
     await second.goto(editorPage);
     await second.locator('#recovery').getByText('最新版とは異なる', { exact: false }).waitFor();
     assert.equal(await restore.count(), 0);
-    assert.equal(contacts.length, 2);
+    assert.equal(contacts.length, 3);
     await second.close();
     page.once('dialog', (d) => d.accept());
     await frame.evaluate(() => send({ event: 'exit', modified: true }));
@@ -297,7 +356,7 @@ window.send({event:'init'});
       manifest.import.pages.map((p) => p.pageId),
       scene.pages.map((p) => p.id)
     );
-    assert.equal(contacts.length, 2);
+    assert.equal(contacts.length, 3);
     await page.reload();
     await page.locator('[data-editor]').waitFor();
     // Turning the deployment opt-in off blocks the dedicated route, without removing file exchange.
@@ -307,7 +366,7 @@ window.send({event:'init'});
     host = (await mf.ready).origin;
     await page.locator('#start').click();
     await page.locator('#status').filter({ hasText: '利用できません' }).waitFor();
-    assert.equal(contacts.length, 2);
+    assert.equal(contacts.length, 3);
     assert.equal((await context.request.get(host + '/api/diagrams/' + id + '/drawio-editor')).status(), 404);
     await page.goto(host + '/diagrams/' + id);
     await page.locator('[data-reupload]').click();
@@ -320,7 +379,7 @@ window.send({event:'init'});
     assert.equal(local.diagram.head, 5);
     assert.equal(local.drawio_editor, undefined);
     assert.deepEqual(local.pages, []);
-    assert.equal(contacts.length, 2);
+    assert.equal(contacts.length, 3);
     assert.deepEqual(errors, []);
     assert.deepEqual(missed, []);
     console.log(

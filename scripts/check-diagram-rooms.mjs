@@ -18,7 +18,8 @@ assert.deepEqual(app.durable_objects?.bindings, [{ name: 'DIAGRAM_ROOMS', class_
 assert.deepEqual(room.migrations[0].new_sqlite_classes, ['DiagramRoom']);
 assert.equal(room.workers_dev, false);
 assert.equal(room.preview_urls, false);
-const source = execFileSync('bun', ['build', 'server/diagrams/room.ts', '--target=browser'], {
+// Match the deployed room's nodejs_compat binding instead of Bun's browser stubs.
+const source = execFileSync('bun', ['build', 'server/diagrams/room.ts', '--target=browser', '--external=node:*'], {
   encoding: 'utf8',
   maxBuffer: 8 * 1024 * 1024,
 });

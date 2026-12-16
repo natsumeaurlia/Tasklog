@@ -9,10 +9,11 @@ type EditorAccess = { enabledByAdmin?: boolean; consented?: boolean };
 type Snapshot = {
   pageIds: string[];
   preview: (index: number, png: Uint8Array<ArrayBuffer>) => Promise<void>;
-  commit: () => Promise<void>;
+  commit: (signal: AbortSignal) => Promise<void>;
 };
 type EditorHandlers = {
   authorize: () => Promise<boolean>;
+  busy?: (blocked: boolean) => void;
   prepare: (xml: string) => Promise<Snapshot>;
   backupLocally: (xml: string) => void;
   saved: (latestUnsaved?: string) => void;
@@ -60,7 +61,8 @@ export function createEditorProtocol(
   target: Window | null,
   source: string,
   handlers: EditorHandlers,
-  restoring = false
+  restoring = false,
+  timeoutMs = 30_000
 ) {
   if (!editorUrl(access) || !target) return null;
   const frame = target;
@@ -71,6 +73,25 @@ export function createEditorProtocol(
   let committing = false;
   let queued: { xml: string; exit: boolean } | undefined;
   let pending: Pending | undefined;
+  let uncertain: Pending | undefined;
+  let ongoing: AbortController | undefined;
+  async function timed<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const controller = new AbortController();
+    ongoing = controller;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        const reason = new DOMException('保存に時間がかかっています。もう一度保存するかXMLを取得してください。', 'TimeoutError');
+        reject(reason);
+        controller.abort(reason);
+      }, timeoutMs);
+    });
+    try {
+      return await Promise.race([run(controller.signal), timeout]);
+    } finally {
+      clearTimeout(timer);
+      ongoing = undefined;
+    }
+  }
   let timer: ReturnType<typeof setTimeout> | undefined;
   function send(message: object) {
     frame.postMessage(JSON.stringify(message), origin);
@@ -83,6 +104,8 @@ export function createEditorProtocol(
   }
   function dispose() {
     state = 'closed';
+    ongoing?.abort();
+    handlers.busy?.(false);
     clearTimeout(timer);
     pending = queued = undefined;
   }
@@ -104,13 +127,21 @@ export function createEditorProtocol(
       if (pending !== job) return;
       disconnect();
       pending = queued = undefined;
+      handlers.busy?.(false);
       handlers.failed(new Error('PNGの応答がありません。保存を再試行するか、XMLを取得してください。'));
-    }, 30_000);
+    }, timeoutMs);
   }
   async function save(xml: string, exit: boolean) {
+    handlers.busy?.(true);
+    if (uncertain) {
+      // Reconcile lost receipts before preparing another version against a potentially stale head.
+      pending = { ...uncertain, exit: xml === uncertain.xml && exit };
+      if (xml !== uncertain.xml) queued = { xml, exit };
+      return finish(pending);
+    }
     preparing = true;
     try {
-      const snapshot = await handlers.prepare(xml);
+      const snapshot = await timed(() => handlers.prepare(xml));
       if (!active()) return;
       const ids = snapshot.pageIds;
       if (!ids.length || (ids.length > 1 && (ids.some((id) => !id) || new Set(ids).size !== ids.length)))
@@ -128,23 +159,37 @@ export function createEditorProtocol(
     job.requestId = undefined;
     clearTimeout(timer);
     if (data.error || data.format !== 'png') throw new Error('PNGを書き出せませんでした。');
-    await job.snapshot.preview(job.page, readPng(data.data));
+    await timed(() => job.snapshot.preview(job.page, readPng(data.data)));
     if (!active()) return;
     if (++job.page < job.snapshot.pageIds.length) return exportNext(job);
+    await finish(job);
+  }
+  async function finish(job: Pending) {
     committing = true;
     try {
-      await job.snapshot.commit();
+      await timed((signal) => job.snapshot.commit(signal));
+    } catch (err) {
+      const retry =
+        err instanceof TypeError ||
+        err instanceof SyntaxError ||
+        (err instanceof Error && (err.name === 'TimeoutError' || ('status' in err && Number(err.status) >= 500)));
+      uncertain = retry ? job : undefined;
+      throw err;
     } finally {
       committing = false;
     }
-    if (!active()) return;
+    if (!active() || pending !== job) return;
+    uncertain = undefined;
     saved = job.xml;
     pending = undefined;
     handlers.saved(saved === latest ? undefined : latest);
     const next = queued;
     queued = undefined;
     if (next && next.xml !== saved) await save(next.xml, next.exit);
-    else if ((job.exit || next?.exit) && latest === saved) exit();
+    else {
+      handlers.busy?.(false);
+      if ((job.exit || next?.exit) && latest === saved) exit();
+    }
   }
   let markFrameReady!: () => void;
   const readySignal = new Promise<void>((resolve) => {
@@ -210,6 +255,7 @@ export function createEditorProtocol(
       clearTimeout(timer);
       disconnect();
       pending = queued = undefined;
+      handlers.busy?.(false);
       handlers.failed(error);
     }
   }

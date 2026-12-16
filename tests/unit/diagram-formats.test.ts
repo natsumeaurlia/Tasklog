@@ -55,6 +55,19 @@ describe('Diagram file exchange', () => {
     assert.deepEqual(result.source, input);
   });
 
+  it('warns before making a transparent shape visible and skips hidden edge labels', async () => {
+    const result = await read(
+      model(
+        rect.replace('vertex="1"', 'vertex="1" style="opacity=0"') +
+          '<mxCell id="e" edge="1" parent="1" source="a" target="a" value="次"/>' +
+          '<mxCell id="b" vertex="1" parent="e" value="見える"/>' +
+          '<mxCell id="c" vertex="1" parent="e" value="非表示" visible="0"/>'
+      )
+    );
+    assert.ok(result.warnings.some((w: { cellId: string; reason: string }) => w.cellId === 'a' && w.reason.includes('opacity')));
+    assert.equal(result.scene.pages[0].elements.find((item: { kind: string }) => item.kind === 'connector')?.text, '次\n見える');
+  });
+
   it('resolves out-of-order vertices and groups, relative coordinates, HTML breaks, rotation, ports and waypoints in world space', async () => {
     const draw = model(
       '<mxCell id="e" parent="g" edge="1" source="a" target="b" value="次" style="edgeStyle=orthogonalEdgeStyle;exitX=1;exitY=0.5;entryX=0;entryY=0.5">' +

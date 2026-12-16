@@ -193,7 +193,13 @@ describe('external draw.io editing', () => {
     }));
 });
 
-function protocol(authorize: () => Promise<boolean> = async () => true, publish?: () => Promise<void>) {
+function protocol(
+  authorize: () => Promise<boolean> = async () => true,
+  publish?: () => Promise<void>,
+  timeoutMs?: number,
+  stage?: () => Promise<void>
+) {
+  const blocked: boolean[] = [];
   const posts: Record<string, unknown>[] = [];
   const backedUp: string[] = [];
   const failures: unknown[] = [];
@@ -206,30 +212,39 @@ function protocol(authorize: () => Promise<boolean> = async () => true, publish?
       posts.push(JSON.parse(data));
     },
   };
-  const bridge = createEditorProtocol({ enabledByAdmin: true, consented: true }, frame, initial, {
-    authorize,
-    prepare: async (xml: string) => ({
-      pageIds: ['a', 'b'],
-      preview: async (index: number) => {
-        staged.push(index);
+  const bridge = createEditorProtocol(
+    { enabledByAdmin: true, consented: true },
+    frame,
+    initial,
+    {
+      authorize,
+      busy: (value: boolean) => blocked.push(value),
+      prepare: async (xml: string) => ({
+        pageIds: ['a', 'b'],
+        preview: async (index: number) => {
+          await stage?.();
+          staged.push(index);
+        },
+        commit: async () => {
+          await publish?.();
+          saved.push(xml);
+        },
+      }),
+      saved: () => {},
+      failed: (err: unknown) => failures.push(err),
+      backupLocally: (xml: string) => backedUp.push(xml),
+      confirmDiscard: () => false,
+      close: () => {
+        closed = true;
       },
-      commit: async () => {
-        await publish?.();
-        saved.push(xml);
-      },
-    }),
-    saved: () => {},
-    failed: (err: unknown) => failures.push(err),
-    backupLocally: (xml: string) => backedUp.push(xml),
-    confirmDiscard: () => false,
-    close: () => {
-      closed = true;
     },
-  });
+    false,
+    timeoutMs
+  );
   const send = (message: object, source = frame, origin = DRAWIO_ORIGIN) =>
     bridge.receive({ data: JSON.stringify(message), source, origin });
   const preview = (message: object, data = 'data:image/png;base64,' + png) => send({ event: 'export', format: 'png', message, data });
-  return { bridge, send, preview, saved, backedUp, posts, staged, failures, closed: () => closed };
+  return { blocked, bridge, send, preview, saved, backedUp, posts, staged, failures, closed: () => closed };
 }
 
 describe('draw.io host protocol with a synthetic frame', () => {
@@ -245,6 +260,49 @@ describe('draw.io host protocol with a synthetic frame', () => {
     disposed.bridge.dispose();
     await init;
     assert.equal(disposed.posts.length, 0);
+  });
+
+  it('retries only an unconfirmed publication before exporting subsequent edits', async () => {
+    let attempts = 0;
+    const p = protocol(undefined, async () => {
+      if (++attempts === 1) throw new TypeError('missing reply');
+    });
+    await p.send({ event: 'init' });
+    await p.send({ event: 'save', xml: updated });
+    assert.equal(p.blocked.at(-1), true);
+    await p.preview(p.posts[1]);
+    await p.preview(p.posts[2]);
+    assert.equal(p.blocked.at(-1), false);
+    assert.equal(p.failures.length, 1);
+    await p.send({ event: 'save', xml: initial });
+    assert.deepEqual(p.saved, [updated]);
+    assert.deepEqual(p.staged, [0, 1]);
+    assert.equal(p.posts[3].xml, initial);
+    await p.preview(p.posts[3]);
+    await p.preview(p.posts[4]);
+    assert.deepEqual(p.saved, [updated, initial]);
+    assert.equal(p.blocked.at(-1), false);
+  });
+
+  it('unblocks after a stalled preview or publication and ignores a late response', async () => {
+    for (const stage of [true, false]) {
+      const gate = Promise.withResolvers<void>();
+      const wait = () => gate.promise;
+      const p = protocol(undefined, stage ? undefined : wait, 20, stage ? wait : undefined);
+      await p.send({ event: 'init' });
+      await p.send({ event: 'save', xml: updated });
+      await p.preview(p.posts[1]);
+      if (!stage) await p.preview(p.posts[2]);
+      assert.equal(p.failures.length, 1);
+      assert.equal(p.blocked.at(-1), false);
+      assert.equal(p.bridge.dirty(), true);
+      assert.equal(p.backedUp.at(-1), updated);
+      gate.resolve();
+      await gate.promise;
+      assert.equal(p.bridge.dirty(), true);
+      assert.equal(p.posts.length, stage ? 2 : 3);
+      p.bridge.dispose();
+    }
   });
 
   it('finishes the in-flight publish before exiting and processes the latest explicit save with a new snapshot', async () => {

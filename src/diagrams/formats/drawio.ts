@@ -176,8 +176,10 @@ function convertPage(cells: Map<string, Cell>, page: Page, mapping: ImportedPage
     };
     if (cell.attrs.vertex === '1') {
       if (parent?.attrs.edge === '1') {
-        if (cell.label) parent.label = [parent.label, cell.label].filter(Boolean).join('\n');
-        cell.warn('線上のラベルを線のテキストにまとめました');
+        if (cell.label && !placement.hidden) {
+          parent.label = [parent.label, cell.label].filter(Boolean).join('\n');
+          cell.warn('線上のラベルを線のテキストにまとめました');
+        }
       } else {
         const vertex = makeVertex(cell, placement, cache, parentVertex);
         vertices.set(cell.id, vertex);

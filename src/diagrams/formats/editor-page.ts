@@ -102,11 +102,19 @@ async function mount() {
           .catch(() => inform('端末の退避データを更新できません。閉じる前にXMLを取得してください。'));
       }
       let loaded = false;
+      const attempt = new AbortController();
+      function resetLaunch() {
+        clearTimeout(timeout);
+        attempt.abort();
+        frame.remove();
+        back.onclick = download.onclick = null;
+        download.hidden = true;
+        opening = start.disabled = consent.hidden = false;
+      }
       const timeout = window.setTimeout(() => {
         if (loaded || signal.aborted) return;
         protocol?.dispose();
-        back.onclick = null;
-        frame.remove();
+        resetLaunch();
         failed(new Error('外部エディターに接続できません。'));
       }, 30_000);
       const protocol = createEditorProtocol(
@@ -123,21 +131,32 @@ async function mount() {
             inform(version() + (draft ? '・端末から復元しました。保存して新しい版を作成してください。' : '・外部編集中'));
             return true;
           },
+          busy(value) {
+            // Export loads a snapshot into the frame, so prevent edits until all pages have returned.
+            frame.inert = value;
+            if (value) frame.blur();
+          },
           async prepare(value) {
             inform('XMLを検証中…');
             const imported = await importDiagram(new File([value], 'editor.drawio'), signal);
             await authorized(diagram);
             const update = drawioVersion(diagram, imported, 'manual', signal, previous);
             const pageIds = update.manifest.pages.map((p) => p.sourcePageId);
+            let submitted = false;
             return {
               pageIds,
               async preview(index, bytes) {
                 inform('プレビューを保存中… ' + (index + 1) + '/' + pageIds.length);
                 await update.addPreview(index, await drawioPreview(new Blob([bytes], { type: 'image/png' })));
               },
-              async commit() {
-                await authorized(diagram);
-                diagram.head = await update.commit();
+              async commit(attemptSignal) {
+                // A replay can legitimately observe the head advanced by its own earlier POST.
+                await authorized(submitted ? undefined : diagram);
+                attemptSignal.throwIfAborted();
+                submitted = true;
+                const rev = await update.commit(attemptSignal);
+                attemptSignal.throwIfAborted();
+                diagram.head = rev;
                 previous = update.manifest;
               },
             };
@@ -151,7 +170,11 @@ async function mount() {
             const original = restored;
             restored = undefined;
             if (original)
-              store = store.then(() => drafts.removeRestored(original)).catch(() => inform('復元前の退避データを整理できませんでした。'));
+              store = store
+                .then(async () => {
+                  await drafts.removeRestored(original);
+                })
+                .catch(() => inform('復元前の退避データを整理できませんでした。'));
             inform(version() + 'を保存しました。' + (latest ? 'その後の変更は未保存です。' : ''));
           },
           confirmDiscard: () => window.confirm('未保存の変更を破棄して図に戻りますか？'),
@@ -161,19 +184,14 @@ async function mount() {
             void store.then(() => location.replace(back.href));
           },
           failed(error) {
-            if (!loaded) {
-              back.onclick = null;
-              clearTimeout(timeout);
-              frame.remove();
-            }
+            if (!loaded) resetLaunch();
             failed(error);
           },
         },
         !!draft
       );
       if (!protocol) {
-        clearTimeout(timeout);
-        frame.remove();
+        resetLaunch();
         throw new Error('外部エディターを開けません。');
       }
       download.hidden = false;
@@ -187,7 +205,7 @@ async function mount() {
         (event) => {
           void protocol.receive(event).catch(failed);
         },
-        { signal }
+        { signal: attempt.signal }
       );
       window.addEventListener(
         'offline',
@@ -195,7 +213,7 @@ async function mount() {
           protocol.disconnect();
           inform('接続が切れました。再接続後に保存を押すか、XMLを取得してください。');
         },
-        { signal }
+        { signal: attempt.signal }
       );
       window.addEventListener(
         'beforeunload',
@@ -204,7 +222,7 @@ async function mount() {
           event.preventDefault();
           event.returnValue = true;
         },
-        { signal }
+        { signal: attempt.signal }
       );
       signal.addEventListener(
         'abort',
@@ -212,9 +230,10 @@ async function mount() {
           clearTimeout(timeout);
           protocol.disconnect();
           protocol.dispose();
+          attempt.abort();
           frame.remove();
         },
-        { once: true }
+        { once: true, signal: attempt.signal }
       );
     } catch (error) {
       opening = false;
@@ -255,7 +274,10 @@ async function mount() {
         if (window.confirm('この端末に退避したXMLを削除しますか？'))
           void drafts
             .removeRestored(draft)
-            .then(() => row.remove())
+            .then((removed) => {
+              if (removed) row.remove();
+              else inform('退避データが別のタブで変更されました。ページを開き直して確認してください。');
+            })
             .catch(failed);
       });
       recovery.append(row);

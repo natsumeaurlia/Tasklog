@@ -114,13 +114,16 @@ export function drawioVersion(
       pixel_height: image.height,
     });
   }
-  async function commit() {
+  async function commit(attempt?: AbortSignal) {
     signal.throwIfAborted();
     if ((purpose === 'manual' || pages.length) && pages.length !== manifest.pages.length) throw new Error('各ページのPNGが必要です。');
     blobs ??= await prepareDiagramBlobs(id, imported.scene, pages, new Blob([imported.source], { type: 'application/xml' }), manifest);
     signal.throwIfAborted();
     const saved = blobs;
-    const post = () => commitDiagramRevision(id, head, epoch, undefined, key, purpose, saved);
+    const post = () => {
+      attempt?.throwIfAborted();
+      return commitDiagramRevision(id, head, epoch, undefined, key, purpose, saved, attempt);
+    };
     try {
       return await post();
     } catch (error) {
