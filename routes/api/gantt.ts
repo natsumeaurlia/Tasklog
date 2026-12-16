@@ -1,11 +1,11 @@
 import { defineHandler } from 'void';
-import { applyPeopleHydration, peopleHydrationStatements } from '#server/assignees.ts';
+import { assignedToUser, applyPeopleHydration, peopleHydrationStatements } from '#server/assignees.ts';
 import type { HydratedIssue } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { json } from '#server/http.ts';
-import { visibleProjects } from '#server/projects.ts';
+import { visibleJoinedProject } from '#server/projects.ts';
 import type { IssueRow, MilestoneRow } from '#server/types.ts';
 
 type GanttIssue = Pick<
@@ -99,23 +99,16 @@ export const GET = defineHandler(async (c) => {
   const includeClosed = sp.get('includeClosed') !== 'false';
   const withItems = sp.get('checklistItems') === 'true';
 
-  const visible = visibleProjects(user, 'p.id');
+  const visible = visibleJoinedProject(user);
   const where = ['p.archived = 0', 'p.chart_enabled = 1', visible.sql];
   const params: (string | number)[] = [...visible.params];
   if (projectKeys.length > 0) {
     where.push('p.project_key IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(projectKeys.map((k) => k.toUpperCase())));
   }
-  if (assigneeId === 'me') {
-    where.push(
-      "(i.assignee_id = ? OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id = ?))"
-    );
-    params.push(user.id, user.id);
-  } else if (assigneeId) {
-    const aid = Number(assigneeId);
-    where.push(
-      "(i.assignee_id = ? OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id = ?))"
-    );
+  if (assigneeId) {
+    const aid = assigneeId === 'me' ? user.id : Number(assigneeId);
+    where.push(assignedToUser(user));
     params.push(aid, aid);
   }
   if (issueTypeId) {
@@ -147,17 +140,19 @@ export const GET = defineHandler(async (c) => {
               m.id as milestone_id, m.name as milestone_name,
               c.id as category_id, c.name as category_name,
               ${CATEGORIES_JSON_COLUMN}`;
-  const joins = `FROM issues i
-       JOIN projects p ON p.id = i.project_id
+  // Without a global assignee index lookup, exclude archived or inaccessible
+  // projects before scanning their issues (also used by the undated count).
+  const from =
+    assigneeId && user.role === 'admin' && !user.link
+      ? 'FROM issues i JOIN projects p ON p.id = i.project_id'
+      : 'FROM projects p CROSS JOIN issues i ON i.project_id = p.id';
+  const joins = `${from}
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
        LEFT JOIN users u ON u.id = i.assignee_id
        LEFT JOIN milestones m ON m.id = i.milestone_id
        LEFT JOIN categories c ON c.id = i.category_id`;
-  const countJoins =
-    statusIds.length === 0 && !includeClosed
-      ? 'FROM issues i JOIN projects p ON p.id = i.project_id LEFT JOIN statuses st ON st.id = i.status_id'
-      : 'FROM issues i JOIN projects p ON p.id = i.project_id';
+  const countJoins = statusIds.length === 0 && !includeClosed ? `${from} LEFT JOIN statuses st ON st.id = i.status_id` : from;
   const dated = withItems ? DATED_WITH_ITEMS : DATED;
 
   const stmts: D1PreparedStatement[] = [
@@ -196,7 +191,7 @@ export const GET = defineHandler(async (c) => {
   if (allShown.length > 0) {
     const allShownIdsJson = JSON.stringify(allShown.map((i) => i.id));
     const includeItems = withItems && datedIssues.length > 0;
-    const [childRes, roleRes, ballRes, categoryRes, itemRes] = await env.DB.batch([
+    const [childRes, roleRes, ballRes, itemRes] = await env.DB.batch([
       env.DB.prepare(
         'SELECT parent_issue_id, COUNT(*) AS c FROM issues WHERE parent_issue_id IN (SELECT value FROM json_each(?)) GROUP BY parent_issue_id'
       ).bind(allShownIdsJson),
@@ -208,7 +203,7 @@ export const GET = defineHandler(async (c) => {
     }
     if (includeItems) items = itemRes.results as GanttChecklistItem[];
     for (const issue of allShown) issue.child_count = childCountMap.get(issue.id) ?? 0;
-    hydratedAll = (await applyPeopleHydration(env.DB, allShown, [roleRes, ballRes, categoryRes])).map(
+    hydratedAll = (await applyPeopleHydration(env.DB, allShown, [roleRes, ballRes, null])).map(
       ({ assignee_handle: _handle, ...rest }) => rest
     );
   }

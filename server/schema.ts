@@ -393,7 +393,7 @@ export const projectMembers = sqliteTable(
   {
     project_id: integer().notNull(),
     user_id: integer().notNull(),
-    role: text().notNull().default('member'),
+    role: text().$type<UserRole>().notNull().default('member'),
     pinned: integer().notNull().default(0),
     created_at: text().notNull().default(now),
   },

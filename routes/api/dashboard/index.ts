@@ -1,5 +1,5 @@
 import { defineHandler } from 'void';
-import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { assignedToUser, hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { requireAuth } from '#server/auth.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { apiContext } from '#server/context.ts';
@@ -78,13 +78,10 @@ export const GET = defineHandler(async (c) => {
            ORDER BY pm.pinned DESC, p.created_at ASC`
   ).bind(user.id);
 
-  const assignedPredicate =
-    "(i.assignee_id = ? OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id = ?))";
-
   const assignedStmt = env.DB.prepare(
     `SELECT ${myFilter === 'assigned' ? dueAggSelect : 'COUNT(*) as c'}
        FROM issues i LEFT JOIN statuses st ON st.id = i.status_id
-       WHERE COALESCE(st.is_closed, 0) = 0 AND ${visibleIssue.sql} AND ${assignedPredicate}`
+       WHERE COALESCE(st.is_closed, 0) = 0 AND ${visibleIssue.sql} AND ${assignedToUser(user)}`
   ).bind(...(myFilter === 'assigned' ? dueAggParams : []), ...visibleIssue.params, user.id, user.id);
 
   const reviewingStmt = env.DB.prepare(
@@ -121,7 +118,7 @@ export const GET = defineHandler(async (c) => {
   const issueParams: (string | number)[] = [];
   let myFrom = 'FROM issues i';
   if (myFilter === 'assigned') {
-    issueWhere.push(assignedPredicate);
+    issueWhere.push(assignedToUser(user));
     issueParams.push(...visibleIssue.params, user.id, user.id);
   } else if (myFilter === 'reviewing') {
     myFrom = 'FROM issue_assignees ia JOIN issues i ON i.id = ia.issue_id';

@@ -95,6 +95,7 @@ export const GET = defineHandler(async (c) => {
     .onConflictDoUpdate({
       target: [recentlyViewed.user_id, recentlyViewed.target_type, recentlyViewed.target_id],
       set: { viewed_at: sql`excluded.viewed_at` },
+      setWhere: sql`${recentlyViewed.viewed_at} <> excluded.viewed_at`,
     });
   const [[info], revs, attachments] = await db.batch([
     metadata,

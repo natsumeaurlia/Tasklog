@@ -315,7 +315,8 @@ export const GET = defineHandler(async (c) => {
               COALESCE(src.star_count, 0) as star_count,
               ${CHECKLIST_COUNT_COLUMNS}
          FROM page
-         JOIN issues i ON i.id = page.id
+         -- Keep the limited page first, even when the outer ORDER BY matches a global issues index.
+         CROSS JOIN issues i ON i.id = page.id
          JOIN projects p ON p.id = i.project_id
          LEFT JOIN statuses st ON st.id = i.status_id
          LEFT JOIN issue_types it ON it.id = i.issue_type_id

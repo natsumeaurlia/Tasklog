@@ -1,13 +1,13 @@
-import { and, eq, exists, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, exists, getTableColumns, isNull, sql, type SQL } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { requireAuth } from './auth.ts';
 import { parseByteRange } from './byte-range.ts';
 import { apiContext, apiNotFound, digitsParam } from './context.ts';
 import { error } from './http.ts';
 import { orm } from './orm.ts';
-import { attachments, issues, pendingStorageDeletes, projects, wikis } from './schema.ts';
-import { featureDisabled, isGuestRole, projectRole } from './projects.ts';
-import type { AttachmentRow, Env, ProjectRow } from './types.ts';
+import { attachments, issues, pendingStorageDeletes, projectMembers, projects, wikis } from './schema.ts';
+import { featureDisabled, isGuestRole, membershipRole } from './projects.ts';
+import type { AttachmentRow, Env } from './types.ts';
 
 /** The attachment named by `:id`, when the signed-in user belongs to its project and, for a shared file, the project shares files. */
 export async function requireAttachment(c: CloudContext): Promise<{ denied: Response; att: null } | { denied: null; att: AttachmentRow }> {
@@ -16,26 +16,26 @@ export async function requireAttachment(c: CloudContext): Promise<{ denied: Resp
   const { env } = apiContext(c);
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return { denied, att: null };
-  const att = await orm(env.DB)
-    .select()
+  const row = await orm(env.DB)
+    .select({
+      att: getTableColumns(attachments),
+      project: getTableColumns(projects),
+      role: projectMembers.role,
+      internal: wikis.is_internal,
+    })
     .from(attachments)
+    .innerJoin(projects, and(eq(projects.id, attachments.project_id), eq(projects.importing, 0)))
+    .leftJoin(projectMembers, and(eq(projectMembers.project_id, projects.id), eq(projectMembers.user_id, user.id)))
+    .leftJoin(wikis, eq(wikis.id, attachments.wiki_id))
     .where(eq(attachments.id, Number(id)))
     .get();
-  const role = att ? await projectRole(env.DB, user, att.project_id) : null;
-  if (!att || !role) return { denied: error('ファイルが見つかりません', 404), att: null };
-  if (att.wiki_id && isGuestRole(user, role)) {
-    // Qualified, so a DB without the column fails as before instead of SQLite reading the name as a string.
-    const wiki = await orm(env.DB)
-      .select({ is_internal: sql`${wikis}.${wikis.is_internal}`.mapWith(wikis.is_internal) })
-      .from(wikis)
-      .where(eq(wikis.id, att.wiki_id))
-      .get();
-    if (wiki?.is_internal === 1) return { denied: error('ファイルが見つかりません', 404), att: null };
+  const role = row && membershipRole(user, row.att.project_id, row.role);
+  if (!row || !role || (row.internal === 1 && isGuestRole(user, role))) {
+    return { denied: error('ファイルが見つかりません', 404), att: null };
   }
+  const { att } = row;
   if (att.is_shared_file) {
-    // A project deleted in between still fails on null.
-    const project: ProjectRow | null = (await orm(env.DB).select().from(projects).where(eq(projects.id, att.project_id)).get()) ?? null;
-    const off = featureDisabled(project!, 'files');
+    const off = featureDisabled(row.project, 'files');
     if (off) return { denied: off, att: null };
   }
   return { denied: null, att };

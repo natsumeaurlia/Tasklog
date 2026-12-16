@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { ASSIGNED_TO_USERS } from '../../server/assignees.ts';
 import { hashPassword, sha256Hex, verifyHmacSha256 } from '../../server/auth.ts';
 import type { Env } from '../../server/types.ts';
 import * as bootstrapRoute from '../../routes/api/bootstrap.ts';
@@ -30,6 +31,31 @@ function queryRows(sqlite: DatabaseSync, sql: string, ...params: SQLInputValue[]
 }
 
 describe('D1 query optimization & index plans', () => {
+  it('uses range indexes for global cleanup and both assignment indexes for cross-project search', () => {
+    const { sqlite } = createMemoryDb();
+    for (const [table, column, index] of [
+      ['mcp_grants', 'expires_at', 'mcp_grants_expiry'],
+      ['mcp_subscriptions', 'expires_at', 'mcp_subscriptions_expiry'],
+      ['mfa_challenges', 'created_at', 'idx_mfa_challenges_created'],
+    ]) {
+      const plan = queryPlanDetails(sqlite, `DELETE FROM ${table} WHERE ${column}<=?`, 1);
+      assert.ok(
+        plan.some((step) => step.includes('SEARCH ' + table) && step.includes(index)),
+        plan.join('\n')
+      );
+    }
+    const plan = queryPlanDetails(sqlite, `SELECT i.id FROM issues i WHERE ${ASSIGNED_TO_USERS}`, '[1,2]', '[1,2]');
+    assert.ok(
+      plan.some((step) => step.includes('SEARCH issues USING COVERING INDEX idx_issues_assignee')),
+      plan.join('\n')
+    );
+    assert.ok(
+      plan.some((step) => step.includes('SEARCH issue_assignees USING COVERING INDEX idx_issue_assignees_user')),
+      plan.join('\n')
+    );
+    assert.ok(!plan.some((step) => /^SCAN (i|issues|issue_assignees)\b/.test(step)), plan.join('\n'));
+  });
+
   it('uses composite/covering/expression indexes instead of full scans or temp B-trees', () => {
     const { sqlite } = createMemoryDb();
 

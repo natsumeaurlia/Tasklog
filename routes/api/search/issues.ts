@@ -1,5 +1,5 @@
 import { defineHandler } from 'void';
-import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { ASSIGNED_TO_USERS, hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN } from '#server/checklists.ts';
@@ -7,7 +7,7 @@ import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
 import { PRIORITY_MAP, RESOLUTION_MAP } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
-import { visibleInternalSql, visibleProjects } from '#server/projects.ts';
+import { visibleInternalSql, visibleJoinedProject } from '#server/projects.ts';
 import type { AuthUser, IssueRow } from '#server/types.ts';
 
 type SqlValue = string | number;
@@ -130,7 +130,7 @@ const SORTS: Record<string, { expr: string; nullable: boolean }[]> = {
   actualHours: [{ expr: 'i.actual_hours', nullable: true }],
   updated: [{ expr: 'i.updated_at', nullable: false }],
   createdUser: [{ expr: 'cu.name', nullable: true }],
-  attachment: [{ expr: 'COALESCE(att.attachment_count, 0)', nullable: false }],
+  attachment: [{ expr: '(SELECT COUNT(*) FROM attachments a WHERE a.issue_id = i.id)', nullable: false }],
 };
 
 const COUNT_MAX = 100;
@@ -210,7 +210,7 @@ function parseDate(raw: string): string | null {
 
 /** Reads the search conditions of `sp` and narrows them to the projects `user` may see. */
 function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFilter> {
-  const visible = visibleProjects(user, 'i.project_id');
+  const visible = visibleJoinedProject(user);
   const where = ['p.archived = 0', visible.sql];
   const params: SqlValue[] = [...visible.params];
 
@@ -237,9 +237,7 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     const terms: string[] = [];
     if (ids.length) {
       const jsonIds = JSON.stringify(ids.map(Number));
-      terms.push(
-        `i.assignee_id ${IN_JSON_LIST} OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id ${IN_JSON_LIST})`
-      );
+      terms.push(ASSIGNED_TO_USERS);
       params.push(jsonIds, jsonIds);
     }
     if (ids.length < assigneeValues.length) {
@@ -255,9 +253,7 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (reviewerValues.some((v) => !/^\d+$/.test(v))) {
       return { value: null, problem: 'reviewerId には数値を指定してください' };
     }
-    where.push(
-      `EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'reviewer' AND ia.user_id ${IN_JSON_LIST})`
-    );
+    where.push(`i.id IN (SELECT issue_id FROM issue_assignees WHERE role = 'reviewer' AND user_id ${IN_JSON_LIST})`);
     params.push(JSON.stringify(reviewerValues.map(Number)));
   }
 
@@ -269,7 +265,7 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     }
     const terms: string[] = [];
     if (ids.length) {
-      terms.push(`EXISTS (SELECT 1 FROM issue_ball_holders ib WHERE ib.issue_id = i.id AND ib.user_id ${IN_JSON_LIST})`);
+      terms.push(`i.id IN (SELECT issue_id FROM issue_ball_holders WHERE user_id ${IN_JSON_LIST})`);
       params.push(JSON.stringify(ids.map(Number)));
     }
     if (ids.length < ballValues.length) {
@@ -371,8 +367,6 @@ const SORT_JOINS: Record<string, string> = {
   category: 'LEFT JOIN categories c ON c.id = i.category_id',
   milestone: 'LEFT JOIN milestones m ON m.id = i.milestone_id',
   createdUser: 'LEFT JOIN users cu ON cu.id = i.created_by',
-  attachment:
-    'LEFT JOIN (SELECT issue_id, COUNT(*) AS attachment_count FROM attachments WHERE issue_id IS NOT NULL GROUP BY issue_id) att ON att.issue_id = i.id',
 };
 
 function pageSortJoins(filter: SearchFilter, sort: string): string {
@@ -394,15 +388,9 @@ async function csvResponse(
   order: SearchOrder,
   withComments: boolean
 ): Promise<Response> {
-  const attSortJoin =
-    order.sort === 'attachment'
-      ? 'LEFT JOIN (SELECT issue_id, COUNT(*) AS attachment_count FROM attachments WHERE issue_id IS NOT NULL GROUP BY issue_id) att ON att.issue_id = i.id'
-      : '';
   const stmts: D1PreparedStatement[] = [
     db
-      .prepare(
-        `SELECT ${HIT_BASE_COLUMNS}, i.description ${FROM} ${DETAIL_JOINS} ${attSortJoin} WHERE ${filter.where} ORDER BY ${order.orderBy}`
-      )
+      .prepare(`SELECT ${HIT_BASE_COLUMNS}, i.description ${FROM} ${DETAIL_JOINS} WHERE ${filter.where} ORDER BY ${order.orderBy}`)
       .bind(...filter.params),
   ];
   if (withComments) {
@@ -519,13 +507,17 @@ export const GET = defineHandler(async (c) => {
 
   const countFrom = hasStatusFilter ? FROM : 'FROM issues i JOIN projects p ON p.id = i.project_id';
   const extraPageJoins = pageSortJoins(filter.value, order.value.sort);
+  // Counting attachments for an unfiltered catalog must not visit archived projects' issues.
+  const pageFrom =
+    order.value.sort === 'attachment' && params.length === 0
+      ? 'FROM projects p CROSS JOIN issues i ON i.project_id=p.id'
+      : 'FROM issues i JOIN projects p ON p.id=i.project_id';
   const [totalRes, issuesRes] = await env.DB.batch([
     env.DB.prepare(`SELECT COUNT(*) AS total ${countFrom} WHERE ${where}`).bind(...params),
     env.DB.prepare(
       `WITH page AS (
          SELECT i.id
-           FROM issues i
-           JOIN projects p ON p.id = i.project_id
+           ${pageFrom}
            ${extraPageJoins}
            WHERE ${where}
            ORDER BY ${order.value.orderBy}
@@ -537,7 +529,8 @@ export const GET = defineHandler(async (c) => {
               COALESCE(att.attachment_count, 0) AS attachment_count,
               ${CHECKLIST_COUNT_COLUMNS}
          FROM page
-         JOIN issues i ON i.id = page.id
+         -- Keep the limited page first, even when the outer ORDER BY matches a global issues index.
+         CROSS JOIN issues i ON i.id = page.id
          JOIN projects p ON p.id = i.project_id
          LEFT JOIN statuses st ON st.id = i.status_id
          ${DETAIL_JOINS}
