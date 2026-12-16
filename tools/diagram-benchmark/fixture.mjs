@@ -1,7 +1,6 @@
 // Synthetic schema-1 documents only. No account data, storage or product imports.
 export const width = 1280;
 export const height = 720;
-export const previewBounds = [-80, -40, 640, 360];
 
 export function example() {
   return {
@@ -88,32 +87,8 @@ export function cameraFor(page, limit = false) {
   return { zoom: Math.min(width / w, height / h), x: 0, y: 0 };
 }
 
-export function mapPreview([x, y], rect, [left, top, w, h]) {
-  return [left + ((x - rect.left) / rect.width) * w, top + ((y - rect.top) / rect.height) * h];
-}
-
 export function center([x, y, w, h]) {
   return [x + w / 2, y + h / 2];
-}
-
-export function nodeData(shape, assets) {
-  const [x, y, w, h] = shape.box;
-  const label = shape.text ?? '';
-  return {
-    id: shape.id,
-    kind: shape.kind === 'group' ? 'rect' : shape.kind,
-    x,
-    y,
-    w,
-    h,
-    text: shape.kind === 'note' ? label.slice(0, 12) + '\n' + label.slice(12) : label,
-    fill: shape.style?.fill ?? 'transparent',
-    stroke: '#334155',
-    strokeWidth: 2,
-    fontSize: 16,
-    groupId: shape.parentId,
-    imageHref: assets.get(shape.assetId),
-  };
 }
 
 export function summary(samples) {

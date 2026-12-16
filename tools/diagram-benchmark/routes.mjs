@@ -50,7 +50,9 @@ function bundle(root, paths) {
   return {
     files,
     gzip6: bytes.reduce((a, b) => a + b, 0),
-    diagramEntries: loaded.filter((k) => /^(src\/(diagrams\/|views\/diagrams\.))|react|mermaid/i.test(k)),
+    diagramEntries: loaded.filter(
+      (key) => key.includes('mermaid') || key.startsWith('src/diagrams/') || key.startsWith('src/views/diagrams')
+    ),
   };
 }
 
@@ -134,7 +136,7 @@ async function blank(server) {
     for (let i = 1; i <= n; i++) {
       await start.click();
       await page.waitForFunction((n) => window.opens.length === n, i);
-      if (i < n) await page.locator('.diagrams-editor-page .diagrams-header a[data-nav]').click();
+      if (i < n) await page.getByRole('link', { name: '作図ボード', exact: true }).and(page.locator('.diagram-back')).click();
     }
     const elapsed = await page.evaluate(() => window.opens);
     const extra = bundle(current, paths.slice(prior));

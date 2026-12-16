@@ -2,8 +2,7 @@ Tasklog Diagrams — notices for the reviewed dependency paths
 
 Draw.io conversion uses the existing HTML/XML parser. Mermaid previews maintain the existing renderer and sanitizer.
 Browser and room bundles use Yjs. Upstream code in these packages is unmodified; bundling may minify it.
-The draw.io application, stencils, fonts, LeaferJS and noddle-draw are not vendored into the application.
-See tools/diagram-benchmark/THIRD_PARTY_NOTICES.md for isolated benchmark dependencies.
+The draw.io application, stencils and fonts are not vendored into the application.
 
 htmlparser2@12.0.0 | MIT | https://github.com/fb55/htmlparser2
 

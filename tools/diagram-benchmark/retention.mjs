@@ -85,8 +85,9 @@ export async function retention(page, server, rounds) {
   await page.addInitScript(observe);
   const cdp = await page.context().newCDPSession(page);
   const measurements = [];
+  const edit = page.locator('.diagrams-header a[data-nav$="/edit"]');
   async function sample(i) {
-    await page.locator('[data-download]').waitFor();
+    await edit.waitFor();
     await page.waitForTimeout(180);
     await cdp.send('HeapProfiler.collectGarbage');
     await cdp.send('HeapProfiler.collectGarbage');
@@ -103,7 +104,7 @@ export async function retention(page, server, rounds) {
   await page.goto(server.origin + '/diagrams/' + id);
   await sample(0);
   for (let i = 1; i <= rounds; i++) {
-    await page.locator('.diagrams-header a[data-nav$="/edit"]').click();
+    await edit.click();
     const stage = page.locator('.tld-stage');
     await stage.waitFor();
     await page.waitForFunction(() => {
@@ -117,7 +118,7 @@ export async function retention(page, server, rounds) {
     await page.mouse.wheel(0, -20);
     await page.keyboard.up('Control');
     await page.waitForTimeout(140);
-    await page.locator('.diagrams-editor-page .diagrams-header a[data-nav]').click();
+    await page.getByRole('link', { name: '図の詳細', exact: true }).and(page.locator('.diagram-back')).click();
     await sample(i);
   }
   return measurements;

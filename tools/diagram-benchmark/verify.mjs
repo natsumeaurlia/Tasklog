@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { MAX_PAGE_ELEMENTS, isScene } from '../../spec/diagrams/scene.ts';
-import { fixture, cameraFor, width, height, summary, mapPreview, previewBounds } from './fixture.mjs';
+import { fixture, cameraFor, width, height, summary } from './fixture.mjs';
 import { presentation } from './presentation.mjs';
 
 await test('seed 42 fixes documents, ratios, endpoint integrity and visible counts', () => {
@@ -28,8 +28,7 @@ await test('seed 42 fixes documents, ratios, endpoint integrity and visible coun
     if (n === 10000) assert.equal(visible(true), 500);
   }
 });
-await test('preview mapping and nearest rank, including an empty series', () => {
-  assert.deepEqual(mapPreview([208, 896], { left: 24, top: 720, width: 640, height: 360 }, previewBounds), [104, 136]);
+await test('nearest rank, including an empty series', () => {
   assert.equal(summary(Array.from({ length: 100 }, (_, i) => 100 - i)).p95, 95);
   assert.equal(summary([]), null);
 });

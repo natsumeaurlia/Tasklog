@@ -227,7 +227,7 @@ async function run(cell) {
   const width = wide ? 1680 : 1280;
   const height = wide ? 945 : 720;
   const page = await chrome.newPage({
-    viewport: { width: width + 302, height: height + 90 },
+    viewport: { width, height },
     deviceScaleFactor: 1,
     serviceWorkers: 'block',
   });
@@ -243,6 +243,22 @@ async function run(cell) {
   try {
     await page.goto('https://diagram.test/');
     await page.waitForFunction(() => !!window.workload);
+    // Measure the editor chrome from its stylesheet so the drawing area stays
+    // identical when the toolbars or inspector change size.
+    const viewport = await page.evaluate(() => {
+      const host = document.querySelector('main');
+      host.style.width = '100vw';
+      host.style.height = '100vh';
+      host.className = 'tld-editor';
+      const stage = document.createElement('div');
+      stage.className = 'tld-stage';
+      host.append(stage);
+      const size = { width: innerWidth + (innerWidth - stage.clientWidth), height: innerHeight + (innerHeight - stage.clientHeight) };
+      stage.remove();
+      host.className = '';
+      return size;
+    });
+    await page.setViewportSize(viewport);
     const config = { ...cell, width, height };
     const loaded = await page.evaluate((options) => window.workload.open(options), config);
     const record = {

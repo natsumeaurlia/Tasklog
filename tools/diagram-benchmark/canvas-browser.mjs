@@ -93,8 +93,6 @@ async function open(config) {
     (s) => s.kind !== 'group' && !s.parentId && center(s.box)[0] * zoom >= width * 0.25 && center(s.box)[1] * zoom >= height * 0.25
   );
   check(target, 'No drag target');
-  host.style.width = width + 302 + 'px';
-  host.style.height = height + 90 + 'px';
   let current = page;
   let bitmap;
   const loaded = new Set();
