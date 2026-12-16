@@ -317,13 +317,11 @@ function propertyFields(ui: UIState, events: PanelEvents, action: (command: Acti
   return body;
 }
 
-function showLayers(container: HTMLElement, ui: UIState, events: PanelEvents) {
+function showLayers(search: HTMLInputElement, rows: HTMLElement, ui: UIState, events: PanelEvents) {
   const { index, selected, readOnly } = ui;
   const chosen = new Set(selected);
-  const rows = node('div', 'tld-layers');
-  rows.setAttribute('role', 'list');
   let limit = 64;
-  let filter = '';
+  let filter = search.value.trim().toLowerCase();
   const matches = index.page.elements.slice().reverse();
   function render() {
     const content = document.createDocumentFragment();
@@ -365,20 +363,13 @@ function showLayers(container: HTMLElement, ui: UIState, events: PanelEvents) {
     }
     rows.replaceChildren(content);
   }
-  if (matches.length > 20) {
-    const search = node('input', 'tld-input');
-    search.type = 'search';
-    search.placeholder = '要素を検索';
-    search.setAttribute('aria-label', search.placeholder);
-    search.oninput = () => {
-      filter = search.value.trim().toLowerCase();
-      limit = 64;
-      render();
-    };
-    container.append(search);
-  }
+  search.hidden = matches.length <= 20 && !search.value && document.activeElement !== search;
+  search.oninput = () => {
+    filter = search.value.trim().toLowerCase();
+    limit = 64;
+    render();
+  };
   render();
-  container.append(rows);
 }
 
 export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boolean) {
@@ -456,6 +447,17 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
     const label = Math.round(value * 100) + '%';
     if (zoom.textContent !== label) zoom.textContent = label;
   }
+  const heading = node('div', 'tld-heading');
+  const content = node('div', 'tld-body');
+  const search = node('input', 'tld-input');
+  search.type = 'search';
+  search.placeholder = '要素を検索';
+  search.setAttribute('aria-label', search.placeholder);
+  const rows = node('div', 'tld-layers');
+  rows.setAttribute('role', 'list');
+  content.append(search, rows);
+  inspector.append(heading, content);
+  let layerPage: string | undefined;
   let nameField: HTMLInputElement | undefined, editingPageId: string | undefined;
   let composing = false;
   let deferred: UIState | undefined;
@@ -498,11 +500,17 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
         : selected.length > 1
           ? status
           : 'ページ（' + scene.pages.length + '）';
-    const heading = node('div', 'tld-heading', title);
-    heading.append(button('閉じる', X, () => toggle.click()));
-    const content = node('div', 'tld-body');
+    heading.replaceChildren(
+      title,
+      button('閉じる', X, () => toggle.click())
+    );
+    if (layerPage !== index.page.id) search.value = '';
+    layerPage = index.page.id;
+    // Keep the live search input attached so composition, focus and caret survive remote edits.
+    while (search.previousSibling) search.previousSibling.remove();
+    const properties = document.createDocumentFragment();
     if (!readOnly) {
-      if (selected.length) content.append(propertyFields(ui, events, action));
+      if (selected.length) properties.append(propertyFields(ui, events, action));
       else {
         const rename = input('text', index.page.name, (value) => {
           if (nameField === rename && !composing) events.rename(value.trim(), index.page.id);
@@ -529,14 +537,13 @@ export function mountPanel(host: HTMLElement, events: PanelEvents, canImage: boo
         remove.disabled = scene.pages.length === 1;
         const create = action('addPage', 'ページを追加', Plus);
         create.classList.add('tld-new-page');
-        content.append(field('ページ名', rename), create, duplicate, remove);
+        properties.append(field('ページ名', rename), create, duplicate, remove);
       }
     }
     const count = node('div', 'tld-heading', '要素 ・ ' + index.page.elements.length);
     if (!readOnly && index.page.elements.length) count.append(action('selectAll', 'すべて選択'));
-    content.append(count);
-    showLayers(content, ui, events);
-    inspector.replaceChildren(heading, content);
+    content.prepend(properties, count);
+    showLayers(search, rows, ui, events);
   }
   return {
     root,

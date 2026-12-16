@@ -356,6 +356,35 @@ describe('diagram editor input', () => {
     });
   });
 
+  it('updates filtered layers without replacing the search field or losing the selected region', async () => {
+    await withDom(({ document, Event }, _changes, editor) => {
+      const remote = editor.getScene();
+      for (let i = 0; i < 21; ++i) remote.pages[0].elements.push({ id: 'e_more' + i, kind: 'rect', box: [i, 0, 10, 10], text: '追加' + i });
+      remote.pages.push({ id: 'p_other', name: '別ページ', elements: [] });
+      editor.applyRemote(remote);
+      const target: AnchorTarget = { kind: 'region', pageId: 'p_1', bounds: [10, 10, 40, 30] };
+      editor.focus(target);
+      const input = document.querySelector('.tld-inspector input[type=search]')!;
+      input.focus();
+      input.value = '申込';
+      input.setSelectionRange(1, 1);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      assert.equal(document.querySelectorAll('.tld-layer').length, 1);
+      remote.pages[1].name = '別の編集';
+      remote.pages[0].elements.push({ id: 'e_changed', kind: 'rect', box: [20, 0, 10, 10], text: '申込先' });
+      editor.applyRemote(remote);
+      assert.equal(document.activeElement, input);
+      assert.equal(input.selectionStart, 1);
+      assert.equal(input.value, '申込');
+      assert.equal(document.querySelectorAll('.tld-layer').length, 2);
+      assert.deepEqual(editor.getTarget(), target);
+      remote.pages.shift();
+      editor.applyRemote(remote);
+      assert.equal(input.value, '');
+      assert.deepEqual(editor.getTarget(), { kind: 'page', pageId: 'p_other' });
+    });
+  });
+
   it('preserves page-name composition and caret across remote changes, then renames the latest page only', async () => {
     await withDom(({ document, Event, KeyboardEvent, CompositionEvent }, changes, editor) => {
       document.querySelector('.tld-stage')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));

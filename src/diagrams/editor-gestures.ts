@@ -55,7 +55,7 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
   const pointers = new Map<number, Point>();
   let drag: Drag | undefined;
   let pending: Link | undefined;
-  let pinch: { view: View; midpoint: Point; span: number } | undefined;
+  let pinch: { view: View; midpoint: Point; span: number; ids: number[] } | undefined;
   let sequence = 0;
 
   function cancel() {
@@ -72,8 +72,8 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
     return shape && 'box' in shape ? shape : undefined;
   }
   function fingers() {
-    const [a, b] = Array.from(pointers.values());
-    return { midpoint: center(boxBetween(a, b)), span: Math.max(1, distance(a, b)) };
+    const [[first, a], [second, b]] = pointers;
+    return { ids: [first, second], midpoint: center(boxBetween(a, b)), span: Math.max(1, distance(a, b)) };
   }
   function activate(e: PointerEvent, screen: Point, start: Point): Action | undefined {
     const { index, view } = canvas;
@@ -139,7 +139,7 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
     pointers.set(e.pointerId, screen);
     sequence++;
     if (pointers.size >= 2) {
-      pinch = { view: canvas.view, ...fingers() };
+      pinch ??= { view: canvas.view, ...fingers() };
       drag = undefined;
       pending = undefined;
       events.feedback({});
@@ -265,7 +265,7 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
     if (!pointers.delete(e.pointerId)) return;
     sequence++;
     if (pinch) {
-      if (pointers.size < 2) pinch = undefined;
+      if (pinch.ids.includes(e.pointerId)) pinch = pointers.size >= 2 ? { view: canvas.view, ...fingers() } : undefined;
       stage.classList.remove('tld-panning');
       return;
     }
@@ -374,11 +374,16 @@ export function bindGestures(stage: HTMLElement, canvas: CanvasAdapter, events: 
     // after pointer-down must not be picked up by transform() at pointer-up.
     if (drag) {
       for (const shape of next.elements) {
-        let parent = shape.parentId;
-        while (parent) {
-          if (drag.affected.has(parent) && !drag.affected.has(shape.id)) return cancel();
-          parent = latest.get(parent)?.parentId;
-        }
+        if (drag.affected.has(shape.id)) continue;
+        if (shape.parentId && drag.affected.has(shape.parentId)) return cancel();
+        if (
+          shape.kind === 'connector' &&
+          'id' in shape.from &&
+          'id' in shape.to &&
+          drag.affected.has(shape.from.id) &&
+          drag.affected.has(shape.to.id)
+        )
+          return cancel();
       }
     }
     // No stale hover or drag preview may read a port that no longer exists.

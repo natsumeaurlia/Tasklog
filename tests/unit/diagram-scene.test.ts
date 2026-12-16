@@ -189,7 +189,10 @@ describe('geometry, port routing and anchors', () => {
     expect(resolveAnchor(fixture, parseAnchorTarget(region, fixture))?.bounds).toEqual(region.bounds);
     expect(() => parseAnchorTarget({ ...region, pageId: second.id }, fixture)).toThrow();
     expect(() => parseAnchorTarget({ ...region, bounds: [0, 0, 0, 0] })).toThrow();
-    expect(() => parseAnchorTarget({ ...region, bounds: [1e7, 0, 10, 10] })).toThrow();
+    const border: AnchorTarget = { ...region, bounds: [10_000_060, 0, 10, 10] };
+    expect(parseAnchorTarget(border)).toEqual(border);
+    expect(containsBounds([9_999_940, -40, 160, 160], [10_000_060, 0, 10, 10])).toBe(true);
+    expect(() => parseAnchorTarget({ ...region, bounds: [50_000_001, 0, 10, 10] })).toThrow();
     expect(() =>
       parseAnchorTarget({ kind: 'element', elementId: left.id, pageId: second.id }, { ...fixture, pages: [page, second] })
     ).toThrow();

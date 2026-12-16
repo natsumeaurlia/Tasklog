@@ -1,7 +1,6 @@
 import { containsBounds } from '../../spec/diagrams/anchor.ts';
-import { copySelection, moveShape, removeSelection } from '../../spec/diagrams/commands.ts';
-import { resolveEnd } from '../../spec/diagrams/geometry.ts';
-import { createId } from '../../spec/diagrams/scene.ts';
+import { copySelection, detachedPoint, moveShape, removeSelection } from '../../spec/diagrams/commands.ts';
+import { MAX_COORDINATE, createId } from '../../spec/diagrams/scene.ts';
 import type { Box, End, Page, Point, Scene, Shape } from '../../spec/diagrams/scene.ts';
 import { add, center, overlaps, pad, rotate, subtract, union } from './editor-geometry.ts';
 import type { BoxShape, CreationTool, PageIndex } from './editor-geometry.ts';
@@ -149,7 +148,7 @@ export function splitGroup(index: PageIndex, group: Shape) {
     else delete next.parentId;
     return next;
   });
-  const detach = (end: End): End => ('id' in end && end.id === group.id ? { point: resolveEnd(end, index.byId) } : end);
+  const detach = (end: End): End => ('id' in end && end.id === group.id ? { point: detachedPoint(end, index.byId) } : end);
   const changes = new Map(children.map((s) => [s.id, s]));
   for (const id of index.links.get(group.id) ?? []) {
     const shape = changes.get(id) ?? index.byId.get(id)!;
@@ -168,6 +167,37 @@ export function reorder(index: PageIndex, ids: string[], front: boolean) {
 
 export type LayoutItem = { box: Box; delta: Point };
 export type LayoutPlan = (items: LayoutItem[], owner: ReadonlyMap<string, LayoutItem>, index: PageIndex) => void;
+
+// Constrain the stored coordinates (not the rendered right/bottom edges) with one translation.
+function fitLayout(moves: Array<{ shape: Shape; delta: Point }>) {
+  const low = [-Infinity, -Infinity],
+    high = [Infinity, Infinity];
+  for (const { shape, delta } of moves) {
+    function include([x, y]: Point) {
+      const px = x + delta[0],
+        py = y + delta[1];
+      low[0] = Math.max(low[0], -MAX_COORDINATE - px);
+      low[1] = Math.max(low[1], -MAX_COORDINATE - py);
+      high[0] = Math.min(high[0], MAX_COORDINATE - px);
+      high[1] = Math.min(high[1], MAX_COORDINATE - py);
+    }
+    if ('box' in shape) include([shape.box[0], shape.box[1]]);
+    else if (shape.kind === 'pen') shape.points.forEach(include);
+    else {
+      shape.via.forEach(include);
+      if ('point' in shape.from) include(shape.from.point);
+      if ('point' in shape.to) include(shape.to.point);
+    }
+  }
+  if (low[0] > high[0] || low[1] > high[1]) throw new Error('配置結果が座標の上限を超えます。対象を減らして再試行してください。');
+  const shift: Point = [Math.min(high[0], Math.max(0, low[0])), Math.min(high[1], Math.max(0, low[1]))];
+  const changes: Shape[] = [];
+  for (const { shape, delta } of moves) {
+    const offset = add(delta, shift);
+    if (offset.some((n) => Math.abs(n) > 1e-8)) changes.push(moveShape(shape, offset));
+  }
+  return changes;
+}
 
 // Treat a selected container as a single rigid object, even if a marquee also
 // selected its descendants. Don't split a group around a locked or hidden child.
@@ -195,17 +225,18 @@ export function arrangeSelection(index: PageIndex, ids: string[], plan: LayoutPl
   if (items.length < 2) return index.page;
   plan(items, owner, index);
 
-  const changes: Shape[] = [];
+  const moves: Array<{ shape: Shape; delta: Point }> = [];
   for (const shape of index.page.elements) {
     let item = owner.get(shape.id);
-    // An unparented internal connector travels with its group. Across groups
-    // only the ports follow the shapes; explicit world-space via points stay.
-    if (!item && !shape.parentId && shape.kind === 'connector' && 'id' in shape.from && 'id' in shape.to) {
+    if (shape.kind === 'connector' && 'id' in shape.from && 'id' in shape.to) {
       const from = owner.get(shape.from.id);
-      if (from === owner.get(shape.to.id) && !index.locked.has(shape.id) && !index.hidden.has(shape.id)) item = from;
+      // Explicit waypoints between different layout items stay in world space, even on parented lines.
+      if (from !== owner.get(shape.to.id)) continue;
+      if (!shape.parentId && !index.locked.has(shape.id) && !index.hidden.has(shape.id)) item = from;
     }
-    if (item && item.delta.some((n) => Math.abs(n) > 1e-8)) changes.push(moveShape(shape, item.delta));
+    if (item) moves.push({ shape, delta: item.delta });
   }
+  const changes = fitLayout(moves);
   return changes.length ? editPage(index.page, changes) : index.page;
 }
 
@@ -223,11 +254,18 @@ export function align(index: PageIndex, ids: string[], axis: 0 | 1, factor: 0 | 
 export function transform(index: PageIndex, ids: Iterable<string>, source: Box, target: Box, degrees = 0): Shape[] {
   const sx = target[2] / source[2],
     sy = target[3] / source[3];
+  const roots = [...ids];
+  const root = roots.length === 1 ? index.byId.get(roots[0]) : undefined;
+  const angle = sx !== sy && (root?.kind === 'group' || root?.kind === 'frame') ? (root.rotation ?? 0) % 360 : 0;
+  const original = center(source);
   const origin = center(target);
-  const point = ([x, y]: Point): Point => rotate([target[0] + (x - source[0]) * sx, target[1] + (y - source[1]) * sy], origin, degrees);
+  const point = (position: Point): Point => {
+    const [x, y] = angle ? rotate(position, original, -angle) : position;
+    return rotate([target[0] + (x - source[0]) * sx, target[1] + (y - source[1]) * sy], origin, angle + degrees);
+  };
   const end = (e: End): End => ('point' in e ? { point: point(e.point) } : e);
   const out: Shape[] = [];
-  for (const id of index.descendants(ids)) {
+  for (const id of index.descendants(roots)) {
     const shape = index.byId.get(id)!;
     // descendants() intentionally expands containers; enforce the same
     // inherited lock boundary after expansion as selection does.
@@ -236,8 +274,12 @@ export function transform(index: PageIndex, ids: Iterable<string>, source: Box, 
     else if (shape.kind === 'pen') out.push({ ...shape, points: shape.points.map(point) });
     else {
       const [x, y] = point(center(shape.box));
-      const w = Math.max(0.01, shape.box[2] * sx),
-        h = Math.max(0.01, shape.box[3] * sy);
+      // Child boxes can have their own rotation. Measure the scaled local width and height axes.
+      const relative = angle && root !== shape ? ((((shape.rotation ?? 0) % 360) - angle) * Math.PI) / 180 : 0;
+      const cos = Math.cos(relative),
+        sin = Math.sin(relative);
+      const w = Math.max(0.01, shape.box[2] * (relative ? Math.hypot(sx * cos, sy * sin) : sx)),
+        h = Math.max(0.01, shape.box[3] * (relative ? Math.hypot(sx * sin, sy * cos) : sy));
       const next = { ...shape, box: [x - w / 2, y - h / 2, w, h] as Box };
       if (degrees) next.rotation = ((next.rotation ?? 0) + degrees) % 360;
       out.push(next);

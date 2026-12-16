@@ -1,6 +1,11 @@
 import * as v from 'valibot';
 import { measurePage } from './geometry.ts';
-import { boxSchema, elementIdSchema, MAX_COORDINATE, pageIdSchema, type Box, type Scene } from './scene.ts';
+import { elementIdSchema, pageIdSchema, type Box, type Scene } from './scene.ts';
+
+// A page can extend beyond a shape's allowed origin due to width, rotation and margins.
+const coordinate = v.pipe(v.number(), v.finite(), v.minValue(-50_000_000), v.maxValue(50_000_000));
+const extent = v.pipe(coordinate, v.gtValue(0));
+export const displayBoundsSchema = v.strictTuple([coordinate, coordinate, extent, extent]);
 
 export const anchorTargetSchema = v.variant('kind', [
   v.strictObject({ kind: v.literal('whole') }),
@@ -9,13 +14,7 @@ export const anchorTargetSchema = v.variant('kind', [
   v.strictObject({
     kind: v.literal('region'),
     pageId: pageIdSchema,
-    // Coordinates themselves are bounded by boxSchema.  The page-boundary
-    // check belongs to resolve/write time, where the page's actual extent is
-    // available; a valid page may extend past the coordinate origin limit.
-    bounds: v.pipe(
-      boxSchema,
-      v.check(([x, y]) => x < MAX_COORDINATE && y < MAX_COORDINATE)
-    ),
+    bounds: displayBoundsSchema,
   }),
 ]);
 export type AnchorTarget = v.InferOutput<typeof anchorTargetSchema>;

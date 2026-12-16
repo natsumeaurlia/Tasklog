@@ -1,4 +1,5 @@
 import * as v from 'valibot';
+import { displayBoundsSchema } from '../../spec/diagrams/anchor.ts';
 import { drawioPages } from '../../spec/diagrams/drawio-xml.ts';
 import { MAX_PAGES, MAX_PAGE_ELEMENTS, MAX_SCENE_BYTES, parseScene, type Scene } from '../../spec/diagrams/scene.ts';
 import type { Diagram } from './access.ts';
@@ -16,20 +17,17 @@ export function blobPurpose(input: unknown): BlobPurpose {
 }
 
 const dimension = v.pipe(v.number(), v.safeInteger(), v.minValue(1), v.maxValue(MAX_DIMENSION));
-const coordinate = v.pipe(v.number(), v.finite(), v.minValue(-50_000_000), v.maxValue(50_000_000));
-const extent = v.pipe(coordinate, v.gtValue(0));
-const boundsSchema = v.strictTuple([coordinate, coordinate, extent, extent]);
 const handle = v.pipe(v.string(), v.minLength(1), v.maxLength(256));
 const preview = v.pipe(v.string(), v.regex(/^b_p_[0-9a-f]{64}$/));
 const pageSchema = v.strictObject({
   pageId: handle,
   name: v.pipe(v.string(), v.nonEmpty()),
-  worldBounds: boundsSchema,
+  worldBounds: displayBoundsSchema,
   pixelWidth: dimension,
   pixelHeight: dimension,
   previewId: v.nullable(preview),
   thumbnailId: v.optional(preview),
-  elements: v.pipe(v.array(v.strictObject({ id: handle, bounds: boundsSchema })), v.maxLength(MAX_PAGE_ELEMENTS)),
+  elements: v.pipe(v.array(v.strictObject({ id: handle, bounds: displayBoundsSchema })), v.maxLength(MAX_PAGE_ELEMENTS)),
 });
 const count = v.pipe(v.number(), v.safeInteger(), v.minValue(0));
 const importSchema = v.strictObject({

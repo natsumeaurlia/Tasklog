@@ -47,7 +47,7 @@ export function zoomAt(view: View, point: Point, requested: number): View {
 
 export function rotate(point: Point, origin: Point, degrees: number): Point {
   const [x, y] = subtract(point, origin);
-  const r = (degrees * Math.PI) / 180;
+  const r = ((degrees % 360) * Math.PI) / 180;
   return add(origin, [x * Math.cos(r) - y * Math.sin(r), x * Math.sin(r) + y * Math.cos(r)]);
 }
 
@@ -222,6 +222,7 @@ export class PageIndex {
       } else if (!boxesOnly) {
         const points = shape.kind === 'pen' ? shape.points : this.paths.get(shape.id)!;
         if (shape.kind === 'connector' && shape.text && within(linkLabel(shape, points), p)) return candidate;
+        if (points.length === 1 && distance(p, points[0]) <= margin) return candidate;
         for (let j = 1; j < points.length; j++) if (lineDistance(p, points[j - 1], points[j]) <= margin) return candidate;
       }
     }

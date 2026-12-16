@@ -1,6 +1,6 @@
 import { parseAnchorTarget, type AnchorTarget } from './anchor.ts';
 import { resolveEnd } from './geometry.ts';
-import { createId, isScene, type End, type Page, type Point, type Scene, type Shape } from './scene.ts';
+import { MAX_COORDINATE, createId, isScene, type End, type Page, type Point, type Scene, type Shape } from './scene.ts';
 
 export type EditCommand = { id: string; pageId: string; upsert: Shape[]; remove: string[]; order?: string[] };
 
@@ -38,6 +38,13 @@ export function moveSelection(page: Page, ids: Iterable<string>, delta: Point): 
   return page.elements.filter((shape) => selected.has(shape.id)).map((shape) => moveShape(shape, delta));
 }
 
+/** A valid port can lie beyond the coordinate limit of a free end. Clamp only after translation. */
+export function detachedPoint(end: End, byId: ReadonlyMap<string, Shape>, delta: Point = [0, 0]): Point {
+  const [x, y] = resolveEnd(end, byId);
+  const limit = (n: number) => Math.min(MAX_COORDINATE, Math.max(-MAX_COORDINATE, n));
+  return [limit(x + delta[0]), limit(y + delta[1])];
+}
+
 function cloneShapes(page: Page, selected: ReadonlySet<string>, delta: Point, ids: Map<string, string>): Shape[] {
   const byId = new Map(page.elements.map((shape) => [shape.id, shape]));
   const originals = page.elements.filter((shape) => selected.has(shape.id));
@@ -45,10 +52,10 @@ function cloneShapes(page: Page, selected: ReadonlySet<string>, delta: Point, id
   function endpoint(end: End): End {
     if ('point' in end) return end;
     const id = ids.get(end.id);
-    return id ? { ...end, id } : { point: resolveEnd(end, byId) };
+    return id ? { ...end, id } : { point: detachedPoint(end, byId, delta) };
   }
   return originals.map((original) => {
-    const copy = structuredClone(original);
+    const copy = moveShape(structuredClone(original), delta);
     copy.id = ids.get(original.id)!;
     if (copy.parentId) {
       const parent = ids.get(copy.parentId);
@@ -59,7 +66,7 @@ function cloneShapes(page: Page, selected: ReadonlySet<string>, delta: Point, id
       copy.from = endpoint(copy.from);
       copy.to = endpoint(copy.to);
     }
-    return moveShape(copy, delta);
+    return copy;
   });
 }
 
@@ -100,7 +107,7 @@ export function removeSelection(page: Page, ids: Iterable<string>): EditCommand 
   const remove: string[] = [];
   const upsert: Shape[] = [];
   function detach(end: End): End {
-    return 'id' in end && selected.has(end.id) ? { point: resolveEnd(end, byId) } : end;
+    return 'id' in end && selected.has(end.id) ? { point: detachedPoint(end, byId) } : end;
   }
   for (const shape of page.elements) {
     if (selected.has(shape.id)) remove.push(shape.id);

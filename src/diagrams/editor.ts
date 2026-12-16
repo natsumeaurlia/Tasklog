@@ -128,8 +128,13 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
         }
       },
       align(axis, factor) {
-        const next = align(canvas.index, selected, axis, factor);
-        if (next !== canvas.index.page) commitPage(next);
+        try {
+          const next = align(canvas.index, selected, axis, factor);
+          if (next !== canvas.index.page) commitPage(next);
+        } catch (err) {
+          if (!(err instanceof Error)) throw err;
+          panel.notify(err.message);
+        }
         stage.focus({ preventScroll: true });
       },
     },
@@ -238,7 +243,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
   function snapshot(): EditorState {
     return { scene, pageId: canvas.index.page.id, selected };
   }
-  function display(next: EditorState) {
+  function display(next: EditorState, keepRegion?: Box) {
     const previous = canvas.index.page;
     const page = next.scene.pages.find((p) => p.id === next.pageId) ?? next.scene.pages[0];
     const changePage = previous.id !== page.id;
@@ -253,7 +258,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       if (view) canvas.setView(view);
       else fit();
     }
-    select(next.selected);
+    select(next.selected, changePage ? undefined : keepRegion);
   }
   function commit(next: EditorState) {
     if (readOnly || signal.aborted) return false;
@@ -748,7 +753,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
       const pageId = canvas.index.page.id;
       gestures.reconcile(parsed.pages.find((p) => p.id === pageId));
       local.clear();
-      display({ scene: parsed, pageId, selected });
+      display({ scene: parsed, pageId, selected }, region);
       if (inline) {
         if (!selected.includes(inline.id)) inline.finish(false);
         else inline.position();
