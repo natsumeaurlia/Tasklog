@@ -2,6 +2,9 @@ import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
 
+export const isLoopback = (h: string): boolean => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
+export const isHttpsOrLocal = (url: URL): boolean => url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname));
+
 /** The server could not be reached, or sent the request on to another origin. */
 export class ConnectionError extends Error {
   constructor(message: string);
@@ -9,7 +12,8 @@ export class ConnectionError extends Error {
   constructor(urlOrMessage: string, ...rest: unknown[]) {
     if (rest.length > 0) {
       const cause = rest[0];
-      const reason = cause instanceof Error ? ((cause.cause as Error | undefined)?.message ?? cause.message) : String(cause);
+      const error = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause;
+      const reason = error instanceof Error ? error.message : String(error);
       super(`サーバーに接続できません: ${urlOrMessage}（${reason}）`);
     } else {
       super(urlOrMessage);
@@ -58,7 +62,13 @@ export async function fetchFrom(
   }
   const maxRedirects = options?.sameOriginOnly ? 3 : MAX_REDIRECTS;
   let target = start;
-  let headers = { ...headersFor(connection), ...(init.headers as Record<string, string> | undefined) };
+  let headers: Headers;
+  try {
+    headers = new Headers(headersFor(connection));
+    new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+  } catch (err) {
+    throw new ConnectionError(start.origin, err);
+  }
   let request: RequestInit = { ...init, redirect: 'manual', headers };
 
   for (let redirects = 0; ; redirects++) {
@@ -68,27 +78,42 @@ export async function fetchFrom(
     } catch (err) {
       throw new ConnectionError(start.origin, err);
     }
-    const location = REDIRECT_STATUSES.has(response.status) ? response.headers.get('Location') : null;
-    if (location === null) return response;
-    await response.body?.cancel();
+    const method = (request.method ?? 'GET').toUpperCase();
+    const readChoice = options?.sameOriginOnly && response.status === 300 && (method === 'GET' || method === 'HEAD');
+    const raw = REDIRECT_STATUSES.has(response.status) || readChoice ? response.headers.get('Location') : null;
+    // Fetch exposes header bytes as Latin-1. Preserve a leading BOM so it cannot become a redirect to the same upload.
+    const location =
+      raw && options?.sameOriginOnly && /[^\x20-\x7e]/.test(raw)
+        ? new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(Buffer.from(raw, 'latin1'))
+        : raw;
+    if (location === null || (options?.sameOriginOnly && location === '')) return response;
     let next: URL;
     try {
       next = new URL(location, target);
     } catch (err) {
+      await response.body?.cancel();
       throw new ConnectionError(start.origin, err);
     }
+    // A fragment is never sent over HTTP. Replaying an upload at the same URL can create a second copy.
+    if (
+      options?.sameOriginOnly &&
+      method === 'POST' &&
+      (response.status === 307 || response.status === 308) &&
+      next.href.split('#', 1)[0] === target.href.split('#', 1)[0]
+    )
+      return response;
+    await response.body?.cancel();
     if (next.origin !== start.origin) throw toAnotherOrigin(start, next);
     if (next.username || next.password) {
       throw new ConnectionError(start.origin, new Error('転送先の URL に認証情報が含まれています'));
     }
     if (redirects === maxRedirects) throw new ConnectionError(start.origin, new Error('redirect count exceeded'));
-    const method = (request.method ?? 'GET').toUpperCase();
     const toGet =
       response.status === 303
         ? method !== 'GET' && method !== 'HEAD'
         : (response.status === 301 || response.status === 302) && method === 'POST';
     if (toGet) {
-      headers = Object.fromEntries(Object.entries(headers).filter(([k]) => !k.toLowerCase().startsWith('content-')));
+      for (const key of Array.from(headers.keys())) if (key.startsWith('content-')) headers.delete(key);
       request = { ...request, method: 'GET', body: undefined, headers };
     }
     target = next;

@@ -29,9 +29,7 @@ const EXPIRED = '時間切れです。もう一度 tasklog auth login を実行�
 const START_TIMEOUT_MS = 30_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
-interface Me {
-  user: { user_id: string; name: string; role: string } | null;
-}
+const Me = v.object({ user: v.nullable(v.object({ user_id: v.string(), name: v.string(), role: v.string() })) });
 
 const Text = v.pipe(v.string(), v.nonEmpty());
 const UserCode = v.pipe(v.string(), v.regex(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/));
@@ -177,7 +175,7 @@ async function login(argv: readonly string[], io: Io): Promise<number> {
   } else throw new UsageError('端末以外から実行するときは --with-token を付けて、API キーを標準入力から渡してください');
   if (!apiKey) throw new UsageError('API キーが空です');
 
-  const me = (await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} })) as Me;
+  const me = await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} }, Me);
   if (!me.user) throw new UsageError('API キーが正しくありません。画面右上のメニュー「個人設定・APIキー」で確認してください');
 
   // Approving in the browser can take minutes, and another login may have saved meanwhile. Its project is kept when
@@ -196,7 +194,7 @@ async function status(io: Io): Promise<number> {
     io.err('ログインしていません。tasklog auth login を実行してください');
     return 1;
   }
-  const me = (await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} })) as Me;
+  const me = await send(io.connect({ url, apiKey }), { method: 'GET', path: '/api/auth/me', query: {} }, Me);
   io.out(`URL: ${url}`);
   io.out(`API キー: ${maskKey(apiKey)}（${io.env.TASKLOG_API_KEY ? '環境変数 TASKLOG_API_KEY' : configPath(io.env)}）`);
   if (project) io.out(`既定のプロジェクト: ${project}`);

@@ -18,6 +18,8 @@ export interface Io {
   env: Readonly<Record<string, string | undefined>>;
   /** Writes one line to standard output. */
   out(text: string): void;
+  /** Waits until a line of a large export has been written to stdout. */
+  writeLine?(text: string): Promise<void>;
   /** Writes one line to standard error. */
   err(text: string): void;
   /** A person is at the terminal, so questions can be asked. */
@@ -31,8 +33,8 @@ export interface Io {
   /** Asks a question on the terminal. A hidden answer is not echoed. */
   ask(question: string, hidden?: boolean): Promise<string>;
   connect(connection: Connection, options?: { sameOriginOnly?: boolean }): Transport;
-  /** Fetches a response as it is, for the downloads the JSON transport cannot carry. */
-  fetch(connection: Connection, path: string): Promise<Response>;
+  /** Transfers downloads and multipart uploads outside the JSON transport. */
+  fetch(connection: Connection, path: string, init?: RequestInit, options?: { sameOriginOnly?: boolean }): Promise<Response>;
   /**
    * Runs a program without a terminal to ask on, and waits for it. A captured run returns what it printed instead of
    * showing it. `env` adds variables to the ones the program inherits. Optional input is only sent on stdin.

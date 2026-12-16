@@ -1,5 +1,6 @@
 import * as Y from 'yjs';
-import { parseScene, type Scene, type Shape, type Point } from './scene.ts';
+import { isRecord } from '../values.ts';
+import { MAX_COORDINATE, parseScene, type Scene, type Shape, type Point } from './scene.ts';
 
 export const OP_LIMIT = 256 * 1024;
 export const SYNC_LIMIT = 24 * 1024 * 1024;
@@ -19,7 +20,7 @@ export function validPresence(p: Partial<Record<keyof Presence, unknown>>): p is
     p.pageId.length <= 128 &&
     Array.isArray(p.point) &&
     p.point.length === 2 &&
-    p.point.every((v) => Number.isFinite(v) && Math.abs(v) <= 1e7) &&
+    p.point.every((v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_COORDINATE) &&
     Array.isArray(p.selectedIds) &&
     p.selectedIds.length <= 100 &&
     p.selectedIds.every((id) => typeof id === 'string' && id.length <= 128)
@@ -52,6 +53,16 @@ export function packFrame(kind: typeof SYNC | typeof UPDATE, header: Frame, payl
   return buffer;
 }
 
+function validHeader(header: unknown, kind: typeof SYNC | typeof UPDATE): header is Frame {
+  return (
+    isRecord(header) &&
+    validSeq(header.epoch) &&
+    header.epoch > 0 &&
+    validSeq(header.seq) &&
+    (kind === UPDATE ? validId(header.opId) : header.opId === undefined || typeof header.opId === 'string')
+  );
+}
+
 export function unpackFrame(buffer: ArrayBuffer, fromClient = false) {
   if (buffer.byteLength < 6) throw new Error('Incomplete diagram frame');
   const view = new DataView(buffer);
@@ -65,9 +76,8 @@ export function unpackFrame(buffer: ArrayBuffer, fromClient = false) {
     remaining > (kind === SYNC && !fromClient ? SYNC_LIMIT : OP_LIMIT)
   )
     throw new Error('Invalid diagram frame');
-  const header = JSON.parse(decoder.decode(new Uint8Array(buffer, 5, size))) as Frame;
-  if (!validSeq(header.epoch) || header.epoch === 0 || !validSeq(header.seq) || (kind === UPDATE && !validId(header.opId)))
-    throw new Error('Invalid diagram header');
+  const header: unknown = JSON.parse(decoder.decode(new Uint8Array(buffer, 5, size)));
+  if (!validHeader(header, kind)) throw new Error('Invalid diagram header');
   return { kind, header, bytes: new Uint8Array(buffer, 5 + size) };
 }
 
@@ -142,9 +152,9 @@ export function readRoomScene(doc: Y.Doc): Scene {
   return parseScene({ schema: 1, pages: result });
 }
 
-function writeAttributes(target: RecordMap, source: object, keys: string[]) {
+function writeAttributes(target: RecordMap, source: Record<string, unknown>, keys: string[]) {
   for (const key of keys) {
-    const value = (source as Record<string, unknown>)[key];
+    const value = source[key];
     if (value === undefined) {
       if (target.has(key)) target.delete(key);
     } else if (JSON.stringify(value) !== JSON.stringify(target.get(key))) {
@@ -176,7 +186,9 @@ function writeShape(item: RecordMap, shape: Shape) {
   const next = 'text' in shape ? shape.text : undefined;
   if (next !== undefined && !item.has('hasText')) item.set('hasText', true);
   if (next === undefined && item.has('hasText')) item.delete('hasText');
-  editText(item.get('text') as Y.Text, next ?? '');
+  const text = item.get('text');
+  if (!(text instanceof Y.Text)) throw new Error('Invalid diagram text');
+  editText(text, next ?? '');
 }
 
 function writeCollection<T extends { id: string }>(collection: RecordMap, values: T[], write: (item: RecordMap, value: T) => void) {

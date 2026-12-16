@@ -6,12 +6,21 @@ export interface DiagramRoomBinding {
   script_name: string;
 }
 
-export function existingDiagramRoom(bindings: { name: string; type: string }[], appName: string): DiagramRoomBinding | undefined {
+interface WorkerBinding {
+  name: string;
+  type: string;
+  class_name?: unknown;
+  script_name?: unknown;
+  environment?: unknown;
+  dispatch_namespace?: unknown;
+}
+
+export function existingDiagramRoom(bindings: WorkerBinding[], appName: string): DiagramRoomBinding | undefined {
   const matching = bindings.filter((entry) => entry.name === 'DIAGRAM_ROOMS');
-  const binding = matching.at(0) as (Partial<DiagramRoomBinding> & { environment?: unknown; dispatch_namespace?: unknown }) | undefined;
+  const [binding] = matching;
   if (
     matching.length !== 1 ||
-    binding?.type !== 'durable_object_namespace' ||
+    binding.type !== 'durable_object_namespace' ||
     binding.class_name !== 'DiagramRoom' ||
     typeof binding.script_name !== 'string' ||
     binding.script_name === appName ||

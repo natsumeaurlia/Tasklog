@@ -148,7 +148,7 @@ export function mainHelp(): string {
       ['mcp', 'AI エージェント向けの MCP サーバーを標準入出力で起動する'],
       ['update', '既存の Tasklog にワンクリック更新を設定する'],
       ['deploy', '同梱した Tasklog を自分の Cloudflare アカウントにデプロイ・更新する'],
-      ['import', '外部サービスのデータを変換して取り込む（backlog）'],
+      ['import', '外部サービスのデータを変換して取り込む（backlog、jooto）'],
     ]),
     '',
     '共通のオプション:',

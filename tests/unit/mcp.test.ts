@@ -273,6 +273,29 @@ describe('MCP server', () => {
 });
 
 describe('MCP list arguments', () => {
+  it('requires integer ids and accepts fractional estimates', async () => {
+    const { call, requests } = connect();
+    for (const assignee of [2.5, '9007199254740993', '  ']) {
+      const result = await call('create_issue', { project: 'TASK', summary: 'x', assignee });
+      assert.equal(result.isError, true, result.text);
+    }
+    assert.equal(requests.length, 0);
+    const created = await call('create_issue', { project: 'TASK', summary: 'x', estimated_hours: 1.5 });
+    assert.equal(created.isError, false, created.text);
+    assert.deepEqual(requests.at(-1)?.body, { summary: 'x', estimated_hours: 1.5 });
+  });
+
+  it('refuses malformed list entries before calling the API', async () => {
+    const { call, requests } = connect();
+    const batch = await call('create_issues', { project: 'TASK', issues: [{ summary: 'x' }, null] });
+    assert.ok(batch.isError && batch.text.includes('引数エラー'), batch.text);
+    for (const status of [{ id: 4 }, false]) {
+      const filter = await call('list_issues', { project: 'TASK', status });
+      assert.ok(filter.isError && filter.text.includes('引数エラー'), filter.text);
+    }
+    assert.deepEqual(requests, []);
+  });
+
   it('refuses a list longer than the limit before looking any name up, and resolves me once', async () => {
     const { call, requests } = connect();
     const tooMany = await call('create_issue', { project: 'TASK', summary: '件名', notify: Array(101).fill('me') });

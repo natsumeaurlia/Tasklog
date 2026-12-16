@@ -75,7 +75,8 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
     </section></main>`;
   const panel = root.querySelector<HTMLElement>('.connector-body')!;
   const notice = root.querySelector<HTMLElement>('.connector-error')!;
-  const query = location.search;
+  const query = new URLSearchParams(location.search).toString();
+  const consentUrl = `${endpoint}?${query}`;
   const showError = (err: unknown) => {
     notice.textContent = message(err);
   };
@@ -161,7 +162,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
           await api(endpoint + '/' + grant.id, { method: 'PATCH', body });
           if (current()) await load();
         } else {
-          const result = await api(endpoint + query, {
+          const result = await api(consentUrl, {
             method: 'POST',
             body: {
               ...body,
@@ -265,7 +266,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
     notice.textContent = '';
     try {
       if (query) {
-        const data: Consent = await api(endpoint + query);
+        const data: Consent = await api(consentUrl);
         if (current()) choose(data, data.client, data.scope);
       } else {
         const data: Settings = await api(endpoint);

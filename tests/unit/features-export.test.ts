@@ -3686,6 +3686,24 @@ describe('CSV import', () => {
 });
 
 describe('project webhooks', () => {
+  it('keeps an omitted secret and clears it on explicit null', async () => {
+    const { app, as } = await workspace();
+    const headers = as('admin');
+    const path = '/api/projects/TASK/webhooks';
+    const body = { name: 'hook', url: 'https://example.test/hook', secret: 'null' };
+    const created = await app.request(path, { method: 'POST', headers, body });
+    const id = created.data.webhook.id;
+    for (const [patch, expected] of [
+      [{ active: false }, 1],
+      [{ secret: null }, 0],
+    ] as const) {
+      const res = await app.request(`${path}/${id}`, { method: 'PATCH', headers, body: patch });
+      assert.equal(res.status, 200);
+      const list = await app.request(path, { headers });
+      assert.equal(list.data.webhooks.find((w: { id: number }) => w.id === id).has_secret, expected);
+    }
+  });
+
   it('refuse an empty or unknown event list instead of subscribing to every event', async () => {
     const { app, as } = await workspace();
     const base = { name: 'hook', url: 'https://example.test/hook' };

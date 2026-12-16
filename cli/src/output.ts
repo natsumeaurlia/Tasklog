@@ -1,3 +1,4 @@
+import { asText, isScalar } from '../../spec/values.ts';
 import { valueAt } from '../../spec/client.ts';
 
 /** Code point ranges a terminal draws two cells wide: CJK, kana, Hangul, full-width forms and pictographs. */
@@ -29,14 +30,6 @@ export function displayWidth(text: string): number {
 
 const MAX_CELL_WIDTH = 60;
 
-const isScalar = (value: unknown): value is string | number | boolean | bigint | null | undefined =>
-  value === null ||
-  value === undefined ||
-  typeof value === 'string' ||
-  typeof value === 'number' ||
-  typeof value === 'boolean' ||
-  typeof value === 'bigint';
-
 function truncate(text: string, max: number): string {
   if (displayWidth(text) <= max) return text;
   let out = '';
@@ -50,10 +43,12 @@ function truncate(text: string, max: number): string {
 }
 
 function cellText(value: unknown): string {
-  if (value === null || value === undefined) return '';
-  const isList = Array.isArray(value) && value.every(isScalar);
-  // A column can name an inherited function, which has no JSON text.
-  const text = isList ? value.join(', ') : isScalar(value) ? String(value) : typeof value === 'object' ? JSON.stringify(value) : '';
+  const text =
+    Array.isArray(value) && value.every(isScalar)
+      ? value.join(', ')
+      : typeof value === 'object' && value !== null
+        ? JSON.stringify(value)
+        : asText(value);
   return truncate(text.replace(/\s+/g, ' ').trim(), MAX_CELL_WIDTH);
 }
 
@@ -83,27 +78,28 @@ function describeEntry(label: string, value: unknown, indent: string): string[] 
     return [`${indent}${label}:`, ...value.flatMap((item) => describeItem(item, `${indent}  `))];
   }
   if (typeof value === 'object' && value !== null) return [`${indent}${label}:`, ...describeLines(value, `${indent}  `)];
-  const text = String(value);
+  const text = asText(value);
   if (!text.includes('\n')) return [`${indent}${label}: ${text}`];
   return [`${indent}${label}: |`, ...text.split('\n').map((line) => `${indent}  ${line}`.trimEnd())];
 }
 
 function describeItem(item: unknown, indent: string): string[] {
   if (isScalar(item)) return [`${indent}- ${String(item)}`];
+  if (typeof item !== 'object') return [];
   const lines = describeLines(item, `${indent}  `);
   if (lines.length === 0) return [];
   return [`${indent}- ${lines[0].trimStart()}`, ...lines.slice(1)];
 }
 
-function describeLines(value: unknown, indent: string): string[] {
-  return Object.entries(value as Record<string, unknown>)
+function describeLines(value: object, indent: string): string[] {
+  return Object.entries(value)
     .filter(([, inner]) => !isEmpty(inner))
     .flatMap(([key, inner]) => describeEntry(key, inner, indent));
 }
 
 /** A readable, indented rendering of an answer. Empty values are left out: `--json` shows everything. */
 export function describe(value: unknown): string {
-  if (isScalar(value)) return String(value ?? '');
+  if (typeof value !== 'object' || value === null) return asText(value);
   if (Array.isArray(value)) return value.flatMap((item) => describeItem(item, '')).join('\n');
   return describeLines(value, '').join('\n');
 }

@@ -3,7 +3,7 @@ import { defineHandler } from 'void';
 import { randomHex } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { recordActivity } from '#server/db.ts';
-import { normalizeFolder } from '#server/files.ts';
+import { discardRejectedUpload, normalizeFolder } from '#server/files.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { orm } from '#server/orm.ts';
 import { featureDisabled, isGuestRole, requireProject } from '#server/projects.ts';
@@ -110,7 +110,7 @@ export const POST = defineHandler(async (c) => {
   const r2Key = `${project.project_key}/${Date.now()}-${randomHex(6)}-${filename.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
   await env.STORAGE.put(r2Key, dataBuffer, { httpMetadata: { contentType } });
 
-  const res = await orm(env.DB).insert(attachments).values({
+  const insert = orm(env.DB).insert(attachments).values({
     project_id: project.id,
     issue_id: issueId,
     wiki_id: wikiId,
@@ -122,6 +122,10 @@ export const POST = defineHandler(async (c) => {
     r2_key: r2Key,
     uploaded_by: user.id,
     created_at: nowSql(),
+  });
+  const res = await insert.catch(async (cause: unknown) => {
+    await discardRejectedUpload(env, r2Key, cause);
+    throw cause;
   });
 
   if (isShared) {

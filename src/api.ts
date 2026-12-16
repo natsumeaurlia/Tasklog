@@ -1,9 +1,10 @@
+import { asText } from '../spec/values.ts';
 import { ICONS, icon } from './icons.ts';
 import { api, type ApiData, type ApiError } from './api-request.ts';
 
 export { api, type ApiData, type ApiError, type ApiOptions } from './api-request.ts';
 
-export { ICONS, icon };
+export { ICONS, icon, asText };
 
 export interface AppState {
   serverBuild: typeof import('../spec/build.ts').BUILD | null;
@@ -193,13 +194,6 @@ export function openImageLightbox(src: string | null | undefined, title = ''): v
     if (e.target === dlg) close();
   });
   dlg.showModal();
-}
-
-/** Converts a primitive value to text; nullish values and non-primitives (such as `File` or plain objects) become `''`. */
-export function asText(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
-  return '';
 }
 
 export function esc(str: unknown): string {
