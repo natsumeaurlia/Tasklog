@@ -1,7 +1,7 @@
 import '../css/share.css';
 import { api, avatarHtml, esc, formatDateWithTime, formatDateTime, ICONS, safeColor, toast } from '../api.ts';
 import type { ApiData, ApiError } from '../api.ts';
-import { sharedCropImages } from '../diagrams/shared-crop-images.ts';
+import { bindSharedCropRetries, sharedCropImages } from '../diagrams/shared-crop-images.ts';
 import { renderMarkdown } from '../markdown.ts';
 
 const AUTHOR_STORAGE_KEY = 'tasklog_share_author_name';
@@ -215,6 +215,7 @@ export async function renderPublicShare(container: HTMLElement, token: string): 
       </div>
     `;
 
+    bindSharedCropRetries(container);
     const syncAuthorInputs = (val: string) => {
       authorName = val;
       saveStoredAuthorName(val);

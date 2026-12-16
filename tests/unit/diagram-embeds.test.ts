@@ -241,3 +241,30 @@ test('a large PNG is sampled locally, retried under the byte budget and released
     expect(uploads).toEqual([600_000, 145_000, 80, 600_000]);
   });
 });
+
+test('only a failed shared image is retried, without refreshing the surrounding form', async () => {
+  const { sharedCropImages, bindSharedCropRetries } = await import(entry + 'shared-crop-images.ts');
+  const ids = ['c_' + crypto.randomUUID(), 'c_' + crypto.randomUUID()];
+  const { window } = new JSDOM('<main><input value="下書き">' + sharedCropImages(ids) + '</main>', { url: 'https://tasklog.example' });
+  try {
+    const main = window.document.querySelector('main')!;
+    const [one, two] = main.querySelectorAll('img');
+    bindSharedCropRetries(main);
+    const first = one.getAttribute('src');
+    const second = two.getAttribute('src');
+    one.dispatchEvent(new window.Event('load'));
+    two.dispatchEvent(new window.Event('error'));
+    expect(main.querySelectorAll('button').length).toBe(1);
+    const observer = new window.MutationObserver(() => undefined);
+    observer.observe(main, { attributes: true, subtree: true, attributeFilter: ['src'] });
+    main.querySelector('button')!.click();
+    expect(observer.takeRecords().map((r: { target: unknown }) => r.target)).toEqual([two]);
+    expect(two.getAttribute('src')).toBe(second);
+    expect(one.getAttribute('src')).toBe(first);
+    two.dispatchEvent(new window.Event('load'));
+    expect(main.querySelector('input')!.value).toBe('下書き');
+    expect(main.querySelector('button')).toBeNull();
+  } finally {
+    window.close();
+  }
+});

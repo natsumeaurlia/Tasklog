@@ -5,6 +5,7 @@ import { crc32, deflateSync, inflateSync } from 'node:zlib';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import { insidePixels, previewSize, MAX_PUBLIC_SOURCE_PIXELS } from '../../spec/diagrams/public-region.ts';
+import { orphanCandidates } from '../../server/diagrams/maintenance.ts';
 import { cropPng } from '../../server/diagrams/png-crop.ts';
 import { blobId, objectKey, sha256, type BlobPurpose } from '../../server/diagrams/storage.ts';
 import { createBackgroundContext, createMemoryBucket } from '../helpers/memory-db.ts';
@@ -215,12 +216,16 @@ describe('A16: fixed-revision PNG shares', () => {
     const other = await f.issueLink('TASK-2');
     assert.equal((await f.request(f.image(id, other.token))).status, 404);
     assert.equal(reads.length, 1);
+    const inventory = [{ key: reads[0], uploaded: new Date(0) }];
+    assert.deepEqual(await orphanCandidates(f.env.DB, inventory), []);
     const revoke = () => f.request(root + '/' + id, 'DELETE', { ...f.auth, 'Idempotency-Key': crypto.randomUUID() });
     assert.equal((await revoke()).status, 204);
     assert.equal((await revoke()).status, 204);
     assert.equal((await f.request(f.image(id))).status, 404);
     assert.deepEqual((await portal()).body.diagram_crops, []);
     assert.equal((await f.publish(f.payload, key)).status, 404);
+    assert.deepEqual(await orphanCandidates(f.env.DB, inventory), [reads[0]]);
+    assert.ok(f.bucket.objects.has(reads[0]));
   });
 
   it('requires the project manager and explicit matching share, page, revision and confirmation', async () => {
@@ -241,22 +246,33 @@ describe('A16: fixed-revision PNG shares', () => {
     );
   });
 
+  it('isolates invalid crop requests from the containing issue share limit', async () => {
+    const f = await fixture();
+    const missing = f.image('c_' + crypto.randomUUID());
+    for (let i = 0; i < 30; i++) assert.equal((await f.request(missing)).status, 404);
+    assert.equal((await f.request(missing)).status, 429);
+    assert.equal((await f.request('/api/share/' + f.link.token)).status, 200);
+  });
+
   it('does not restore a grant after a link is disabled, rotated or deleted', async () => {
     const f = await fixture();
     const first = (await f.publish()).body.id;
     const toggle = async (enabled: boolean) => f.raw('/api/issues/TASK-1/share', 'POST', f.auth, { enabled });
-    await toggle(false);
+    assert.equal((await f.request(f.image(first))).status, 200);
+    assert.equal((await toggle(false)).status, 200);
     assert.equal((await f.request(f.image(first))).status, 404);
-    await toggle(true);
+    assert.equal((await toggle(true)).status, 200);
     assert.equal((await f.request(f.image(first))).status, 404);
     const second = (await f.publish()).body.id;
+    assert.equal((await f.request(f.image(second))).status, 200);
     const replacement = await f.issueLink('TASK-1');
+    assert.notEqual(replacement.token, f.link.token);
     assert.equal((await f.request(f.image(second))).status, 404);
     assert.equal((await f.request(f.image(second, replacement.token))).status, 404);
     assert.equal((await f.publish()).status, 409);
     const third = (await f.publish({ ...f.payload, share: await f.audience('issue', replacement.id) })).body.id;
     assert.equal((await f.request(f.image(third, replacement.token))).status, 200);
-    await f.request('/api/issues/TASK-1/share', 'DELETE', f.auth);
+    assert.equal((await f.request('/api/issues/TASK-1/share', 'DELETE', f.auth)).status, 200);
     assert.equal((await f.request(f.image(third, replacement.token))).status, 404);
   });
 
@@ -298,12 +314,16 @@ describe('A16: fixed-revision PNG shares', () => {
     assert.equal((await f.request(f.image(id))).status, 404);
     f.bucket.objects.set(path, image);
     const get = f.bucket.get.bind(f.bucket);
+    let changed = false;
     f.bucket.get = async (name, options) => {
       const object = await get(name, options);
+      changed = name === path && !!object;
       f.sqlite.exec("UPDATE diagrams SET archived_at=datetime('now')");
       return object;
     };
     assert.equal((await f.request(f.image(id))).status, 404);
+    assert.ok(changed);
+    assert.ok(f.sqlite.prepare('SELECT archived_at FROM diagrams').get()?.archived_at);
   });
 
   it('does not publish when the link is revoked while storing the derived object', async () => {

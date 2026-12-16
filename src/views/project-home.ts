@@ -1,5 +1,5 @@
 import { api, bindStarButtons, esc, formatDateShort, ICONS, openAiDrawer, safeColor, type ApiData } from '../api.ts';
-import { sharedCropImages } from '../diagrams/shared-crop-images.ts';
+import { bindSharedCropRetries, sharedCropImages } from '../diagrams/shared-crop-images.ts';
 import { ACT_FILTER_LABELS, bindActivityFilterMenu, renderActivityList, startFeedVisit } from './dashboard.ts';
 
 function renderBurndownSvg(burndown: ApiData): string {
@@ -185,6 +185,7 @@ export async function renderProjectHome(container: HTMLElement, projectKey: stri
       </div>
     `;
 
+    bindSharedCropRetries(container);
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#ph-act-filter-btn')!, activityFilter, (next) => {
       activityFilter = next;
       void load();
