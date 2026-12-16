@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext, rawParam } from '#server/context.ts';
-import { reviewAccess, reviewKey, reviewText } from '#server/diagrams/reviews.ts';
+import { CAN_COMMENT, reviewAccess, reviewKey, reviewText } from '#server/diagrams/reviews.ts';
 import { error, json } from '#server/http.ts';
 
 export const POST = defineHandler(async (c) => {
@@ -21,10 +21,10 @@ export const POST = defineHandler(async (c) => {
   const result = await db
     .prepare(
       `INSERT INTO diagram_messages(id,thread_id,author_id,body)
-    SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM diagram_threads WHERE id=? AND diagram_id=? AND resolved_at IS NULL)
+    SELECT ?,?,?,? WHERE ${CAN_COMMENT} AND EXISTS(SELECT 1 FROM diagram_threads WHERE id=? AND diagram_id=? AND resolved_at IS NULL)
     ON CONFLICT(id) DO NOTHING`
     )
-    .bind(mid, thread, user.id, text, thread, id)
+    .bind(mid, thread, user.id, text, id, user.id, thread, id)
     .run();
   if (result.meta.changes) return json({ message_id: mid }, 201);
   const row = await db

@@ -6,7 +6,7 @@ const viewModule = '../../src/views/diagrams.ts';
 const stateModule = '../../src/api.ts';
 const modeModule = '../../src/diagrams/view-modes.ts';
 type Win = JSDOM['window'];
-type Request = { path: string; method: string; body: unknown };
+type Request = { path: string; method: string; body: unknown; key?: string };
 
 const issue = (id: number, anchor: string, closed: number | null, assignee: number | null) => ({
   id: 'l_' + id + anchor,
@@ -72,8 +72,9 @@ async function withViewer(
     FormData: window.FormData,
     Option: window.Option,
     HTMLSelectElement: window.HTMLSelectElement,
-    fetch: async (path: string, options?: { method?: string; body?: string }) => {
+    fetch: async (path: string, options?: { method?: string; body?: string; headers?: Record<string, string> }) => {
       const request = { path, method: options?.method ?? 'GET', body: options?.body ? JSON.parse(options.body) : undefined };
+      Object.defineProperty(request, 'key', { value: options?.headers?.['Idempotency-Key'] });
       calls.push(request);
       const match = /^\/api\/diagrams\/(d_\w+)(?:\?rev=(\d+))?$/.exec(path);
       if (match && request.method === 'GET') {
@@ -690,6 +691,83 @@ describe('diagram view modes through renderDiagrams', () => {
         await show('?mode=links&rev=5');
         await until(() => window.document.querySelector('.diagram-issue-list li'));
         assert.ok(!window.document.querySelector('[data-reassign]'));
+      }
+    );
+  });
+
+  for (const [mode, selector, route] of [
+    ['links', '[data-new-issue]', '/issues'],
+    ['review', '[data-new-thread]', '/threads'],
+    ['review', '[data-reply]', '/messages'],
+  ]) {
+    it('reuses the same operation when a response is lost for ' + route, async () => {
+      const sent: Request[] = [];
+      await withViewer(
+        (request) => {
+          if (request.method === 'POST' && request.path.endsWith(route)) {
+            sent.push(request);
+            if (sent.length === 1) throw new Error('connection lost');
+            return { ok: true };
+          }
+          if (request.path.endsWith('/threads'))
+            return { items: [{ id: 't_1', anchor_id: 'whole', rev: 5, resolved_at: null }], messages: [] };
+          if (request.path.endsWith('/anchors')) return { anchor_id: 'whole' };
+          return { items: [] };
+        },
+        async ({ window, show, click }) => {
+          await show('?mode=' + mode);
+          const find = () => window.document.querySelector(selector + ' :is(input,textarea)');
+          await until(find);
+          const input = find()!;
+          input.value = '内容';
+          const before = window.document.querySelector(selector + ' button')!;
+          before.click();
+          await until(() => sent.length === 1 && !before.disabled);
+          assert.equal(input.value, '内容');
+          click(selector + ' button');
+          await until(() => sent.length === 2 && !before.disabled);
+          assert.ok(sent[0].key);
+          assert.equal(sent[0].key, sent[1].key);
+          assert.deepEqual(sent[0].body, sent[1].body);
+          await until(find);
+          find()!.value = '内容';
+          click(selector + ' button');
+          await until(() => sent.length === 3);
+          assert.notEqual(sent[1].key, sent[2].key);
+        }
+      );
+    });
+  }
+
+  it('inserts earlier replies after the initial message without removing the reply draft', async () => {
+    await withViewer(
+      ({ path }) =>
+        path.endsWith('/threads')
+          ? {
+              items: [{ id: 't', anchor_id: 'whole', rev: 1, resolved_at: null }],
+              messages: [
+                { id: 'm_t', thread_id: 't', body: 'first' },
+                { id: 'new', thread_id: 't', body: 'latest' },
+              ],
+              next_before_message: 'new',
+            }
+          : path.endsWith('/threads?before_message=new')
+            ? { items: [], messages: [{ id: 'old', thread_id: 't', body: 'earlier' }] }
+            : { items: [] },
+      async ({ window, show }) => {
+        await show('?mode=review');
+        const find = () => [...window.document.querySelectorAll('button')].find((b) => b.textContent === '以前の返信を表示');
+        await until(find);
+        const draft = window.document.querySelector('[data-reply] input')!;
+        draft.value = '入力中';
+        find()!.click();
+        await until(() => !find());
+        assert.deepEqual(
+          [...window.document.querySelectorAll('[data-messages] p')].map((p) => p.textContent?.split('：')[1]),
+          ['first', 'earlier', 'latest']
+        );
+        assert.ok(draft.isConnected);
+        assert.equal(draft.value, '入力中');
       }
     );
   });

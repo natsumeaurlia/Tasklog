@@ -296,7 +296,14 @@ const SECTIONS = [
       params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
       body: { voted: bool('投票する。false は取消', { required: true }) },
     }),
-    get('diagram.threads', DIAGRAM + '/threads', '図に付いた指摘を一覧する', { params: DIAGRAM_PARAMS }),
+    get('diagram.threads', DIAGRAM + '/threads', '図に付いた指摘を一覧する', {
+      params: DIAGRAM_PARAMS,
+      query: {
+        anchor_id: str('図の対象ID'),
+        unresolved: int('未解決の指摘だけを取得する場合は 1'),
+        before_message: str('以前の返信を取得するための next_before_message'),
+      },
+    }),
     post('diagram.threadCreate', DIAGRAM + '/threads', '図の版に指摘を付ける', {
       params: DIAGRAM_PARAMS,
       body: { rev: reqInt('版'), anchor_id: reqStr('対象ID'), body: reqStr('内容') },

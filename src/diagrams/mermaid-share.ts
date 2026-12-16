@@ -1,6 +1,6 @@
 import type { DiagramImport } from './formats/types.ts';
 import { renderMermaidPreview } from './formats/mermaid.ts';
-import { publishDiagramRevision, type PreviewPage, uploadDiagramPreviews } from './client.ts';
+import { commitDiagramRevision, prepareDiagramBlobs, type DiagramBlobs, type PreviewPage, uploadDiagramPreviews } from './client.ts';
 
 export interface MermaidSnapshot {
   imported: DiagramImport;
@@ -8,6 +8,7 @@ export interface MermaidSnapshot {
   png: Blob;
   width: number;
   height: number;
+  prepared?: { key: string; diagramId: string; baseRev: number; epoch: number; title: string; blobs: DiagramBlobs };
 }
 
 /** Render the same sanitized image as Markdown. Do not reserve or commit anything on invalid source. */
@@ -35,7 +36,7 @@ export async function prepareMermaidSnapshot(imported: DiagramImport, host: HTML
   return { imported, original, png, width, height };
 }
 
-export function publishMermaidSnapshot(
+export async function publishMermaidSnapshot(
   diagramId: string,
   baseRev: number,
   epoch: number,
@@ -43,16 +44,22 @@ export function publishMermaidSnapshot(
   key: string,
   snapshot: MermaidSnapshot
 ): Promise<number> {
+  if (snapshot.prepared?.key === key) {
+    const saved = snapshot.prepared;
+    return commitDiagramRevision(saved.diagramId, saved.baseRev, saved.epoch, saved.title, key, 'import', saved.blobs);
+  }
   const { imported, original, png, width, height } = snapshot;
   // Keep the first page's stable logical ID across Mermaid revisions. SVG ids are generated
   // by the renderer and deliberately not used as persistent ids or anchors.
   const pageId = 'p_mermaid';
   const scene = { ...imported.scene, pages: imported.scene.pages.map((page) => ({ ...page, id: pageId })) };
   const manifest = { ...imported.manifest, pages: imported.manifest.pages.map((page) => ({ ...page, pageId })) };
-  return uploadDiagramPreviews(diagramId, { blob: png, width, height }).then((previews) => {
-    const pages: PreviewPage[] = [
-      { page_id: pageId, name: 'Mermaid', ...previews, world_bounds: [0, 0, width, height], pixel_width: width, pixel_height: height },
-    ];
-    return publishDiagramRevision(diagramId, scene, baseRev, epoch, title, key, pages, 'import', original, manifest);
-  });
+  const previews = await uploadDiagramPreviews(diagramId, { blob: png, width, height });
+  const pages: PreviewPage[] = [
+    { page_id: pageId, name: 'Mermaid', ...previews, world_bounds: [0, 0, width, height], pixel_width: width, pixel_height: height },
+  ];
+  const blobs = await prepareDiagramBlobs(diagramId, scene, pages, original, manifest);
+  // A thumbnail is optional. Keep its initial presence or absence on replay.
+  snapshot.prepared = { diagramId, baseRev, epoch, title, key, blobs };
+  return commitDiagramRevision(diagramId, baseRev, epoch, title, key, 'import', blobs);
 }

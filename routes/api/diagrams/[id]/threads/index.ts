@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext, rawParam } from '#server/context.ts';
-import { reviewAccess, reviewBundle, reviewKey, reviewText } from '#server/diagrams/reviews.ts';
+import { CAN_COMMENT, reviewAccess, reviewBundle, reviewKey, reviewText } from '#server/diagrams/reviews.ts';
 import { error, json } from '#server/http.ts';
 
 export const GET = defineHandler(async (c) => {
@@ -11,7 +11,14 @@ export const GET = defineHandler(async (c) => {
   const id = rawParam(c, 'id');
   const gate = await reviewAccess(env, user, id);
   if (gate.denied) return gate.denied;
-  const result = await reviewBundle(env.DB, id, url.searchParams.get('anchor_id'), url.searchParams.get('unresolved') === '1');
+  const result = await reviewBundle(
+    env.DB,
+    id,
+    user.id,
+    url.searchParams.get('anchor_id'),
+    url.searchParams.get('unresolved') === '1',
+    url.searchParams.get('before_message')
+  );
   return json(result, 200, { 'Cache-Control': 'private, no-store' });
 });
 
@@ -56,17 +63,18 @@ export const POST = defineHandler(async (c) => {
       .prepare(
         `INSERT INTO diagram_threads(id,diagram_id,anchor_id,rev)
       SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM diagram_revisions WHERE diagram_id=? AND rev=?)
+      AND ${CAN_COMMENT}
       AND EXISTS(SELECT 1 FROM diagram_anchors WHERE diagram_id=? AND id=? AND created_rev<=?)
       ON CONFLICT(id) DO NOTHING`
       )
-      .bind(thread, id, body.anchor_id, body.rev, id, body.rev, id, body.anchor_id, body.rev),
+      .bind(thread, id, body.anchor_id, body.rev, id, body.rev, id, user.id, id, body.anchor_id, body.rev),
     db
       .prepare(
         `INSERT INTO diagram_messages(id,thread_id,author_id,body)
-      SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM diagram_threads WHERE id=? AND diagram_id=? AND anchor_id=? AND rev=?)
+      SELECT ?,?,?,? WHERE ${CAN_COMMENT} AND EXISTS(SELECT 1 FROM diagram_threads WHERE id=? AND diagram_id=? AND anchor_id=? AND rev=?)
       ON CONFLICT(id) DO NOTHING`
       )
-      .bind(first, thread, user.id, text, thread, id, body.anchor_id, body.rev),
+      .bind(first, thread, user.id, text, id, user.id, thread, id, body.anchor_id, body.rev),
   ]);
   if (!insert.meta.changes || !reply.meta.changes) {
     const match = await db

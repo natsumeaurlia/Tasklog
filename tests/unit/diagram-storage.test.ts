@@ -695,6 +695,49 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await links()).items).toEqual([]);
   });
 
+  test('review pages keep the first post of each visible thread and page only their replies, including timestamp ties', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id;
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    f.sqlite
+      .prepare(
+        `WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<101)
+      INSERT INTO diagram_threads(id,diagram_id,anchor_id,rev) SELECT printf('t_%03d',i),?,'whole',1 FROM n`
+      )
+      .run(id);
+    f.sqlite.exec(`INSERT INTO diagram_messages(id,thread_id,body) SELECT 'm_'||id,id,'original '||id FROM diagram_threads;
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<501)
+      INSERT INTO diagram_messages(id,thread_id,body,created_at) SELECT printf('reply_%03d',i),'t_002','reply '||i,'2030-01-01' FROM n;
+      INSERT INTO diagram_messages(id,thread_id,body,created_at) VALUES ('later','t_101','not in view','2030-02-01');`);
+    type Bundle = { items: { id: string }[]; messages: { id: string; thread_id: string }[]; next_before_message?: string };
+    const threads = path + '/threads?anchor_id=whole&unresolved=1';
+    const first = await (await f.get(threads)).json<Bundle>();
+    assert.equal(first.items.length, 100);
+    assert.equal(first.messages.length, 500);
+    assert.deepEqual(
+      first.messages
+        .slice(0, 100)
+        .map((m) => m.id)
+        .sort(),
+      first.items.map((t) => 'm_' + t.id).sort()
+    );
+    assert.equal(first.next_before_message, 'reply_102');
+    const older = await (await f.get(threads + '&before_message=' + first.next_before_message)).json<Bundle>();
+    assert.equal(older.next_before_message, undefined);
+    const all = [...first.messages, ...older.messages];
+    assert.ok(all.every((m) => m.thread_id !== 't_101'));
+    assert.equal(new Set(all.map((m) => m.id)).size, 601);
+    assert.equal(older.messages.at(-1)?.id, 'reply_001');
+    const thread = path + '/threads/t_002';
+    expect((await f.post(thread + '/messages', { body: 'new reply' })).status).toBe(201);
+    expect((await f.call('PATCH', thread, { resolved: true })).status).toBe(200);
+    expect((await f.post(thread + '/messages', { body: 'closed' })).status).toBe(409);
+    const open = await (await f.get(threads)).json<Bundle>();
+    assert.ok(open.items.some((item) => item.id === 't_101'));
+    assert.ok(!open.messages.some((item) => item.thread_id === 't_002'));
+  });
+
   test('a team link is only visible to team members who also have project access', async () => {
     const f = await fixture();
     const { space } = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();

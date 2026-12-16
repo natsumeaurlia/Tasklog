@@ -36,3 +36,37 @@ it('uses the strict Markdown renderer, retains a successful preview on line erro
     window.close();
   }
 });
+
+it('retries a lost Mermaid response with the original manifest, without uploading any blob twice', async () => {
+  const sharePath = '../../src/diagrams/mermaid-share.ts';
+  const { publishMermaidSnapshot } = await import(sharePath);
+  const snapshot = {
+    original: new Blob(['graph TD']),
+    png: new Blob(['png']),
+    width: 1,
+    height: 1,
+    imported: { scene: { pages: [{}] }, manifest: { pages: [{}] } },
+  };
+  const key = crypto.randomUUID();
+  const original = globalThis.fetch;
+  const commits: { key: string | null; body: unknown }[] = [];
+  let uploads = 0;
+  Object.assign(globalThis, {
+    fetch: async (url: string, options: RequestInit) => {
+      if (url.includes('/blobs?')) return Response.json({ blob_id: 'part_' + ++uploads });
+      commits.push({ key: new Headers(options.headers).get('Idempotency-Key'), body: options.body });
+      if (commits.length === 1) throw new Error('lost response');
+      return Response.json({ rev: 7 });
+    },
+  });
+  try {
+    const save = () => publishMermaidSnapshot('d_retry', 6, 1, '名前', key, snapshot);
+    await assert.rejects(save(), /lost response/);
+    assert.equal(await save(), 7);
+    assert.equal(uploads, 3);
+    assert.equal(commits[0].key, key);
+    assert.deepEqual(commits[0], commits[1]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

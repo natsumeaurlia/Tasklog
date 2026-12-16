@@ -33,6 +33,7 @@ interface Review {
   resolved_at: string | null;
 }
 interface ReviewMessage {
+  id: string;
   thread_id: string;
   author: string | null;
   body: string;
@@ -153,12 +154,15 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   const active = () => !signal.aborted && host.isConnected;
   const path = diagramsPath(diagram.id);
   const url = (value: string) => path + value;
-  const write = <T = unknown>(route: string, method: string, body?: unknown): Promise<T> =>
-    api(url(route), {
-      method,
-      headers: { 'Idempotency-Key': crypto.randomUUID() },
-      body,
-    });
+  const unconfirmed = new Map<string, string>();
+  async function write<T = unknown>(route: string, method: string, body?: unknown): Promise<T> {
+    const operation = JSON.stringify([method, route, body]);
+    const key = unconfirmed.get(operation) ?? crypto.randomUUID();
+    unconfirmed.set(operation, key);
+    const result: T = await api(url(route), { method, headers: { 'Idempotency-Key': key }, body });
+    unconfirmed.delete(operation);
+    return result;
+  }
   const error = (err: unknown) => {
     if (active()) toast(err instanceof Error ? err.message : '図の情報を更新できません', 'error');
   };
@@ -387,7 +391,8 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   async function reloadReviews() {
     if (active()) await mountDiagramInspector(host, detail, 'review', ctx);
   }
-  const result: { items: Review[]; messages: ReviewMessage[] } = await api(url('/threads'));
+  type Bundle = { items: Review[]; messages: ReviewMessage[]; next_before_message?: string };
+  const result: Bundle = await api(url('/threads'));
   if (!active()) return;
   const reviews = result.items.filter((thread) => thread.rev <= revision.rev);
   host.innerHTML = capabilities.can_comment
@@ -407,11 +412,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
   articles.innerHTML = reviews
     .map(
       (item) => `<article class="diagram-review-entry"><header>第${esc(item.rev)}版 · ${item.resolved_at ? '解決済み' : '未解決'}</header>
-       ${result.messages
-         .filter((m) => m.thread_id === item.id)
-         .reverse()
-         .map((m) => `<p>${esc(m.author ?? '退会済み')}：${esc(m.body)}</p>`)
-         .join('')}
+       <div data-messages></div>
       ${
         capabilities.can_comment
           ? `<button type="button" class="btn btn-sm" data-thread="${esc(item.id)}" data-resolved="${Boolean(item.resolved_at)}">
@@ -423,6 +424,49 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     )
     .join('');
   host.append(articles);
+  const messages = new Map<string, HTMLElement>();
+  const seen = new Set<string>();
+  const sections = articles.querySelectorAll<HTMLElement>('[data-messages]');
+  reviews.forEach((item, i) => messages.set(item.id, sections[i]));
+  function appendOlder(page: ReviewMessage[]) {
+    // The server reserves the first page for original posts plus recent
+    // replies. Insert older replies after the original, preserving open forms.
+    for (const message of page) {
+      const section = messages.get(message.thread_id);
+      if (!section || (message.id && seen.has(message.id))) continue;
+      if (message.id) seen.add(message.id);
+      const p = document.createElement('p');
+      p.textContent = (message.author ?? '退会済み') + '：' + message.body;
+      const first = message.id === 'm_' + message.thread_id;
+      if (first) p.dataset.original = '';
+      const original = section.firstElementChild;
+      if (!first && original?.hasAttribute('data-original')) original.after(p);
+      else section.prepend(p);
+    }
+  }
+  appendOlder(result.messages);
+  if (result.next_before_message) {
+    const older = document.createElement('button');
+    older.type = 'button';
+    older.className = 'btn';
+    older.textContent = '以前の返信を表示';
+    let cursor = result.next_before_message;
+    older.onclick = async () => {
+      older.disabled = true;
+      try {
+        const page: Bundle = await api(url('/threads?before_message=' + encodeURIComponent(cursor)));
+        if (!active() || !older.isConnected) return;
+        appendOlder(page.messages);
+        if (page.next_before_message && page.next_before_message !== cursor) cursor = page.next_before_message;
+        else older.remove();
+      } catch (err) {
+        error(err);
+      } finally {
+        older.disabled = false;
+      }
+    };
+    host.append(older);
+  }
   function drawReviews() {
     const shown: Review[] = [];
     const targets = new Map<string, HTMLElement>();
@@ -437,7 +481,7 @@ export async function mountDiagramInspector(host: HTMLElement, detail: DiagramDe
     });
     status.textContent =
       (shown.length ? '指摘 ' + shown.length + '件' : reviews.length ? '未解決の指摘はありません。' : 'まだ指摘はありません。') +
-      (result.items.length === 100 || result.messages.length === 500 ? '（最新100件・メッセージ500件まで）' : '');
+      (result.items.length === 100 ? '（最新100件まで）' : '');
     ctx.pins(
       perAnchor(shown).map(([anchor, threads]) => ({
         anchor,
@@ -490,6 +534,7 @@ function formAction(form: HTMLFormElement | null, run: (data: FormData) => Promi
   form.onsubmit = (event) => {
     event.preventDefault();
     const button = form.querySelector('button');
+    if (button?.disabled) return;
     if (button) button.disabled = true;
     void run(new FormData(form))
       .then(() => form.reset())
