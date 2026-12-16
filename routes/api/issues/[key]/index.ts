@@ -12,7 +12,8 @@ import { requireIssue, updateIssue, visibleCommentsSql } from '#server/issues.ts
 import { deleteSearchIndex } from '#server/jp-search.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
-import { connectorWriteWhere, visibleProjects } from '#server/projects.ts';
+import { connectorWriteWhere, hidesInternal, visibleProjects } from '#server/projects.ts';
+import { releasesForIssue } from '#server/releases.ts';
 import { githubEventIssues, githubEvents, issueWatchers, issues, stars, users } from '#server/schema.ts';
 import type { AttachmentRow, IssueCommentRow, IssueRow } from '#server/types.ts';
 import { dispatchProjectWebhooks } from '#server/webhooks.ts';
@@ -212,6 +213,7 @@ export const GET = defineHandler(async (c) => {
         )
       ) - 1
     : -1;
+  const releaseIndex = user.link || hidesInternal(user, role) ? -1 : stmts.push(releasesForIssue(env.DB, issue.project_id, issue.id)) - 1;
   const hydrationStart = stmts.length;
   stmts.push(people, ball);
   if (!user.link) {
@@ -263,6 +265,7 @@ export const GET = defineHandler(async (c) => {
     attachments: listedFiles(c, attachments, hydratedDetail.description, ...comments.map((cm) => cm.content)),
     watchers: user.link ? [] : watcherList,
     githubEvents: user.link ? [] : ghEvents,
+    ...(releaseIndex < 0 ? {} : { releases: batchRes[releaseIndex].results }),
     relations,
   });
 });

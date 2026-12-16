@@ -139,7 +139,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
         <div class="card">
           <div class="card-header"><span>GitHub Webhook 連携設定</span></div>
           <div class="card-body">
-            <p>GitHubリポジトリの <strong>Settings → Webhooks → Add webhook</strong> に以下を設定すると、Push・Pull Request時にTasklogの課題へ自動コメント＆自動完了が行われます。</p>
+            <p>GitHubリポジトリの <strong>Settings → Webhooks → Add webhook</strong> に以下を設定すると、Push・Pull Request と課題を紐付け、正式版の公開時にリリースを記録できます。</p>
             <div class="form-group">
               <label class="form-label">Payload URL</label>
               <input class="form-control" readonly value="${esc(webhookUrl)}" data-select-on-click />
@@ -150,7 +150,7 @@ export async function renderGit(container: HTMLElement, projectKey: string) {
             </div>
             <div class="form-group">
               <label class="form-label">Events</label>
-              <div class="text-sm text-muted">「Pushes」および「Pull requests」を選択してください。</div>
+              <div class="text-sm text-muted">「Pushes」「Pull requests」を選択してください。公開した正式版も取り込む場合は「Releases」を追加します。</div>
             </div>
             <div class="auth-hint">
               <strong>課題の自動リンク記法:</strong> コミットメッセージやPRタイトルに <code>${esc(projectKey)}-12</code> を含めると自動で課題にリンクされます。デフォルトブランチへのコミットや、デフォルトブランチへマージされたプルリクエストに <code>fixes ${esc(projectKey)}-12</code> または <code>closes ${esc(projectKey)}-12</code> を含めると、課題が完了扱いの状態へ自動で更新されます（連携の「課題の自動完了」が有効な場合）。

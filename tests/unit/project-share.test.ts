@@ -248,6 +248,15 @@ describe('project share links', () => {
         FROM issues i, users u WHERE i.issue_key = 'TASK-1' AND u.user_id = 'admin';
     `);
     const task1 = w.one<{ id: number }>("SELECT id FROM issues WHERE issue_key = 'TASK-1'").id;
+    const plan = w.one<{ id: number }>(
+      "SELECT id FROM milestones WHERE project_id=(SELECT project_id FROM issues WHERE issue_key='TASK-1') LIMIT 1"
+    );
+    const release = await w.adminCall('POST', '/api/projects/TASK/releases', {
+      tag: 'private-release-tag',
+      issue_keys: 'TASK-1',
+      milestone_id: plan.id,
+    });
+    assert.equal(release.status, 201);
     const posted = await w.adminCall('POST', '/api/issues/TASK-1/comments', { content: 'a public comment' });
     await w.adminCall('POST', `/api/issues/TASK-1/comments/${posted.data.commentId}/reaction`, { emoji: EMOJI.checking });
     await w.adminCall('POST', '/api/projects/TASK/files/upload', { filename: 'spec.txt', content_base64: 'eA==', issue_id: task1 });
@@ -274,6 +283,7 @@ describe('project share links', () => {
       'deadbee',
       'feedbee',
       'template-only',
+      'private-release-tag',
     ];
     for (const [route, url] of Object.entries(paths)) {
       const res = await view.call('GET', url);
@@ -291,6 +301,7 @@ describe('project share links', () => {
     );
     const meta = (await view.call('GET', '/api/projects/TASK')).data;
     const home = (await view.call('GET', '/api/projects/TASK/home')).data;
+    assert.equal(home.releases, undefined);
     assert.deepEqual([meta.members, home.members, meta.githubRepos, meta.templates], [[], [], [], []]);
     assert.equal(meta.project.my_role, 'guest');
     const full = (await w.adminCall('GET', '/api/projects/TASK')).data;
@@ -305,6 +316,8 @@ describe('project share links', () => {
       watched.map((res) => res.data.watchers.length),
       [0, 1]
     );
+    assert.equal(watched[0].data.releases, undefined);
+    assert.equal(watched[1].data.releases[0].tag, 'private-release-tag');
     assert.match(JSON.stringify((await w.adminCall('GET', '/api/issues/TASK-1')).data.githubEvents), /c91e04b/);
     assert.match(JSON.stringify((await w.adminCall('GET', '/api/projects/TASK/home')).data.activities), /c91e04b/);
 
