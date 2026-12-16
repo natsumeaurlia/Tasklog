@@ -69,7 +69,14 @@ function detached(note: HTMLElement, link: DiagramReference, item: ResolveRespon
 
 type Group = { key: string; link: DiagramReference; elements: Set<HTMLElement>; result?: ResolveResponse['items'][number] };
 
+function unavailable(element: HTMLElement) {
+  const note = element.ownerDocument.createElement('small');
+  note.textContent = '図を表示できません。リンクから確認してください。';
+  element.append(note);
+}
+
 function paint(element: HTMLElement, link: DiagramReference, item: ResolveResponse['items'][number]) {
+  element.removeAttribute('aria-busy');
   if (item.state === 'detached') {
     const note = document.createElement('small');
     detached(note, link, item);
@@ -78,16 +85,20 @@ function paint(element: HTMLElement, link: DiagramReference, item: ResolveRespon
   }
   const a = element.querySelector('a');
   const src = item.thumbnail_url ?? item.preview_url;
-  if (!a || item.state !== 'ok' || !item.rev || (link.rev && item.rev !== link.rev)) return;
+  if (!a || item.state !== 'ok' || !item.rev || (link.rev && item.rev !== link.rev)) return unavailable(element);
   const older = item.preview_revision;
-  if (older !== undefined && (link.rev || !item.preview_pending || !Number.isSafeInteger(older) || older < 1 || older >= item.rev)) return;
+  if (older !== undefined && (link.rev || !item.preview_pending || !Number.isSafeInteger(older) || older < 1 || older >= item.rev))
+    return unavailable(element);
   if (item.preview_pending) {
     const note = document.createElement('small');
     note.textContent = older ? '最新版の画像を準備中。表示は版' + older + 'です。' : '表示用画像を準備中です。';
     element.append(note);
   }
   const prefix = '/api/diagrams/' + encodeURIComponent(link.id) + '/revisions/' + (older ?? item.rev) + '/blobs/';
-  if (!src?.startsWith(prefix) || !/^b_p_[0-9a-f]{64}$/.test(src.slice(prefix.length))) return;
+  if (!src?.startsWith(prefix) || !/^b_p_[0-9a-f]{64}$/.test(src.slice(prefix.length))) {
+    if (!item.preview_pending) unavailable(element);
+    return;
+  }
   // Identical private URLs let the browser share an image request across anchors.
   // The original link opens the larger preview; do not prefetch it via srcset.
   const img = document.createElement('img');
@@ -99,7 +110,10 @@ function paint(element: HTMLElement, link: DiagramReference, item: ResolveRespon
   // Keep native link navigation (including modifier clicks). The document's
   // Markdown lightbox would otherwise zoom the thumbnail instead.
   img.onclick = (event) => event.stopPropagation();
-  img.onerror = () => img.remove();
+  img.onerror = () => {
+    img.remove();
+    unavailable(element);
+  };
   img.src = src;
   a.append(img);
   if (item.head !== undefined && item.rev < item.head) {
@@ -192,7 +206,12 @@ function watcher(doc: Document) {
       if (!controller.signal.aborted) console.error('図を読み込めません', e);
     } finally {
       batches.delete(controller);
-      for (const group of batch) if (groups.get(group.key) === group) groups.delete(group.key);
+      for (const group of batch) {
+        if (groups.get(group.key) === group) groups.delete(group.key);
+        if (!group.result && !controller.signal.aborted) {
+          for (const element of group.elements) if (element.isConnected) paint(element, group.link, { state: 'unavailable' });
+        }
+      }
       idle();
     }
   }
@@ -220,6 +239,7 @@ function watcher(doc: Document) {
 
   function queue(element: HTMLElement) {
     if (!queued.size) queueMicrotask(flush);
+    element.setAttribute('aria-busy', 'true');
     queued.add(element);
   }
 

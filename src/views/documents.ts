@@ -38,6 +38,7 @@ export interface DocumentPreviewElements {
 }
 
 export interface DocumentPreviewController {
+  show(): void;
   dispose(): void;
 }
 
@@ -83,7 +84,7 @@ export function renderDocumentPreviewHtml(input: DocDraftData): string {
       <span class="icon-inline doc-preview-icon">${docIconHtml(input.icon, 20)}</span>
       <h2 class="doc-preview-title">${esc(displayTitle)}</h2>
     </header>
-    <div class="md-body doc-preview-body">${renderMarkdown(bodySource)}</div>
+    <div class="md-body doc-preview-body">${renderMarkdown(bodySource, { diagrams: true })}</div>
   `;
 }
 
@@ -183,6 +184,7 @@ export function bindDocumentPreviewSwitch(elements: DocumentPreviewElements): Do
   form.addEventListener('invalid', onFormInvalid, true);
 
   return {
+    show: () => applyState(true),
     dispose: () => {
       switchBtn.removeEventListener('click', onSwitchClick);
       textarea.removeEventListener('input', onTextareaInput);
@@ -418,6 +420,7 @@ export async function renderDocuments(container: HTMLElement, projectKey: string
       if (editorEl && docTa) {
         bindMarkdownToolbar(editorEl, docTa, null, 'doc', [], {
           projectKey,
+          showDiagramPreview: () => previewController?.show(),
         });
       }
 

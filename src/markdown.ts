@@ -213,7 +213,9 @@ export function isEmbeddedFile(file: Pick<File, 'name' | 'type'>): boolean {
   return /^(image|video)\//.test(file.type) || isVideoFilename(file.name);
 }
 
-interface UploadOpts {
+interface EditorOptions {
+  showDiagramPreview?: () => void;
+  previewButtons?: Iterable<HTMLElement>;
   projectKey?: string;
   issueId?: ApiData;
   wikiId?: ApiData;
@@ -267,7 +269,7 @@ export function bindNotifyChips(root: HTMLElement, selectedIds: Set<number>) {
   });
 }
 
-async function uploadEditorFile(file: File, { projectKey, issueId = null, wikiId = null }: UploadOpts) {
+async function uploadEditorFile(file: File, { projectKey, issueId = null, wikiId = null }: EditorOptions) {
   if (!projectKey) {
     toast('アップロード先のプロジェクトが特定できません', 'error');
     return null;
@@ -458,25 +460,45 @@ export function bindMarkdownToolbar(
   previewEl: HTMLElement | null,
   prefix = 'md',
   members: ApiData[] = [],
-  uploadOpts: UploadOpts = {}
+  options: EditorOptions = {}
 ) {
   let previewMode = false;
-  const projectKey = uploadOpts.projectKey || state.projectMeta?.project?.project_key || '';
+  const projectKey = options.projectKey || state.projectMeta?.project?.project_key || '';
   const mentionCtrl = attachMentionAutocomplete(root, ta, members);
+
+  const toggleBtn = root.querySelector<HTMLElement>(`#${prefix}-toggle-preview`);
+  const toggles = [...(options.previewButtons ?? [])];
+  if (toggleBtn) toggles.push(toggleBtn);
+  const setPreview = (show: boolean) => {
+    if (!previewEl) return;
+    previewMode = show;
+    previewEl.innerHTML = show ? renderMarkdown(ta.value || '（内容なし）', { diagrams: true }) : '';
+    ta.style.display = show ? 'none' : 'block';
+    previewEl.style.display = show ? 'block' : 'none';
+    for (const button of toggles) button.textContent = show ? '編集に戻る' : 'プレビュー';
+  };
+  for (const button of toggles) {
+    button.onclick = () => {
+      setPreview(!previewMode);
+      if (!previewMode) ta.focus();
+    };
+  }
+
+  const showDiagramPreview = options.showDiagramPreview ?? (() => setPreview(true));
 
   const handleFilesInsert = async (files: File[]) => {
     for (const file of files) {
       try {
         const att = await uploadEditorFile(file, {
           projectKey,
-          issueId: uploadOpts.issueId || null,
-          wikiId: uploadOpts.wikiId || null,
+          issueId: options.issueId || null,
+          wikiId: options.wikiId || null,
         });
         if (!att) continue;
         const url = `/api/attachments/${att.id}/download`;
         insertMarkdownSyntax(ta, isEmbeddedFile(file) ? `\n![${att.filename}](${url})\n` : `\n[${att.filename}](${url})\n`);
         toast(`${att.filename} をアップロードしました`);
-        if (uploadOpts.onUploaded) uploadOpts.onUploaded(att);
+        if (options.onUploaded) options.onUploaded(att);
       } catch (err) {
         toast((err as Error).message, 'error');
       }
@@ -522,6 +544,7 @@ export function bindMarkdownToolbar(
 
   root.querySelectorAll<HTMLElement>('[data-md-act]').forEach((btn) => {
     btn.onclick = () => {
+      if (previewMode) setPreview(false);
       const act = btn.dataset.mdAct!;
       if (act === 'image') fileIn?.click();
       else if (act === 'mention') mentionCtrl.openPicker();
@@ -534,7 +557,11 @@ export function bindMarkdownToolbar(
             openDiagramPicker(
               projectKey,
               prefix === 'cm',
-              (markdown) => insertMarkdownSyntax(ta, markdown),
+              (markdown) => {
+                if (!ta.isConnected) return;
+                insertMarkdownSyntax(ta, markdown);
+                showDiagramPreview();
+              },
               source
                 ? {
                     source,
@@ -543,6 +570,7 @@ export function bindMarkdownToolbar(
                       const link = '\n\n' + markdown + '\n\n';
                       ta.setRangeText(link, replace ? start : end, end, 'end');
                       ta.dispatchEvent(new Event('input', { bubbles: true }));
+                      showDiagramPreview();
                       return true;
                     },
                   }
@@ -560,19 +588,9 @@ export function bindMarkdownToolbar(
   const aiBtn = root.querySelector<HTMLElement>(`#${prefix}-ai-review-btn`);
   if (aiBtn) {
     aiBtn.onclick = async () => {
+      if (previewMode) setPreview(false);
       const { runAiReview } = await loadAiPanel();
       await runAiReview(ta, AI_REVIEW_TARGETS[prefix] || 'comment');
-    };
-  }
-
-  const toggleBtn = root.querySelector<HTMLElement>(`#${prefix}-toggle-preview`);
-  if (toggleBtn && previewEl) {
-    toggleBtn.onclick = () => {
-      previewMode = !previewMode;
-      previewEl.innerHTML = previewMode ? renderMarkdown(ta.value || '（内容なし）') : '';
-      ta.style.display = previewMode ? 'none' : 'block';
-      previewEl.style.display = previewMode ? 'block' : 'none';
-      toggleBtn.textContent = previewMode ? '編集に戻る' : 'プレビュー';
     };
   }
 }

@@ -43,7 +43,7 @@ export const state: AppState = {
   users: [],
   currentProject: null,
   projectMeta: null,
-  sidebarCollapsed: false,
+  sidebarCollapsed: typeof window !== 'undefined' && window.innerWidth <= 820,
   priorities: [
     { id: 2, name: '高' },
     { id: 3, name: '中' },

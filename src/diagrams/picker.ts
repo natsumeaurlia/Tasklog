@@ -22,7 +22,7 @@ export function openDiagramPicker(
         ? `<form class="diagram-form" data-save-mermaid><h2>選択したMermaidを共有図として保存</h2>
       <label>図の名前 <input class="form-control" name="title" placeholder="例：公開までの流れ" required maxlength="200"></label>
       <label>Mermaidの原本 <textarea class="form-control" name="source" rows="6" required maxlength="200000"></textarea></label>
-      <label><input type="checkbox" name="replace"> 元のコードブロックを図へのリンクに置き換える</label>
+      <label><input type="checkbox" name="replace"> 元のコードブロックを埋め込み図に置き換える</label>
       <button class="btn btn-primary">プロジェクトに保存</button><p data-mermaid-status role="status"></p><div data-mermaid-image></div></form>`
         : ''
     }`,
@@ -37,7 +37,7 @@ export function openDiagramPicker(
           const detail = await readDiagram(item.id);
           if (cursor !== seq || !dialog.isConnected) return;
           const pages = detail.pages;
-          root.innerHTML = `<h2>${esc(item.title)}</h2><p>図の閲覧権限がある人にだけ表示します。</p>
+          root.innerHTML = `<h2>${esc(item.title)}</h2><p>挿入するとプレビューが開きます。図は閲覧権限がある人にだけ表示されます。</p>
           <label>挿入する範囲<select class="form-control" name="page"><option value="">図全体</option>${
             detail.capabilities.can_edit
               ? pages.map((page) => `<option value="${esc(page.page_id)}">${esc(page.name)}</option>`).join('')

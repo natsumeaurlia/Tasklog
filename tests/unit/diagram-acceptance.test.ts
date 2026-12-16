@@ -18,7 +18,7 @@ import { loadApiRoutes, METHODS } from '../helpers/route-app.ts';
 const client = '../../src/';
 const { diagramGitFile } = await import(client + 'diagrams/git-export.ts');
 const { importDiagram } = await import(client + 'diagrams/formats/index.ts');
-const { drawDiagram, renderMarkdown } = await import(client + 'markdown.ts');
+const { drawDiagram, renderMarkdown, renderMarkdownToolbarHtml, bindMarkdownToolbar } = await import(client + 'markdown.ts');
 const { api, state } = await import(client + 'api.ts');
 const {
   loadOriginal,
@@ -160,7 +160,20 @@ async function inMarkdown(raw: string, enabled: boolean, run: (dom: JSDOM['windo
   const { window } = new JSDOM('<body></body>', { url: origin });
   const dom = { document: window.document, purify: createDOMPurify(window) };
   const { document, location, MutationObserver, CSSStyleSheet, XMLSerializer, Image, DOMParser, SVGElement } = window;
-  const globals = { window, document, location, MutationObserver, CSSStyleSheet, XMLSerializer, Image, DOMParser, SVGElement };
+  const globals = {
+    window,
+    document,
+    location,
+    MutationObserver,
+    CSSStyleSheet,
+    XMLSerializer,
+    Image,
+    DOMParser,
+    SVGElement,
+    HTMLDialogElement: window.HTMLDialogElement,
+    Event: window.Event,
+    FormData: window.FormData,
+  };
   const purifyKeys = Object.keys(dom.purify).map((key) => [key, Object.getOwnPropertyDescriptor(createDOMPurify, key)] as const);
   const old = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
   const diagramsEnabled = state.diagramsEnabled;
@@ -697,6 +710,64 @@ scenario(
   }
 );
 
+scenario('the picker immediately previews a diagram, preserving its Markdown when editing resumes', async (f) => {
+  const id = await f.create();
+  const { observeDiagramEmbeds } = await import(client + 'diagrams/embeds.ts');
+  await inMarkdown('', true, async (window) => {
+    const { document } = window;
+    Object.assign(window.HTMLDialogElement.prototype, {
+      showModal(this: { open: boolean }) {
+        this.open = true;
+      },
+      close(this: { open: boolean }) {
+        this.open = false;
+      },
+    });
+    document.body.innerHTML =
+      '<div id="modal-root"></div><textarea></textarea><div id="preview"></div>' + renderMarkdownToolbarHtml('issue');
+    const ta = document.querySelector('textarea')!;
+    const preview = document.getElementById('preview')!;
+    const toggle = document.getElementById('issue-toggle-preview')!;
+    ta.value = '本文';
+    const top = document.createElement('button');
+    bindMarkdownToolbar(document.body, ta, preview, 'issue', [], { projectKey: 'TASK', previewButtons: [top] });
+    document.querySelector('[data-md-act="diagram"]')!.click();
+    await displayed(window, '.diagram-picker-result');
+    document.querySelector('.diagram-picker-result')!.click();
+    await displayed(window, '[data-insert]');
+    document.querySelector('[data-insert]')!.click();
+    await displayed(window, '#preview [data-tasklog-diagram-src]');
+    const markdown = '本文\n\n[受付図](/diagrams/' + id + '?view=embed)\n\n';
+    expect(ta.value).toBe(markdown);
+    expect(ta.style.display).toBe('none');
+    expect(toggle.textContent).toBe('編集に戻る');
+    expect(top.textContent).toBe('編集に戻る');
+    observeDiagramEmbeds(preview);
+    await displayed(window, '#preview img');
+    expect(preview.querySelector('img')?.getAttribute('src')).toContain(pathOf(id) + '/revisions/1/blobs/');
+    top.click();
+    expect(toggle.textContent).toBe('プレビュー');
+    expect(ta.style.display).toBe('block');
+    expect(ta.value).toBe(markdown);
+    expect(preview.innerHTML).toBe('');
+    toggle.click();
+    expect(preview.querySelector('[data-tasklog-diagram-src]')).toBeTruthy();
+  });
+});
+
+scenario('document previews embed saved references but keep inline links and code as text', async (f) => {
+  const id = await f.create();
+  const { renderDocumentPreviewHtml } = await import(client + 'views/documents.ts');
+  await inMarkdown('', true, async ({ document }) => {
+    const link = '[構成図](/diagrams/' + id + '?view=embed)';
+    const content = [link, '参照 ' + link, '~~~md\n' + link + '\n~~~'].join('\n\n');
+    document.body.innerHTML = renderDocumentPreviewHtml({ icon: 'file', title: '本文', content });
+    expect(document.querySelectorAll('[data-tasklog-diagram-src]')).toHaveLength(1);
+    expect(document.querySelectorAll('.doc-preview-body a')).toHaveLength(2);
+    expect(document.querySelector('code')?.textContent).toContain(link);
+  });
+});
+
 scenario('only standalone paragraphs embed when the same URL occurs in a loose list', async (f) => {
   const id = await f.create();
   const link = ref(id);
@@ -704,6 +775,7 @@ scenario('only standalone paragraphs embed when the same URL occurs in a loose l
     const { document } = window;
     expect(document.querySelector('li p a')).toBeTruthy();
     expect(document.querySelector('li [data-tasklog-diagram-src]')).toBeNull();
+    await displayed(window, '[data-tasklog-diagram-src] img');
     expect(document.querySelectorAll('[data-tasklog-diagram-src]')).toHaveLength(1);
   });
 });
