@@ -39,7 +39,8 @@ export const shapeOf = (value: string): string =>
 
 function tablesOf(db: DatabaseSync, schema: Schema): InspectReport['tables'] {
   return [...schema].map(([name, columns]) => {
-    const { rows } = db.prepare(`SELECT COUNT(*) AS rows FROM ${quoteName(name)}`).get() as { rows: number };
+    const rows = db.prepare(`SELECT COUNT(*) AS rows FROM ${quoteName(name)}`).get()?.rows;
+    if (typeof rows !== 'number' && typeof rows !== 'bigint') throw new Error(`テーブルの行数を取得できません: ${name}`);
     const shapes: Record<string, string[]> = {};
     for (const column of columns) {
       if (!DATE_LIKE_NAME.test(column.name) && !DATE_LIKE_TYPE.test(column.type)) continue;
@@ -47,7 +48,7 @@ function tablesOf(db: DatabaseSync, schema: Schema): InspectReport['tables'] {
         .prepare(
           `SELECT substr(${quoteName(column.name)}, 1, 40) AS value FROM ${quoteName(name)} WHERE ${quoteName(column.name)} IS NOT NULL LIMIT ?`
         )
-        .all(SAMPLE_ROWS) as { value: unknown }[];
+        .all(SAMPLE_ROWS);
       const found = new Set<string>();
       for (const { value } of values) {
         if (value instanceof Uint8Array || String(value) === '') continue;
