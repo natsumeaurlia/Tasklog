@@ -17,14 +17,14 @@ async function fixture(enabled = true) {
   sqlite
     .prepare("INSERT INTO diagrams(id,space_id,title,format,created_by) VALUES('d_notes','s_notes','Private shared note','scene',?)")
     .run(owner);
-  const save = (revision: number, by: number) => {
+  const save = (revision: number, by: number, diagram = 'd_notes', publish = true) => {
     sqlite
       .prepare(
         `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,created_by)
-         VALUES('d_notes',?,?,'hash','source','manifest','sha','manual',?)`
+         VALUES(?,?,?,'hash','source','manifest','sha','manual',?)`
       )
-      .run(revision, 'r' + revision, by);
-    sqlite.prepare("UPDATE diagrams SET head=? WHERE id='d_notes'").run(revision);
+      .run(diagram, revision, diagram + 'r' + revision, by);
+    if (publish) sqlite.prepare('UPDATE diagrams SET head=? WHERE id=?').run(revision, diagram);
   };
   save(1, owner);
   const app = createRouteApp(env, { [feed]: updates, '/api/diagrams/:id/subscription': subscription });
@@ -49,6 +49,8 @@ test('subscriptions only show other authors’ committed revisions and coalesce 
   expect(result.headers.get('Cache-Control')).toContain('no-store');
   expect(result.data.items).toHaveLength(1);
   expect(result.data.items[0]).toMatchObject({ id: 'd_notes', rev: 3, unread: 2 });
+  f.save(5, f.owner, 'd_notes', false);
+  expect((await f.get()).data.items).toMatchObject([{ id: 'd_notes', rev: 3, unread: 2 }]);
   expect((await f.get(f.ownerCookie)).data).toEqual({ items: [] });
   expect((await f.set(true)).data).toEqual({ seen_rev: 1 });
   expect((await f.mark(2)).data).toEqual({ seen_rev: 2 });
@@ -57,6 +59,21 @@ test('subscriptions only show other authors’ committed revisions and coalesce 
   expect((await f.mark(3)).data).toEqual({ seen_rev: 3 });
   expect((await f.mark(2)).data).toEqual({ seen_rev: 3 });
   expect((await f.get()).data).toEqual({ items: [] });
+});
+
+test('coalesces unread revisions independently for each watched diagram', async () => {
+  const f = await fixture();
+  expect((await f.set(true)).status).toBe(200);
+  f.sqlite.prepare("INSERT INTO diagrams(id,space_id,title,format,created_by) VALUES('d_two','s_notes','Another','scene',?)").run(f.owner);
+  f.save(1, f.owner, 'd_two');
+  f.sqlite.prepare("INSERT INTO diagram_watchers(diagram_id,user_id,seen_rev) VALUES('d_two',?,1)").run(f.viewer);
+  f.save(2, f.owner);
+  f.save(2, f.owner, 'd_two');
+  f.save(3, f.owner, 'd_two');
+  const items = (await f.get()).data.items;
+  expect(items).toHaveLength(2);
+  expect(items).toContainEqual(expect.objectContaining({ id: 'd_notes', rev: 2, unread: 1 }));
+  expect(items).toContainEqual(expect.objectContaining({ id: 'd_two', rev: 3, unread: 2 }));
 });
 
 test('removal, archive and role revocation hide notifications and prevent mutation even on replay', async () => {
@@ -70,13 +87,19 @@ test('removal, archive and role revocation hide notifications and prevent mutati
   expect((await f.mark(2)).status).toBe(404);
   expect((await f.set(true)).data).toEqual({ seen_rev: 2 });
   f.save(3, f.owner);
+  const watcher = () =>
+    f.sqlite.prepare("SELECT seen_rev FROM diagram_watchers WHERE diagram_id='d_notes' AND user_id=?").get(f.viewer)?.seen_rev;
+  expect(watcher()).toBe(2);
   f.sqlite.exec("UPDATE diagrams SET archived_at=datetime('now')");
   expect((await f.get()).data).toEqual({ items: [] });
   expect((await f.set(false)).status).toBe(404);
+  expect(watcher()).toBe(2);
   f.sqlite.exec("UPDATE diagrams SET archived_at=NULL; DELETE FROM diagram_members WHERE space_id='s_notes'");
   expect((await f.get()).data).toEqual({ items: [] });
   expect((await f.set(true, f.cookie, key)).status).toBe(404);
+  expect(watcher()).toBe(2);
   expect((await f.mark(3)).status).toBe(404);
+  expect(watcher()).toBe(2);
   f.sqlite.exec("DELETE FROM diagrams WHERE id='d_notes'");
   expect(f.sqlite.prepare('SELECT COUNT(*) n FROM diagram_watchers').get()?.n).toBe(0);
 });

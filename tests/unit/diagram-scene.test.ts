@@ -379,6 +379,18 @@ describe('edits, copies and bounded history', () => {
     expect(removeSelection(grouped, [group.id]).remove).toEqual(grouped.elements.map((s) => s.id));
   });
 
+  test('history evicts only the oldest command and keeps the two remaining redos in order', () => {
+    const history = new SceneHistory(fixture, 2);
+    const states = [10, 20, 30].map((dx) => history.commit(edit(moveSelection(page, [left.id], [dx, 0]))));
+    expect(history.undo()).toEqual(states[1]);
+    expect(history.undo()).toEqual(states[0]);
+    expect(history.canUndo).toBe(false);
+    expect(history.undo()).toEqual(states[0]);
+    expect(history.redo()).toEqual(states[1]);
+    expect(history.redo()).toEqual(states[2]);
+    expect(history.canRedo).toBe(false);
+  });
+
   test('a gesture is one reversible command, and a divergent edit clears redo', () => {
     const history = new SceneHistory(fixture, 2);
     const moved = history.commit(edit(moveSelection(page, [left.id], [40, 10])));

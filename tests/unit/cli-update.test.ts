@@ -76,6 +76,7 @@ const answer = (result: unknown) => Response.json({ success: true, result });
 const noop = async () => {};
 type Failure =
   | 'rooms'
+  | 'missingRoom'
   | 'patches'
   | 'unsigned'
   | 'withdrawn'
@@ -168,7 +169,7 @@ async function fixture(failure?: Failure) {
             bindings:
               failure === 'drift'
                 ? [...bindings, { name: 'OTHER', type: 'kv_namespace' }]
-                : failure === 'rooms'
+                : failure === 'rooms' || (failure === 'missingRoom' && url.endsWith('/versions/original'))
                   ? [...bindings, room]
                   : bindings,
           },
@@ -180,7 +181,7 @@ async function fixture(failure?: Failure) {
         const metadata = parseJsonText(form.get('metadata'));
         assert.equal(metadata.assets.jwt, 'complete');
         assert.ok(metadata.keep_bindings.includes('secret_text'));
-        if (failure === 'rooms')
+        if (failure === 'rooms' || failure === 'missingRoom')
           assert.deepEqual(
             metadata.bindings.find((b: { name: string }) => b.name === room.name),
             room
@@ -308,7 +309,16 @@ describe('Cloudflare update Worker', () => {
     }
   });
   it('rechecks approvals and current Worker before taking traffic', async () => {
-    for (const failure of ['revoked', 'withdrawn', 'cutover', 'changed', 'missingAssets', 'lateLogout', 'lateChange'] as const) {
+    for (const failure of [
+      'revoked',
+      'withdrawn',
+      'cutover',
+      'changed',
+      'missingAssets',
+      'missingRoom',
+      'lateLogout',
+      'lateChange',
+    ] as const) {
       const f = await fixture(failure);
       await f.run();
       await f.approve();

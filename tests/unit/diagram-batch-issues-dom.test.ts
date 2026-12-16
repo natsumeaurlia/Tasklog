@@ -16,7 +16,8 @@ async function until(check: () => boolean) {
   assert.ok(check());
 }
 
-async function withView(check: (w: JSDOM['window'], posts: string[]) => Promise<void>, variant = 'project') {
+type Posted = { url: string; key: string; body: unknown };
+async function withView(check: (w: JSDOM['window'], posts: Posted[]) => Promise<void>, variant = 'project') {
   const { window } = new JSDOM('<main></main>', { url: 'https://tasklog.test/diagrams/d_1/edit' });
   const { document } = window;
   const stage = document.querySelector('main')!;
@@ -54,7 +55,7 @@ async function withView(check: (w: JSDOM['window'], posts: string[]) => Promise<
       },
     ],
   };
-  const posts: string[] = [];
+  const posts: Posted[] = [];
   let projectReads = 0;
   let detailReads = 0;
   let interrupted = true;
@@ -93,9 +94,10 @@ async function withView(check: (w: JSDOM['window'], posts: string[]) => Promise<
       });
     }
     if (opts.method === 'POST') {
-      const { issue, target, anchor_id } = JSON.parse(opts.body);
+      const body = JSON.parse(opts.body);
+      const { issue, target, anchor_id } = body;
       const key = opts.headers['Idempotency-Key'];
-      posts.push(url + ':' + key);
+      posts.push({ url, key, body });
       if (url.endsWith('/anchors')) return json({ anchor_id: 'a_' + target.elementId }, 201);
       if (url.endsWith('/issues')) {
         if (issue.summary === '変更後' && interrupted) {
@@ -201,7 +203,24 @@ describe('batch issue editor entry', () => {
       submit().click();
       await until(() => submit().textContent === '作成完了');
       expect(posts).toHaveLength(43);
-      expect(posts.slice(0, -1)).toContain(posts.at(-1)!);
+      const original = posts.find((post) => post.url.endsWith('/issues') && (post.body as { anchor_id: string }).anchor_id === 'a_e_0');
+      expect(original?.body).toEqual({
+        rev: 1,
+        anchor_id: 'a_e_0',
+        role: 'work',
+        embed: false,
+        issue: {
+          project_id: 1,
+          summary: '変更後',
+          assignee_ids: [2],
+          due_date: '2026-12-31',
+          parent_issue_key: 'TASK-12',
+          issue_type_id: 4,
+          custom_fields: {},
+        },
+      });
+      expect(original?.key).toBeTruthy();
+      expect(posts.at(-1)).toEqual(original);
       expect(row().querySelector('a').getAttribute('href')).toBe('/view/TASK-1');
       expect(submit().disabled).toBe(true);
     });
