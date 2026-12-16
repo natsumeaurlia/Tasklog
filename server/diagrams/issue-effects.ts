@@ -3,12 +3,11 @@ import { notifyNewIssue, type NewIssuePlan } from '../issues.ts';
 import { reindexIssue } from '../jp-search.ts';
 import type { AuthUser, Env } from '../types.ts';
 import { deliverProjectWebhooks } from '../webhooks.ts';
-import { diagramsEnabled } from './access.ts';
 
 type Actor = Pick<AuthUser, 'id' | 'user_id' | 'name'>;
 type Payloads = {
   search: null;
-  attachments: { userId: number; projectId: number; text: string };
+  attachments: { userId: number; projectId: number; hasFiles: boolean };
   notify: { actor: Actor; projectId: number; plan: NewIssuePlan; explicit: number[]; origin: string; activityId: number };
   webhook: { actor: Actor; projectId: number; issueKey: string; summary: string; description: string };
 };
@@ -38,7 +37,7 @@ export function issueEffectWrites(
       .bind(eventId, effect, JSON.stringify(payload), issueKey);
   return [
     enqueue('search', null),
-    enqueue('attachments', { userId: id, projectId, text: description }),
+    enqueue('attachments', { userId: id, projectId, hasFiles: description.includes('/api/attachments/') }),
     enqueue('notify', { actor, projectId, plan, explicit, origin, activityId: 0 }),
     enqueue('webhook', { actor, projectId, issueKey, summary, description: description.slice(0, 500) }),
   ];
@@ -62,7 +61,10 @@ async function applyEffect(env: Env, { issue_id: issueId, effect, payload_json, 
   if (!payload_json) throw new Error('Missing issue effect payload');
   if (effect === 'attachments') {
     const input = JSON.parse(payload_json) as Payloads['attachments'];
-    await claimInlineAttachments(env.DB, { ...input, issueId });
+    if (input.hasFiles === false) return true;
+    const current = await env.DB.prepare('SELECT description FROM issues WHERE id=?').bind(issueId).first<{ description: string | null }>();
+    if (!current) return true;
+    await claimInlineAttachments(env.DB, { ...input, text: current.description ?? '', issueId });
     return true;
   }
   if (effect === 'notify') {
@@ -77,6 +79,7 @@ async function applyEffect(env: Env, { issue_id: issueId, effect, payload_json, 
       actor,
       projectId,
       event: 'issue.created',
+      requireHttps: true,
       payload: { issue_id: issueId, issue_key: issueKey, summary, description },
     },
     beforeDelivery
@@ -90,21 +93,21 @@ async function applyEffect(env: Env, { issue_id: issueId, effect, payload_json, 
  * a provider may accept the message even if the Worker dies before recording completion.
  */
 export async function runDiagramIssueEffects(env: Env, eventId: string | null = null): Promise<void> {
-  if (!diagramsEnabled(env)) return;
   const db = env.DB;
   const pending = await db
     .prepare(
       `SELECT event_id, effect FROM diagram_effects
      WHERE state='pending' AND (retry_after IS NULL OR retry_after<=datetime('now'))
-       AND event_id LIKE 'diagram.issue:%' AND (? IS NULL OR event_id=?)
-     ORDER BY retry_after, rowid LIMIT 4`
+       AND ${eventId ? 'event_id=?' : `event_id LIKE 'diagram.issue:%'`}
+       ORDER BY retry_after, rowid LIMIT 32`
     )
-    .bind(eventId, eventId)
+    .bind(...(eventId ? [eventId] : []))
     .all<Pick<Job, 'event_id' | 'effect'>>();
   for (const row of pending.results) {
     const claimed = await db
       .prepare(
-        `UPDATE diagram_effects SET attempts=attempts+1, retry_after=datetime('now','+5 minutes')
+        `UPDATE diagram_effects SET attempts=attempts+1, retry_after=datetime('now', CASE WHEN attempts<2 THEN '+5 minutes'
+          WHEN attempts<5 THEN '+1 hour' WHEN attempts<9 THEN '+6 hours' ELSE '+1 day' END)
        WHERE event_id=? AND effect=? AND state='pending' AND (retry_after IS NULL OR retry_after<=datetime('now'))
        RETURNING event_id,issue_id,effect,attempts,payload_json`
       )

@@ -740,6 +740,15 @@ describe('Tasklog AI connections', () => {
       assert.ok(typeof init?.body === 'string');
       const event = JSON.parse(init.body);
       if (event.challenge) return Response.json({ challenge: event.challenge });
+      const committed = h.sqlite
+        .prepare(
+          `SELECT l.id FROM diagram_issue_links l
+        JOIN issues i ON i.id=l.issue_id JOIN diagram_requests r ON r.op='diagram.issue' AND r.actor_id=l.created_by
+          AND json_extract(r.result_json,'$.link_id')=l.id AND json_extract(r.result_json,'$.issue_id')=i.id
+        WHERE i.issue_key=? AND l.diagram_id='d_1' AND r.request_id=?`
+        )
+        .get(event.data.issue_key, headers['Idempotency-Key']);
+      assert.ok(committed, 'delivery requires the matching link and request receipt');
       received.push(event.data.issue_key);
       return new Response(null, { status: 204 });
     }, original);

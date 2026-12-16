@@ -129,7 +129,8 @@ function buildPayload(
 export async function deliverSingleWebhook(
   env: Pick<Env, 'DB' | 'APP_URL'>,
   webhook: ProjectWebhookRow,
-  { event, project, actor, payload }: WebhookEvent
+  { event, project, actor, payload }: WebhookEvent,
+  requireHttps = false
 ): Promise<WebhookDeliveryResult> {
   const started = Date.now();
   const bodyObj = buildPayload(webhook.payload_format, {
@@ -153,7 +154,7 @@ export async function deliverSingleWebhook(
   let statusCode = 0;
   let ok = false;
   let excerpt = '';
-  if (!isValidHttpUrl(webhook.url)) {
+  if (!isValidHttpUrl(webhook.url) || (requireHttps && new URL(webhook.url).protocol !== 'https:')) {
     excerpt = '許可されていないWebhook URLです';
   } else {
     try {
@@ -214,32 +215,39 @@ export async function deliverSingleWebhook(
   return { webhook_id: webhook.id, status_code: statusCode, ok, response_excerpt: excerpt, duration_ms: durationMs };
 }
 
-type ProjectWebhookInput = { projectId: number; event: string; actor?: WebhookActor } & (
+type ProjectWebhookInput = { projectId: number; event: string; actor?: WebhookActor; requireHttps?: boolean } & (
   { payload?: WebhookEventPayload; payloads?: never } | { payloads: WebhookEventPayload[]; payload?: never }
 );
 
 /** Returns delivery outcomes to callers that must distinguish an unknown result from a successful send. */
 export async function deliverProjectWebhooks(
   env: Pick<Env, 'DB' | 'APP_URL'>,
-  { projectId, event, actor = null, payload, payloads = [payload ?? {}] }: ProjectWebhookInput,
+  { projectId, event, actor = null, payload, payloads = [payload ?? {}], requireHttps = false }: ProjectWebhookInput,
   beforeDelivery?: () => Promise<void>
 ): Promise<WebhookDeliveryResult[]> {
   // A bulk action still sends one delivery per affected issue, but reads the
   // active subscriptions and project once, including when there are no hooks.
-  const hooks = await orm(env.DB)
-    .select({ hook: projectWebhooks, project: { id: projects.id, project_key: projects.project_key, name: projects.name } })
-    .from(projectWebhooks)
-    .innerJoin(projects, eq(projects.id, projectWebhooks.project_id))
-    .where(and(eq(projectWebhooks.project_id, projectId), eq(projectWebhooks.active, 1)));
-  const matched = hooks.filter(({ hook }) => {
-    const events = safeJsonParse(hook.events_json, []);
-    return events.includes('*') || events.includes(event);
-  });
+  const subscribed = async () => {
+    const hooks = await orm(env.DB)
+      .select({ hook: projectWebhooks, project: { id: projects.id, project_key: projects.project_key, name: projects.name } })
+      .from(projectWebhooks)
+      .innerJoin(projects, eq(projects.id, projectWebhooks.project_id))
+      .where(and(eq(projectWebhooks.project_id, projectId), eq(projectWebhooks.active, 1)));
+    return hooks.filter(({ hook }) => {
+      const events = safeJsonParse(hook.events_json, []);
+      return events.includes('*') || events.includes(event);
+    });
+  };
+  let matched = await subscribed();
   if (matched.length === 0) return [];
-  await beforeDelivery?.();
+  if (beforeDelivery) {
+    const destinations = new Map(matched.map(({ hook }) => [hook.id, hook.url]));
+    await beforeDelivery();
+    matched = (await subscribed()).filter(({ hook }) => destinations.get(hook.id) === hook.url);
+  }
   return Promise.all(
     payloads.flatMap((data) =>
-      matched.map(({ hook, project }) => deliverSingleWebhook(env, hook, { event, project, actor, payload: data }))
+      matched.map(({ hook, project }) => deliverSingleWebhook(env, hook, { event, project, actor, payload: data }, requireHttps))
     )
   );
 }

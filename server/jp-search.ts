@@ -477,23 +477,52 @@ export async function reindexIssue(db: D1Database, issueId: number): Promise<voi
     return;
   }
 
-  const comments = commentRes.results as RawCommentRow[];
-  const bodyParts: string[] = [];
-  if (issue.description) bodyParts.push(issue.description);
-  for (const cm of comments) {
-    if (cm.is_internal) continue;
-    if (cm.content) bodyParts.push(cm.content);
-  }
-
-  await upsertSearchIndex(db, {
+  const comments = (commentRes.results as RawCommentRow[])
+    .filter((cm) => !cm.is_internal && cm.content)
+    .map((cm) => cm.content)
+    .join('\n');
+  const p = buildIndexedPayload({
     entityType: 'issue',
     entityId: issue.id,
     projectId: issue.project_id,
     entityKey: issue.issue_key,
     title: issue.summary,
-    body: bodyParts.join('\n'),
+    body: [issue.description, comments].filter(Boolean).join('\n'),
     updatedAt: issue.updated_at,
   });
+  // Comment edits (including visibility changes) need not advance the issue
+  // timestamp. Compare the public text used for tokenization at commit time.
+  // Only the successful metadata writer can replace the corresponding FTS row.
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO search_index_meta(entity_type,entity_id,project_id,entity_key,title,snippet_source,is_internal,updated_at)
+       SELECT 'issue',i.id,i.project_id,i.issue_key,i.summary,?,0,i.updated_at
+       FROM issues i WHERE i.id=? AND i.project_id=? AND i.updated_at=? AND i.summary=? AND i.description IS ? AND i.issue_key=?
+         AND COALESCE((SELECT group_concat(content,char(10)) FROM (
+           SELECT content,is_internal FROM issue_comments WHERE issue_id=? AND content!='' ORDER BY id LIMIT 200
+         ) WHERE COALESCE(is_internal,0)=0),'')=?
+       ON CONFLICT(entity_type,entity_id) DO UPDATE SET project_id=excluded.project_id,entity_key=excluded.entity_key,
+       title=excluded.title,snippet_source=excluded.snippet_source,is_internal=0,updated_at=excluded.updated_at`
+      )
+      .bind(
+        p.snippetSource,
+        issue.id,
+        issue.project_id,
+        issue.updated_at,
+        issue.summary,
+        issue.description,
+        issue.issue_key,
+        issue.id,
+        comments
+      ),
+    db
+      .prepare(
+        `INSERT OR REPLACE INTO search_index_fts(rowid,title_tokens,body_tokens)
+      SELECT id,?,? FROM search_index_meta WHERE entity_type='issue' AND entity_id=? AND changes()=1`
+      )
+      .bind(p.titleTokens, p.bodyTokens, issue.id),
+  ]);
 }
 
 // Without an active import the rowid gives the boundary directly. Otherwise seek once

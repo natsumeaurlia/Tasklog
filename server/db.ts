@@ -344,10 +344,35 @@ export async function notifyUsersAndEmail(
       env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
     ]);
     const mailOrg = (org.results[0] as import('./types.ts').OrgSettingsRow | undefined) ?? null;
-    const subscribers = (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[]).filter(
+    let subscribers = (activeRecipients as Pick<UserRow, 'id' | 'email' | 'email_notifications'>[]).filter(
       (u) => u.email && u.email_notifications !== 0
     );
-    if (subscribers.length) await beforeDelivery?.();
+    if (subscribers.length && beforeDelivery) {
+      await beforeDelivery();
+      // Membership and mail settings can change while a recoverable sender
+      // waits for its delivery claim. Never expand the original recipient set.
+      const eligible = await env.DB.prepare(
+        `SELECT u.id,u.email,u.email_notifications FROM users u
+          WHERE u.id IN (SELECT value FROM json_each(?)) AND u.status='active' AND u.import_staging=0
+            AND u.email_notifications<>0 AND u.email<>''
+            AND (? IS NULL OR u.role='admin' OR EXISTS(SELECT 1 FROM project_members pm
+              WHERE pm.project_id=? AND pm.user_id=u.id AND (?=0 OR pm.role<>'guest')))
+            AND (?=0 OR u.role<>'guest')
+            AND (? IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id=? AND i.project_id=?))`
+      )
+        .bind(
+          JSON.stringify(subscribers.map((u) => u.id)),
+          projectId,
+          projectId,
+          Number(excludeGuests),
+          Number(excludeGuests),
+          issueId,
+          issueId,
+          projectId
+        )
+        .all<Pick<UserRow, 'id' | 'email' | 'email_notifications'>>();
+      subscribers = eligible.results;
+    }
     return Promise.all(
       subscribers.map(async (u) => ({
         userId: u.id,

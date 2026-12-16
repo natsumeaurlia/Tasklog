@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { notifyUsersAndEmail } from '../../server/db.ts';
+import { reindexIssue } from '../../server/jp-search.ts';
 import { POST } from '../../server/diagrams/create-issue.ts';
 import { runDiagramIssueEffects } from '../../server/diagrams/issue-effects.ts';
 import { sha256 } from '../../server/diagrams/storage.ts';
@@ -236,6 +238,89 @@ describe('creating an issue at a committed diagram anchor', () => {
     expect(count('notifications')).toBe(3);
     expect(sqlite.prepare("SELECT attempts FROM diagram_effects WHERE effect='notify'").get()?.attempts).toBe(2);
     expect(sqlite.prepare("SELECT attempts FROM diagram_effects WHERE effect='search'").get()?.attempts).toBe(2);
+  });
+
+  test('a delayed index writer cannot restore a superseded issue or a comment that became internal', async () => {
+    const { env, post, sqlite } = await fixture();
+    const {
+      data: { issue },
+    } = await post();
+    sqlite.prepare("INSERT INTO issue_comments(issue_id,content) VALUES(?,'beforechange')").run(issue.id);
+    const batch = env.DB.batch.bind(env.DB);
+    let concurrent = false;
+    env.DB.batch = (async (stmts: D1PreparedStatement[]) => {
+      const result = await batch(stmts);
+      if (!concurrent) {
+        concurrent = true;
+        sqlite.prepare('UPDATE issue_comments SET is_internal=1 WHERE issue_id=?').run(issue.id);
+        await reindexIssue(env.DB, issue.id);
+      }
+      return result;
+    }) as D1Database['batch'];
+    await reindexIssue(env.DB, issue.id);
+    expect(concurrent).toBe(true);
+    expect(sqlite.prepare("SELECT 1 FROM search_index_fts WHERE search_index_fts MATCH 'beforechange'").get()).toBeUndefined();
+    expect(sqlite.prepare('SELECT snippet_source FROM search_index_meta WHERE entity_id=?').get(issue.id)?.snippet_source).not.toContain(
+      'beforechange'
+    );
+    expect(sqlite.prepare('SELECT COUNT(*) AS n FROM search_index_fts').get()?.n).toBe(1);
+  });
+
+  test('rechecks recipients and delivery settings after the delivery claim', async () => {
+    const { env, sqlite } = await fixture();
+    sqlite.exec('UPDATE users SET email_notifications=1');
+    let claimed = false;
+    const outcomes = await notifyUsersAndEmail(env, null, {
+      origin: 'https://example.test',
+      projectId: 1,
+      userIds: [2, 3, 4],
+      reason: 'create',
+      sender: null,
+      issueKey: 'TASK-1',
+      summary: 'test',
+      beforeDelivery: async () => {
+        claimed = true;
+        sqlite.exec('DELETE FROM project_members WHERE user_id=2; UPDATE users SET email_notifications=0 WHERE id=4');
+      },
+    });
+    expect(claimed).toBe(true);
+    expect(outcomes.map((item) => item.userId)).toEqual([3]);
+  });
+
+  test('only a still active HTTPS subscription receives the diagram event', async () => {
+    const { post, sqlite } = await fixture();
+    sqlite.exec(`INSERT INTO project_webhooks(project_id,name,url) VALUES
+       (1,'enabled','https://hook.example.test/yes'),(1,'disabled','https://hook.example.test/no'),(1,'http','http://hook.example.test/no');
+       CREATE TRIGGER after_claim AFTER UPDATE OF state ON diagram_effects
+       WHEN new.effect='webhook' AND new.state='uncertain' BEGIN UPDATE project_webhooks SET active=0 WHERE name='disabled'; END;`);
+    const original = globalThis.fetch;
+    const deliveries: string[] = [];
+    globalThis.fetch = Object.assign(async (input: RequestInfo | URL) => {
+      deliveries.push(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      return new Response(null, { status: 204 });
+    }, original);
+    try {
+      expect((await post()).status).toBe(201);
+      expect(deliveries).toEqual(['https://hook.example.test/yes']);
+      expect(sqlite.prepare("SELECT active FROM project_webhooks WHERE name='disabled'").get()?.active).toBe(0);
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test('one recovery tick handles multiple issues after diagrams are disabled and uses each current description', async () => {
+    const { env, post, sqlite, body } = await fixture();
+    sqlite.exec(`CREATE TRIGGER fail_claim BEFORE UPDATE OF issue_id ON attachments BEGIN SELECT RAISE(ABORT,'try later'); END;`);
+    const first = await post();
+    expect(first.status).toBe(201);
+    expect((await post(body, 1, crypto.randomUUID())).status).toBe(201);
+    sqlite.exec(`DROP TRIGGER fail_claim; UPDATE issues SET description='changed';
+      UPDATE diagram_effects SET retry_after=NULL WHERE state='pending';`);
+    expect(sqlite.prepare("SELECT count(*) AS n FROM diagram_effects WHERE state='pending'").get()?.n).toBe(2);
+    env.DIAGRAMS_ENABLED = '0';
+    await runDiagramIssueEffects(env);
+    expect(sqlite.prepare("SELECT count(*) AS n FROM diagram_effects WHERE state='done'").get()?.n).toBe(8);
+    expect(sqlite.prepare('SELECT issue_id FROM attachments WHERE id=1').get()?.issue_id).toBeNull();
   });
 
   test('an uncertain external handoff is not sent again on recovery or replay', async () => {
