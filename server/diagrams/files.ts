@@ -34,7 +34,7 @@ export async function uploadBlob(ctx: DiagramContext) {
   const token = await receipt(user.id, 'diagram.upload', key, [id, blob]);
   const prior = await priorResult<{ blob_id: string }>(env.DB, token);
   if (prior) return json(prior, 201);
-  validateBlob(bytes, purpose, d.format);
+  await validateBlob(bytes, purpose, d.format);
   // R2 may succeed while D1 fails; the resulting unclaimed object cannot be downloaded.
   await storeBlob(env.STORAGE, id, blob, bytes);
   const record = env.DB.prepare(

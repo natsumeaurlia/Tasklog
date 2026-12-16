@@ -131,6 +131,8 @@ describe('Diagram file exchange', () => {
     await assert.rejects(read(model(rect + rect)), /重複/);
     await assert.rejects(read('<mxGraphModel><root>'), /終了タグ/);
     await assert.rejects(read('<mxGraphModel/>'), /root/);
+    await assert.rejects(read(model('') + '</orphan>'), /終了タグ/);
+    await assert.rejects(read(model('</orphan>')), /終了タグ/);
     await assert.rejects(importDiagram(new File([''], 'blank.xml')), /空/);
     await assert.rejects(importDiagram(new File(['plain text'], 'note.txt')), /対応形式/);
   });

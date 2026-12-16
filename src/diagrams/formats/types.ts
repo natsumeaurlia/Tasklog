@@ -34,7 +34,6 @@ export type DiagramImport = {
 export type ImportResponse = { result: DiagramImport } | { error: string };
 export const DRAWIO_LIMIT = 10 * 1024 * 1024;
 export const MERMAID_LIMIT = 200_000;
-export const EXPANDED_LIMIT = 32 * 1024 * 1024;
 
 export function formatOf(name: string): DiagramFormat {
   if (/\.(?:drawio|xml)$/i.test(name)) return 'drawio';

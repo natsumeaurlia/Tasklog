@@ -10,7 +10,7 @@ import {
 } from '../../spec/diagrams/collaboration.ts';
 import { evaluateIpRestriction } from '../ip-guard.ts';
 import { CAN_EDIT_ROOM, roomAccess } from './access.ts';
-import { commitRoomCheckpoint, revisionScene } from './revisions.ts';
+import { checkRoomManifestSize, commitRoomCheckpoint, revisionScene } from './revisions.ts';
 import { validateSceneAssets } from './storage.ts';
 import { DiagramError } from './errors.ts';
 import { RoomLog, InvalidOperation } from './room-log.ts';
@@ -312,6 +312,7 @@ export class DiagramRoom {
       header.epoch,
       bytes,
       async (scene) => {
+        checkRoomManifestSize(scene);
         await validateSceneAssets(this.env.DB, who.diagramId, who.actor, scene);
         if (!(await this.authorize(who, ws))) throw new InvalidOperation('Editing stopped');
       },

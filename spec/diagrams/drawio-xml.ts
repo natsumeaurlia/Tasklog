@@ -1,6 +1,7 @@
 import { Parser } from 'htmlparser2';
-import { MAX_PAGES } from '../../../spec/diagrams/scene.ts';
-import { EXPANDED_LIMIT } from './types.ts';
+import { MAX_PAGES } from './scene.ts';
+
+const EXPANDED_LIMIT = 32 * 1024 * 1024;
 
 export type XmlNode = { name: string; attrs: Partial<Record<string, string>>; children: XmlNode[]; text: string };
 
@@ -13,7 +14,14 @@ function parseXml(xml: string) {
   const document: XmlNode = { name: '', attrs: {}, children: [], text: '' };
   const stack = [document];
   let nodes = 0;
-  const parser = new Parser(
+  // htmlparser2 silently ignores unmatched end tags before delivering callbacks.
+  class StrictXmlParser extends Parser {
+    override onclosetag(start: number, endIndex: number) {
+      if (stack.length < 2 || xml.slice(start, endIndex) !== stack[stack.length - 1].name) throw new Error('XML の終了タグが一致しません');
+      super.onclosetag(start, endIndex);
+    }
+  }
+  const parser = new StrictXmlParser(
     {
       onprocessinginstruction(name) {
         if (name !== '?xml') throw new Error('外部実体や宣言を含む XML は読み込めません');
@@ -55,7 +63,7 @@ type Budget = { remaining: number };
 async function inflate(text: string, budget: Budget) {
   const stream = new Blob([decodeBase64(text)]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
   const reader = stream.getReader();
-  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
   const data: string[] = [];
   // Replace a page's base64 payload in the envelope budget, counting output before URI decoding.
   budget.remaining += text.length;
@@ -82,8 +90,8 @@ async function modelOf(page: XmlNode, budget: Budget) {
   return model;
 }
 
-export async function* drawioPages(source: Uint8Array<ArrayBuffer>) {
-  const xml = new TextDecoder('utf-8', { fatal: true }).decode(source);
+export async function* drawioPages(source: Uint8Array) {
+  const xml = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(source);
   const doc = parseXml(xml);
   if (doc.name !== 'mxfile' && doc.name !== 'mxGraphModel') throw new Error('draw.io の XML を選択してください');
   const pages = doc.name === 'mxfile' ? doc.children : [doc];

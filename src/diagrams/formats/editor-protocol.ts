@@ -1,6 +1,6 @@
 import { DRAWIO_ORIGIN as origin } from '../../../spec/diagrams/drawio.ts';
 import { isPng } from './drawio-style.ts';
-import { decodeBase64 } from './drawio-xml.ts';
+import { decodeBase64 } from '../../../spec/diagrams/drawio-xml.ts';
 import { DRAWIO_LIMIT } from './types.ts';
 
 const pngPrefix = 'data:image/png;base64,';

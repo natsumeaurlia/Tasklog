@@ -1,5 +1,5 @@
 import type { Shape, Style } from '../../../spec/diagrams/scene.ts';
-import { decodeBase64, plainLabel } from './drawio-xml.ts';
+import { decodeBase64, plainLabel } from '../../../spec/diagrams/drawio-xml.ts';
 import type { ImportedAsset } from './types.ts';
 
 type VertexKind = Exclude<Shape['kind'], 'pen' | 'connector' | 'image'>;

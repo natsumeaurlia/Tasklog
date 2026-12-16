@@ -1,4 +1,5 @@
 import * as v from 'valibot';
+import { drawioPages } from '../../spec/diagrams/drawio-xml.ts';
 import { MAX_PAGES, MAX_PAGE_ELEMENTS, MAX_SCENE_BYTES, parseScene, type Scene } from '../../spec/diagrams/scene.ts';
 import type { Diagram } from './access.ts';
 import { DiagramError, invalid, missingObject, tooLarge } from './errors.ts';
@@ -160,15 +161,22 @@ export function sceneValue(input: unknown): Scene {
     throw err;
   }
 }
-export function sourceScene(bytes: Uint8Array, format: Diagram['format']): Scene | null {
+export async function sourceScene(bytes: Uint8Array, format: Diagram['format']): Promise<Scene | null> {
   if (format === 'scene') return sceneValue(jsonValue(bytes));
   if (bytes.length > (format === 'drawio' ? 10 * 1024 * 1024 : 200_000)) return tooLarge();
-  const text = decode(bytes).trim();
-  if (!text || text.includes('\u0000')) return invalid();
   if (format === 'drawio') {
-    const content = text.replace(/^<\?xml[^>]*\?>\s*/i, '');
-    const root = /^<(mxfile|mxGraphModel)(?:\s|>)/.exec(content)?.[1];
-    if (!root || !content.endsWith(`</${root}>`) || /<!DOCTYPE|<!ENTITY/i.test(content)) return invalid('draw.io の原本を確認してください');
+    if (bytes.includes(0)) return invalid();
+    try {
+      for await (const _page of drawioPages(bytes)) {
+        // Consume the bounded parser through the last page without retaining the expanded file.
+      }
+    } catch (err) {
+      if (!(err instanceof Error)) throw err;
+      return invalid('draw.io の原本を確認してください');
+    }
+  } else {
+    const text = decode(bytes).trim();
+    if (!text || text.includes('\u0000')) return invalid();
   }
   return null;
 }
@@ -229,10 +237,10 @@ export function imageType(bytes: Uint8Array): string {
   return invalid('素材は PNG・JPEG・WebP に対応しています');
 }
 
-export function validateBlob(bytes: Uint8Array, purpose: BlobPurpose, format: Diagram['format']) {
+export async function validateBlob(bytes: Uint8Array, purpose: BlobPurpose, format: Diagram['format']) {
   if (!bytes.length) return invalid();
   if (bytes.length > maxBytes(purpose)) return tooLarge();
-  if (purpose === 'source') sourceScene(bytes, format);
+  if (purpose === 'source') await sourceScene(bytes, format);
   if (purpose === 'manifest') parseManifest(jsonValue(bytes));
   if (purpose === 'preview') pngSize(bytes);
   if (purpose === 'asset') imageType(bytes);

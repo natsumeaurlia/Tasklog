@@ -12,7 +12,7 @@ import {
   type Shape,
 } from '../../../spec/diagrams/scene.ts';
 import { cellLabel, cellStyle, readRaster, styleMap, vertexKind, type Warn } from './drawio-style.ts';
-import { child, drawioPages, type XmlNode } from './drawio-xml.ts';
+import { child, drawioPages, type XmlNode } from '../../../spec/diagrams/drawio-xml.ts';
 import { checkSize, type ImportedAsset, type ImportedPage, type ImportWarning } from './types.ts';
 
 type Cell = {

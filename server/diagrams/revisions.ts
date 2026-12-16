@@ -1,12 +1,12 @@
 import { containsBounds, type AnchorTarget } from '../../spec/diagrams/anchor.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
-import type { Scene } from '../../spec/diagrams/scene.ts';
+import { MAX_SCENE_BYTES, type Scene } from '../../spec/diagrams/scene.ts';
 import { fitsThumbnail } from '../../spec/diagrams/thumbnail.ts';
 import { nextUpdatedAt } from '../http.ts';
 import type { diagramRevisions } from '../schema.ts';
 import { diagramAccess, editable, CAN_EDIT_DIAGRAM, VISIBLE_SPACES, type Diagram, type DiagramAccess, type SpaceRole } from './access.ts';
 import { revisionBytes, storeBundle, type Bundle } from './bundle.ts';
-import { DiagramError, forbidden, invalid, mismatchedRequest, missingObject, unavailable } from './errors.ts';
+import { DiagramError, forbidden, invalid, mismatchedRequest, missingObject, tooLarge, unavailable } from './errors.ts';
 import {
   blobId,
   manifestId,
@@ -295,7 +295,7 @@ async function validateSnapshot(
 ): Promise<Snapshot> {
   const id = d.id;
   if (!files) await validateGrants(db, id, actor, [source, manifest]);
-  const scene = sourceScene(await revisionBytes(storage, id, source, files, revision?.rev), d.format);
+  const scene = await sourceScene(await revisionBytes(storage, id, source, files, revision?.rev), d.format);
   const data = revision ? await readManifest(storage, revision) : manifestValue(await revisionBytes(storage, id, manifest, files));
   if (data.import && (data.import.sha256 !== source.slice(4) || data.import.format !== d.format))
     return invalid('取り込み元の情報が一致しません');
@@ -315,7 +315,7 @@ async function verifyHead(storage: R2Bucket, d: Diagram & { head_sha: string | n
   if (!d.head) return;
   if (!d.head_sha) return unavailable();
   const bytes = await readBlob(storage, d.id, blobId('source', d.head_sha), d.head);
-  if (d.format === 'scene') sourceScene(bytes, d.format);
+  if (d.format === 'scene') await sourceScene(bytes, d.format);
 }
 
 export async function saveRevision(
@@ -382,7 +382,7 @@ export async function restoreRevision(
 export async function revisionScene(db: D1Database, storage: R2Bucket, diagramId: string, head: number): Promise<Scene> {
   if (head === 0) return { schema: 1, pages: [{ id: `p_${diagramId.slice(2)}`, name: 'ページ 1', elements: [] }] };
   const revision = await requireRevision(db, diagramId, head);
-  const scene = sourceScene(await readBlob(storage, diagramId, blobId('source', revision.sha256), head), 'scene');
+  const scene = await sourceScene(await readBlob(storage, diagramId, blobId('source', revision.sha256), head), 'scene');
   return scene ?? invalid();
 }
 
@@ -408,6 +408,19 @@ function pendingManifest(scene: Scene): DiagramManifest {
   );
 }
 
+function pendingBytes(scene: Scene) {
+  const bytes = new TextEncoder().encode(JSON.stringify(pendingManifest(scene)));
+  if (bytes.length > MAX_SCENE_BYTES) return tooLarge();
+  return bytes;
+}
+
+/** Avoid geometry work on each small edit. Each entry has a bounded ASCII id and four JSON numbers. */
+export function checkRoomManifestSize(scene: Scene) {
+  let bound = 64;
+  for (const page of scene.pages) bound += 1024 + 6 * page.name.length + 320 * page.elements.length;
+  if (bound > MAX_SCENE_BYTES) pendingBytes(scene);
+}
+
 /** The browser renders PNGs later, against the exact stored scene and its geometry. */
 export async function storePendingScene(
   db: D1Database,
@@ -418,11 +431,12 @@ export async function storePendingScene(
   checkpoint?: { bytes: Uint8Array; source: string }
 ): Promise<Snapshot> {
   const bytes = checkpoint?.bytes ?? new TextEncoder().encode(JSON.stringify(scene));
+  if (bytes.length > MAX_SCENE_BYTES) return tooLarge();
   const source = checkpoint?.source ?? blobId('source', await sha256(bytes));
   const attachments = sceneAssets(scene);
   await validateGrants(db, id, actor, attachments, !!checkpoint);
   await checkAssets(storage, id, attachments);
-  const data = new TextEncoder().encode(JSON.stringify(pendingManifest(scene)));
+  const data = pendingBytes(scene);
   const manifest = blobId('manifest', await sha256(data));
   await Promise.all([storeBlob(storage, id, source, bytes), storeBlob(storage, id, manifest, data)]);
   return { source, manifest, attachments, pending: true };

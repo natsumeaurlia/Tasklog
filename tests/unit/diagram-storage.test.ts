@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { crc32, deflateSync } from 'node:zlib';
+import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { sqliteAsD1 } from '../../scripts/lib/sqlite-d1.ts';
 import { refreshDiagramMentions } from '../../server/diagrams/mentions.ts';
@@ -16,6 +16,7 @@ import type { Scene } from '../../spec/diagrams/scene.ts';
 import { diagramTemplates, templateFields } from '../../spec/diagrams/templates.ts';
 import { diagramAccess, roomAccess, ownsDiagramSpace } from '../../server/diagrams/access.ts';
 import {
+  checkRoomManifestSize,
   commitRoomCheckpoint,
   editableDiagram,
   getRevision,
@@ -1078,10 +1079,39 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     await assert.rejects(commitRoomCheckpoint(f.db, f.storage, { ...checkpoint, requestId: crypto.randomUUID() }));
   });
 
+  test('rejects an invalid draw.io page or envelope before storing a source', async () => {
+    const f = await fixture();
+    const { id } = await f.create({ personal: true, title: '検証', format: 'drawio' });
+    for (const xml of [
+      '<mxfile></mxfile>',
+      '<mxfile><diagram>encoded</diagram></mxfile>',
+      '<mxGraphModel><root/></orphan></mxGraphModel>',
+      '<mxGraphModel><not-root/></mxGraphModel>',
+    ]) {
+      expect((await f.post(`${root}/${id}/blobs?purpose=source&sha256=${await sha256(xml)}`, encode(xml))).status).toBe(422);
+    }
+    expect(f.bucket.objects.size).toBe(0);
+  });
+
+  test('rejects a room operation if just the derived display data would exceed the object limit', () => {
+    const pages = Array.from({ length: 100 }, (_, i) => ({ id: 'p_' + i, name: 'x'.repeat(167700), elements: [] }));
+    const large: Scene = { schema: 1, pages };
+    expect(encode(large).length).toBeLessThan(16 * 1024 * 1024);
+    assert.throws(() => checkRoomManifestSize(large), { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+    pages.pop();
+    checkRoomManifestSize(large);
+  });
+
   test('non-scene originals round-trip byte for byte without a renderer or a room', async () => {
     const f = await fixture();
     for (const [format, source] of [
-      ['drawio', '<mxfile><diagram name="図">encoded</diagram></mxfile>'],
+      ['drawio', '<mxfile><diagram name="図"><mxGraphModel><root><mxCell id="0"/></root></mxGraphModel></diagram></mxfile>'],
+      [
+        'drawio',
+        '<mxfile><diagram>' +
+          deflateRawSync(encodeURIComponent('<mxGraphModel><root/></mxGraphModel>')).toString('base64') +
+          '</diagram></mxfile>',
+      ],
       ['mermaid', 'graph TD\nA-->B'],
     ]) {
       const { id } = await f.create({ personal: true, title: '取り込み', format });
