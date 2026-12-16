@@ -1,15 +1,16 @@
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { relative, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { VERSION } from '../spec/version.ts';
-import { isPatch } from '../spec/build.ts';
+import { isUpgrade } from '../spec/build.ts';
 import { MAX_RELEASE_BYTES, type Installer, type Bundle, type Release } from '../updater/types.ts';
 
 const {
   TAG,
   GITHUB_SHA: commit,
   TASKLOG_RELEASE_BUILD_ID: buildId,
-  TASKLOG_PATCH_RANGE: range,
+  TASKLOG_UPDATE_RANGE: range,
   TASKLOG_UPDATE_SIGNING_KEY: key,
 } = process.env;
 const pkg = JSON.parse(readFileSync('cli/package.json', 'utf8'));
@@ -32,9 +33,29 @@ for (const name of names)
     .update(read('migrations/' + name))
     .update('\0');
 const migrations = hash.digest('hex');
+// A D1 binding runs one statement per call, so SQLite marks where each one ends.
+const scratch = new DatabaseSync(':memory:');
+function statements(sql: string) {
+  const found: string[] = [];
+  for (;;) {
+    let next;
+    try {
+      next = scratch.prepare(sql);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ERR_INVALID_ARG_VALUE') return found;
+      throw err;
+    }
+    const text = next.sourceSQL;
+    if (!sql.startsWith(text)) throw new Error('Unsupported migration text');
+    next.run();
+    found.push(text.trim());
+    sql = sql.slice(text.length);
+  }
+}
 const bundle: Bundle = {
   modules: {},
   assets: {},
+  migrations: Object.fromEntries(names.map((name) => [name, statements(read('migrations/' + name).toString())])),
   compatibility_date: config.compatibility_date,
   compatibility_flags: config.compatibility_flags,
   routing: { run_worker_first: config.assets.run_worker_first, not_found_handling: config.assets.not_found_handling },
@@ -90,9 +111,10 @@ if (key) {
     commit,
     buildId,
     migrations,
+    names,
     model,
     integrity,
-    from: from && range === from + '..' + VERSION && isPatch(from, VERSION) ? from : null,
+    from: from && range === from + '..' + VERSION && isUpgrade(from, VERSION) ? from : null,
   };
   const payload = JSON.stringify(release);
   const signature = sign(null, Buffer.from(payload), signingKey).toString('base64');

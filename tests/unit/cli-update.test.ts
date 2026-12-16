@@ -65,13 +65,13 @@ const bindings = [
   { name: 'CUSTOM', type: 'secret_text' },
 ];
 const file = html(after);
-const archive = JSON.stringify({
+const bundle = {
   modules: { 'index.js': after.buildId },
   assets: { '/index.html': { type: 'text/html', data: btoa(file), hash: 'hash', size: file.length } },
   compatibility_date: '2026-03-27',
   compatibility_flags: ['nodejs_compat'],
   routing: { run_worker_first: ['/**'], not_found_handling: 'single-page-application' },
-});
+};
 const answer = (result: unknown) => Response.json({ success: true, result });
 const noop = async () => {};
 type Failure =
@@ -97,6 +97,10 @@ type Failure =
   | 'health'
   | 'timeout'
   | 'manual'
+  | 'renamed'
+  | 'minor'
+  | 'minorBadSql'
+  | 'minorHealth'
   | 'changed'
   | 'missingAssets'
   | 'restore'
@@ -111,11 +115,21 @@ async function fixture(failure?: Failure) {
   sqlite.prepare("INSERT INTO update_install(id,runner_id,worker_version,build_id) VALUES(1,'updater','original',?)").run(before.buildId);
   sqlite.exec("CREATE TABLE d1_migrations(name TEXT); INSERT INTO d1_migrations VALUES('one.sql')");
   if (failure === 'db') sqlite.exec("INSERT INTO d1_migrations VALUES ('two.sql')");
+  const migrating = !!failure?.startsWith('minor');
+  const next = migrating ? { ...after, version: '3.10.0' } : after;
+  const archive = JSON.stringify({
+    ...bundle,
+    migrations: {
+      'one.sql': ['SELECT * FROM an_applied_migration_never_runs_again'],
+      'two.sql': ['CREATE TABLE two(id INTEGER)', `INSERT INTO ${failure === 'minorBadSql' ? 'missing' : 'two'} VALUES (1)`],
+    },
+  });
   const payload = JSON.stringify({
     format: 1,
-    ...after,
+    ...next,
     commit: 'a'.repeat(40),
     migrations: 'sql',
+    names: failure === 'renamed' ? ['two.sql'] : migrating ? ['one.sql', 'two.sql'] : ['one.sql'],
     model: 'model',
     from: failure === 'manual' ? null : before.version,
     integrity: await digest(new TextEncoder().encode(archive)),
@@ -154,6 +168,7 @@ async function fixture(failure?: Failure) {
           const { versions } = parseJsonText(options.body);
           assert.equal(versions[0].percentage, 100);
           current = versions[0].version_id;
+          if (migrating && current === 'uploaded') assert.equal(sqlite.prepare('SELECT count(*) AS n FROM two').get()!.n, 1);
           switches.push(current);
           if (failure === 'postTimeout') throw new Error('timeout');
           return answer({ id: 'deployment' });
@@ -198,38 +213,39 @@ async function fixture(failure?: Failure) {
       return Response.json({
         versions: {
           '4.0.0': {},
-          '3.1.10': {},
+          [next.version]: {},
           '3.1.11-rc.1': {},
+          ...(migrating && { '3.9.12': {} }),
           ...(failure === 'patches' && { '3.1.11': {}, '3.1.12': {}, '3.1.2': {} }),
         },
       });
     if (url.endsWith('/v3.1.12/update.json')) return new Response(null, { status: 404 });
-    if (url.endsWith('/v3.1.11/update.json') || url.endsWith('/v3.1.2/update.json')) {
-      const version = url.endsWith('/v3.1.2/update.json') ? '3.1.2' : '3.1.11';
-      const next = JSON.stringify({
+    const [, version] = /\/v(3\.1\.11|3\.1\.2|3\.9\.12)\/update\.json$/.exec(url) ?? [];
+    if (version) {
+      const other = JSON.stringify({
         ...JSON.parse(payload),
         version,
-        from: approved || version === '3.1.2' ? before.version : after.version,
+        from: approved || version !== '3.1.11' ? before.version : after.version,
       });
-      return Response.json({ payload: next, signature: sign(null, Buffer.from(next), privateKey).toString('base64') });
+      return Response.json({ payload: other, signature: sign(null, Buffer.from(other), privateKey).toString('base64') });
     }
-    if (url.endsWith('/v3.1.10/update.json')) {
+    if (url.endsWith(`/v${next.version}/update.json`)) {
       if (failure === 'unsigned' || (approved && failure === 'withdrawn')) return new Response(null, { status: 404 });
       if (failure === 'outage') return new Response(null, { status: 503 });
       return Response.json({ payload: failure === 'proof' ? payload + ' ' : payload, signature });
     }
-    if (url.endsWith('/v3.1.10/tasklog-worker.json')) return new Response(failure === 'download' ? 'bad' : archive);
+    if (url.endsWith(`/v${next.version}/tasklog-worker.json`)) return new Response(failure === 'download' ? 'bad' : archive);
     assert.ok(url.startsWith(origin + '/'));
-    const build = current === 'uploaded' ? after : before;
-    if (build === after && failure === 'timeout') throw new Error('timeout');
-    const proof = { [DEPLOYMENT_HEADER]: await deploymentHash(failure === 'wrongOrigin' && build === after ? 'different' : current) };
-    if ((build === after && failure === 'health') || (switches.length > 0 && failure === 'restore'))
+    const build = current === 'uploaded' ? next : before;
+    if (build === next && failure === 'timeout') throw new Error('timeout');
+    const proof = { [DEPLOYMENT_HEADER]: await deploymentHash(failure === 'wrongOrigin' && build === next ? 'different' : current) };
+    if ((build === next && (failure === 'health' || failure === 'minorHealth')) || (switches.length > 0 && failure === 'restore'))
       return new Response(null, { status: 500, headers: proof });
     if (url.endsWith('/api/bootstrap')) return new Response('IP_NOT_ALLOWED', { status: 403 });
     if (url.endsWith('/api/health')) return Response.json({ service: 'tasklog', status: 'ok', build }, { headers: proof });
     assert.equal(new Headers(options?.headers).get(DEPLOYMENT_HEADER), '1');
     const script = url.endsWith('index.js');
-    if (build === after && failure === (script ? 'wrongScript' : 'wrongPage')) proof[DEPLOYMENT_HEADER] = await deploymentHash('other');
+    if (build === next && failure === (script ? 'wrongScript' : 'wrongPage')) proof[DEPLOYMENT_HEADER] = await deploymentHash('other');
     if (script) return new Response(build.buildId, { headers: { ...proof, 'Content-Type': 'application/javascript' } });
     return new Response(html(build), { headers: proof });
   }) as typeof fetch;
@@ -237,7 +253,7 @@ async function fixture(failure?: Failure) {
     const {
       data: { candidate },
     } = await app.request('/api/org/updates', { headers });
-    assert.equal(candidate.version, after.version);
+    assert.equal(candidate.version, next.version);
     const result = await app.request('/api/org/updates/apply', { method: 'POST', headers, body: { candidateId: candidate.id } });
     assert.equal(result.status, 202);
     approved = true;
@@ -255,6 +271,11 @@ async function fixture(failure?: Failure) {
     uploads: () => uploads,
     run: () => tick(runner, noop),
     installed: () => sqlite.prepare('SELECT * FROM update_install').get()!,
+    migrations: () =>
+      sqlite
+        .prepare('SELECT name FROM d1_migrations')
+        .all()
+        .map((row) => row.name),
     job: () => sqlite.prepare('SELECT * FROM update_jobs').get()!,
   };
 }
@@ -290,6 +311,27 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.job().status, 'done');
     assert.deepEqual(f.switches, ['uploaded']);
   });
+  it('offers the newest release of the same major, migrates before taking traffic and keeps the migration on a restore', async () => {
+    for (const failure of ['minor', 'minorHealth'] as const) {
+      const f = await fixture(failure);
+      await f.run();
+      await f.approve();
+      await f.run();
+      assert.equal(f.job().status, failure === 'minor' ? 'done' : 'restored');
+      assert.deepEqual(f.switches, failure === 'minor' ? ['uploaded'] : ['uploaded', 'original']);
+      assert.deepEqual(f.migrations(), ['one.sql', 'two.sql']);
+    }
+  });
+  it('holds without taking traffic when a migration fails and leaves that file unapplied', async () => {
+    const f = await fixture('minorBadSql');
+    await f.run();
+    await f.approve();
+    await assert.rejects(f.run(), /missing/);
+    assert.deepEqual([f.job().status, f.job().reason], ['unknown', 'migrate']);
+    assert.deepEqual(f.switches, []);
+    assert.deepEqual(f.migrations(), ['one.sql']);
+    assert.equal(f.sqlite.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='two'").get()!.n, 0);
+  });
   it('uploads raw bytes for single-file sessions and passes the completion token to the version', async () => {
     const f = await fixture('single');
     await f.run();
@@ -298,9 +340,9 @@ describe('Cloudflare update Worker', () => {
     assert.equal(f.job().status, 'done');
   });
   it('rejects a bad signature, changed content, incompatible resources, split traffic or migrations', async () => {
-    for (const failure of ['proof', 'download', 'db', 'drift', 'split', 'outage', 'manual', 'unsigned'] as const) {
+    for (const failure of ['proof', 'download', 'db', 'drift', 'split', 'outage', 'manual', 'unsigned', 'renamed'] as const) {
       const f = await fixture(failure);
-      const manual = failure === 'manual' || failure === 'unsigned';
+      const manual = failure === 'manual' || failure === 'unsigned' || failure === 'renamed';
       if (manual) await f.run();
       else await assert.rejects(f.run());
       assert.equal(f.installed().candidate_id, null);

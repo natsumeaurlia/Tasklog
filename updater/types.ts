@@ -15,12 +15,14 @@ export interface Release {
   commit: string;
   from: string | null;
   migrations: string;
+  names: string[];
   integrity: string;
   model: string;
 }
 export interface Bundle {
   modules: Record<string, string>;
   assets: Record<string, { hash: string; size: number; type: string; data: string }>;
+  migrations: Record<string, string[]>;
   compatibility_date: string;
   compatibility_flags: string[];
   routing: { run_worker_first: string[]; not_found_handling: string };

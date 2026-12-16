@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, getTableColumns, notExists, or, sql } from 'drizzle-orm';
-import { BUILD, isPatch } from '../spec/build.ts';
+import { BUILD, isUpgrade } from '../spec/build.ts';
 import { recordAuditLog } from './audit.ts';
 import { requestSession } from './auth.ts';
 import type { ApiContext } from './context.ts';
@@ -74,7 +74,7 @@ export async function updates(ctx: ApiContext, action: 'status' | 'notice' | 'ap
     row.target_build &&
     row.integrity &&
     row.target_version &&
-    isPatch(BUILD.version, row.target_version)
+    isUpgrade(BUILD.version, row.target_version)
       ? { id: row.candidate_id, version: row.target_version, seen: !!row.seen }
       : null;
   if (action === 'status')

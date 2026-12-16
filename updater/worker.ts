@@ -6,7 +6,7 @@ import { authorized, available, fresh, now, running, runningJob } from '../serve
 import type { BUILD } from '../spec/build.ts';
 import { cloudflare } from './cloudflare.ts';
 import { DEPLOYMENT_HEADER, deploymentHash, digest } from '../spec/deployment.ts';
-import { downloadBundle, findPatch, manifest } from './releases.ts';
+import { downloadBundle, findUpdate, manifest } from './releases.ts';
 import type { UpdaterEnv, Release } from './types.ts';
 
 type Job = typeof jobs.$inferSelect;
@@ -218,9 +218,9 @@ export async function tick(
     const live = await liveBuild(origin, source.worker_version);
     if (!live || source.build_id !== live.buildId) throw new Error('稼働版が一致しません');
     const before = live.version === installer.version ? installer : await manifest(installer, live.version);
-    if (before.buildId !== live.buildId || before.migrations !== installer.migrations || before.model !== installer.model)
-      throw new Error('公式ビルドと一致しません');
-    const release = await findPatch(installer, live.version, job?.target_version);
+    if (before.buildId !== live.buildId || before.model !== installer.model) throw new Error('公式ビルドと一致しません');
+    const { names } = before;
+    const release = await findUpdate(installer, live.version, names, job?.target_version);
     if (!release || release === 'manual') {
       if (job) throw new Error('手動更新が必要です');
       await record(target, source, release);
@@ -234,7 +234,6 @@ export async function tick(
         job.source_build !== source.build_id)
     )
       throw new Error('更新候補が一致しません');
-    const { names } = installer;
     await worker.check(source.worker_version);
     await checkMigrations(target, names);
     if (!(await healthy(origin, source.worker_version, before))) throw new Error('配備先の動作を確認できません');
@@ -255,15 +254,21 @@ export async function tick(
       .returning({ id: jobs.id });
     if (!ready.length) throw new Error('切り替えできません');
     switching = true;
+    reason = 'migrate';
+    for (const name of release.names.filter((name) => !names.includes(name)))
+      await DB.batch([
+        ...bundle.migrations[name].map((statement) => DB.prepare(statement)),
+        DB.prepare('INSERT INTO d1_migrations (name) VALUES (?)').bind(name),
+      ]);
     reason = 'verify';
     await worker.switchTo(uploaded);
     await finish('verifying');
     if (await verify(sleep, worker, origin, uploaded, release)) {
-      await checkMigrations(target, names);
+      await checkMigrations(target, release.names);
       await finish('done');
       return;
     }
-    await checkMigrations(target, names);
+    await checkMigrations(target, release.names);
     await worker.check(uploaded);
     await worker.switchTo(source.worker_version);
     if (!(await verify(sleep, worker, origin, source.worker_version, before))) throw new Error('復旧を確認できません');

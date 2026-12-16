@@ -4,7 +4,7 @@ import * as bootstrap from '../../routes/api/bootstrap.ts';
 import * as status from '../../routes/api/org/updates/index.ts';
 import * as notice from '../../routes/api/org/updates/notice.ts';
 import * as apply from '../../routes/api/org/updates/apply.ts';
-import { BUILD, isPatch } from '../../spec/build.ts';
+import { BUILD, isUpgrade } from '../../spec/build.ts';
 import { issueApiKey } from '../helpers/memory-db.ts';
 import { seededEnv, sessionCookieFor, userIdOf } from '../helpers/org.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
@@ -42,9 +42,10 @@ describe('operator updates', () => {
     Object.assign(BUILD, originalBuild);
     globalThis.fetch = originalFetch;
   });
-  it('only allows newer stable patches in the same minor series', () => {
-    for (const target of ['3.1.2', '3.1.10']) assert.ok(isPatch('3.1.1', target));
-    for (const target of ['3.1.1', '3.1.0', '3.2.1', '4.1.1', '3.1.2-rc.1', '3.1.02', '3.1.2+x']) assert.ok(!isPatch('3.1.1', target));
+  it('only allows newer stable releases in the same major series', () => {
+    for (const target of ['3.1.2', '3.1.10', '3.2.0', '3.10.0']) assert.ok(isUpgrade('3.1.1', target));
+    for (const target of ['3.1.1', '3.1.0', '3.0.9', '4.1.1', '3.1.2-rc.1', '3.1.02', '3.1.2+x']) assert.ok(!isUpgrade('3.1.1', target));
+    assert.ok(isUpgrade('3.9.12', '3.10.0') && !isUpgrade('3.10.0', '3.9.12'));
   });
   it('requires a configured official build, an allowed admin, and a real browser session', async () => {
     const { sqlite, app, headers, second, user, post } = await fixture();
@@ -94,7 +95,7 @@ describe('operator updates', () => {
     const { post, headers, sqlite } = await fixture();
     assert.equal((await post('apply', headers, { ...body, url: 'https://example.test' })).status, 400);
     assert.equal((await post('apply', headers, { candidateId: 'unlisted' })).status, 409);
-    for (const condition of ["target_version='3.2.0'", "target_version='3.1.1',build_id='other'", "build_id='source',checked_at=0"]) {
+    for (const condition of ["target_version='4.0.0'", "target_version='3.1.1',build_id='other'", "build_id='source',checked_at=0"]) {
       sqlite.exec('UPDATE update_install SET ' + condition);
       assert.equal((await post('apply')).status, 409);
     }

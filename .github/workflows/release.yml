@@ -60,7 +60,7 @@ jobs:
       - name: Sign the optional Worker update
         if: vars.NPM_PUBLISH == 'true'
         env:
-          TASKLOG_PATCH_RANGE: ${{ vars.TASKLOG_PATCH_RANGE }}
+          TASKLOG_UPDATE_RANGE: ${{ vars.TASKLOG_UPDATE_RANGE }}
           TASKLOG_UPDATE_SIGNING_KEY: ${{ secrets.TASKLOG_UPDATE_SIGNING_KEY }}
         run: node scripts/update-manifest.ts
       - name: Pack and verify the CLI
