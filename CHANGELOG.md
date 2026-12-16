@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.4.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.3...v3.4.0) (2026-12-16)
+
+
+### Features
+
+* **notifications:** ベルからスワイプで通知を確認し自分の仕事にピン留めできるようにする ([#248](https://github.com/natsumeaurlia/Tasklog/issues/248)) ([707ff6f](https://github.com/natsumeaurlia/Tasklog/commit/707ff6ffc4a53e4753fa249740844c9c4328013e))
+
+
+### Bug Fixes
+
+* **diagrams:** 挿入時に図をプレビューし保存後の表示と揃える ([#249](https://github.com/natsumeaurlia/Tasklog/issues/249)) ([23f6db1](https://github.com/natsumeaurlia/Tasklog/commit/23f6db14a9f203002e7daa89bce9faff5a533e39))
+
 ## [3.3.3](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.2...v3.3.3) (2026-12-16)
 
 
