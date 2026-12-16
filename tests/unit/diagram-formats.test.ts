@@ -55,6 +55,47 @@ describe('Diagram file exchange', () => {
     assert.deepEqual(result.source, input);
   });
 
+  it('keeps a rounded rectangle and six filled triangles without reporting any lost decoration', async () => {
+    const cells =
+      rect.replace('vertex="1"', 'vertex="1" style="rounded=1;"') +
+      Array.from(
+        { length: 6 },
+        (_, i) => `<mxCell id="l${i}" parent="1" edge="1" source="a" style="edgeStyle=orthogonalEdgeStyle;rounded=0;endArrow=block;">
+        <mxGeometry><mxPoint as="targetPoint" x="260" y="${i * 60}"/></mxGeometry></mxCell>`
+      ).join('');
+    const result = await read(model(cells));
+    assert.deepEqual(result.warnings, []);
+    assert.equal(result.manifest.counts.warnings, 0);
+    const [box, ...edges] = JSON.parse(await exportScene(result.scene).text()).pages[0].elements;
+    assert.equal(box.style.cornerRadius, 7.2);
+    assert.equal(edges.length, 6);
+    for (const edge of edges) assert.deepEqual(edge.style, { endArrow: 'block' });
+  });
+
+  it('converts absolute, relative and clamped arcs, rounded bends and independent hollow and absent endpoints', async () => {
+    const boxes = ['arcSize=25', 'absoluteArcSize=1;arcSize=18', 'arcSize=100'].map((arc, i) =>
+      rect.replace('id="a"', `id="r${i}" style="rounded=1;${arc}"`)
+    );
+    const styles = [
+      'rounded=1;edgeStyle=orthogonalEdgeStyle;startArrow=diamondThin;startFill=0;endArrow=classic;endFill=0',
+      'startArrow=oval;endArrow=none',
+      'startArrow=none;endArrow=openThin',
+      'endArrow=custom;rounded=1;arcSize=bad',
+    ];
+    const links = styles.map((style, i) => `<mxCell id="l${i}" parent="1" edge="1" source="r0" target="r1" style="${style}"/>`);
+    const { scene, warnings } = await read(model([...boxes, ...links].join('')));
+    const [a, b, c, bent, plain, thin, unsupported] = scene.pages[0].elements;
+    assert.deepEqual([a.style.cornerRadius, b.style.cornerRadius, c.style.cornerRadius], [12, 9, 24]);
+    assert.deepEqual(bent.style, { cornerRadius: 10, startArrow: 'diamondThin', startFill: false, endArrow: 'classic', endFill: false });
+    assert.deepEqual(plain.style, { startArrow: 'oval', endArrow: 'none' });
+    assert.deepEqual(thin.style, { startArrow: 'none', endArrow: 'openThin' });
+    assert.deepEqual(unsupported.style, {});
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].cellId, 'l3');
+    assert.match(warnings[0].reason, /arcSize/);
+    assert.match(warnings[0].reason, /endArrow/);
+  });
+
   it('warns before making a transparent shape visible and skips hidden edge labels', async () => {
     const result = await read(
       model(

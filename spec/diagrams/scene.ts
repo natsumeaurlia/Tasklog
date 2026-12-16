@@ -17,7 +17,26 @@ export const portSchema = v.picklist(['top', 'right', 'bottom', 'left']);
 export const endSchema = v.union([v.strictObject({ id: elementIdSchema, port: portSchema }), v.strictObject({ point: pointSchema })]);
 
 const color = v.pipe(v.string(), v.regex(/^(?:transparent|#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8}))$/i));
+export const arrowheads = [
+  'none',
+  'open',
+  'block',
+  'classic',
+  'diamond',
+  'oval',
+  'openThin',
+  'blockThin',
+  'classicThin',
+  'diamondThin',
+] as const;
+export type Arrowhead = (typeof arrowheads)[number];
+const arrow = v.picklist(arrowheads);
 export const styleSchema = v.strictObject({
+  cornerRadius: v.optional(v.pipe(v.number(), v.finite(), v.minValue(0), v.maxValue(MAX_COORDINATE))),
+  startArrow: v.optional(arrow),
+  endArrow: v.optional(arrow),
+  startFill: v.optional(v.boolean()),
+  endFill: v.optional(v.boolean()),
   fill: v.optional(color),
   stroke: v.optional(color),
   width: v.optional(v.pipe(v.number(), v.finite(), v.minValue(0), v.maxValue(1024))),
@@ -86,6 +105,11 @@ export type { AnchorTarget } from './anchor.ts';
 export type { EditCommand } from './commands.ts';
 
 export const DEFAULT_STYLE: Readonly<Required<Style>> = Object.freeze({
+  cornerRadius: 0,
+  startArrow: 'none',
+  endArrow: 'open',
+  startFill: true,
+  endFill: true,
   fill: 'transparent',
   stroke: '#334155',
   width: 2,

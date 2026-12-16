@@ -1,4 +1,4 @@
-import type { Shape, Style } from '../../../spec/diagrams/scene.ts';
+import { arrowheads, MAX_COORDINATE, type Box, type Shape, type Style } from '../../../spec/diagrams/scene.ts';
 import { decodeBase64, plainLabel } from '../../../spec/diagrams/drawio-xml.ts';
 import type { ImportedAsset } from './types.ts';
 
@@ -46,7 +46,43 @@ export function vertexKind(style: Map<string, string>, warn: Warn): VertexKind {
   }
 }
 
-export function cellStyle(style: Map<string, string>, warn: Warn) {
+function corners(style: Map<string, string>, box: Box | undefined, omitted: string[]) {
+  const rounded = style.get('rounded');
+  if (!rounded || rounded === '0') return;
+  const shape = style.get('shape') ?? 'rect';
+  if (rounded !== '1' || (box && !['rect', 'rectangle', 'diamond', 'rhombus'].includes(shape))) {
+    omitted.push('rounded');
+    return;
+  }
+  // A relative arc is a percentage of the shorter side. Absolute arcs and bends use a diameter.
+  const absolute = !box || style.get('absoluteArcSize') === '1';
+  const size = Number(style.get('arcSize') ?? (absolute ? 20 : 15));
+  if (!Number.isFinite(size) || size < 0 || size > MAX_COORDINATE) {
+    omitted.push('arcSize');
+    return;
+  }
+  if (!box) return size / 2;
+  const side = Math.min(box[2], box[3]);
+  return Math.min(side / 2, absolute ? size / 2 : (side * size) / 100);
+}
+
+function arrows(style: Map<string, string>, result: Style, omitted: string[]) {
+  for (const end of ['start', 'end'] as const) {
+    const key = `${end}Arrow` as const;
+    const value = style.get(key);
+    if (!value) continue;
+    const arrow = arrowheads.find((item) => item === value);
+    if (!arrow) {
+      omitted.push(key);
+      continue;
+    }
+    result[key] = arrow;
+    const fill = `${end}Fill` as const;
+    if (style.get(fill) === '0') result[fill] = false;
+  }
+}
+
+export function cellStyle(style: Map<string, string>, warn: Warn, box?: Box) {
   const result: Style = {};
   for (const [key, property] of [
     ['fillColor', 'fill'],
@@ -70,19 +106,12 @@ export function cellStyle(style: Map<string, string>, warn: Warn) {
   const align = style.get('align');
   if (align === 'left' || align === 'right' || align === 'center')
     result.align = align === 'left' ? 'start' : align === 'right' ? 'end' : 'center';
-  const omitted = [
-    'rounded',
-    'shadow',
-    'dashed',
-    'gradientColor',
-    'fontStyle',
-    'fontColor',
-    'fontFamily',
-    'opacity',
-    'startArrow',
-    'endArrow',
-    'sketch',
-  ].filter((key) => style.has(key) && style.get(key) !== (key === 'opacity' ? '100' : '0'));
+  const omitted = ['shadow', 'dashed', 'gradientColor', 'fontStyle', 'fontColor', 'fontFamily', 'opacity', 'sketch'].filter(
+    (key) => style.has(key) && style.get(key) !== (key === 'opacity' ? '100' : '0')
+  );
+  const radius = corners(style, box, omitted);
+  if (radius) result.cornerRadius = radius;
+  if (!box) arrows(style, result, omitted);
   if (omitted.length) warn('再現できない装飾: ' + omitted.join(', '));
   return result;
 }

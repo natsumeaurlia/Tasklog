@@ -3,6 +3,7 @@ import { angle, linkLabel } from '../../spec/diagrams/geometry.ts';
 import { DEFAULT_STYLE } from '../../spec/diagrams/scene.ts';
 import type { Box, Point, Shape, Style } from '../../spec/diagrams/scene.ts';
 import { center, iconBoxes, PageIndex } from './editor-geometry.ts';
+import { outline, paintConnector } from './connector-paint.ts';
 import { paintIcon, prepareIcons } from './icon-fonts.ts';
 
 export type ImageLoader = (assetId: string) => Promise<Blob>;
@@ -196,17 +197,7 @@ export function paint(ctx: Context, shape: Shape, path?: Point[], image?: ImageB
   if (shape.kind === 'pen') {
     if (style.width) trace(ctx, shape.points);
   } else if (shape.kind === 'connector') {
-    if (style.width && path?.length) {
-      trace(ctx, path);
-      const tail = path[path.length - 1];
-      const prev = path.at(-2);
-      if (prev) {
-        const angle = Math.atan2(tail[1] - prev[1], tail[0] - prev[0]);
-        const radius = Math.min(10, 5 + style.width);
-        const wing = (a: number): Point => [tail[0] - radius * Math.cos(a), tail[1] - radius * Math.sin(a)];
-        trace(ctx, [wing(angle - 0.48), tail, wing(angle + 0.48)]);
-      }
-    }
+    if (style.width && path?.length) paintConnector(ctx, path, style, shape.route === 'curve');
     if (shape.text && showText && path) {
       const box = linkLabel(shape, path);
       ctx.fillStyle = style.fill === 'transparent' ? '#ffffff' : style.fill;
@@ -239,11 +230,21 @@ export function paint(ctx: Context, shape: Shape, path?: Point[], image?: ImageB
             ctx.ellipse(cx, cy, w / 2, h / 2, 0, 0, Math.PI * 2);
             break;
           case 'diamond':
-            ctx.moveTo(cx, y);
-            ctx.lineTo(x + w, cy);
-            ctx.lineTo(cx, y + h);
-            ctx.lineTo(x, cy);
-            ctx.closePath();
+            outline(
+              ctx,
+              [
+                [cx, y],
+                [x + w, cy],
+                [cx, y + h],
+                [x, cy],
+              ],
+              style.cornerRadius,
+              true
+            );
+            break;
+          case 'rect':
+            if (style.cornerRadius) ctx.roundRect(x, y, w, h, Math.min(style.cornerRadius, w / 2, h / 2));
+            else ctx.rect(x, y, w, h);
             break;
           case 'frame':
             ctx.setLineDash([8, 4]);

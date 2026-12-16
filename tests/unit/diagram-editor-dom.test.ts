@@ -207,6 +207,42 @@ describe('diagram templates', () => {
 });
 
 describe('diagram editor input', () => {
+  it('edits corner radius and both arrowheads independently with undo and redo', async () => {
+    await withDom((window, _changes, editor) => {
+      const scene = editor.getScene();
+      scene.pages[0].elements[0].style = { cornerRadius: 9, fill: '#abcdef' };
+      scene.pages[0].elements.push({
+        kind: 'connector',
+        id: 'e_2',
+        from: { id: 'e_1', port: 'right' },
+        to: { point: [350, 100] },
+        route: 'orthogonal',
+        via: [],
+        style: { endArrow: 'block', stroke: '#334455' },
+      });
+      editor.applyRemote(scene);
+      function edit(name: string, value: string) {
+        const label = [...window.document.querySelectorAll('.tld-field')].find((el) => el.firstChild?.textContent === name);
+        const control = label?.querySelector('input, select');
+        assert.ok(control instanceof window.HTMLSelectElement || control instanceof window.HTMLInputElement);
+        control.value = value;
+        control.dispatchEvent(new window.Event('change', { bubbles: true }));
+      }
+      edit('角丸の半径', '18');
+      editor.focus({ kind: 'element', pageId: 'p_1', elementId: 'e_2' });
+      edit('始点の矢印', 'diamond');
+      edit('始点の塗り', 'outline');
+      edit('終点の矢印', 'none');
+      const [box, edge] = parseScene(editor.getScene()).pages[0].elements;
+      assert.deepEqual(box.style, { cornerRadius: 18, fill: '#abcdef' });
+      assert.deepEqual(edge.style, { startArrow: 'diamond', startFill: false, endArrow: 'none', stroke: '#334455' });
+      window.document.querySelector('[data-command="undo"]')!.click();
+      assert.equal(editor.getScene().pages[0].elements[1].style?.endArrow, 'block');
+      window.document.querySelector('[data-command="redo"]')!.click();
+      assert.deepEqual(editor.getScene().pages[0].elements[1], edge);
+    });
+  });
+
   it('follows successive remote label edits until the local user starts typing', async () => {
     await withDom(({ document, KeyboardEvent }, changes, editor) => {
       const stage = document.querySelector('.tld-stage')!;

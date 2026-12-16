@@ -302,6 +302,18 @@ export function linkLabel(link: Connector, points: Point[]): Box {
   const lines = (link.text ?? '').split('\n');
   const width = Math.max(4 * font, Math.min(280, lines.reduce((n, l) => Math.max(n, l.length), 0) * font + 12));
   const height = Math.max(24, lines.length * font * 1.3 + 8);
+  // The label's background must not hide an arrowhead on a short run.
+  const gap = 10 + (link.style?.width ?? 2) / 2;
+  const covers = ([px, py]: Point) => Math.abs(px - x) < width / 2 + gap && Math.abs(py - y) < height / 2 + gap;
+  if (points.length > 1 && link.labelAt === undefined) {
+    const first = points[0],
+      last = points[points.length - 1];
+    if (((link.style?.startArrow ?? 'none') !== 'none' && covers(first)) || (link.style?.endArrow !== 'none' && covers(last))) {
+      return Math.abs(last[0] - first[0]) >= Math.abs(last[1] - first[1])
+        ? [x - width / 2, y - height - gap, width, height]
+        : [x + gap, y - height / 2, width, height];
+    }
+  }
   return [x - width / 2, y - height / 2, width, height];
 }
 

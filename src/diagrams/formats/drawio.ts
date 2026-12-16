@@ -79,7 +79,7 @@ function makeVertex(cell: Cell, placement: Placement, cache: Map<string, Importe
   const { origin, ...base } = placement;
   const box = vertexBox(cell, origin, parent);
   const rotation = number(cell.style.get('rotation')) % 360;
-  const props = { ...base, box, id: createId('e'), style: cellStyle(cell.style, cell.warn), ...(rotation ? { rotation } : {}) };
+  const props = { ...base, box, id: createId('e'), style: cellStyle(cell.style, cell.warn, box), ...(rotation ? { rotation } : {}) };
   if (cell.style.has('image') || cell.style.get('shape') === 'image') {
     const asset = readRaster(cell.style.get('image') ?? '', cache);
     if (asset) return { ...props, kind: 'image', assetId: asset.id, alt: cell.label };

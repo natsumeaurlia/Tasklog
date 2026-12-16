@@ -76,12 +76,29 @@ describe('shared scene contract', () => {
     expect(parseScene(JSON.stringify(fixture))).toStrictEqual(fixture);
     expect(v.parse(sceneSchema, fixture)).toStrictEqual(fixture);
     expect(isScene(fixture)).toBe(true);
-    expect(DEFAULT_STYLE).toEqual({ fill: 'transparent', stroke: '#334155', width: 2, fontSize: 16, align: 'center' });
+    expect(DEFAULT_STYLE).toEqual({
+      fill: 'transparent',
+      stroke: '#334155',
+      width: 2,
+      fontSize: 16,
+      align: 'center',
+      cornerRadius: 0,
+      startArrow: 'none',
+      endArrow: 'open',
+      startFill: true,
+      endFill: true,
+    });
     const blank = createBlankScene();
     expect(blank.pages[0].id).toMatch(/^p_[0-9a-f-]{36}$/);
     expect(createBlankScene().pages[0].id).not.toBe(blank.pages[0].id);
     expect(parseScene(blank)).toStrictEqual(blank);
     expect(pageBounds(page)).toEqual([-40, -40, 560, 160]);
+  });
+
+  test('rejects invalid corner radii, arrow shapes and fill flags', () => {
+    for (const style of [{ cornerRadius: -1 }, { cornerRadius: Infinity }, { endArrow: 'unknown' }, { startFill: '1' }, { endFill: 0 }]) {
+      expect(isScene(inputOf(left, right, { ...line, style }))).toBe(false);
+    }
   });
 
   test('future versions are never normalized down to a writable scene', () => {
@@ -250,6 +267,24 @@ describe('geometry, port routing and anchors', () => {
       expect(routeConnector(line, invisible).needsReview).toBe(false);
       expect(measurePage(invisible).needsReview.has(line.id)).toBe(false);
     }
+  });
+
+  test('short connector labels leave room for arrowheads without moving a manually positioned label', () => {
+    const link: Connector = { ...line, text: 'いいえ', style: { endArrow: 'block' } };
+    const horizontal: Point[] = [
+      [0, 0],
+      [70, 0],
+    ];
+    const [, y, , h] = linkLabel(link, horizontal);
+    expect(y + h).toBeLessThan(0);
+    expect(linkLabel({ ...link, labelAt: 0.5 }, horizontal)[1]).toBe(-h / 2);
+    expect(linkLabel({ ...link, style: { endArrow: 'none' } }, horizontal)[1]).toBe(-h / 2);
+    expect(
+      linkLabel({ ...link, style: { startArrow: 'block', endArrow: 'none' } }, [
+        [0, 0],
+        [0, 40],
+      ])[0]
+    ).toBeGreaterThan(0);
   });
 
   test('visible manifests share routed bounds with the editor, including labels and inherited visibility', () => {

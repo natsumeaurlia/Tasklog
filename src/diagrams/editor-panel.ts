@@ -39,7 +39,7 @@ import {
   X,
 } from 'lucide';
 import type { IconNode } from 'lucide';
-import { DEFAULT_STYLE } from '../../spec/diagrams/scene.ts';
+import { arrowheads, type Arrowhead, DEFAULT_STYLE, MAX_COORDINATE } from '../../spec/diagrams/scene.ts';
 import type { Box, Page, Scene, Shape, Style } from '../../spec/diagrams/scene.ts';
 import { labels, shapeName } from './editor-commands.ts';
 import type { PageIndex, Tool } from './editor-geometry.ts';
@@ -190,6 +190,45 @@ function options<T extends string>(label: string, values: [T, string][], current
   return field(label, el);
 }
 
+const arrowNames: Record<Arrowhead, string> = {
+  none: 'なし',
+  open: '開いた矢印',
+  block: '三角',
+  classic: '標準矢印',
+  diamond: 'ひし形',
+  oval: '丸',
+  openThin: '開いた矢印（細）',
+  blockThin: '三角（細）',
+  classicThin: '標準矢印（細）',
+  diamondThin: 'ひし形（細）',
+};
+
+function arrowFields(style: Required<Style>, events: PanelEvents) {
+  const group = node('div', 'tld-fields');
+  const choices = arrowheads.map<[Arrowhead, string]>((key) => [key, arrowNames[key]]);
+  for (const [label, key, fill] of [
+    ['始点', 'startArrow', 'startFill'],
+    ['終点', 'endArrow', 'endFill'],
+  ] as const) {
+    const end = node('div', 'tld-marker');
+    group.append(end);
+    end.append(options(label + 'の矢印', choices, style[key], (value) => events.style({ [key]: value })));
+    if (style[key] === 'none' || style[key].startsWith('open')) continue;
+    end.append(
+      options(
+        label + 'の塗り',
+        [
+          ['solid', '塗りつぶし'],
+          ['outline', '輪郭のみ'],
+        ],
+        style[fill] ? 'solid' : 'outline',
+        (value) => events.style({ [fill]: value === 'solid' })
+      )
+    );
+  }
+  return group;
+}
+
 function colorValue(value: string) {
   if (value === 'transparent') return '#ffffff';
   if (value.length <= 5) return '#' + Array.from(value.slice(1, 4), (c) => c + c).join('');
@@ -216,6 +255,10 @@ function propertyFields(ui: UIState, events: PanelEvents, action: (command: Acti
     }
     position.append(numberField('回転 °', shape.rotation ?? 0, -360, 360, (n) => events.geometry(box, n)));
   }
+  if (single && (shape.kind === 'rect' || shape.kind === 'diamond' || (shape.kind === 'connector' && shape.route !== 'curve'))) {
+    const max = 'box' in shape ? Math.min(shape.box[2], shape.box[3]) / 2 : MAX_COORDINATE;
+    position.append(numberField('角丸の半径', Math.min(style.cornerRadius, max), 0, max, (cornerRadius) => events.style({ cornerRadius })));
+  }
   if (single && shape.kind === 'rect') {
     position.append(action('changeIcon', shape.icon ? 'アイコンを変更' : 'アイコンを付ける'));
     if (shape.icon) position.append(action('removeIcon', 'アイコンを外す'));
@@ -241,6 +284,7 @@ function propertyFields(ui: UIState, events: PanelEvents, action: (command: Acti
         (route) => events.update([{ ...shape, route }])
       )
     );
+    position.append(arrowFields(style, events));
     const remove = action('removeWaypoint', '経由点を削除');
     remove.disabled = !shape.via.length;
     position.append(action('waypoint', '経由点を追加'), remove);
