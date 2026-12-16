@@ -1,4 +1,5 @@
 import '../css/share.css';
+import '../css/issue-layout.css';
 import '../css/drafts-conflict.css';
 import {
   api,
@@ -48,6 +49,7 @@ import {
   resolveIssueAssignees,
   resolveIssueReviewers,
 } from './assignee-ui.ts';
+import { bindCommentReactions, type ResponseSaves } from './comment-reactions.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
 import { mountIssueChecklists } from './issue-checklists.ts';
 
@@ -118,7 +120,8 @@ function isCommentDraftDirty(cur: CommentDraftData, base: CommentDraftData): boo
   );
 }
 
-export async function renderIssueDetail(container: HTMLElement, issueKey: string) {
+export async function renderIssueDetail(container: HTMLElement, issueKey: string, commentId = 0) {
+  if (window.innerWidth <= 820) document.getElementById('project-sidebar')?.classList.add('collapsed');
   const userId = state.user?.id;
   let commentFilter = 'all'; // all | comments_only
   let commentAsc = true;
@@ -135,6 +138,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
   let descDraftSession: DraftSession | null = null;
   let checklistSection: ReturnType<typeof mountIssueChecklists> | undefined;
   let loadSeq = 0;
+  const responseSaves: ResponseSaves = new Map();
 
   function cleanupScroll() {
     if (scrollHandler) {
@@ -160,6 +164,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
 
   async function load() {
     const seq = ++loadSeq;
+    // Only a fetch started after the save can supersede its result.
+    for (const [id, save] of responseSaves) if (!save.pending) responseSaves.delete(id);
     const clVersion = checklistSection?.version ?? 0;
     const isGuest = state.user?.role === 'guest' || state.projectMeta?.project?.my_role === 'guest';
     if (isGuest) commentIsInternal = false;
@@ -379,7 +385,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                 ${avatarHtml(authorLabel, authorColor, 'avatar-lg')}
                 <div>
                   <div class="flex items-center gap-2" style="flex-wrap:wrap;">
-                    <span style="font-weight:700;font-size:13px;color:#222;">${esc(authorLabel)}</span>
+                    <span style="font-weight:700;font-size:13px;color:#222;">${c.via_connector ? 'AI連携 · ' : ''}${esc(authorLabel)}</span>
                     ${isInternal ? `<span class="internal-note-badge">${ICONS.lock} 社内メモ (社内限定)</span>` : ''}
                     ${isClient ? '<span class="client-author-badge">外部クライアント</span>' : ''}
                   </div>
@@ -417,7 +423,8 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
                     .join('')}</div>`
                 : ''
             }
-            ${c.content ? `<div class="md-body" style="margin:8px 0 0 50px;">${renderMarkdown(c.content, { diagrams: true })}</div>` : ''}
+            ${c.content ? `<div class="md-body">${renderMarkdown(c.content, { diagrams: true })}</div>` : ''}
+            ${c.content?.trim() && !isShareLink() ? '<div class="comment-reactions"></div>' : ''}
           </div>
         `;
           })
@@ -586,7 +593,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
         <div id="issue-checklists-host"></div>
 
         <div class="mb-3">
-          <div class="flex items-center gap-2 mb-2">
+          <div class="flex items-center gap-2 mb-2 issue-subtask-actions">
             <button type="button" class="issue-subtasks-toggle" id="toggle-subtasks-btn">
               ${ICONS.subtask}
               <span>親子課題</span>
@@ -612,7 +619,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           </div>
         </div>
 
-        <div class="card">${commentsHtml}</div>
+        <div class="card issue-comments">${commentsHtml}</div>
       </div>
 
       <!-- Sticky Bottom Comment Dock -->
@@ -1417,17 +1424,19 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     };
 
     bindStarButtons(container);
+    if (!isShareLink()) bindCommentReactions(container, i.issue_key, orderedComments, responseSaves);
   }
 
-  const comment = new URLSearchParams(window.location.search).get('comment');
   await load();
-  // Only focus a comment the normal issue response rendered for this viewer.
-  if (container.isConnected && comment && /^[1-9]\d*$/.test(comment)) {
-    const entry = container.querySelector<HTMLElement>(`.comment-item[data-comment-id="${comment}"]`);
-    if (entry) {
-      entry.tabIndex = -1;
-      entry.focus({ preventScroll: true });
-      entry.scrollIntoView({ block: 'center' });
+  if (container.isConnected && Number.isSafeInteger(commentId) && commentId > 0) {
+    const target = container.querySelector<HTMLElement>(
+      `:scope > .issue-detail-container > .issue-comments > .comment-item[data-comment-id="${commentId}"]`
+    );
+    if (target) {
+      target.classList.add('comment-highlight');
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: 'center' });
     }
   }
 }

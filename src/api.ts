@@ -88,6 +88,41 @@ export function forbiddenHtml(message: string): string {
   return `<div class="card"><div class="empty-state">${esc(message)}</div></div>`;
 }
 
+// The bell and inbox share one order. A late response cannot undo a write or a newer applied count.
+let unreadRequest = 0;
+let appliedUnread = 0;
+let unreadSession = 0;
+export const beginUnreadRequest = () => ({ order: ++unreadRequest, session: unreadSession, userId: state.user?.id });
+export const isCurrentUnreadSession = (request: ReturnType<typeof beginUnreadRequest>) =>
+  request.session === unreadSession && request.userId === state.user?.id;
+
+export function resetUnreadNotifications(count: number) {
+  unreadSession++;
+  setUnreadNotifications(count);
+}
+
+export function setUnreadNotifications(count: number, request = beginUnreadRequest()): boolean {
+  if (!isCurrentUnreadSession(request) || request.order < appliedUnread) return false;
+  appliedUnread = request.order;
+  renderUnreadNotifications(count);
+  return true;
+}
+
+function renderUnreadNotifications(count: number) {
+  state.unreadNotifications = Math.max(0, count);
+  const button = document.getElementById('nav-notif-btn');
+  if (!button) return;
+  const badge = button.querySelector<HTMLElement>('.badge-dot');
+  if (!state.unreadNotifications) {
+    badge?.remove();
+    return;
+  }
+  const dot = badge ?? document.createElement('span');
+  dot.className = 'badge-dot';
+  dot.textContent = String(state.unreadNotifications);
+  if (!badge) button.appendChild(dot);
+}
+
 export function toast(message: string, type = 'success'): void {
   const root = document.getElementById('toast-root');
   if (!root) return;

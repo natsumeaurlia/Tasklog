@@ -448,6 +448,9 @@ scenario('A07: guest references, search and previews respect both comment visibi
   expect(await notice()).toBeUndefined();
   expect((await api('/api/auth/me')).unreadNotifications).toBe(unread - 1);
   expect((await api('/api/notifications')).unreadCount).toBe(unread - 1);
+  for (const action of ['read', 'unread']) {
+    await assert.rejects(write('/api/notifications/' + guestNotice.id + '/' + action, {}), { status: 404 });
+  }
   await assert.rejects(write('/api/notifications/' + guestNotice.id + '/snooze', { preset: '1h' }), { status: 404 });
   expect(await activities()).not.toContain(secret);
   expect((await api('/api/search/issues?keyword=' + secret)).issues).toEqual([]);

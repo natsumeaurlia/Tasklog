@@ -100,7 +100,7 @@ export function visibleNotifications(user: AuthUser) {
   const projects = visibleProjects(user, 'n.project_id');
   const note = visibleInternalSql(user, 'n.project_id', '(SELECT cm.is_internal FROM issue_comments cm WHERE cm.id=n.comment_id)');
   return {
-    sql: `n.user_id = ? AND (n.project_id IS NULL OR ${projects.sql}) AND (n.comment_id IS NULL OR ${note.sql})`,
+    sql: `n.user_id = ? AND n.reason != 'reaction' AND (n.project_id IS NULL OR ${projects.sql}) AND (n.comment_id IS NULL OR ${note.sql})`,
     params: [user.id, ...projects.params, ...note.params],
   };
 }

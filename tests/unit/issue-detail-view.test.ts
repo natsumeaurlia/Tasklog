@@ -5,6 +5,7 @@ import { JSDOM } from 'jsdom';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import * as issueRoute from '../../routes/api/issues/[key]/index.ts';
 import type { Env } from '../../server/types.ts';
+import { EMOJI } from '../../spec/comment-reactions.ts';
 import { createMemoryDb, seededApiKey } from '../helpers/memory-db.ts';
 import { createRouteApp } from '../helpers/route-app.ts';
 
@@ -52,7 +53,7 @@ async function onDetailPage(
     Response.json(url === '/api/issues/TASK-1' ? { ...data, issue: { ...data.issue } } : { share: null })) as typeof fetch;
   try {
     const main = window.document.querySelector('main')!;
-    await renderIssueDetail(main, 'TASK-1');
+    await renderIssueDetail(main, 'TASK-1', Number(new URLSearchParams(search).get('comment')));
     await run(main, data.issue);
   } finally {
     globalThis.fetch = fetch;
@@ -216,6 +217,7 @@ describe('the issue detail view', () => {
       addComment,
       async (main) => {
         assert.equal(main.ownerDocument.activeElement?.getAttribute('data-comment-id'), '999');
+        assert.ok(main.ownerDocument.activeElement?.classList.contains('comment-highlight'));
         assert.equal(main.ownerDocument.activeElement?.getAttribute('data-scroll-block'), 'center');
       },
       '?comment=999'
@@ -226,6 +228,101 @@ describe('the issue detail view', () => {
         assert.ok(!main.ownerDocument.activeElement?.hasAttribute('data-comment-id'));
       },
       '?comment=998'
+    );
+  });
+
+  it('binds responses only to generated comment bars and keeps the in-flight choice across sorting', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec(`UPDATE issues SET description = '<div class="comment-reactions">説明</div>' WHERE issue_key = 'TASK-1';
+          INSERT INTO issue_comments (issue_id, content) SELECT id, '<div class="comment-reactions">本文</div>' FROM issues WHERE issue_key = 'TASK-1'`);
+      },
+      async (main) => {
+        const bar = () => main.querySelector('.comment-item > .comment-reactions')!;
+        const original = bar();
+        assert.equal(main.querySelectorAll('.md-body .comment-reactions button').length, 0);
+        const fetch = globalThis.fetch;
+        const held = Promise.withResolvers<Response>();
+        globalThis.fetch = ((url: string, init: RequestInit) => (init.method === 'POST' ? held.promise : fetch(url, init))) as typeof fetch;
+        original.querySelector('button.reaction-add')!.click();
+        original.querySelector('button[aria-label="ありがとう"]')!.click();
+        main.querySelector('button#cm-sort-toggle')!.click();
+        await settle();
+        assert.notEqual(bar(), original);
+        assert.ok(bar().hasAttribute('inert'));
+        held.resolve(Response.json({ ok: true }));
+        await settle();
+        assert.equal(bar().hasAttribute('inert'), false);
+        assert.equal(bar().querySelector('button[aria-pressed="true"]')?.getAttribute('data-emoji'), EMOJI.thanks);
+      }
+    );
+  });
+
+  it('keeps the last saved response when a later choice fails during a delayed reload', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec("INSERT INTO issue_comments (issue_id, content) SELECT id, '確認中のコメント' FROM issues WHERE issue_key = 'TASK-1'");
+      },
+      async (main) => {
+        const bar = () => main.querySelector('.comment-item > .comment-reactions')!;
+        const original = bar();
+        const fetch = globalThis.fetch;
+        const held = Promise.withResolvers<void>();
+        let writes = 0;
+        globalThis.fetch = (async (url: string, init: RequestInit) => {
+          if (init.method === 'POST') {
+            writes++;
+            return writes === 1 ? Response.json({ ok: true }) : Response.json({ error: '保存失敗' }, { status: 503 });
+          }
+          const response = await fetch(url, init);
+          await held.promise;
+          return response;
+        }) as typeof fetch;
+        main.querySelector('button#cm-sort-toggle')!.click();
+        await settle();
+        for (const emoji of [EMOJI.checking, EMOJI.thanks]) {
+          bar().querySelector('button.reaction-add')!.click();
+          bar().querySelector(`.reaction-option[data-emoji="${emoji}"]`)!.click();
+          await settle();
+        }
+        held.resolve();
+        await settle();
+        assert.notEqual(bar(), original);
+        assert.equal(writes, 2);
+        assert.equal(bar().querySelector('.reaction-badge[aria-pressed="true"]')?.getAttribute('data-emoji'), EMOJI.checking);
+      }
+    );
+  });
+
+  it('groups reactions on their comment and can add, change or remove only the viewer’s reaction', async () => {
+    await onDetailPage(
+      (sqlite) => {
+        sqlite.exec("INSERT INTO issue_comments (issue_id, content) SELECT id, '確認お願いします' FROM issues WHERE issue_key = 'TASK-1'");
+        sqlite
+          .prepare(
+            "INSERT INTO comment_reactions (comment_id, user_id, emoji) SELECT last_insert_rowid(), id, ? FROM users WHERE user_id = 'sato'"
+          )
+          .run(EMOJI.checking);
+      },
+      async (main) => {
+        const bar = main.querySelector('.comment-reactions')!;
+        const click = async (selector: string) => {
+          bar.querySelector('button' + selector)!.click();
+          await settle();
+        };
+        const count = () => bar.querySelector('.reaction-badge span:last-child')!.textContent;
+        assert.equal(count(), '1');
+        await click('.reaction-badge');
+        assert.equal(count(), '2');
+        assert.equal(bar.querySelector('.reaction-badge')!.getAttribute('aria-pressed'), 'true');
+        await click('.reaction-add');
+        await click('[aria-label="ありがとう"]');
+        assert.equal(bar.querySelectorAll('.reaction-badge').length, 2);
+        await click('[aria-pressed="true"]');
+        assert.equal(bar.querySelectorAll('.reaction-badge').length, 1);
+        assert.equal(count(), '1');
+        assert.equal(bar.querySelector('.reaction-badge')!.getAttribute('aria-pressed'), 'false');
+      }
     );
   });
 

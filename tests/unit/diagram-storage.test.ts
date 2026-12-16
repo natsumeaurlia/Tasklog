@@ -1247,7 +1247,7 @@ describe('migration and read-only retention', () => {
     try {
       sqlite.exec('PRAGMA foreign_keys=ON');
       const dir = path.join(import.meta.dirname, '../../db/migrations');
-      const file = '0020_diagrams.sql';
+      const file = '0031_diagrams.sql';
       for (const entry of fs
         .readdirSync(dir)
         .filter((name) => name.endsWith('.sql') && name < file)

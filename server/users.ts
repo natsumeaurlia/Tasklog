@@ -36,6 +36,21 @@ export async function deleteUserRow(db: D1Database, userId: number): Promise<voi
   ]);
 }
 
+/** The bell counts active notifications across all projects the caller can open. */
+export function unreadNotificationsStatement(db: D1Database, user: AuthUser): D1PreparedStatement {
+  const scope = visibleNotifications(user);
+  return db
+    .prepare(
+      `SELECT COUNT(*) as cnt
+     FROM notifications n
+     LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
+     WHERE ${scope.sql}
+       AND n.is_read = 0
+       AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
+    )
+    .bind(...scope.params);
+}
+
 /** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 export async function bootstrapResponse({
   request,
@@ -64,18 +79,9 @@ export async function bootstrapResponse({
   let pendingUsers = 0;
   let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
   if (user) {
-    const visible = visibleNotifications(user);
     const cnt = count().as('cnt');
     const pendingItem = user.role === 'admin' && rawBatchItem(env.DB, db.select({ cnt }).from(users).where(eq(users.status, 'pending')));
-    stmts.push(
-      env.DB.prepare(
-        `SELECT COUNT(*) as cnt
-         FROM notifications n
-         LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
-         WHERE ${visible.sql} AND n.is_read = 0
-           AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
-      ).bind(...visible.params)
-    );
+    stmts.push(unreadNotificationsStatement(env.DB, user));
     if (pendingItem) stmts.push(pendingItem.statement);
     batchRes = await env.DB.batch(stmts);
     const nRow = batchRes[3].results[0] as { cnt: number } | undefined;
