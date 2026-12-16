@@ -40,7 +40,8 @@ async function markdown(
     near: (...targets: EmbedElement[]) => void;
     batches: Batch[];
     waiting: Set<EmbedElement>;
-  }) => Promise<void>
+  }) => Promise<void>,
+  preview?: () => Promise<Response>
 ) {
   const { window } = new JSDOM('<body></body>', { url: 'http://localhost:8787/view/TASK-1' });
   const { document, MutationObserver } = window;
@@ -76,6 +77,7 @@ async function markdown(
   }
   const near = (...targets: EmbedElement[]) => notify(targets.map((target) => ({ target, isIntersecting: true })));
   const fetch = (url: string, init: { body: string; signal: AbortSignal }) => {
+    if (preview && url === '/api/diagrams/d_test?rev=2') return preview();
     expect(url).toBe('/api/diagrams/resolve');
     const { items } = JSON.parse(init.body);
     return new Promise<Response>((resolve, reject) => {
@@ -130,6 +132,43 @@ test('ten nearby references share one resolve item; a late subscriber joins it a
     await turn();
     expect(waiting.size).toBe(0);
   });
+});
+
+test('paints a late subscriber while another preview in the same batch is still being generated', async () => {
+  let complete!: (response: Response) => void;
+  let started!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  await markdown(
+    async ({ add, near, batches }) => {
+      const first = add('&anchor=a_1'),
+        pending = add('&anchor=a_2');
+      near(first, pending);
+      await turn();
+      batches[0].finish([
+        { state: 'ok', rev: 3, thumbnail_url: blobUrl('d_test', 3, small) },
+        { state: 'ok', rev: 2, render_preview: true },
+      ]);
+      await waiting;
+      const late = add('&anchor=a_1');
+      near(late);
+      await turn();
+      expect(late.querySelector('img')?.getAttribute('src')).toBe(blobUrl('d_test', 3, small));
+      expect(batches).toHaveLength(1);
+      complete(Response.json({ revision: { rev: 2, preview_pending: false } }));
+      await turn();
+      expect(batches).toHaveLength(2);
+      batches[1].finish([{ state: 'ok', rev: 2, thumbnail_url: blobUrl('d_test', 2, small) }]);
+      await turn();
+      expect(pending.querySelector('img')?.getAttribute('src')).toBe(blobUrl('d_test', 2, small));
+    },
+    () =>
+      new Promise<Response>((resolve) => {
+        complete = resolve;
+        started();
+      })
+  );
 });
 
 test('batches are limited by unique references and aborted only when the final mounted subscriber disappears', async () => {

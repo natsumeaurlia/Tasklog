@@ -59,17 +59,25 @@ export function spacePermission(
 export const CAN_EDIT_DIAGRAM = spacePermission('edit', 'diagrams.space_id');
 export const CAN_EDIT_ROOM = spacePermission('edit', 'diagrams.space_id', 's.user_id');
 
-export const EDITABLE_PROJECTS = `SELECT p.id,p.name FROM projects p JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
+function memberProjects(includeArchived: boolean) {
+  return `SELECT p.id,p.name FROM projects p JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
  LEFT JOIN project_members pm ON pm.user_id=u.id AND pm.project_id=p.id
- WHERE p.importing=0 AND p.archived=0 AND u.role<>'guest' AND (u.role='admin' OR pm.role IN ('admin','member'))`;
+ WHERE p.importing=0 ${includeArchived ? '' : 'AND p.archived=0'} AND u.role<>'guest' AND (u.role='admin' OR pm.role IN ('admin','member'))`;
+}
+export const EDITABLE_PROJECTS = memberProjects(false);
 
 // Bind the current actor twice. A project diagram never reaches outside its project.
 // For personal/team diagrams, check the viewer’s own project membership on every read and write.
-export const DIAGRAM_ISSUE_SCOPE = `SELECT d.id AS diagram_id, d.head, d.epoch, d.title, s.role, p.id AS project_id, p.name AS project_name
+function issueScope(includeArchived: boolean) {
+  return `SELECT d.id AS diagram_id, d.head, d.epoch, d.title, s.role, p.id AS project_id, p.name AS project_name
  FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
  JOIN projects p ON (s.project_id=p.id OR
-   (s.kind IN ('personal','team') AND p.id IN (SELECT id FROM (${EDITABLE_PROJECTS}))))
- WHERE d.archived_at IS NULL AND p.archived=0 AND p.importing=0`;
+   (s.kind IN ('personal','team') AND p.id IN (SELECT id FROM (${memberProjects(includeArchived)}))))
+ WHERE d.archived_at IS NULL ${includeArchived ? '' : 'AND p.archived=0'} AND p.importing=0`;
+}
+export const DIAGRAM_ISSUE_SCOPE = issueScope(false);
+// Previously linked diagrams stay visible in read-only projects.
+export const READABLE_ISSUE_SCOPE = issueScope(true);
 
 export function editable(role: SpaceRole) {
   return role === 'owner' || role === 'editor';

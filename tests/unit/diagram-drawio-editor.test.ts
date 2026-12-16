@@ -152,8 +152,11 @@ describe('external draw.io editing', () => {
       sqlite.exec('UPDATE diagrams SET archived_at=NULL');
       env.DIAGRAMS_MODE = 'off';
       assert.equal((await get(endpoint)).status, 404);
-      for (const path of ['/', base, endpoint])
-        assert.doesNotMatch((await get(path)).headers.get('Content-Security-Policy')!, /diagrams\.net/);
+      for (const path of ['/', base, endpoint]) {
+        const policy = (await get(path)).headers.get('Content-Security-Policy');
+        assert.ok(policy);
+        assert.equal(policy.includes('diagrams.net'), false);
+      }
     }));
 
   it('keeps exact bytes in file mode, preserves only matching IDs and never advances a partial or duplicated save', () =>

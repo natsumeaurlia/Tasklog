@@ -31,6 +31,9 @@ test('offline icon names resolve uniquely across the four bundled fonts, includi
   expect(architectureIcon('Amazon CloudFront')?.key).toBe('mdi:earth');
   expect(architectureIcon('Google Cloud')?.key).toBe('simple:googlecloud');
   expect(architectureIcon('Docker Container')?.key).toBe('simple:docker');
+  expect(architectureIcon('Dockerコンテナ')?.key).toBe('simple:docker');
+  expect(architectureIcon('本人確認')?.key).toBe('mdi:clipboard-check-outline');
+  expect(architectureIcon('法人')).toBeUndefined();
   expect(architectureIcon('Amazon Elastic Container Service')?.key).toBe('tabler:packages');
   expect(architectureIcon('Mobile Service')?.key).toBe('tabler:device-mobile');
   expect(architectureIcon('specs')).toBeUndefined();

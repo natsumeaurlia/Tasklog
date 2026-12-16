@@ -115,7 +115,7 @@ describe('Diagram file exchange', () => {
     assert.deepEqual(Buffer.from(result.assets[0].bytes), Buffer.from(png, 'base64'));
     assert.equal(result.scene.pages[0].elements[2].kind, 'rect');
     assert.equal(result.warnings[0].cellId, 'z');
-    assert.doesNotMatch(JSON.stringify(result.scene), /example\.org/);
+    assert.equal(JSON.stringify(result.scene).includes('example.org'), false);
     assert.throws(() => remapImportedAssets(result.scene, new Map()), /画像/);
     const copy = remapImportedAssets(result.scene, new Map([[result.assets[0].id, 'b_uploaded']]));
     assert.equal(copy.pages[0].elements[0].assetId, 'b_uploaded');

@@ -1,3 +1,4 @@
+import './icon-fonts.css';
 import type { Box, Page } from '../../spec/diagrams/scene.ts';
 
 export const iconPacks = { mdi: 'Material Design Icons', tabler: 'Tabler Icons', bi: 'Bootstrap Icons', simple: 'Simple Icons' };

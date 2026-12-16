@@ -38,7 +38,14 @@ const graph = v.strictObject({
       v.strictObject({
         from: id,
         to: id,
-        label: v.optional(v.pipe(v.string(), v.trim(), v.maxLength(16))),
+        label: v.optional(
+          v.pipe(
+            v.string(),
+            v.trim(),
+            v.maxLength(16),
+            v.check((s) => !s.includes('\u0000'))
+          )
+        ),
       })
     ),
     v.minLength(1),

@@ -160,7 +160,10 @@ export function mountIssueSearch(host: HTMLElement, diagram: DiagramInfo, signal
       if (!active() || controller.signal.aborted) return;
       status.textContent = err instanceof Error ? err.message : '課題を検索できませんでした。';
     } finally {
-      if (!controller.signal.aborted) more.disabled = false;
+      if (request === controller) {
+        request = undefined;
+        more.disabled = false;
+      }
     }
   }
 

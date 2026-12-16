@@ -102,6 +102,7 @@ test('unusable model responses produce a retryable error and cannot add arbitrar
   for (const malformed of [
     'not JSON',
     new Error('internal provider failure'),
+    { ...plan, edges: plan.edges.map((edge) => ({ ...edge, label: 'a\u0000b' })) },
     { ...plan, nodes: [...plan.nodes, plan.nodes[0]] },
     { ...plan, edges: [{ from: 'a', to: 'missing' }] },
     { ...plan, edges: [...plan.edges, { from: 'c', to: 'c' }] },

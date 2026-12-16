@@ -76,7 +76,10 @@ export function architectureIcon(label: string) {
   const exact = matches.find(({ terms }) => terms.includes(value));
   if (exact) return exact;
   // Word boundaries keep "db" out of DynamoDB and "ecs" out of specs.
-  return matches.find(({ terms }) => terms.some((term) => (/^[a-z0-9]+$/.test(term) ? words.has(term) : value.includes(term))));
+  return (
+    matches.find(({ terms }) => terms.some((term) => /^[a-z0-9]+$/.test(term) && words.has(term))) ??
+    matches.find(({ terms }) => terms.some((term) => term.length > 1 && !/^[a-z0-9]+$/.test(term) && value.includes(term)))
+  );
 }
 
 // Expand common Japanese terms across the entire library, including variants in other packs.
@@ -119,10 +122,13 @@ const synonyms: Record<string, string> = {
 };
 
 export function iconSearchMatcher(query: string) {
-  const terms = normalizeIconSearch(query).split(/\s+/).filter(Boolean);
+  const terms = normalizeIconSearch(query)
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((term) => (/^[a-z0-9]{1,3}$/.test(term) ? new RegExp('(?:^|[^a-z0-9])' + term + '(?:$|[^a-z0-9])') : term));
   return (search: string) =>
     terms.every((term) => {
-      if (/^[a-z0-9]{1,3}$/.test(term)) return search.split(/[^a-z0-9]+/).includes(term);
+      if (term instanceof RegExp) return term.test(search);
       return search.includes(term) || (Object.hasOwn(synonyms, term) && search.includes(synonyms[term]));
     });
 }

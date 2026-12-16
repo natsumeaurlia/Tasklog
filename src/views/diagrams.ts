@@ -32,7 +32,6 @@ import { openTemplateLibrary } from '../diagrams/template-library.ts';
 import { paintTemplates } from '../diagrams/template-previews.ts';
 import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
 import '../css/diagrams.css';
-import '../diagrams/icon-fonts.css';
 
 interface Options {
   id?: string;
@@ -58,12 +57,13 @@ function diagramHref(id: string): string {
   return '/diagrams/' + encodeURIComponent(id);
 }
 
-export function renderDiagrams(host: HTMLElement, options: Options): () => void {
+export function renderDiagrams(host: HTMLElement, options: Options) {
   const life = new AbortController();
   const { signal } = life;
   const stillHere = () => !signal.aborted && host.isConnected;
   const listHref = options.project ? '/projects/' + encodeURIComponent(options.project.key) + '/diagrams' : '/diagrams';
-  let saveProjectId = options.project?.id;
+  let opening = 0;
+  let beforeLeave: (() => Promise<boolean> | undefined) | undefined;
   let disposeEditor: (() => void) | undefined;
 
   function displayError(e: unknown): void {
@@ -201,7 +201,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const list = host.querySelector<HTMLElement>('.diagram-list')!;
     const form = host.querySelector<HTMLFormElement>('form')!;
     let seq = 0;
-    let more: string | undefined;
+    let saveProjectId = options.project?.id;
     let scope = 'all';
     const scopes = host.querySelectorAll<HTMLButtonElement>('[data-scope]');
     for (const button of scopes)
@@ -230,10 +230,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         updateRoomButton();
       };
     createRoomButton.onclick = () => {
+      const turn = ++opening;
       createRoomButton.disabled = true;
       void reserveDiagram('無題の共同編集図', 'scene', saveProjectId, true)
         .then((created) => {
-          if (stillHere()) navigate(diagramHref(created.id) + '/edit');
+          if (turn === opening && stillHere()) navigate(diagramHref(created.id) + '/edit');
         })
         .catch((e: unknown) => {
           if (stillHere()) toast(message(e), 'error');
@@ -243,8 +244,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         });
     };
 
-    async function refresh(append = false): Promise<void> {
-      const turn = ++seq;
+    function filters() {
       const data = new FormData(form);
       const query = new URLSearchParams();
       const q = data.get('q');
@@ -253,13 +253,19 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (typeof format === 'string' && format) query.set('format', format);
       if (scope === 'archived') query.set('archived', '1');
       if (scope === 'mine') query.set('owner_id', 'me');
-      if (append && more) query.set('cursor', more);
+      return query;
+    }
+
+    async function refresh(query = filters()): Promise<void> {
+      const turn = ++seq;
+      // A cursor belongs to the request that produced this page, even while the search field is being edited.
+      list.querySelector('[data-more]')?.remove();
+      const append = query.has('cursor');
       const endpoint = options.project ? '/api/projects/' + encodeURIComponent(options.project.key) + '/diagrams' : '/api/diagrams';
       try {
         const result = await listDiagrams(endpoint, query);
         if (turn !== seq || signal.aborted || !list.isConnected) return;
         if (!append) list.replaceChildren();
-        list.querySelector('[data-more]')?.remove();
         for (const item of result.items) {
           const href = diagramHref(item.id) + (item.archived_at ? '?archived=1' : '');
           const row = diagramRow(item, href);
@@ -281,7 +287,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         observeDiagramEmbeds(list);
         roomsEnabled = options.realtime && !!result.rooms_enabled;
         updateRoomButton();
-        more = result.next_cursor ?? undefined;
+        const more = result.next_cursor;
         if (more) {
           const next = document.createElement('button');
           next.dataset.more = '';
@@ -289,7 +295,10 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           next.type = 'button';
           next.textContent = 'さらに表示';
           next.onclick = () => {
-            void refresh(true);
+            if (turn !== seq) return;
+            const page = new URLSearchParams(query);
+            page.set('cursor', more);
+            void refresh(page);
           };
           list.append(next);
         }
@@ -328,7 +337,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       { signal }
     );
     const createBlank = () => {
-      void mountEditor(createBlankScene(), undefined).catch(displayError);
+      void mountEditor(createBlankScene(), undefined, { projectId: saveProjectId }).catch(displayError);
     };
     host.querySelector<HTMLButtonElement>('button[name="new"]')!.onclick = createBlank;
     const generator = host.querySelector<HTMLButtonElement>('[data-ai-diagram]')!;
@@ -339,14 +348,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         destinations: destination,
         destination: destinationName(),
         onUse(scene, title, projectId) {
-          saveProjectId = options.project?.id ?? projectId;
-          void mountEditor(scene, undefined, title, true).catch(displayError);
+          void mountEditor(scene, undefined, { title, projectId: options.project?.id ?? projectId, createNow: true }).catch(displayError);
         },
       });
     }
     generator.onclick = generateDiagram;
     function library(start?: TemplateName, premiumOnly = false) {
       openTemplateLibrary(host, {
+        signal,
         start,
         useLabel: 'このテンプレートを使う',
         onBlank: createBlank,
@@ -354,8 +363,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         destinations: destination,
         destination: destinationName(),
         onUse(scene, title, projectId) {
-          saveProjectId = options.project?.id ?? projectId;
-          void mountEditor(scene, undefined, title ?? scene.pages[0].name).catch(displayError);
+          void mountEditor(scene, undefined, { title: title ?? scene.pages[0].name, projectId: options.project?.id ?? projectId }).catch(
+            displayError
+          );
         },
       });
     }
@@ -375,28 +385,31 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     host.querySelector<HTMLButtonElement>('[data-import]')!.onclick = () => picker.click();
     picker.onchange = () => {
       const file = picker.files?.[0];
-      if (file)
-        void importFile(file).catch((e: unknown) => {
-          if (stillHere()) toast(message(e), 'error');
+      if (file) {
+        const turn = ++opening;
+        void importFile(file, saveProjectId, destinationName(), turn).catch((e: unknown) => {
+          if (turn === opening && stillHere()) toast(message(e), 'error');
         });
+      }
       picker.value = '';
     };
     await refresh();
   }
 
-  async function importFile(file: File): Promise<void> {
+  async function importFile(file: File, saveProjectId: number | undefined, destination: string, turn: number): Promise<void> {
     const { importDiagram } = await import('../diagrams/formats/index.ts');
+    if (turn !== opening || !stillHere()) return;
     const imported = await importDiagram(file, signal);
-    if (!stillHere()) return;
+    if (turn !== opening || !stillHere()) return;
     const title = file.name.replace(/\.[^.]+$/, '').slice(0, 200) || '取り込んだ図';
     if (imported.format === 'scene') {
-      await mountEditor(imported.scene, undefined, title);
+      await mountEditor(imported.scene, undefined, { title, projectId: saveProjectId });
       return;
     }
     const detail = document.createElement('section');
     detail.className = 'diagrams-page';
     const scope = imported.format;
-    detail.innerHTML = `<header class="diagrams-header"><div><h1>${esc(title)}</h1><p>${esc(scope)} ・ ${imported.scene.pages.length}ページ</p></div></header>
+    detail.innerHTML = `<header class="diagrams-header"><div><h1>${esc(title)}</h1><p>${esc(scope)} ・ ${imported.scene.pages.length}ページ ・ 保存先　${esc(destination)}</p></div></header>
       <div class="diagrams-bar"><button class="btn btn-primary" type="button" data-keep disabled>原本のまま保存</button>
       ${scope === 'drawio' ? '<button class="btn" type="button" data-convert disabled>標準図に変換して複製</button>' : ''}
       <a href="${esc(listHref)}" data-nav="${esc(listHref)}">一覧へ</a></div>
@@ -745,16 +758,23 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     });
   }
 
-  async function mountEditor(initial: Scene, detail?: DiagramDetail, defaultTitle = '無題の図', createNow = false): Promise<void> {
+  async function mountEditor(
+    initial: Scene,
+    detail?: DiagramDetail,
+    source?: { title?: string; projectId?: number; createNow?: boolean }
+  ): Promise<void> {
+    const turn = ++opening;
+    const defaultTitle = source?.title ?? '無題の図';
+    const saveProjectId = source?.projectId;
     disposeEditor?.();
     const { mountDiagramEditor } = await import('../diagrams/editor.ts');
-    if (!stillHere()) return;
+    if (turn !== opening || !stillHere()) return;
     let info: DiagramInfo | undefined = detail?.diagram;
     let base = info?.head ?? 0;
     let local = initial;
     const userId = Number(state.user?.id);
     // Creating an approved preview must never recover or clear another unsaved drawing.
-    const newDraft = createNow ? initial.pages[0].id : (saveProjectId ?? 'personal');
+    const newDraft = source?.title !== undefined ? crypto.randomUUID() : (saveProjectId ?? 'personal');
     let key = draftKey(userId, info?.id ?? 'new:' + newDraft);
     let pending: import('../diagrams/drafts.ts').DiagramDraft['pending'];
     let createKey: string = crypto.randomUUID();
@@ -762,7 +782,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let dirty = !detail;
     let locked = false;
     let failed = 0;
-    let firstChange = dirty ? Date.now() : 0;
+    let firstChange = 0;
     let lastChange = firstChange;
     let timer: number | undefined;
     let writing: Promise<void> | undefined;
@@ -792,7 +812,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         if (stillHere()) toast(message(e), 'error');
       }
     }
-    if (!stillHere()) return;
+    if (turn !== opening || !stillHere()) return;
 
     const backHref = info ? diagramHref(info.id) : listHref;
     const destination = info
@@ -899,7 +919,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     async function ensureDiagram(): Promise<DiagramInfo> {
       if (info) return info;
       const priorKey = key;
-      creating ??= reserveDiagram(committedTitle.trim() || defaultTitle, 'scene', saveProjectId, false, createKey);
+      creating ??= reserveDiagram(committedTitle.trim() || lastSaveTitle, 'scene', saveProjectId, false, createKey);
       try {
         info = await creating;
         key = draftKey(userId, info.id);
@@ -1119,9 +1139,10 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       writing = (async () => {
         msg.classList.add('is-saving');
         savingStep('保存先を確認しています');
-        const title = committedTitle.trim() || defaultTitle;
+        const title = committedTitle.trim() || lastSaveTitle;
         const current = await ensureDiagram();
-        if (!pending) {
+        // Only a snapshot with prepared blobs could already have reached the commit endpoint.
+        if (!pending || (!pending.blobs && (pending.title !== title || JSON.stringify(pending.scene) !== JSON.stringify(local)))) {
           pending = { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
           firstChange = 0;
         }
@@ -1162,7 +1183,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         pending = undefined;
         lastSaveTitle = snapshot.title;
         failed = 0;
-        dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || defaultTitle) !== lastSaveTitle;
+        dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || lastSaveTitle) !== lastSaveTitle;
         if (dirty) await persist();
         else {
           const savedKey = key;
@@ -1202,7 +1223,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
 
     function commitTitleInput(): void {
       if (titleComposing || input.value === committedTitle) return;
-      committedTitle = input.value;
+      committedTitle = input.value.trim() ? input.value : lastSaveTitle;
       if (roomMode) {
         showTitleStatus((committedTitle.trim() || lastSaveTitle) !== lastSaveTitle ? '名前は未保存です' : '');
         clearTimeout(titleTimer);
@@ -1240,19 +1261,27 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (event.key === 'Enter' && !titleComposing && !isImeComposing(event)) input.blur();
     };
     if (roomMode) {
-      const back = host.querySelector<HTMLAnchorElement>('.diagram-back')!;
-      back.onclick = (event) => {
-        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || (!titleWrite && committedTitle.trim() === lastSaveTitle))
-          return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (titleComposing) return;
-        void flushRoomTitle()
-          .then(() => {
-            if (stillHere() && committedTitle.trim() === lastSaveTitle) navigate(backHref);
-          })
-          .catch(() => input.focus());
+      const unsaved = () => titleComposing || !!titleWrite || (committedTitle.trim() || lastSaveTitle) !== lastSaveTitle;
+      beforeLeave = () => {
+        if (!unsaved()) return;
+        const leaveWithoutTitle = () => window.confirm('図の名前を保存できませんでした。変更した名前を破棄して移動しますか？');
+        if (input.readOnly && !titleWrite) return Promise.resolve(leaveWithoutTitle());
+        return flushRoomTitle().then(
+          () => !unsaved(),
+          () => {
+            if (leaveWithoutTitle()) return true;
+            input.focus();
+            return false;
+          }
+        );
       };
+      window.addEventListener(
+        'beforeunload',
+        (event) => {
+          if (unsaved()) event.preventDefault();
+        },
+        { signal }
+      );
     }
     saveButton.onclick = () => {
       void saveExplicitly();
@@ -1261,7 +1290,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (!prepareExplicitSnapshot()) return;
       download(
         rescued ?? new Blob([JSON.stringify(editor.getScene(), null, 2)], { type: 'application/json' }),
-        (committedTitle.trim() || defaultTitle) + '.json'
+        (committedTitle.trim() || lastSaveTitle) + '.json'
       );
     };
     host.querySelector<HTMLButtonElement>('[data-png]')!.onclick = () => {
@@ -1272,7 +1301,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         void editor
           .getPreview(pageId)
           .then(({ blob }) => {
-            if (stillHere()) download(blob, (committedTitle.trim() || defaultTitle) + '.png');
+            if (stillHere()) download(blob, (committedTitle.trim() || lastSaveTitle) + '.png');
           })
           .catch((e: unknown) => status(message(e)));
     };
@@ -1316,7 +1345,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           editor.setReadOnly(false);
         },
         onStatus: (s) => {
-          if (s === 'denied' || s === 'reset') {
+          if (s === 'denied' || s === 'reset' || s === 'error') {
             editor.setReadOnly(true);
             input.readOnly = true;
           } else if (s === 'synced') input.readOnly = false;
@@ -1353,13 +1382,16 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
       }
     }
-    if (createNow) await saveExplicitly();
+    if (source?.createNow) await saveExplicitly();
     else if (recoveredTitle !== undefined) queue();
   }
 
   void start().catch(displayError);
-  return () => {
-    life.abort();
-    disposeEditor?.();
-  };
+  return Object.assign(
+    () => {
+      life.abort();
+      disposeEditor?.();
+    },
+    { path: location.pathname + location.search + location.hash, beforeLeave: () => beforeLeave?.() }
+  );
 }

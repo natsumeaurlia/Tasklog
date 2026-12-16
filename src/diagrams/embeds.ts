@@ -67,7 +67,7 @@ function detached(note: HTMLElement, link: DiagramReference, item: ResolveRespon
   note.append(' ・ ', button);
 }
 
-type Group = { key: string; link: DiagramReference; elements: Set<HTMLElement> };
+type Group = { key: string; link: DiagramReference; elements: Set<HTMLElement>; result?: ResolveResponse['items'][number] };
 
 function paint(element: HTMLElement, link: DiagramReference, item: ResolveResponse['items'][number]) {
   if (item.state === 'detached') {
@@ -165,6 +165,7 @@ function watcher(doc: Document) {
       const pending: number[] = [];
       const cancelled = () => controller.signal.aborted;
       function publish(i: number, item: ResolveResponse['items'][number]) {
+        batch[i].result = item;
         const { link, elements } = batch[i];
         for (const element of elements) if (element.isConnected) paint(element, link, item);
       }
@@ -210,6 +211,7 @@ function watcher(doc: Document) {
         fresh.push(group);
       }
       group.elements.add(element);
+      if (group.result) paint(element, group.link, group.result);
     }
     queued.clear();
     for (let i = 0; i < fresh.length; i += 50) void load(fresh.slice(i, i + 50));

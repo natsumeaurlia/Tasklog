@@ -423,6 +423,71 @@ async function checkSingleAutosave(page, base) {
   console.log('PASS: single autosave retried a lost response, kept in-flight changes and saved exactly two revisions');
 }
 
+async function checkNavigationAndRetry(page, base) {
+  const url = base + '/api/diagrams/d_local';
+  const intercepted = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(url, async (route) => {
+    if (route.request().method() === 'GET') {
+      intercepted.resolve();
+      await release.promise;
+    }
+    await route.continue();
+  });
+  const title = page.getByRole('textbox', { name: '図の名前' });
+  await title.fill('画面移動前の名前');
+  await page.locator('a.diagram-back').click({ timeout: 5000 });
+  let patched;
+  try {
+    await Promise.race([
+      intercepted.promise,
+      page.waitForTimeout(5000).then(() => {
+        throw new Error('missing title preflight');
+      }),
+    ]);
+    assert.equal(await title.count(), 1);
+    patched = page.waitForResponse((response) => response.url() === url && response.request().method() === 'PATCH', { timeout: 8000 });
+  } finally {
+    release.resolve();
+  }
+  assert.ok((await patched).ok());
+  await page.waitForURL(base + '/diagrams/d_local');
+  await page.getByRole('link', { name: '作図ボード', exact: true }).and(page.locator('.diagram-back')).click({ timeout: 6000 });
+  await page.locator('.diagram-board').waitFor({ timeout: 6000 });
+  await page.unroute(url);
+  assert.equal((await (await page.request.get(url)).json()).diagram.title, '画面移動前の名前');
+  console.log('PASS: a delayed title preflight completes before SPA navigation disposes the editor');
+
+  const scene = {
+    schema: 1,
+    pages: [
+      {
+        id: 'p_1',
+        name: 'ページ',
+        elements: [{ kind: 'rect', id: 'e_1', box: [0, 0, 60, 60], text: '修正前', icon: 'mdi:tasklog-missing-icon' }],
+      },
+    ],
+  };
+  await page
+    .locator('#diagram-open-file')
+    .setInputFiles({ name: 'アイコン検証.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(scene)) });
+  const stage = page.locator('.tld-stage');
+  await stage.waitFor();
+  await page.locator('[data-save]').click();
+  await page.locator('.diagram-notice').filter({ hasText: '未対応のアイコン' }).waitFor({ timeout: 8000 });
+  await stage.press('ControlOrMeta+a');
+  await page.getByRole('button', { name: 'アイコンを外す', exact: true }).click();
+  await page.locator('[data-save]').click();
+  await page.getByText('同期済み · 版1', { exact: true }).waitFor({ timeout: 10000 });
+  const current = new URL(page.url()).pathname.split('/')[2];
+  const saved = await (await page.request.get(base + '/api/diagrams/' + current)).json();
+  const source = await (await page.request.get(base + saved.revision.source_url)).json();
+  assert.equal(saved.diagram.title, 'アイコン検証');
+  assert.equal(source.pages[0].elements[0].icon, undefined);
+  assert.equal(source.pages[0].elements[0].text, '修正前');
+  console.log('PASS: removing an unavailable icon replaces a snapshot that was never submitted');
+}
+
 async function checkRoomBrowser() {
   // No browser runtime is installed by this test. The caller selects an existing isolated test browser.
   const module = process.env.TASKLOG_PLAYWRIGHT_MODULE;
@@ -549,6 +614,7 @@ async function checkRoomBrowser() {
     await peer.getByText('同期済み', { exact: true }).waitFor();
     assert.equal(await stale.inputValue(), '申請フロー');
     console.log('PASS: room title autosaves while focused and a stale editor cannot overwrite it');
+    await checkNavigationAndRetry(editor, base);
     await checkSingleAutosave(editor, base);
     console.log(
       'PASS: two local browsers edited a room, one editor rendered the committed snapshot; the peer read fixed JSON and PNG, followed changes, and copied into a team'

@@ -68,7 +68,7 @@ export function openDiagramGenerator(signal: AbortSignal, options: Options) {
             : '<p>矢印（→）か改行で2〜24個の手順に区切ると、順番につなぎます。</p>'
         }
         <button type="submit" class="btn btn-primary" disabled>${icon(ai ? 'sparkle' : 'diagram')}<span>図案を生成</span></button>
-        <p class="generator-privacy">${ai ? '入力文と図の種類だけを、スペースで設定したAIに送ります。' : 'この図案はブラウザ内で作ります。文章からのAI作図には、' + (isSpaceAdmin() ? '<a href="/org?section=ai">AIアシスタントの設定</a>' : '管理者によるAIアシスタントの設定') + 'が必要です。'}</p>
+        <p class="generator-privacy">${ai ? '入力文と図の種類だけを、スペースで設定したAIに送ります。' : 'この図案はブラウザ内で作ります。文章からのAI作図には、' + (isSpaceAdmin() ? '<a href="/org?section=ai" data-nav="/org?section=ai">AIアシスタントの設定</a>' : '管理者によるAIアシスタントの設定') + 'が必要です。'}</p>
       </fieldset>
       <p role="alert" hidden></p>
     </form>

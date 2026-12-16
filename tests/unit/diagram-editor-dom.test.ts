@@ -112,8 +112,10 @@ describe('diagram templates', () => {
       const templateLibrary = '../../src/diagrams/template-library.ts';
       const { openTemplateLibrary } = await import(templateLibrary);
       const selected: string[] = [];
+      const life = new AbortController();
       const open = () =>
         openTemplateLibrary(document.querySelector('main'), {
+          signal: life.signal,
           useLabel: 'この見本で作成',
           destination: '開発プロジェクト',
           onUse: (scene: Scene, title: string) => {
@@ -157,6 +159,12 @@ describe('diagram templates', () => {
       category('最近使った');
       assert.equal(cards()[0].getAttribute('data-template'), 'okr');
       document.querySelector('dialog .template-close')!.click();
+      open();
+      assert.ok(document.querySelector('dialog.template-library'));
+      life.abort();
+      assert.equal(document.querySelector('dialog.template-library'), null);
+      open();
+      assert.equal(document.querySelector('dialog.template-library'), null);
     });
   });
 

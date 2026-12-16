@@ -70,6 +70,8 @@ async function withViewer(
     MutationObserver: window.MutationObserver,
     CustomEvent: window.CustomEvent,
     FormData: window.FormData,
+    Option: window.Option,
+    HTMLSelectElement: window.HTMLSelectElement,
     fetch: async (path: string, options?: { method?: string; body?: string }) => {
       const request = { path, method: options?.method ?? 'GET', body: options?.body ? JSON.parse(options.body) : undefined };
       calls.push(request);
@@ -523,6 +525,30 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('retries a completed empty search and a failed request without changing the text', async () => {
+    let requests = 0;
+    await withViewer(
+      ({ path }) => {
+        if (!path.endsWith('/links?q=')) return;
+        if (++requests === 1) return { items: [], next_offset: null };
+        if (requests === 2) return Response.json({ message: '接続できません' }, { status: 503 });
+        return { items: [{ id: 42, issue_key: 'DEMO-42', summary: '再取得' }], next_offset: null };
+      },
+      async ({ window, show, get }) => {
+        await show('?mode=links');
+        await until(() => window.document.querySelector('#diagram-issue-query'));
+        const input = get('#diagram-issue-query');
+        input.focus();
+        await until(() => requests === 1 && get('output').textContent?.includes('ありません'));
+        input.click();
+        await until(() => requests === 2 && !get('output').textContent?.includes('検索中'));
+        input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+        await until(() => get('#diagram-issue-results').textContent?.includes('DEMO-42'));
+        assert.equal(requests, 3);
+      }
+    );
+  });
+
   it('never displays stale suggestions or attaches an earlier choice when the search changes', async () => {
     let finish: ((value: unknown) => void) | undefined;
     const delayed = new Promise((resolve) => {
@@ -737,6 +763,22 @@ describe('diagram view modes through renderDiagrams', () => {
     );
   });
 
+  it('detects changes to icon glyphs, connector label positions and stacking order', async () => {
+    const { sceneChanges } = await import(modeModule);
+    const rect = { kind: 'rect', id: 'a', box: [0, 0, 32, 32], icon: 'mdi:database' };
+    const edge = { kind: 'connector', id: 'b', from: [0, 0], to: [50, 0] };
+    const scene = (...elements: unknown[]) => ({ schema: 1, pages: [{ id: 'p', elements }] });
+    const original = scene(rect, edge);
+    const diff = sceneChanges(original, scene({ ...rect, icon: 'bi:cloud' }, { ...edge, labelAt: 0.25 })).changes;
+    assert.deepEqual(diff.get('a'), ['スタイル']);
+    assert.deepEqual(diff.get('b'), ['位置']);
+    assert.deepEqual(sceneChanges(original, scene({ ...rect, icon: undefined }, { ...edge, labelAt: 0.5 })).changes.get('a'), ['スタイル']);
+    assert.equal(sceneChanges(original, scene(rect, { ...edge, labelAt: 0.5 })).changes.size, 0);
+    assert.deepEqual(sceneChanges(original, scene(edge, rect)).changes.get('b'), ['位置']);
+    const added = scene({ ...rect, id: 'c' }, rect, edge);
+    assert.deepEqual([...sceneChanges(original, added).changes], [['c', ['追加']]]);
+  });
+
   it('compares scene IDs by addition, deletion, position, wording and style independently', async () => {
     const { sceneChanges } = await import(modeModule);
     const base = { id: 'e_a', kind: 'rect', box: [0, 0, 30, 30], text: '受付' };
@@ -766,6 +808,98 @@ describe('diagram generation from the board', () => {
     ],
     edges: [{ from: 'a', to: 'b' }],
   };
+
+  it('keeps pagination tied to the visible search and cancels its button during a scope change', async () => {
+    let resolveTrash!: (answer: unknown) => void;
+    const trash = new Promise((resolve) => {
+      resolveTrash = resolve;
+    });
+    await withViewer(
+      ({ path }) => (path.includes('archived=1') ? trash : { ...board, next_cursor: 'page2' }),
+      async ({ window, get, show, click, calls }) => {
+        await show('', 7, '');
+        const q = get('input[name=q]');
+        assert.ok(q instanceof window.HTMLInputElement);
+        q.value = 'まだ未送信';
+        click('[data-more]');
+        await until(() => window.document.querySelectorAll('.diagram-list article').length === 2);
+        assert.equal(calls.at(-1)?.path, '/api/diagrams?cursor=page2');
+        const stale = get('[data-more]');
+        click('[data-scope=archived]');
+        assert.equal(stale.isConnected, false);
+        stale.click();
+        resolveTrash({ items: [] });
+        await until(() => get('.diagram-list').textContent?.includes('条件に合う図がありません'));
+        assert.equal(calls.filter((r) => r.path.includes('cursor=')).length, 1);
+      }
+    );
+  });
+
+  it('keeps the import destination and ignores an earlier file that finishes late', async () => {
+    const jobs: Array<(title: string) => void> = [];
+    class ImportWorker {
+      onmessage?: (event: unknown) => void;
+      terminate() {}
+      postMessage() {
+        jobs.push((name) =>
+          this.onmessage?.({
+            data: {
+              result: {
+                format: 'drawio',
+                scene: { schema: 1, pages: [{ id: 'p_1', name, elements: [] }] },
+                manifest: { pages: [] },
+                warnings: [],
+                assets: [],
+                source: new Uint8Array(),
+              },
+            },
+          })
+        );
+      }
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+    Object.defineProperty(globalThis, 'Worker', { value: ImportWorker, configurable: true });
+    try {
+      await withViewer(
+        ({ path, method }) => (method === 'POST' && path === '/api/diagrams' ? { diagram: { id: 'd_1', head: 1 } } : board),
+        async ({ window, show, get, click, calls }) => {
+          await show('', 7, '');
+          const select = get('select[name=destination]');
+          assert.ok(select instanceof window.HTMLSelectElement);
+          select.add(new window.Option('共有先', '47'));
+          const picker = get('#diagram-open-file');
+          function choose(name: string) {
+            Object.defineProperty(picker, 'files', { value: [new File(['content'], name + '.drawio')], configurable: true });
+            picker.dispatchEvent(new window.Event('change'));
+          }
+          choose('old');
+          await until(() => jobs.length === 1);
+          choose('new');
+          await until(() => jobs.length === 2);
+          select.value = '47';
+          select.dispatchEvent(new window.Event('change'));
+          jobs[1]('second');
+          await until(() => window.document.querySelector('[data-keep]:not(:disabled)'));
+          jobs[0]('first');
+          await pause();
+          assert.equal(get('h1').textContent, 'new');
+          assert.match(get('.diagrams-header').textContent ?? '', /個人用/);
+          click('[data-keep]');
+          await until(() => calls.some((r) => r.method === 'POST' && r.path === '/api/diagrams'));
+          assert.deepEqual(calls.find((r) => r.method === 'POST' && r.path === '/api/diagrams')?.body, {
+            personal: true,
+            format: 'drawio',
+            title: 'new',
+            write_mode: 'single',
+          });
+          await pause();
+        }
+      );
+    } finally {
+      if (descriptor) Object.defineProperty(globalThis, 'Worker', descriptor);
+      else Reflect.deleteProperty(globalThis, 'Worker');
+    }
+  });
 
   it('requires an explicit request, previews without creating a diagram and disables stale results', async () => {
     let attempt = 0;

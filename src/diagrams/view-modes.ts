@@ -519,6 +519,18 @@ function indexScene(scene: Scene) {
 export function sceneChanges(old: Scene, fresh: Scene) {
   const before = indexScene(old),
     after = indexScene(fresh);
+  // Rank only shapes present on this page in both versions. Inserting one shape
+  // must not mark every shape above it as moved.
+  const order = (scene: Scene, other: ReturnType<typeof indexScene>) => {
+    const ranks = new Map<string, number>();
+    for (const page of scene.pages) {
+      let rank = 0;
+      for (const shape of page.elements) if (other.get(shape.id)?.page === page.id) ranks.set(shape.id, rank++);
+    }
+    return ranks;
+  };
+  const previousOrder = order(old, after),
+    nextOrder = order(fresh, before);
   const changes = new Map<string, string[]>();
   const note = (id: string, reason: string) => {
     if (!changes.has(id)) changes.set(id, []);
@@ -532,11 +544,19 @@ export function sceneChanges(old: Scene, fresh: Scene) {
       continue;
     }
     const prior = previous.shape;
-    const placement = (e: Shape) => ('box' in e ? [e.box, e.rotation ?? 0] : e.kind === 'pen' ? e.points : [e.from, e.to, e.via, e.route]);
+    const placement = (e: Shape) =>
+      'box' in e ? [e.box, e.rotation ?? 0] : e.kind === 'pen' ? e.points : [e.from, e.to, e.via, e.route, e.labelAt ?? 0.5];
     const caption = (e: Shape) => (e.kind === 'image' ? e.alt : 'text' in e ? (e.text ?? '') : '');
-    const style = (e: Shape) => [e.kind, e.style ?? {}, !!e.locked, !!e.hidden, e.kind === 'image' ? e.assetId : null];
+    const style = (e: Shape) => [
+      e.kind,
+      e.style ?? {},
+      !!e.locked,
+      !!e.hidden,
+      e.kind === 'image' ? e.assetId : e.kind === 'rect' ? e.icon : null,
+    ];
     if (
       previous.page !== page ||
+      previousOrder.get(id) !== nextOrder.get(id) ||
       prior.parentId !== shape.parentId ||
       JSON.stringify(placement(prior)) !== JSON.stringify(placement(shape))
     )

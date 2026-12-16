@@ -15,6 +15,7 @@ import { paintTemplates } from './template-previews.ts';
 import './template-library.css';
 
 type LibraryOptions = {
+  signal: AbortSignal;
   start?: TemplateName;
   useLabel: string;
   onUse: (scene: Scene, title?: string, projectId?: number) => void;
@@ -34,7 +35,7 @@ export function templateCard([key, title]: DiagramTemplate) {
 }
 
 export function openTemplateLibrary(host: HTMLElement, options: LibraryOptions) {
-  if (!host.isConnected || host.querySelector('dialog.template-library')) return;
+  if (options.signal.aborted || !host.isConnected || host.querySelector('dialog.template-library')) return;
   const dialog = document.createElement('dialog');
   dialog.className = 'template-library';
   dialog.setAttribute('aria-label', 'テンプレート一覧');
@@ -197,11 +198,15 @@ export function openTemplateLibrary(host: HTMLElement, options: LibraryOptions) 
     };
   const releaseIme = attachImeGuard(dialog);
   const stopPaint = paintTemplates(results, true);
-  dialog.onclose = () => {
+  const cleanup = () => {
+    options.signal.removeEventListener('abort', cleanup);
+    dialog.onclose = null;
     releaseIme();
     stopPaint?.();
     dialog.remove();
   };
+  dialog.onclose = cleanup;
+  options.signal.addEventListener('abort', cleanup, { once: true });
   dialog.addEventListener('cancel', (event) => {
     if (!preview.hidden && !options.start) {
       event.preventDefault();

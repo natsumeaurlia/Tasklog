@@ -207,7 +207,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
           ? `<section class="connector-create-diagram">
         <h2>Tasklogで図を作る</h2>
         <p>${document.body.dataset.ai === 'on' ? '作りたい図を文章で説明すると、編集できる図案を生成します。' : '手順を矢印や改行で区切ると、編集できる図になります。'}外部アプリとの接続は不要です。</p>
-        <a class="btn btn-primary" href="/diagrams?ai=1">${document.body.dataset.ai === 'on' ? ICONS.sparkle + ' AIで作図' : ICONS.diagram + ' テキストから作図'}${ICONS.arrowRight}</a>
+        <a class="btn btn-primary" href="/diagrams?ai=1" data-nav="/diagrams?ai=1">${document.body.dataset.ai === 'on' ? ICONS.sparkle + ' AIで作図' : ICONS.diagram + ' テキストから作図'}${ICONS.arrowRight}</a>
       </section>`
           : ''
       }

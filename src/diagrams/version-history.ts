@@ -46,6 +46,7 @@ export function openDiagramHistory(detail: DiagramDetail, pageId: string | undef
     const back = comparison.querySelector<HTMLButtonElement>('[data-back]')!;
     const result = comparison.querySelector<HTMLElement>('[data-result]')!;
     let generation = 0;
+    let latest = diagram.head;
     let previous: HTMLButtonElement | undefined;
     let before: number | null = null;
     let scroll = 0;
@@ -100,10 +101,10 @@ export function openDiagramHistory(detail: DiagramDetail, pageId: string | undef
 
     function addRow(item: RevisionEntry) {
       const dest = href + '?rev=' + item.rev;
-      const canCompare = item.rev < diagram.head;
+      const canCompare = item.rev < latest;
       const row = document.createElement('li');
       row.innerHTML = `<div><a href="${esc(dest)}" data-nav="${esc(dest)}">第${item.rev}版を開く</a>
-        ${item.rev === diagram.head ? '<span>最新版</span>' : item.rev === revision?.rev ? '<span>表示中</span>' : ''}
+        ${item.rev === latest ? '<span>最新版</span>' : item.rev === revision?.rev ? '<span>表示中</span>' : ''}
         <small>${esc(purposes[item.purpose] ?? item.purpose)} · ${esc(formatDateTime(item.created_at))}</small></div>
         ${
           canCompare
@@ -150,13 +151,14 @@ export function openDiagramHistory(detail: DiagramDetail, pageId: string | undef
           { signal }
         );
         if (!active()) return;
+        if (!before) latest = Math.max(latest, response.items[0]?.rev ?? 0);
         response.items.forEach(addRow);
         before = response.next_before ?? null;
         older.hidden = !before;
         status.textContent = list.childElementCount ? '' : 'まだ保存された版はありません。';
         if (compareFirst) {
           compareFirst = false;
-          const rev = revision && revision.rev < diagram.head ? revision.rev : response.items.find((item) => item.rev < diagram.head)?.rev;
+          const rev = revision && revision.rev < latest ? revision.rev : response.items.find((item) => item.rev < latest)?.rev;
           if (rev) await compare(rev);
         }
       } catch (err) {

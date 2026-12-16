@@ -43,7 +43,7 @@ let passwordResetByMail = false;
 let setupTokenRequired = false;
 let diagramsEnabled = false;
 let diagramsRealtime = false;
-let disposeDiagrams: (() => void) | undefined;
+let disposeDiagrams: ReturnType<typeof import('./views/diagrams.ts').renderDiagrams> | undefined;
 
 const AUTH_BRAND = `
   <div class="auth-brand">
@@ -1492,6 +1492,16 @@ function takeReturnTo(): string | null {
 
 async function route() {
   const seq = ++navSeq;
+  const view = disposeDiagrams;
+  const leaving = view?.beforeLeave();
+  if (view && leaving) {
+    const allow = await leaving;
+    if (seq !== navSeq) return;
+    if (!allow) {
+      history.replaceState(null, '', view.path);
+      return;
+    }
+  }
   disposeDiagrams?.();
   disposeDiagrams = undefined;
   closeDropdowns();

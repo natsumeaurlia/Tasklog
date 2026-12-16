@@ -662,6 +662,13 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
       (await (await f.get('/api/issues/WEB-1/diagrams', user)).json<{ explicit: { diagram_id: string }[] }>()).explicit;
     expect((await reverse(f.actor)).map((r) => r.diagram_id)).toEqual([id]);
     expect(await reverse(f.admin)).toEqual([]);
+    const archive = f.sqlite.prepare("UPDATE projects SET archived=? WHERE project_key='WEB'");
+    archive.run(1);
+    expect((await reverse(f.actor)).map((r) => r.diagram_id)).toEqual([id]);
+    expect(await reverse(f.admin)).toEqual([]);
+    expect((await f.post(url, input)).status).toBe(404);
+    expect(await (await f.get(url + '?q=WEB-1')).json()).toMatchObject({ items: [] });
+    archive.run(0);
     const links = async () =>
       (await f.get(path + '/issues')).json<{ items: { issue_key: string; anchor_id: string }[]; counts: { total: number } }>();
     expect((await links()).counts.total).toBe(1);
@@ -675,6 +682,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
       "UPDATE project_members SET role=? WHERE user_id=? AND project_id=(SELECT id FROM projects WHERE project_key='WEB')"
     );
     membership.run('guest', f.actor);
+    expect(await reverse(f.actor)).toEqual([]);
     expect((await links()).counts.total).toBe(0);
     expect(await (await f.get(url + '?q=web-1')).json()).toMatchObject({ items: [] });
     expect((await f.post(url, input)).status).toBe(404);

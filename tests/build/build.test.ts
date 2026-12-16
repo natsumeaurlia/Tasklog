@@ -69,6 +69,17 @@ describe('production build', () => {
     assert.ok(manifest['src/views/diagrams.ts'].dynamicImports?.includes('src/diagrams/editor.ts'));
   });
 
+  it('loads the icon fonts when an embedded preview is opened without visiting the board', async () => {
+    type Chunk = { imports?: string[]; css?: string[] };
+    const manifest = await (await fetch(baseUrl + '/.vite/manifest.json')).json<Record<string, Chunk>>();
+    const loaded = new Set(['src/diagrams/revision-preview.ts']);
+    for (const key of loaded) for (const dep of manifest[key].imports ?? []) loaded.add(dep);
+    assert.ok(!loaded.has('src/views/diagrams.ts'));
+    const styles = [...loaded].flatMap((key) => manifest[key].css ?? []);
+    const css = (await Promise.all(styles.map(async (path) => (await fetch(baseUrl + '/' + path)).text()))).join('');
+    for (const pack of ['mdi', 'tabler', 'bi', 'simple']) assert.ok(css.includes('Tasklog-' + pack));
+  });
+
   it('loads optional layouts only on demand, within the combined 4 KiB gzip budget', async () => {
     type Chunk = { file: string; imports?: string[]; dynamicImports?: string[] };
     const manifest = await (await fetch(`${baseUrl}/.vite/manifest.json`)).json<Record<string, Chunk>>();
@@ -82,7 +93,9 @@ describe('production build', () => {
       assert.ok(!loaded.has(key));
       assert.ok(manifest[editor].dynamicImports?.includes(key));
     }
-    assert.ok(!manifest[basic].imports?.includes(mind));
+    const basicImports = new Set([basic]);
+    for (const file of basicImports) for (const dep of manifest[file].imports ?? []) basicImports.add(dep);
+    assert.ok(!basicImports.has(mind));
     let bytes = 0;
     for (const key of extensions) {
       const response = await fetch(`${baseUrl}/${manifest[key].file}`);

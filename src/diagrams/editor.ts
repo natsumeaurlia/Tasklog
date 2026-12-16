@@ -390,6 +390,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
         if (!flush()) return panel.notify('文字の変換を確定してからテンプレートを選んでください。');
         const empty = !page.elements.length;
         openTemplateLibrary(host, {
+          signal,
           useLabel: empty ? 'このページに追加' : '新しいページに追加',
           onUse(template) {
             if (readOnly || signal.aborted) return;

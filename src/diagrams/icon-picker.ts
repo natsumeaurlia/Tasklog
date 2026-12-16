@@ -7,16 +7,21 @@ import './icon-picker.css';
 const presets = new Map(iconPresets.map(([key, name, aliases, group, color]) => [key, { name, aliases, group, color }]));
 const batch = 80;
 
+function indexIcons(icons: Map<string, DiagramIcon>) {
+  return [...icons.values()].map((icon) => {
+    const preset = presets.get(icon.key);
+    const search = [icon.key, icon.name, icon.alias, preset?.name, preset?.aliases, preset?.group].join(' ');
+    return { icon, preset, search: normalizeIconSearch(search) };
+  });
+}
+let searchIndex: ReturnType<typeof indexIcons> | undefined;
+
 export function openIconPicker(signal: AbortSignal, editing: boolean, use: (icon: string, name: string, color?: string) => void) {
   openDiagramPanel(editing ? '図形のアイコンを選択' : 'アイコンを追加', signal, async (panel, close, dialog) => {
     dialog.classList.add('diagram-icon-picker');
     const icons = await iconCatalog();
     if (!dialog.open || signal.aborted) return;
-    const entries = [...icons.values()].map((icon) => {
-      const preset = presets.get(icon.key);
-      const search = [icon.key, icon.name, icon.alias, preset?.name, preset?.aliases, preset?.group].join(' ');
-      return { icon, preset, search: normalizeIconSearch(search) };
-    });
+    const entries = (searchIndex ??= indexIcons(icons));
     const featured = iconPresets.flatMap(([key]) => {
       const item = icons.get(key);
       return item ? [item] : [];

@@ -2,7 +2,7 @@ import { visibleCommentsSql } from '../issues.ts';
 import { visibleInternalSql, visibleJoinedProject } from '../projects.ts';
 import type { AuthUser, UserRole } from '../types.ts';
 import { json } from '../http.ts';
-import { DIAGRAM_ISSUE_SCOPE, VISIBLE_SPACES } from './access.ts';
+import { DIAGRAM_ISSUE_SCOPE, READABLE_ISSUE_SCOPE, VISIBLE_SPACES } from './access.ts';
 import { numberParam, visibleDiagram, type DiagramContext } from './api.ts';
 import { forbidden, invalid } from './errors.ts';
 
@@ -18,15 +18,17 @@ export async function searchDiagramIssues(ctx: DiagramContext) {
   if (q.length > 200) return invalid('検索は200文字以内で入力してください');
   const offset = numberParam(url.searchParams.get('offset') ?? 0, true);
   const limit = 8;
+  const match = q ? 'AND (instr(lower(i.issue_key),lower(?))>0 OR instr(lower(i.summary),lower(?))>0)' : '';
+  const priority = q ? '(i.issue_key=? COLLATE NOCASE) DESC,' : '';
   const rows = await env.DB.prepare(
     `SELECT i.id,i.issue_key,i.summary,st.name AS status_name,scope.project_name
      FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
      LEFT JOIN statuses st ON st.id=i.status_id AND st.project_id=i.project_id
      WHERE scope.diagram_id=? AND scope.role IN ('owner','editor')
-       AND (instr(lower(i.issue_key),lower(?))>0 OR instr(lower(i.summary),lower(?))>0)
-     ORDER BY (i.issue_key=? COLLATE NOCASE) DESC,i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?`
+       ${match}
+     ORDER BY ${priority}i.updated_at DESC,i.id DESC LIMIT ? OFFSET ?`
   )
-    .bind(user.id, user.id, id, q, q, q, limit + 1, offset)
+    .bind(user.id, user.id, id, ...(q ? [q, q, q] : []), limit + 1, offset)
     .all();
   return json({ items: rows.results.slice(0, limit), next_offset: rows.results.length > limit ? offset + limit : null }, 200, {
     'Cache-Control': 'private, no-store',
@@ -157,7 +159,7 @@ export async function readIssueDiagrams(db: D1Database, issueId: number, actor: 
   const links = db
     .prepare(
       `SELECT l.diagram_id,l.anchor_id,l.id,l.role,scope.title FROM diagram_issue_links l
-     JOIN issues i ON i.id=l.issue_id ${linkScope} WHERE l.issue_id=? ORDER BY l.id LIMIT 100`
+     JOIN issues i ON i.id=l.issue_id JOIN (${READABLE_ISSUE_SCOPE}) scope ON scope.diagram_id=l.diagram_id AND scope.project_id=i.project_id WHERE l.issue_id=? ORDER BY l.id LIMIT 100`
     )
     .bind(actor.id, actor.id, issueId);
   const [mentions, explicit] = await db.batch([refs, links]);
