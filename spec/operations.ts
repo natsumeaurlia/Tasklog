@@ -869,17 +869,22 @@ const SECTIONS = [
       tool: 'update_comment',
     }),
     del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),
-    post('comments.reply', `${ISS}/comments/{comment}/reply`, '自分宛てのコメント通知に返信し、既読にする', {
-      params: P_COMMENT,
-      body: {
-        notification_id: reqInt('自分の通知ID'),
-        request_id: reqStr('返信ごとの識別子（英数字とハイフンで7〜64文字）。同じ返信の再送には同じ値を使う'),
-        if_read_version: int('新規返信の保存時に照合するカード取得時の read_version。再送時は同じ値を使う'),
-        last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
-        content: reqStr('返信本文'),
-        is_internal: bool('元コメントと同じ公開範囲', { required: true }),
-      },
-    }),
+    post(
+      'comments.reply',
+      `${ISS}/comments/{comment}/reply`,
+      '自分宛てのコメント通知に返信する。新規保存時に既読にし、同じ返信の再送時はその後の既読・未読操作を維持する',
+      {
+        params: P_COMMENT,
+        body: {
+          notification_id: reqInt('自分の通知ID'),
+          request_id: reqStr('返信ごとの識別子（英数字とハイフンで7〜64文字）。同じ返信の再送には同じ値を使う'),
+          if_read_version: int('新規返信の保存時に照合するカード取得時の read_version。再送時は同じ値を使う'),
+          last_reply_id: reqInt('カードの reply_id。返信がないときは 0'),
+          content: reqStr('返信本文'),
+          is_internal: bool('元コメントと同じ公開範囲', { required: true }),
+        },
+      }
+    ),
     post('comments.react', `${ISS}/comments/{comment}/reaction`, 'コメントへの自分のリアクションを設定・解除する', {
       params: P_COMMENT,
       body: {

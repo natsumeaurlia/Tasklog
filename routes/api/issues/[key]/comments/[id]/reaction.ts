@@ -1,7 +1,10 @@
+import { sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
 import { sha256Hex } from '#server/auth.ts';
 import { apiNotFound, digitsParam } from '#server/context.ts';
-import { recordAuditLog } from '#server/audit.ts';
+import { guardedAuditLog } from '#server/audit.ts';
+import { rawBatchItem } from '#server/orm.ts';
+import { auditLogs } from '#server/schema.ts';
 import { error, json, parseBody } from '#server/http.ts';
 import { requireIssue, visibleCommentsSql } from '#server/issues.ts';
 import { isReaction } from '../../../../../../spec/comment-reactions.ts';
@@ -115,6 +118,21 @@ export const POST = defineHandler(async (c) => {
         .bind(id, user.id, emoji, recipient, ...params)
     );
   }
+  if (changed) {
+    // changes() must immediately follow the guarded reaction INSERT or DELETE.
+    const audit = guardedAuditLog(
+      db,
+      {
+        user,
+        request: c.req.raw,
+        category: 'issue',
+        action: 'コメントのリアクションを変更',
+        target: `${issue.issue_key} / コメント #${id}`,
+      },
+      sql`changes() > 0`
+    ).returning({ id: auditLogs.id });
+    writes.push(rawBatchItem(db, audit).statement);
+  }
   if (receipt) {
     writes.push(
       db
@@ -127,14 +145,5 @@ export const POST = defineHandler(async (c) => {
     writes.push(db.prepare('SELECT read_version FROM notifications WHERE id = ? AND user_id = ?').bind(notificationId, user.id));
   const results = await db.batch<{ read_version: number }>(writes);
   if (!results[0].results.length) return stale();
-  if (changed) {
-    await recordAuditLog(db, {
-      user,
-      request: c.req.raw,
-      category: 'issue',
-      action: 'コメントのリアクションを変更',
-      target: `${issue.issue_key} / コメント #${id}`,
-    });
-  }
   return json({ ok: true, read_version: notificationId ? results.at(-1)!.results[0].read_version : undefined });
 });

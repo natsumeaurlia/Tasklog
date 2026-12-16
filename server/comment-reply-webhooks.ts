@@ -1,5 +1,6 @@
 import { sql, type SQL } from 'drizzle-orm';
 import type { BackgroundContext } from './db.ts';
+import { waitForDeliveries } from './deliveries.ts';
 import { orm } from './orm.ts';
 import { pendingReplyWebhooks } from './schema.ts';
 import type { Env, ProjectWebhookRow } from './types.ts';
@@ -62,7 +63,7 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
     ).bind(now, ...(replyId === undefined ? [] : [replyId])),
   ]);
   type Claim = { reply_id: number; webhook_id: number; delivery_id: string };
-  await Promise.all(
+  await waitForDeliveries(
     (exhausted.results as (Claim & { lease_until: number })[]).map((row) =>
       recordWebhookDelivery(
         env.DB,
@@ -80,7 +81,7 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
   );
   if (!claimed.results.length) return;
   const active = new Map((hooks.results as Hook[]).map((h) => [h.delivery_id, h]));
-  const work = Promise.all(
+  const work = waitForDeliveries(
     (claimed.results as Claim[]).map(async (row) => {
       const hook = active.get(row.delivery_id);
       if (!hook) {

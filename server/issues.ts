@@ -11,6 +11,7 @@ import {
   validatePeopleMembership,
 } from './assignees.ts';
 import type { CurrentIssuePeople, HydratedIssue, ParsedPeopleInput } from './assignees.ts';
+import { guardedAuditLog, type AuditLogInput } from './audit.ts';
 import { requireAuth } from './auth.ts';
 import {
   attachCategories,
@@ -430,7 +431,7 @@ export async function applyIssueUpdate(
   /** The site origin that links in notification mail point to. */
   origin: string,
   role?: UserRole,
-  inboxReply?: { notificationId: number; requestId: string; fingerprint: string; guard: SQL; onCreated: () => Promise<void> }
+  inboxReply?: { notificationId: number; requestId: string; fingerprint: string; guard: SQL; audit: AuditLogInput }
 ): Promise<IssueUpdateResult> {
   const isInternal = parseBoolFlag(body.is_internal);
   if (isInternal) {
@@ -797,6 +798,7 @@ export async function applyIssueUpdate(
             .select({ read_version: notifications.read_version })
             .from(notifications)
             .where(eq(notifications.id, inboxReply.notificationId)),
+          guardedAuditLog(env.DB, inboxReply.audit, claimed),
         ],
         stillAsRead
       );
@@ -844,7 +846,6 @@ export async function applyIssueUpdate(
 
   if (commentId !== null) {
     if (inboxReply) {
-      await inboxReply.onCreated();
       if (!isInternal) dispatchEvents(env, ctx, queued);
     } else {
       const activityId = await recordActivity(env.DB, {

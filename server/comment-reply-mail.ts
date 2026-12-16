@@ -1,10 +1,11 @@
-import { and, eq, exists, sql } from 'drizzle-orm';
+import { and, eq, exists, notExists, sql } from 'drizzle-orm';
 import { sha256Hex } from './auth.ts';
-import { recipientAccess, type BackgroundContext } from './db.ts';
-import { sendNotificationEmail } from './email.ts';
+import { recipientAccess } from './db.ts';
+import { waitForDeliveries } from './deliveries.ts';
+import { readMailSettings, sendNotificationEmail } from './email.ts';
 import { wantsReplyNotification } from './notification-prefs.ts';
 import { orm } from './orm.ts';
-import { notifications, users } from './schema.ts';
+import { notifications, orgSettings, users } from './schema.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
 export const REPLY_MAIL_DELAY_MS = 5 * 60_000;
@@ -31,7 +32,17 @@ type ReplyMail = {
   summary: string;
 };
 
-async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSettingsRow | null) {
+const mailPolicy = [
+  'email_allowed_domains_json',
+  'email_restrict_content',
+  'email_hide_issue_body',
+  'email_hide_comment_body',
+  'email_provider',
+  'resend_from',
+  'resend_api_key',
+] as const;
+
+async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSettingsRow | null, mayReload = true): Promise<void> {
   const db = orm(env.DB);
   const claim = crypto.randomUUID();
   // A concurrent HTTP retry or scheduled run can only take the exact state it read.
@@ -42,7 +53,11 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
     sql`${notifications.reply_email_due} IS ${row.reply_email_due}`,
     sql`${notifications.reply_email_claim} IS ${row.reply_email_claim}`
   );
-  let owner = pending;
+  const settings = db.select({ id: orgSettings.id }).from(orgSettings);
+  const samePolicy = org
+    ? exists(settings.where(and(eq(orgSettings.id, 1), ...mailPolicy.map((key) => sql`${orgSettings[key]} IS ${org[key]}`))))
+    : notExists(settings.where(eq(orgSettings.id, 1)));
+  let owner = and(pending, samePolicy);
   let retry = false;
   if (row.email_notifications && row.reply_email_attempts < MAX_ATTEMPTS && row.recent) {
     const outcome = await sendNotificationEmail(
@@ -85,13 +100,20 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
             reply_email_origin: origin,
             reply_email_key: key,
           })
-          .where(and(pending, exists(eligible)))
+          .where(and(owner, exists(eligible)))
           .returning({ id: notifications.id });
         if (!taken.length) return false;
         owner = and(eq(notifications.id, row.id), eq(notifications.reply_email_claim, claim));
         return key ? { idempotencyKey: key } : {};
       }
     );
+    if ('skipped' in outcome && outcome.reason === 'not_pending' && mayReload) {
+      const latest = await readMailSettings(env.DB);
+      if (mailPolicy.some((key) => latest?.[key] !== org?.[key])) {
+        // Regenerate the body and delivery key from the new policy. Never reuse the older rendering.
+        return deliver(env, row, origin, latest, false);
+      }
+    }
     retry = 'sent' in outcome && outcome.rejected === true && row.reply_email_attempts + 1 < MAX_ATTEMPTS;
   }
 
@@ -108,7 +130,7 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
 }
 
 /** The reply route handles the first attempt. A scheduled run recovers due recipients without replaying the comment. */
-export async function dispatchReplyEmails(env: Env, ctx: BackgroundContext, reply?: { replyId: number; origin: string }) {
+export async function dispatchReplyEmails(env: Env, reply?: { replyId: number; origin: string }) {
   const [pending, settings] = await env.DB.batch([
     env.DB.prepare(
       `SELECT n.id, n.user_id, n.reason, n.reply_email_origin, n.reply_email_claim, n.reply_email_due,
@@ -128,9 +150,7 @@ export async function dispatchReplyEmails(env: Env, ctx: BackgroundContext, repl
     env.DB.prepare('SELECT * FROM org_settings WHERE id = 1'),
   ]);
   const org = (settings.results[0] as OrgSettingsRow | undefined) ?? null;
-  const work = Promise.all(
+  await waitForDeliveries(
     (pending.results as ReplyMail[]).map((row) => deliver(env, row, row.reply_email_origin ?? reply?.origin ?? env.APP_URL ?? '', org))
   );
-  ctx?.waitUntil(work);
-  await work;
 }

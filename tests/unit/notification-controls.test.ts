@@ -199,6 +199,22 @@ describe('smart notification controls', () => {
     assert.equal(count('コメントに返信'), 1);
   });
 
+  it('rolls back replies and reactions if their audit row cannot be saved', async () => {
+    const { card, react, post, sqlite } = await commentCard();
+    sqlite.exec(`CREATE TRIGGER fail_audit BEFORE INSERT ON audit_logs WHEN NEW.category = 'issue'
+      BEGIN SELECT RAISE(ABORT, 'audit interrupted'); END;`);
+    const body = { content: '監査の確認', notification_id: card.id, last_reply_id: 0, request_id: 'audit-reply', is_internal: false };
+    const reply = () => post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, body);
+    assert.equal((await reply()).status, 500);
+    assert.equal(sqlite.prepare('SELECT id FROM issue_comments WHERE content = ?').get(body.content), undefined);
+    assert.equal((await react({ notification_id: card.id, is_read: true, emoji: EMOJI.done })).status, 500);
+    assert.equal(sqlite.prepare('SELECT 1 FROM comment_reactions').get(), undefined);
+    assert.equal(sqlite.prepare('SELECT is_read FROM notifications WHERE id = ?').get(card.id)?.is_read, 0);
+    sqlite.exec('DROP TRIGGER fail_audit');
+    assert.equal((await reply()).status, 200);
+    assert.equal(sqlite.prepare("SELECT id FROM audit_logs WHERE action='コメントに返信'").all().length, 1);
+  });
+
   it('does not recreate a deleted reply or treat a different operation as a retry', async () => {
     const { card, post, sqlite } = await commentCard();
     const content = '再送のテスト';
@@ -463,6 +479,10 @@ describe('smart notification controls', () => {
     const addHook = sqlite.prepare(`INSERT INTO project_webhooks (project_id, name, url)
       SELECT project_id, 'test', ? FROM issues WHERE id = ?`);
     addHook.run('https://hooks.example.net/original', card.issue_id);
+    sqlite.exec(`CREATE TRIGGER hold_webhooks AFTER INSERT ON pending_reply_webhooks
+      WHEN (SELECT url FROM project_webhooks WHERE id=NEW.webhook_id) NOT LIKE '%/original' BEGIN
+      UPDATE pending_reply_webhooks SET lease_until=${Date.now() + 60_000} WHERE webhook_id=NEW.webhook_id;
+    END;`);
     addHook.run('https://hooks.example.net/disabled', card.issue_id);
     addHook.run('https://hooks.example.net/redirected', card.issue_id);
     addHook.run('https://hooks.example.net/rotated', card.issue_id);
@@ -483,17 +503,18 @@ describe('smart notification controls', () => {
     DB.prepare = (query) => {
       if (query.includes('SELECT * FROM org_settings WHERE id = 1') && sqlite.prepare('SELECT 1 FROM comment_inbox_replies').get()) {
         DB.prepare = prepare;
-        throw new Error('stopped before webhook dispatch');
+        throw new Error('mail lookup interrupted');
       }
       return prepare(query);
     };
     try {
-      assert.equal((await reply()).status, 500);
-      assert.equal(sent.length, 0);
+      assert.equal((await reply()).status, 200);
+      assert.deepEqual(sent, ['https://hooks.example.net/original']);
       assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 0);
       sqlite.exec(`UPDATE project_webhooks SET active = 0 WHERE url LIKE '%/disabled';
         UPDATE project_webhooks SET url = 'https://hooks.example.net/other' WHERE url LIKE '%/redirected';
         UPDATE project_webhooks SET secret = 'rotated' WHERE url LIKE '%/rotated';`);
+      sqlite.exec('UPDATE pending_reply_webhooks SET lease_until = 0');
       addHook.run('https://hooks.example.net/late', card.issue_id);
       assert.equal((await reply()).status, 200);
       assert.equal((await reply()).status, 200);
@@ -528,7 +549,7 @@ describe('smart notification controls', () => {
       return result;
     };
     inbox.clear();
-    assert.equal((await reply()).status, 500);
+    assert.equal((await reply()).status, 200);
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 0);
     const retries = await Promise.all([reply(), reply()]);
     assert.ok(retries.every((r) => r.status === 200));
@@ -655,7 +676,7 @@ describe('smart notification controls', () => {
           request_id: 'delivery-crash',
           is_internal: false,
         });
-        assert.equal(result.status, 500);
+        assert.equal(result.status, 200);
         sqlite.exec('DROP TRIGGER stop_mail');
         const pending = sqlite.prepare('SELECT reply_email_key FROM notifications WHERE reply_email_pending = 1');
         const key = pending.get()?.reply_email_key;
@@ -722,7 +743,7 @@ describe('smart notification controls', () => {
       request_id: 'no-key-mail',
       is_internal: false,
     });
-    assert.equal(result.status, 500);
+    assert.equal(result.status, 200);
     sqlite.exec('DROP TRIGGER stop_mail; UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
     await runCron(DB);
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
@@ -750,7 +771,7 @@ describe('smart notification controls', () => {
       return prepare(query);
     };
     inbox.clear();
-    assert.equal((await reply()).status, 500);
+    assert.equal((await reply()).status, 200);
     const pending = sqlite.prepare(
       `SELECT user_id FROM users WHERE id IN (SELECT user_id FROM notifications WHERE reply_email_pending = 1)`
     );
@@ -813,6 +834,40 @@ describe('smart notification controls', () => {
       globalThis.fetch = actualFetch;
     }
   });
+
+  for (const restriction of ['domain', 'content']) {
+    it(`rechecks the organization's ${restriction} restriction at the mail claim`, async () => {
+      const { card, post, sqlite, DB } = await commentCard();
+      const batch = DB.batch.bind(DB);
+      let changed = false;
+      DB.batch = async <T>(queries: D1PreparedStatement[]) => {
+        const results = await batch<T>(queries);
+        if (results.some((part) => part.results.some((row) => typeof row === 'object' && row !== null && 'reply_email_attempts' in row))) {
+          DB.batch = batch;
+          changed = true;
+          sqlite.exec(
+            restriction === 'domain'
+              ? `UPDATE org_settings SET email_allowed_domains_json='["other.example"]'`
+              : 'UPDATE org_settings SET email_hide_comment_body=1'
+          );
+        }
+        return results;
+      };
+      inbox.clear();
+      const result = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '@sato 設定変更前の本文',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'org-settings',
+        is_internal: false,
+      });
+      assert.equal(result.status, 200);
+      assert.ok(changed);
+      const messages = mailTo(inbox, 'sato@tasklog.example');
+      assert.equal(messages.length, restriction === 'domain' ? 0 : 1);
+      if (messages.length) assert.doesNotMatch(messages[0].text ?? '', /設定変更前の本文/);
+    });
+  }
 
   it('checks project access for reply recipients at commit and again at mail delivery', async () => {
     const { app, headers, card, sqlite, idOf } = await commentCard();

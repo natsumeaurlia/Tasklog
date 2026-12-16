@@ -1,8 +1,8 @@
 import { and, eq, exists, sql } from 'drizzle-orm';
 import { defineHandler } from 'void';
-import { recordAuditLog } from '#server/audit.ts';
 import { sha256Hex } from '#server/auth.ts';
 import { dispatchReplyEmails } from '#server/comment-reply-mail.ts';
+import { waitForDeliveries } from '#server/deliveries.ts';
 import { recipientAccess } from '#server/db.ts';
 import { dispatchReplyWebhooks } from '#server/comment-reply-webhooks.ts';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
@@ -96,8 +96,13 @@ export const POST = defineHandler(async (c) => {
         )
     );
   const finish = async (replyId: number, readVersion: number) => {
-    await dispatchReplyEmails(env, ctx, { replyId, origin: url.origin });
-    if (!internal) await dispatchReplyWebhooks(env, ctx, replyId);
+    const jobs = [dispatchReplyEmails(env, { replyId, origin: url.origin })];
+    if (!internal) jobs.push(dispatchReplyWebhooks(env, ctx, replyId));
+    try {
+      await waitForDeliveries(jobs);
+    } catch (err) {
+      console.error('Reply saved with pending deliveries', replyId, err instanceof AggregateError ? err.errors.length : 1);
+    }
     const current = await db
       .select({ read_version: notifications.read_version })
       .from(notifications)
@@ -149,14 +154,13 @@ export const POST = defineHandler(async (c) => {
     requestId,
     fingerprint,
     guard: matchesReply(previous),
-    onCreated: () =>
-      recordAuditLog(env.DB, {
-        user,
-        request,
-        category: 'issue',
-        action: 'コメントに返信',
-        target: `${issue.issue_key} / コメント #${commentId}`,
-      }),
+    audit: {
+      user,
+      request,
+      category: 'issue',
+      action: 'コメントに返信',
+      target: `${issue.issue_key} / コメント #${commentId}`,
+    },
   });
   if (result.error !== null) return error(result.error, result.conflict ? 409 : (result.status ?? 400), result.code ?? 'ERROR');
   if (result.commentId === null || result.readVersion === undefined) return error('返信の保存を確認できません', 409, 'CONFLICT');

@@ -1,5 +1,6 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
+import scheduledDeliveries, { cron } from '../../crons/mcp-events.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { dispatchReplyWebhooks } from '../../server/comment-reply-webhooks.ts';
 import { deliverSingleWebhook } from '../../server/webhooks.ts';
@@ -54,6 +55,50 @@ describe('queued comment reply webhooks', () => {
     assert.equal(deliveries()[0].status_code, 0);
     assert.match(String(deliveries()[0].response_excerpt), /結果不明/);
     assert.equal(status()?.last_error, deliveries()[0].response_excerpt);
+  });
+
+  it('waits for a claimed webhook to finish even if the scheduled mail lookup fails', async () => {
+    const { env, deliveries } = await queuedReply();
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (query) => {
+      if (query.includes('SELECT * FROM org_settings WHERE id = 1')) throw new Error('mail lookup interrupted');
+      return prepare(query);
+    };
+    const actualFetch = globalThis.fetch;
+    globalThis.fetch = (async (_url: string) => new Response(null, { status: 204 })) as typeof fetch;
+    try {
+      await assert.rejects(async () => scheduledDeliveries({ cron, scheduledTime: Date.now(), noRetry() {} }, env, {} as ExecutionContext));
+      assert.equal(deliveries()[0]?.status_code, 204);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('applies an explicit stop even when another admin re-enables a disabled subscription during PATCH', async () => {
+    const { sqlite, env, hook, pending, reply } = await queuedReply();
+    const app = createRouteApp(env, { '/api/projects/:key/webhooks/:id': webhookRoute });
+    sqlite.prepare('UPDATE project_webhooks SET active=0 WHERE id=?').run(hook.id);
+    const project = sqlite.prepare('SELECT project_key FROM projects WHERE id = ?').get(reply.project_id);
+    assert.ok(project && typeof project.project_key === 'string');
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (query) => {
+      if (query.startsWith('update "project_webhooks"')) {
+        env.DB.prepare = prepare;
+        sqlite.prepare('UPDATE project_webhooks SET active=1 WHERE id=?').run(hook.id);
+        sqlite
+          .prepare("INSERT INTO pending_reply_webhooks (reply_id, webhook_id, delivery_id) VALUES (?, ?, 'delivery-2')")
+          .run(reply.id, hook.id);
+      }
+      return prepare(query);
+    };
+    const result = await app.request(`/api/projects/${project.project_key}/webhooks/${hook.id}`, {
+      method: 'PATCH',
+      headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') },
+      body: { name: 'disabled', active: false },
+    });
+    assert.equal(result.status, 200);
+    assert.equal(sqlite.prepare('SELECT active FROM project_webhooks WHERE id=?').get(hook.id)?.active, 0);
+    assert.equal(pending().length, 0);
   });
 
   it('preserves a concurrent subscription change and its queued deliveries on a rename', async () => {
