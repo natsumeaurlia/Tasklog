@@ -36,6 +36,7 @@ import { decideUsers, linksFor, mappedIdsOutside, userMapKey, withMappedEmails }
 import type { Importer, LinkFields, TasklogUser, UserDecision, UserMap } from './jooto/users.ts';
 import { ZipError, isSqlitePath } from './jooto/zip.ts';
 import { renderTable } from './output.ts';
+import { NodeBuffer } from './node-buffer.ts';
 
 /** What the command reaches besides the terminal and the server, so that a test can stand in for it. */
 export interface JootoImportDeps {
@@ -55,7 +56,7 @@ function startsLikeZip(file: string): boolean {
   try {
     fd = openSync(file, 'r');
   } catch (err) {
-    throw new UsageError(`ファイルを読み込めません: ${file}（${(err as Error).message}）`);
+    throw new UsageError(`ファイルを読み込めません: ${file}（${err instanceof Error ? err.message : String(err)}）`);
   }
   try {
     readSync(fd, head, 0, head.length, 0);
@@ -205,10 +206,10 @@ export interface Plan extends Run {
 /** Exact UTF-8 byte length of the JSON body sent for one bundle, measured per issue so a large bundle is never stringified whole. */
 function bundleByteLength(bundle: TasklogBundle, links: LinkFields | undefined): number {
   const envelope = { ...bundle, issues: [], ...links };
-  let bytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+  let bytes = NodeBuffer.byteLength(JSON.stringify(envelope), 'utf8');
   if (bundle.issues.length > 0) {
     bytes += bundle.issues.length - 1;
-    for (const issue of bundle.issues) bytes += Buffer.byteLength(JSON.stringify(issue), 'utf8');
+    for (const issue of bundle.issues) bytes += NodeBuffer.byteLength(JSON.stringify(issue), 'utf8');
   }
   return bytes;
 }
@@ -345,7 +346,7 @@ const ISSUE_SERIALIZE_BATCH = 64;
 
 /** Yields a single bundle formatted identically to `JSON.stringify(bundle, null, 2)` without allocating one whole string. */
 function* serializePrettyBundle(bundle: TasklogBundle): Iterable<string> {
-  const entries = Object.entries(bundle).filter(([, value]) => value !== undefined);
+  const entries: [string, unknown][] = Object.entries(bundle).filter(([, value]) => value !== undefined);
   yield '{';
   for (let i = 0; i < entries.length; i++) {
     const [key, value] = entries[i];
