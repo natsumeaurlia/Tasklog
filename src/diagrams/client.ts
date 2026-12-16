@@ -286,16 +286,27 @@ export async function publishDiagramRevision(
   return commitDiagramRevision(id, base, epoch, title, key, purpose, await prepareDiagramBlobs(id, scene, pages, original, importManifest));
 }
 
-export function cloneDiagram(
+export async function cloneDiagram(
   id: string,
   title: string,
   rev: number,
   destination: { destination_space_id?: string; destination_project_id?: number },
-  key: string = crypto.randomUUID()
+  key: string = crypto.randomUUID(),
+  progress?: (copied: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<{ diagram: DiagramInfo }> {
-  return api(diagramsPath(id) + '/copy', {
-    method: 'POST',
-    headers: { 'Idempotency-Key': key },
-    body: { title, rev, ...destination },
-  });
+  let last = 0;
+  for (;;) {
+    const result: { diagram: DiagramInfo } | { pending: true; copied: number; total: number } = await api(diagramsPath(id) + '/copy', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': key },
+      body: { title, rev, ...destination },
+      signal,
+    });
+    if ('diagram' in result) return result;
+    if (!Number.isSafeInteger(result.copied) || result.copied <= last || result.copied >= result.total)
+      throw new Error('複製を続行できません。もう一度お試しください。');
+    last = result.copied;
+    progress?.(last, result.total);
+  }
 }

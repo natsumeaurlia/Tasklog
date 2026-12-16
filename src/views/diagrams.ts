@@ -741,7 +741,17 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
             copyRequests.set(selected.key, request);
             submit.disabled = true;
             status.textContent = '複製しています…';
-            void cloneDiagram(diagram.id, diagram.title.slice(0, 194) + '（複製）', source, selected.destination, request)
+            void cloneDiagram(
+              diagram.id,
+              diagram.title.slice(0, 194) + '（複製）',
+              source,
+              selected.destination,
+              request,
+              (copied, total) => {
+                status.textContent = `複製しています… ${copied} / ${total} ファイル`;
+              },
+              signal
+            )
               .then((res) => {
                 if (!stillHere() || !dialog.isConnected || !dialog.open) return;
                 close();

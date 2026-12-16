@@ -161,7 +161,10 @@ export function insertDiagram(
   }
 ) {
   const { id, space, title, format, mode, actor, copyFrom } = info;
-  const guard = copyFrom ? ` AND EXISTS(SELECT 1 FROM diagrams WHERE id=? AND archived_at IS NULL AND ${CAN_EDIT_DIAGRAM})` : '';
+  const guard = copyFrom
+    ? ` AND EXISTS(SELECT 1 FROM diagrams WHERE id=? AND archived_at IS NULL AND ${CAN_EDIT_DIAGRAM})
+   AND EXISTS(SELECT 1 FROM diagram_copy_jobs WHERE target_id=? AND collecting=0)`
+    : '';
   return db
     .prepare(
       `INSERT INTO diagrams(id,space_id,title,format,write_mode,created_by,head)
@@ -177,7 +180,7 @@ export function insertDiagram(
       copyFrom || info.initialRevision ? 1 : 0,
       actor,
       space,
-      ...(copyFrom ? [copyFrom, actor] : [])
+      ...(copyFrom ? [copyFrom, actor, id] : [])
     );
 }
 

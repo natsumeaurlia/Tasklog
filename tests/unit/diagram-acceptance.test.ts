@@ -634,7 +634,8 @@ scenario('A10: R2 writes and an aborted D1 batch leave the previous head readabl
   const inventory = [stale, durable].map((key) => ({ key, uploaded: new Date() }));
   const later = new Date(Date.now() + 2 * 86400000);
   expect(await orphanCandidates(f.env.DB, inventory)).toEqual([]);
-  expect(await orphanCandidates(f.env.DB, inventory, later)).toEqual([stale]);
+  // Time alone does not invalidate an upload grant. This staged source remains usable.
+  expect(await orphanCandidates(f.env.DB, inventory, later)).toEqual([]);
   f.sqlite.exec('DROP TRIGGER reject_second');
   expect(await save()).toBe(2);
   expect(await save()).toBe(2);

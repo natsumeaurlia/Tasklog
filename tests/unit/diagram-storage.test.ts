@@ -7,6 +7,7 @@ import { crc32, deflateSync } from 'node:zlib';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { sqliteAsD1 } from '../../scripts/lib/sqlite-d1.ts';
 import { refreshDiagramMentions } from '../../server/diagrams/mentions.ts';
+import { collectAbandonedCopies } from '../../server/diagrams/copy-jobs.ts';
 import { orphanCandidates, revisionCandidates } from '../../server/diagrams/maintenance.ts';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
@@ -698,6 +699,75 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.get(path, f.other)).status).toBe(404);
   });
 
+  test('a large copy resumes in a private namespace, publishes once and never collects committed data', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    expect((await f.post(root + '/' + id + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const member = f.sqlite.prepare('INSERT INTO diagram_revision_blobs(diagram_id,rev,blob_id) VALUES(?,1,?)');
+    for (let i = 0; i < 260; i++) {
+      const bytes = encode('asset ' + i);
+      const blob = 'b_a_' + (await sha256(bytes));
+      await f.bucket.put(objectKey(id, blob), bytes);
+      member.run(id, blob);
+    }
+    const key = crypto.randomUUID();
+    const copy = (title = '複製') => f.post(root + '/' + id + '/copy', { title, rev: 1, destination_space_id: 'personal' }, f.actor, key);
+    const first = await copy();
+    assert.equal(first.status, 202);
+    assert.deepEqual(await first.json(), { pending: true, copied: 128, total: 263 });
+    const target = String(f.sqlite.prepare('SELECT target_id FROM diagram_copy_jobs').get()?.target_id);
+    assert.ok(target.startsWith('d_'));
+    assert.equal((await f.get(root + '/' + target)).status, 404);
+    assert.equal((await copy('別の操作')).status, 409);
+    const second = await copy();
+    assert.equal(second.status, 202);
+    assert.deepEqual(await second.json(), { pending: true, copied: 256, total: 263 });
+    assert.equal((await f.get(root + '/' + target)).status, 404);
+    const done = await copy();
+    assert.equal(done.status, 201);
+    assert.equal((await done.json<CreateResult>()).diagram.id, target);
+    assert.equal((await (await copy()).json<CreateResult>()).diagram.id, target);
+    assert.equal(f.sqlite.prepare('SELECT COUNT(*) AS n FROM diagram_revision_blobs WHERE diagram_id=?').get(target)?.n, 263);
+    assert.equal(f.sqlite.prepare('SELECT 1 FROM diagram_copy_jobs').get(), undefined);
+    await collectAbandonedCopies(f.env);
+    assert.equal((await f.get(root + '/' + target)).status, 200);
+  });
+
+  test('abandoned partial copies are reclaimed without deleting the source or a still usable retry', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    expect((await f.post(root + '/' + id + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const original = [...f.bucket.objects.keys()].sort();
+    const route = root + '/' + id + '/copy';
+    const key = crypto.randomUUID();
+    const copy = () => f.post(route, { title: '中断', rev: 1, destination_space_id: 'personal' }, f.actor, key);
+    const put = f.bucket.put.bind(f.bucket);
+    let calls = 0;
+    f.bucket.put = async (name, data) => {
+      if (++calls === 2) throw new Error('outage');
+      return put(name, data);
+    };
+    assert.equal((await copy()).status, 503);
+    const target = String(f.sqlite.prepare('SELECT target_id FROM diagram_copy_jobs').get()?.target_id);
+    assert.equal(f.bucket.objects.size, original.length + 1);
+    Object.assign(f.bucket, {
+      list: async ({ prefix }: { prefix: string }) => ({
+        objects: [...f.bucket.objects.keys()].filter((key) => key.startsWith(prefix)).map((key) => ({ key })),
+        truncated: false,
+      }),
+    });
+    await collectAbandonedCopies(f.env);
+    assert.equal(f.bucket.objects.size, original.length + 1);
+    calls = 0;
+    assert.equal((await copy()).status, 503);
+    assert.equal(f.sqlite.prepare('SELECT target_id FROM diagram_copy_jobs').get()?.target_id, target);
+    f.sqlite.exec("UPDATE diagram_copy_jobs SET touched_at=datetime('now','-2 days')");
+    await collectAbandonedCopies(f.env);
+    assert.deepEqual([...f.bucket.objects.keys()].sort(), original);
+    assert.equal(f.sqlite.prepare('SELECT 1 FROM diagram_copy_jobs').get(), undefined);
+    assert.equal((await f.get(root + '/' + id)).status, 200);
+  });
+
   test('searches by title or key inside the diagram project and checks the scope again on link', async () => {
     const f = await fixture();
     const { id } = await f.create({ title: '検索', project_id: f.project });
@@ -1172,6 +1242,8 @@ describe('migration and read-only retention', () => {
     const staged = objectKey(id, await f.upload(id, 'source', encode({ schema: 1, pages: [scene.pages[1]] })));
     const orphan = objectKey(id, 'b_s_' + '0'.repeat(64));
     const fresh = objectKey(id, 'b_s_' + '1'.repeat(64));
+    await f.bucket.put(orphan, encode('unreferenced'));
+    f.sqlite.exec("UPDATE diagram_blob_uploads SET created_at='2000-01-01 00:00:00'");
     const before = f.bucket.objects.size;
     expect(
       await orphanCandidates(f.db, [
@@ -1182,6 +1254,7 @@ describe('migration and read-only retention', () => {
       ])
     ).toEqual([orphan]);
     expect(f.bucket.objects.size).toBe(before);
+    expect(f.bucket.objects.has(orphan)).toBe(true);
     expect((await getRevision(f.db, id, 2))?.rev).toBe(2);
   });
 
@@ -1190,16 +1263,19 @@ describe('migration and read-only retention', () => {
     const { id } = await f.create();
     const { payload } = await f.stage(id);
     const target = await saveTarget(f.db, id, f.actor, crypto.randomUUID());
+    let suspended = false;
     const db = new Proxy(f.db, {
       get(target, prop) {
         if (prop !== 'batch') return Reflect.get(target, prop);
         return (statements: D1PreparedStatement[]) => {
-          f.sqlite.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.actor);
+          suspended = f.sqlite.prepare("UPDATE users SET status='suspended' WHERE id=?").run(f.actor).changes === 1;
           return target.batch(statements);
         };
       },
     });
     await assert.rejects(saveRevision(db, f.storage, target, payload));
+    expect(suspended).toBe(true);
+    expect(f.sqlite.prepare('SELECT head FROM diagrams WHERE id=?').get(id)?.head).toBe(0);
     expect(await getRevision(f.db, id, 1)).toBeNull();
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revision_blobs').get()?.n).toBe(0);
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_anchors').get()?.n).toBe(0);

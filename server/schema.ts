@@ -978,6 +978,20 @@ export const diagramEffects = sqliteTable(
   ]
 );
 
+export const diagramCopyJobs = sqliteTable(
+  'diagram_copy_jobs',
+  {
+    actor_id: integer().notNull(),
+    request_id: text().notNull(),
+    request_hash: text().notNull(),
+    target_id: text().notNull().unique(),
+    copied: integer().notNull().default(0),
+    collecting: integer().notNull().default(0),
+    touched_at: text().notNull().default(now),
+  },
+  (t) => [primaryKey({ columns: [t.actor_id, t.request_id] }), index('dcj_age').on(t.touched_at)]
+);
+
 export const diagramCleanup = sqliteTable('diagram_cleanup', {
   prefix: text().primaryKey(),
   queued_at: text().notNull().default(now),

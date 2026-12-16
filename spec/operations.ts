@@ -250,6 +250,7 @@ const SECTIONS = [
       body: { base_rev: reqInt('現在版'), from_rev: reqInt('復元元の版') },
     }),
     post('diagram.copy', DIAGRAM + '/copy', '図を別の原本として複製する', {
+      description: '202 で pending が true の間は同じ Idempotency-Key と本文を再送します。201 で複製が確定します。',
       params: DIAGRAM_PARAMS,
       body: {
         rev: reqInt('版'),

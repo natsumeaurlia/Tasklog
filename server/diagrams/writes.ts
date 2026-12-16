@@ -3,6 +3,7 @@ import { anchorTargetSchema } from '../../spec/diagrams/anchor.ts';
 import { json } from '../http.ts';
 import { DIAGRAM_ISSUE_SCOPE, diagramAccess, diagramInfo, spacePermission } from './access.ts';
 import { inputBody, nameField, numberParam, visibleDiagram, type DiagramContext } from './api.ts';
+import { stageCopy } from './copy-jobs.ts';
 import { revisionInput } from './bundle.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
@@ -19,7 +20,7 @@ import {
   wholeAnchor,
 } from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
-import { blobId, manifestId, objectKey, readBlob, sha256, storeBlob } from './storage.ts';
+import { blobId, manifestId, objectKey, sha256 } from './storage.ts';
 
 const saveSchema = v.strictObject({
   base_rev: v.pipe(v.number(), v.safeInteger(), v.minValue(0)),
@@ -157,41 +158,46 @@ export async function copy(ctx: DiagramContext) {
     const old = await requireRevision(env.DB, id, rev);
     if (old.preview_pending) throw new DiagramError('プレビューが確定してから複製してください', 409, 'PREVIEW_PENDING');
     const space = await destination(ctx, { space_id: body.destination_space_id, project_id: body.destination_project_id });
-    const newId = `d_${crypto.randomUUID()}`;
-    const rows = await env.DB.prepare('SELECT blob_id FROM diagram_revision_blobs WHERE diagram_id=? AND rev=?')
+    const rows = await env.DB.prepare('SELECT blob_id FROM diagram_revision_blobs WHERE diagram_id=? AND rev=? ORDER BY blob_id')
       .bind(id, rev)
       .all<{ blob_id: string }>();
     const blobs = rows.results.map((row) => row.blob_id);
     const source = blobId('source', old.sha256),
       manifest = manifestId(old);
     if (!blobs.includes(source) || !blobs.includes(manifest)) return invalid();
-    // Copy bytes into an independent namespace. No team grants, links, messages
-    // or historical anchors accompany a copy into a different audience.
-    for (const blob of blobs) {
-      const bytes = await readBlob(env.STORAGE, id, blob, rev);
-      await storeBlob(env.STORAGE, newId, blob, bytes);
-    }
-    const create = insertDiagram(env.DB, {
-      id: newId,
-      space: space.id,
-      title,
-      format: d.format,
-      mode: 'single',
-      actor: user.id,
-      copyFrom: id,
-    });
-    const saveCopy = env.DB.prepare(
-      `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,created_by)
-      SELECT id,1,?,?,?,?,?,'import',? FROM diagrams WHERE id=?`
-    ).bind(key, token.hash, objectKey(newId, source), objectKey(newId, manifest), old.sha256, user.id, newId);
-    result = await commitOnce(
-      env.DB,
-      token,
-      [create, saveCopy, attachBlobs(env.DB, newId, 1, key, token.hash, blobs), wholeAnchor(env.DB, newId, token.hash)],
-      {
+    const staged = await stageCopy(env, token, id, rev, blobs);
+    if (staged.state === 'pending') return json({ pending: true, copied: staged.copied, total: staged.total }, 202);
+    if (staged.state === 'committed') result = { id: staged.id };
+    else {
+      const newId = staged.id;
+      const create = insertDiagram(env.DB, {
         id: newId,
-      }
-    );
+        space: space.id,
+        title,
+        format: d.format,
+        mode: 'single',
+        actor: user.id,
+        copyFrom: id,
+      });
+      const saveCopy = env.DB.prepare(
+        `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,created_by)
+      SELECT id,1,?,?,?,?,?,'import',? FROM diagrams WHERE id=?`
+      ).bind(key, token.hash, objectKey(newId, source), objectKey(newId, manifest), old.sha256, user.id, newId);
+      result = await commitOnce(
+        env.DB,
+        token,
+        [create, saveCopy, attachBlobs(env.DB, newId, 1, key, token.hash, blobs), wholeAnchor(env.DB, newId, token.hash)],
+        { id: newId },
+        {
+          after: [
+            env.DB.prepare(`DELETE FROM diagram_copy_jobs WHERE target_id=? AND EXISTS(SELECT 1 FROM diagrams WHERE id=?)`).bind(
+              newId,
+              newId
+            ),
+          ],
+        }
+      );
+    }
   }
   const copied = await diagramAccess(env.DB, result.id, user.id);
   if (!copied) return unavailable();
