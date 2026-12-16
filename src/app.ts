@@ -4,7 +4,7 @@ import {
   api,
   state,
   setUnreadNotifications,
-  unreadRevision,
+  beginUnreadRequest,
   esc,
   safeColor,
   toast,
@@ -1291,13 +1291,13 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
 
     const fetchTab = async (tab: 'active' | 'mentions' | 'snoozed') => {
       activeTab = tab;
-      const prior = unreadRevision;
+      const order = beginUnreadRequest();
       try {
         const data = await api(`/api/notifications?tab=${encodeURIComponent(tab)}`);
         if (openDropdownId !== 'notif' || !menu.isConnected) return;
         latestData = data;
         currentMode = data.mode === 'mentions_only' ? 'mentions_only' : 'all';
-        if (prior === unreadRevision) setUnreadNotifications(Number(data.unreadCount || 0));
+        setUnreadNotifications(Number(data.unreadCount || 0), order);
         refreshCommentCount();
         renderPanel();
       } catch (err) {
@@ -1759,19 +1759,30 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
   }
 });
 
+async function refreshBellCount() {
+  const order = beginUnreadRequest();
+  try {
+    const data = await api('/api/notifications?tab=active');
+    setUnreadNotifications(Number(data.unreadCount || 0), order);
+  } catch (err) {
+    console.warn('未読件数を更新できませんでした', (err as ApiError).status);
+  }
+}
+
 async function markNotificationRead(id?: string) {
-  setUnreadNotifications(id ? state.unreadNotifications - 1 : 0);
+  const previous = state.unreadNotifications;
+  const order = beginUnreadRequest();
+  setUnreadNotifications(id ? previous - 1 : 0, order);
   try {
     await api(id ? `/api/notifications/${id}/read` : '/api/notifications/read-all', { method: 'POST' });
+  } catch (err) {
+    setUnreadNotifications(previous, order);
+    throw err;
   } finally {
     // Navigation may replace the inbox trigger before the acknowledgement arrives.
     const trigger = document.getElementById('comment-inbox-trigger');
     if (trigger) trigger.dispatchEvent(new Event('refresh'));
-    else {
-      const prior = unreadRevision;
-      const data = await api('/api/notifications?tab=active');
-      if (prior === unreadRevision) setUnreadNotifications(Number(data.unreadCount || 0));
-    }
+    else void refreshBellCount();
   }
 }
 

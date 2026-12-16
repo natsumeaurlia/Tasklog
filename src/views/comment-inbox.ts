@@ -10,7 +10,8 @@ import {
   openModal,
   safeColor,
   setUnreadNotifications,
-  unreadRevision,
+  beginUnreadRequest,
+  type ApiError,
   state,
 } from '../api.ts';
 import { isImeComposing } from '../ime.ts';
@@ -75,14 +76,13 @@ export function mountCommentInbox(actions: HTMLElement, projectKey: string) {
   let onCounts: ((counts: Counts) => void) | undefined;
   async function fetchPage(query: string): Promise<Page> {
     const current = ++revision;
-    const prior = unreadRevision;
+    const order = beginUnreadRequest();
     const page: Page = await api(`${project}/comment-notifications?${query}`);
-    if (current === revision && prior === unreadRevision && button.isConnected) {
+    if (current === revision && button.isConnected && setUnreadNotifications(page.unreadNotifications, order)) {
       button.removeAttribute('title');
       badge.hidden = page.unreadCount === 0;
       badge.textContent = String(page.unreadCount);
       button.setAttribute('aria-label', `コメント通知、未読${page.unreadCount}件`);
-      setUnreadNotifications(page.unreadNotifications);
       onCounts?.(page);
     }
     return page;
@@ -186,6 +186,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     attention = counts.attentionCount;
     dialog.querySelector('[data-filter="unread"] span')!.textContent = String(unread);
     dialog.querySelector('[data-filter="attention"] span')!.textContent = String(attention);
+    if (!cards.length && stack.querySelector('[data-refresh]')) draw();
   }
 
   function updateControls() {
@@ -368,6 +369,42 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     }
   }
 
+  function showConflict(card: Card, reason: string) {
+    message(reason);
+    const reload = document.createElement('button');
+    reload.type = 'button';
+    reload.className = 'btn';
+    reload.dataset.reloadCard = '';
+    reload.textContent = '最新の状態を確認';
+    error.append(' ', reload);
+    reload.onclick = async () => {
+      if (busy || cards[0] !== card) return;
+      busy = true;
+      reload.disabled = true;
+      updateControls();
+      try {
+        const page = await fetchPage(`notification_id=${card.id}&limit=1`);
+        if (!dialog.open || !dialog.isConnected) return;
+        const latest = page.notifications.at(0);
+        if (latest?.id !== card.id || latest.comment_id !== card.comment_id || latest.is_internal !== card.is_internal) {
+          message('元のコメントを同じ公開範囲で取得できませんでした。');
+          return;
+        }
+        cards[0] = latest;
+        last = null;
+        if (!form.hidden) replyRequestId = operationId();
+        message();
+        draw();
+        result.textContent = latest.is_read ? '更新しました（既読）' : '更新しました（未読）';
+      } catch (err) {
+        showConflict(card, (err as Error).message);
+      } finally {
+        busy = false;
+        updateControls();
+      }
+    };
+  }
+
   async function advance(read: boolean, content?: string) {
     const card = cards.at(0);
     if (!card || busy || (!form.hidden && !content)) return;
@@ -396,7 +433,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
         form.hidden = true;
         if (saved.undoable === false) {
           if (!dialog.open || !dialog.isConnected) {
-            await refresh();
+            void refresh();
             return;
           }
           busy = false;
@@ -404,7 +441,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           result.textContent = '返信済みです';
           return;
         }
-        await refresh();
+        void refresh();
       } else if (changed) {
         card.swipeRequestId ??= operationId();
         const saved = await saveReaction(card.issue_key, card.comment_id, sent ?? 'keep', {
@@ -416,7 +453,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
         });
         card.swipeRequestId = undefined;
         card.read_version = saved.read_version;
-        await refresh();
+        void refresh();
       }
       if (!dialog.open || !dialog.isConnected) return;
       const article = stack.querySelector('article')!;
@@ -433,7 +470,8 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
       cards.shift();
       draw();
     } catch (err) {
-      message((err as Error).message);
+      if ((err as ApiError).status === 409) showConflict(card, (err as Error).message);
+      else message((err as Error).message);
       return;
     } finally {
       busy = false;
@@ -459,7 +497,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           undo_id: last.undoId,
         });
         card.read_version = saved.read_version;
-        await refresh();
+        void refresh();
       }
       if (!dialog.open || !dialog.isConnected) return;
       result.textContent = '';

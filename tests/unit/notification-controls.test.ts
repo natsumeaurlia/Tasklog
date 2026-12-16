@@ -183,6 +183,19 @@ describe('smart notification controls', () => {
     return { ...fixture, headers, deck, card, post, react };
   }
 
+  it('reloads exactly one visible card after another device changed its read state', async () => {
+    const { card, deck, post, app, as, headers } = await commentCard();
+    await post(`/api/notifications/${card.id}/read`);
+    const path = `${deck}?notification_id=${card.id}`;
+    const latest = (await app.request(path, { headers })).data.notifications;
+    assert.equal(latest.length, 1);
+    assert.equal(latest[0].id, card.id);
+    assert.equal(latest[0].is_read, 1);
+    assert.ok(latest[0].read_version > card.read_version);
+    assert.deepEqual((await app.request(path, { headers: as('sato') })).data.notifications, []);
+    assert.equal((await app.request(deck + '?notification_id=0', { headers })).status, 400);
+  });
+
   it('only audits a reaction that actually changed and a reply that was newly committed', async () => {
     const { card, react, post, sqlite } = await commentCard();
     const count = (action: string) => sqlite.prepare('SELECT id FROM audit_logs WHERE action = ?').all(action).length;

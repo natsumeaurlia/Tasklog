@@ -11,6 +11,13 @@ export const GET = defineHandler(async (c) => {
 
   const filter = c.req.query('filter') ?? 'unread';
   const before = c.req.query('before');
+  const notificationId = c.req.query('notification_id');
+  if (
+    notificationId !== undefined &&
+    (!/^\d+$/.test(notificationId) || !Number.isSafeInteger(Number(notificationId)) || Number(notificationId) < 1)
+  ) {
+    return error('notification_id には通知IDを指定してください', 400, 'INVALID_QUERY');
+  }
   const limit = c.req.query('limit') ?? '10';
   if (filter !== 'unread' && filter !== 'attention' && filter !== 'read') {
     return error('filter は unread, attention, read のいずれかを指定してください', 400, 'INVALID_QUERY');
@@ -37,6 +44,10 @@ export const GET = defineHandler(async (c) => {
   const size = Number(limit);
 
   // Advancing changes the read set. A cursor keeps skipped and newly arrived cards out of the next page.
+  const selection = notificationId
+    ? 'n.id = ?'
+    : `n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}`;
+  const params = notificationId ? [Number(notificationId)] : [filter === 'read' ? 1 : 0, ...(before ? [Number(before)] : [])];
   const list = c.env.DB.prepare(
     `SELECT n.id, n.issue_id, n.reason, n.is_read, n.read_version, n.comment_id, rr.reply_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
             u.name AS sender_name, u.avatar_color AS sender_color, r.emoji AS my_reaction,
@@ -49,9 +60,9 @@ export const GET = defineHandler(async (c) => {
        LEFT JOIN comment_inbox_replies rr ON rr.notification_id = n.id
        LEFT JOIN activities a ON a.id = n.activity_id AND a.comment_id = cm.id
        LEFT JOIN statuses st ON st.id = i.status_id
-       WHERE ${scope} AND n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}
+       WHERE ${scope} AND ${selection}
        ORDER BY n.id DESC LIMIT ?`
-  ).bind(user.id, project.id, filter === 'read' ? 1 : 0, ...(before ? [Number(before)] : []), size + 1);
+  ).bind(user.id, project.id, ...params, size + 1);
   const [totals, bell, rows] = await c.env.DB.batch<Record<string, unknown>>([
     counts,
     unreadNotificationsStatement(c.env.DB, user),

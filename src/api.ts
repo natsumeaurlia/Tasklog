@@ -130,11 +130,19 @@ export async function api(path: string, options: ApiOptions = {}): Promise<ApiDa
   return data;
 }
 
-// In-flight count requests from the inbox and the bell share one generation.
-export let unreadRevision = 0;
+// The bell and inbox share one order. A late response cannot undo a write or a newer applied count.
+let unreadRequest = 0;
+let appliedUnread = 0;
+export const beginUnreadRequest = () => ++unreadRequest;
 
-export function setUnreadNotifications(count: number): void {
-  unreadRevision++;
+export function setUnreadNotifications(count: number, order = beginUnreadRequest()): boolean {
+  if (order < appliedUnread) return false;
+  appliedUnread = order;
+  renderUnreadNotifications(count);
+  return true;
+}
+
+function renderUnreadNotifications(count: number) {
   state.unreadNotifications = Math.max(0, count);
   const button = document.getElementById('nav-notif-btn');
   if (!button) return;

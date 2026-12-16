@@ -37,11 +37,22 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
   const failed = new Set([replyPath]);
   let pending: Promise<void> | undefined;
   let bellCount = 5;
+  let holdCounts: Promise<void> | undefined;
+  let conflict = false;
   const send = async (path: string, { method, body }: RequestInit) => {
     if (path.endsWith('/comment-reactions'))
       return Response.json({
         reactions: [{ ...card(1), emoji: EMOJI.revise, responded_at: card(1).created_at }],
         nextBefore: null,
+      });
+    if (path.endsWith('?limit=0')) await holdCounts;
+    if (path.includes('notification_id=2'))
+      return Response.json({
+        unreadCount: 1,
+        attentionCount: 1,
+        unreadNotifications: 4,
+        nextBefore: null,
+        notifications: [{ ...card(2), is_read: 1, read_version: 9, content: '更新後' }],
       });
     if (method === 'GET')
       return Response.json({
@@ -54,6 +65,7 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     const data = typeof body === 'string' ? JSON.parse(body) : undefined;
     writes.push({ path, body: data });
     await pending;
+    if (conflict) return Response.json({ error: '既読状態が変更されています' }, { status: 409 });
     if (failed.delete(path)) return Response.json({ error: '保存失敗' }, { status: 503 });
     if (!pending) bellCount += data?.is_read === false ? 1 : -1;
     return Response.json({ ok: true, commentId: 52, read_version: 7 });
@@ -178,6 +190,30 @@ it('previews a reaction, undoes a swipe and retries a private reply without post
     $('#comment-inbox-trigger').dispatchEvent(new window.Event('refresh'));
     await tick();
     assert.equal(state.unreadNotifications, 2);
+
+    pending = undefined;
+    await click('#comment-inbox-trigger');
+    await click('[data-reply]');
+    $('#inbox-text').value = '残しておく下書き';
+    conflict = true;
+    await click('.inbox-reply [type="submit"]');
+    const savedWrites = writes.length;
+    await click('[data-reload-card]');
+    assert.equal(writes.length, savedWrites);
+    assert.equal($('#inbox-text').value, '残しておく下書き');
+    assert.match($('.md-body').textContent, /更新後/);
+    conflict = false;
+    let release!: () => void;
+    holdCounts = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await click('.inbox-reply [type="submit"]');
+    assert.equal((writes.at(-1)!.body as { if_read_version: number }).if_read_version, 9);
+    assert.equal($('.inbox-reply').hidden, true);
+    assert.match($('.inbox-card').textContent, /TASK-1/);
+    assert.equal($('[data-filter="read"]').disabled, false);
+    release();
+    await tick();
   } finally {
     state.unreadNotifications = previous;
     for (const [name, descriptor] of saved) {
