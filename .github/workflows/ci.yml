@@ -42,10 +42,20 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TASKLOG_RELEASE_BUILD_ID: 00000000-0000-4000-8000-000000000000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/setup
       - run: bun run build
+      - name: Package the release with a throwaway signing key
+        run: |
+          bun run build:cli
+          bun run build:cli:server
+          mkdir release-assets
+          TAG="v$(node -p 'require("./package.json").version')" \
+            TASKLOG_UPDATE_SIGNING_KEY="$(node -p 'crypto.generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("base64")')" \
+            node scripts/update-manifest.ts
 
   test:
     runs-on: ubuntu-latest

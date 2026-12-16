@@ -53,6 +53,7 @@ const mime: Record<string, string> = {
   svg: 'image/svg+xml',
   png: 'image/png',
   ico: 'image/x-icon',
+  txt: 'text/plain; charset=utf-8',
 };
 for (const name of files('client')) {
   const data = read('client/' + name);
