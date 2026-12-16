@@ -328,14 +328,29 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     shape.text = '作図'.repeat(400_000);
     const { form, source_blob } = await bundled(id, model);
     const path = root + '/' + id;
-    const saved = await f.post(path + '/revisions', form);
+    const key = crypto.randomUUID();
+    const saved = await f.post(path + '/revisions', form, f.actor, key);
     expect(saved.status).toBe(201);
+    expect(await (await f.post(path + '/revisions', form, f.actor, key)).json()).toEqual(await saved.json());
     const source = await f.get(blobUrl(id, 1, source_blob));
     expect(source.status).toBe(200);
     expect(await sha256(await source.text())).toBe(await sha256(encode(model)));
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_blob_uploads').get()?.n).toBe(0);
     expect((await f.post(path + '/revisions', model)).status).toBe(413);
     expect((await f.post(path + '/threads', form)).status).toBe(413);
+  });
+
+  test('a streamed bundle is size-checked after access and before parsing', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const form = new FormData();
+    form.set('metadata', ' '.repeat(5 * 1024 * 1024));
+    for (const action of ['revisions', 'preview']) {
+      const path = root + '/' + id + '/' + action;
+      expect((await f.post(path, form, 0)).status).toBe(401);
+      expect((await f.post(path, form)).status).toBe(413);
+    }
+    expect(f.bucket.objects.size).toBe(0);
   });
 
   test('a pending preview accepts a PNG above 2 MiB and publishes it on the original revision', async () => {

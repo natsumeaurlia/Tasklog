@@ -190,6 +190,10 @@ async function enforceBodyLimit(c: Context, pathname: string, next: () => Promis
     return res instanceof Response ? res : undefined;
   }
 
+  // Both diagram handlers cap the stream in revisionInput after checking access.
+  // Avoid reading a second copy of the bundle before that check.
+  if (bundle) return invokeNext(next);
+
   // On chunked streams in workerd, measure a clone so `c.req.raw` stays unconsumed and preserves `request.cf`.
   const reader = raw.clone().body?.getReader();
   if (!reader) return invokeNext(next);
