@@ -1,5 +1,5 @@
 import { marked } from 'marked';
-import { diagramRefs, parseDiagramLink } from '../spec/diagrams/markdown.ts';
+import { diagramRefs, parseDiagramLink, replaceDetails } from '../spec/diagrams/markdown.ts';
 import DOMPurify from 'dompurify';
 import { api, asText, avatarHtml, esc, ICONS, loadAiPanel, state, toast, type ApiData } from './api.ts';
 import { isImeComposing } from './ime.ts';
@@ -154,7 +154,7 @@ function renderInnerMarkdown(
       const allowed = diagramRefs(text, origin).filter((ref) => ref.view === 'embed');
       for (const p of tpl.content.querySelectorAll<HTMLElement>('p')) {
         const child = p.firstChild;
-        if (p.childNodes.length !== 1 || child?.nodeName !== 'A' || p.closest('blockquote, pre')) continue;
+        if (p.childNodes.length !== 1 || child?.nodeName !== 'A' || p.closest('blockquote, pre, li, table')) continue;
         const href = (child as Element).getAttribute('href') ?? '';
         const ref = parseDiagramLink(href, origin);
         if (ref?.view !== 'embed') continue;
@@ -192,7 +192,7 @@ export function renderMarkdown(
   const placeholder = `TASKLOGDETAIL${crypto.getRandomValues(new Uint32Array(2)).join('X')}X`;
 
   const detailBlocks: string[] = [];
-  const withPlaceholders = normalized.replace(/:::details\s*(.*)\n([\s\S]*?):::/g, (_, title, body) => {
+  const withPlaceholders = replaceDetails(normalized, (title, body) => {
     const idx = detailBlocks.length;
     detailBlocks.push(
       `<details class="fold-toggle"><summary>${esc(title.trim() || '詳細を表示')}</summary><div class="fold-toggle-body">${renderInnerMarkdown(body.trim(), allowExternalImages, dom, diagrams && state.diagramsEnabled, hidePrivateDiagrams)}</div></details>`

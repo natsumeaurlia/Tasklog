@@ -6,7 +6,7 @@ export function selectedMermaidSource(selection: string): string | undefined {
   if (!block) return;
   const trimmed = selection.trimEnd();
   const end = trimmed.slice(0, trimmed.lastIndexOf('\n') + 1);
-  const close = trimmed.slice(end.length).trim();
+  const close = trimmed.slice(end.length).replace(/^ {0,3}/, '');
   if (close.length < block[1].length || close !== block[1][0].repeat(close.length)) return;
   const tokens = marked.lexer(trimmed).filter((token) => token.type !== 'space');
   if (tokens.length !== 1 || tokens[0].type !== 'code' || tokens[0].lang?.toLowerCase() !== 'mermaid') return;
@@ -20,14 +20,20 @@ export function selectedTopLevelMermaid(markdown: string, start: number, end: nu
   const selected = markdown.slice(start, end);
   const source = selectedMermaidSource(selected);
   if (!source) return;
+  const normalized = markdown.replace(/\r\n?/g, '\n');
+  const at = markdown.slice(0, start).replace(/\r\n?/g, '\n').length;
   let offset = 0;
-  for (const token of marked.lexer(markdown)) {
-    const cursor = markdown.indexOf(token.raw, offset);
+  for (const token of marked.lexer(normalized)) {
+    const cursor = normalized.indexOf(token.raw, offset);
     if (cursor < 0) return;
     offset = cursor + token.raw.length;
-    if (cursor > start) return;
-    if (cursor !== start) continue;
-    if (token.type === 'code' && token.lang?.toLowerCase() === 'mermaid' && token.raw.trimEnd() === selected.trimEnd() && end <= offset) {
+    if (cursor > at) return;
+    if (cursor !== at) continue;
+    if (
+      token.type === 'code' &&
+      token.lang?.toLowerCase() === 'mermaid' &&
+      token.raw.trimEnd() === selected.trimEnd().replace(/\r\n?/g, '\n')
+    ) {
       return source;
     }
     return;

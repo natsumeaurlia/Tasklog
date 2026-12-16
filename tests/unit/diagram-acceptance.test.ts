@@ -694,6 +694,17 @@ scenario(
   }
 );
 
+scenario('only standalone paragraphs embed when the same URL occurs in a loose list', async (f) => {
+  const id = await f.create();
+  const link = ref(id);
+  await inMarkdown('- 一覧\n\n  ' + link + '\n\n' + link, true, async (window) => {
+    const { document } = window;
+    expect(document.querySelector('li p a')).toBeTruthy();
+    expect(document.querySelector('li [data-tasklog-diagram-src]')).toBeNull();
+    expect(document.querySelectorAll('[data-tasklog-diagram-src]')).toHaveLength(1);
+  });
+});
+
 scenario('A15: valid and invalid Mermaid coexist with one folded live embed and an inert code sample', async (f) => {
   const id = await f.create();
   const valid = 'flowchart LR\n  A[受付] --> B[審査]';
