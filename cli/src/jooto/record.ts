@@ -1,8 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import * as v from 'valibot';
 import type { AttachmentToSend } from '../../../importers/jooto/to-bundle.ts';
 import { UsageError } from '../../../spec/client.ts';
+import { dig } from '../../../spec/values.ts';
 import { configPath } from '../config.ts';
 import type { Io } from '../io.ts';
 
@@ -10,29 +12,25 @@ import type { Io } from '../io.ts';
  * Where one project of an import got to. `sending`: the JSON was about to go, and whether it arrived is unknown.
  * `imported`: the project exists and some attachments may be left. `done`: nothing is left.
  */
-export interface ProjectRecord {
-  status: 'sending' | 'imported' | 'done';
-  /** A UUID for one send, used with the project ID to verify the receipt on Home. */
-  import_id: string;
-  /** The initial API attachment IDs, targets and metadata as one digest. Other edits do not invalidate a retry. */
-  api_files?: string;
-  /** Uploads without a confirmed response. They may still be committing on the server. */
-  uploading?: string[];
-  project?: { id: number; project_key: string };
-  /** The attachments sent, by their key in the export, with the id Tasklog gave them. */
-  attachments: Record<string, { id: number }>;
-}
+const projectRecord = v.object({
+  status: v.picklist(['sending', 'imported', 'done']),
+  import_id: v.string(),
+  /** Digest of the initial API attachment plan, so an edit cannot silently change a retry. */
+  api_files: v.optional(v.string()),
+  /** Uploads without a confirmed response may still be committing on the server. */
+  uploading: v.optional(v.array(v.string())),
+  project: v.optional(v.object({ id: v.number(), project_key: v.string() })),
+  attachments: v.record(v.string(), v.object({ id: v.number() })),
+});
+export type ProjectRecord = v.InferOutput<typeof projectRecord>;
 
-/**
- * What one input sent to one server, kept next to the CLI settings so the same command can pick up where it stopped.
- * It holds no API key, email address, name or file content; a project is named by a hash of its key in Jooto.
- */
-interface RecordFile {
-  version: 1;
-  server: string;
-  source: { kind: string; fingerprint: string };
-  imports: Record<string, ProjectRecord>;
-}
+const recordFile = v.object({
+  version: v.literal(1),
+  server: v.string(),
+  source: v.object({ kind: v.string(), fingerprint: v.string() }),
+  imports: v.record(v.string(), projectRecord),
+});
+type RecordFile = v.InferOutput<typeof recordFile>;
 
 const sha256 = (text: string): string => createHash('sha256').update(text).digest('hex');
 
@@ -47,7 +45,7 @@ function running(pid: number): boolean {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM';
+    return dig(err, 'code') === 'EPERM';
   }
 }
 
@@ -84,13 +82,13 @@ function acquire(file: string, temporary: string, depth: number): void {
       linkSync(temporary, file);
       return;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      if (dig(err, 'code') !== 'EEXIST') throw err;
     }
     let text: string;
     try {
       text = readFileSync(file, 'utf8');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      if (dig(err, 'code') === 'ENOENT') continue;
       throw err;
     }
     const pid = Number(LOCK_OWNER.exec(text)?.[1] ?? Number.NaN);
@@ -107,7 +105,7 @@ function acquire(file: string, temporary: string, depth: number): void {
     try {
       if (readFileSync(file, 'utf8') === text) rmSync(file);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      if (dig(err, 'code') !== 'ENOENT') throw err;
     } finally {
       rmSync(claim, { force: true });
     }
@@ -154,14 +152,13 @@ export class ImportRecord {
     try {
       text = readFileSync(file, 'utf8');
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      if (dig(err, 'code') !== 'ENOENT') throw err;
     }
     if (text === null) return new ImportRecord(file, { version: 1, server, source, imports: {} });
     try {
       const data: unknown = JSON.parse(text);
-      const known = typeof data === 'object' && data !== null && 'version' in data && data.version === 1 && 'imports' in data;
-      if (!known || typeof data.imports !== 'object' || data.imports === null) throw new Error('unknown shape');
-      return new ImportRecord(file, data as RecordFile);
+      if (!v.is(recordFile, data)) throw new Error('unknown shape');
+      return new ImportRecord(file, data);
     } catch {
       throw new UsageError(`取り込みの記録ファイルを読み込めません: ${file}（消すと、新しい取り込みとして扱います）`);
     }
@@ -221,7 +218,7 @@ export class ImportRecord {
     try {
       if (readFileSync(lock.file, 'utf8') === lock.owner) rmSync(lock.file, { force: true });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      if (dig(err, 'code') !== 'ENOENT') throw err;
     }
   }
 

@@ -1,6 +1,7 @@
 import type { Transport } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import type { Connection } from './io.ts';
+import { NodeBuffer } from './node-buffer.ts';
 
 export const isLoopback = (h: string): boolean => h === 'localhost' || h === '127.0.0.1' || h === '[::1]';
 export const isHttpsOrLocal = (url: URL): boolean => url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname));
@@ -84,7 +85,7 @@ export async function fetchFrom(
     // Fetch exposes header bytes as Latin-1. Preserve a leading BOM so it cannot become a redirect to the same upload.
     const location =
       raw && options?.sameOriginOnly && /[^\x20-\x7e]/.test(raw)
-        ? new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(Buffer.from(raw, 'latin1'))
+        ? new TextDecoder('utf-8', { fatal: false, ignoreBOM: true }).decode(NodeBuffer.from(raw, 'latin1'))
         : raw;
     if (location === null || (options?.sameOriginOnly && location === '')) return response;
     let next: URL;

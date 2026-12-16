@@ -1611,6 +1611,21 @@ describe('tasklog import jooto: attachments', () => {
     assert.deepEqual(fs.readdirSync(path.dirname(lock)), []);
   });
 
+  it('rejects malformed saved attachment IDs without replacing the record or leaving it locked', () => {
+    const home = fs.mkdtempSync(path.join(scratch, 'record-'));
+    const env = { TASKLOG_CONFIG: path.join(home, 'config.json') };
+    const source = { kind: 'jooto:old_csv', fingerprint: 'record' };
+    const open = () => ImportRecord.open(env, 'http://example.test', source, { lock: true });
+    const record = open();
+    record.release();
+    const imports = { demo: { status: 'imported', import_id: 'run', attachments: { file: { id: 'bad' } } } };
+    const text = JSON.stringify({ version: 1, server: 'http://example.test', source, imports });
+    fs.writeFileSync(record.file, text);
+    assert.throws(open, /記録ファイルを読み込めません/);
+    assert.equal(fs.readFileSync(record.file, 'utf8'), text);
+    assert.equal(fs.existsSync(record.file + '.lock'), false);
+  });
+
   it('takes a lock that cannot be read as held, and lets go only of the lock it took', async () => {
     const home = fs.mkdtempSync(path.join(scratch, 'lock-'));
     const env = { TASKLOG_CONFIG: path.join(home, 'config.json') };

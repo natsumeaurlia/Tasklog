@@ -5,18 +5,17 @@ import { isCalendarDate, utcSql, zonedDate } from '../../../importers/jooto/mode
 import type { JBoard, JChecklist, JComment, JDate, JTask, JUser } from '../../../importers/jooto/model.ts';
 import type { JootoApi } from './api-client.ts';
 import type { JootoSource } from './source.ts';
+import { status, orgRole, boardRole } from './values.ts';
 
 // Fields consumed from https://www.jooto.com/api/reference/request/ (v1).
 const id = v.pipe(v.number(), v.safeInteger(), v.minValue(1));
 const text = v.nullish(v.string());
-const status = v.picklist(['to_do', 'in_progress', 'done', 'cancel', 'pending']);
 const user = { id, name: v.string(), display_name: text, email: v.string() };
-const role = v.picklist(['administrator', 'account_administrator', 'staff', 'guest', 'viewer']);
 const board = v.object({ id, title: v.string(), description: text, archived: v.boolean() });
 const member = v.object({
   ...user,
-  role: v.nullish(v.picklist(['owner', 'member', 'sub_member', 'non_member', 'viewer'])),
-  organization_role: v.nullish(role),
+  role: v.nullish(boardRole),
+  organization_role: v.nullish(orgRole),
 });
 const list = v.object({
   id,
