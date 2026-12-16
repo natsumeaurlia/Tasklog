@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.3.1](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.0...v3.3.1) (2026-12-16)
+
+
+### Features
+
+* **diagrams:** draw.ioの角丸と矢印を保持し、変換プレビューと警告表示を改善する ([#241](https://github.com/natsumeaurlia/Tasklog/issues/241)) ([a8b5bff](https://github.com/natsumeaurlia/Tasklog/commit/a8b5bffcda65f72ec1c463da63435aeefa56ab5d))
+* **releases:** リリースとマイルストーンを紐付け、公開時の残件と収録課題を表示する ([#239](https://github.com/natsumeaurlia/Tasklog/issues/239)) ([d46c377](https://github.com/natsumeaurlia/Tasklog/commit/d46c3771931a7db68a61c699fd11f7d1d85b3cd1))
+
+
+### Bug Fixes
+
+* **diagrams:** draw.io取り込み確認画面の余白と表示崩れを修正 ([#240](https://github.com/natsumeaurlia/Tasklog/issues/240)) ([bf237c4](https://github.com/natsumeaurlia/Tasklog/commit/bf237c4e6ddd13f220c3b4b4b725c9aa81882140))
+* **release:** 静的ファイルに .txt があってもリリースを作れるようにする ([#242](https://github.com/natsumeaurlia/Tasklog/issues/242)) ([e81eb10](https://github.com/natsumeaurlia/Tasklog/commit/e81eb1083f756a60d4fe9cc8dbc93685ce93eb15))
+
 ## [3.3.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.2.1...v3.3.0) (2026-12-16)
 
 
