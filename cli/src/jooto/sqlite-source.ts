@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from 'node:sqlite';
+import * as v from 'valibot';
 import { isCalendarDate, statusFromName, utcSql, zonedDate } from '../../../importers/jooto/model.ts';
 import type {
   JAttachment,
@@ -21,6 +22,7 @@ import type { SqliteProfile } from './profiles.ts';
 import type { JootoSource } from './source.ts';
 import { attachmentFolders, isSqlitePath, openExport } from './zip.ts';
 import type { ExportArchive, ExportEntry } from './zip.ts';
+import { status, orgRole, boardRole } from './values.ts';
 
 /** The part of `node:sqlite` the reader uses. */
 export interface SqliteModule {
@@ -56,13 +58,12 @@ type Row = Record<string, SQLOutputValue>;
 
 async function hashFile(file: string): Promise<string> {
   const hash = createHash('sha256');
-  for await (const chunk of createReadStream(file)) hash.update(chunk as Buffer);
+  for await (const chunk of createReadStream(file)) {
+    if (!(chunk instanceof Uint8Array)) throw new ExportError('ファイルをバイト列として読み込めません');
+    hash.update(chunk);
+  }
   return hash.digest('hex');
 }
-
-const STATUSES: ReadonlySet<string> = new Set(['to_do', 'in_progress', 'done', 'cancel', 'pending']);
-const ORG_ROLES: ReadonlySet<string> = new Set(['administrator', 'account_administrator', 'staff', 'guest', 'viewer']);
-const BOARD_ROLES: ReadonlySet<string> = new Set(['owner', 'member', 'sub_member', 'non_member', 'viewer']);
 
 const isBlank = (value: SQLOutputValue): value is null | '' => value === null || value === '';
 const text = (value: SQLOutputValue): string => (value === null ? '' : value instanceof Uint8Array ? '' : String(value));
@@ -210,14 +211,15 @@ class SqliteSource implements JootoSource {
     let unknownRoles = 0;
     const users = this.all(queries.users).map((row): JUser => {
       const role = text(row.org_role);
-      if (!ORG_ROLES.has(role)) unknownRoles++;
+      const known = v.is(orgRole, role);
+      if (!known) unknownRoles++;
       return {
         key: `u${text(row.id)}`,
         name: text(row.name),
         display_name: text(row.display_name),
         email: text(row.email).trim(),
         // A role this reader does not know is taken as a guest, so no one gets more rights than Jooto gave.
-        org_role: ORG_ROLES.has(role) ? (role as JUser['org_role']) : 'guest',
+        org_role: known ? role : 'guest',
       };
     });
     const id = organization ? text(organization.id) : fingerprint;
@@ -267,7 +269,7 @@ class SqliteSource implements JootoSource {
   private status(value: SQLOutputValue, problems: Problems): JStatus | null {
     if (isBlank(value)) return null;
     const raw = text(value).trim();
-    if (STATUSES.has(raw)) return raw as JStatus;
+    if (v.is(status, raw)) return raw;
     const named = statusFromName(raw);
     if (named === null) problems.add('読めないステータスを空にしました');
     return named;
@@ -305,7 +307,7 @@ class SqliteSource implements JootoSource {
   private members(id: SQLOutputValue, problems: Problems): JBoardMember[] {
     return this.all(this.profile.queries.boardMembers, id).map((row): JBoardMember => {
       const role = text(row.role);
-      if (BOARD_ROLES.has(role)) return { user_key: userOf(row), role: role as JBoardMember['role'] };
+      if (v.is(boardRole, role)) return { user_key: userOf(row), role };
       // A role this reader does not know is taken as a viewer, who is left out unless --include-viewers is given.
       problems.add('プロジェクトでの役割が読めないメンバーを閲覧者として扱いました');
       return { user_key: userOf(row), role: 'viewer' };

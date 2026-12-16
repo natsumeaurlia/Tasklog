@@ -6,6 +6,8 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
+import { NodeBuffer } from '../node-buffer.ts';
+import { dig } from '../../../spec/values.ts';
 
 /** A file or folder in the export. */
 export interface ExportEntry {
@@ -74,7 +76,7 @@ export const normalizePath = (name: string): string =>
     .replace(/\/+$/, '');
 
 async function readAt(handle: FileHandle, position: number, length: number): Promise<Buffer> {
-  const buffer = Buffer.alloc(length);
+  const buffer = NodeBuffer.alloc(length);
   let offset = 0;
   while (offset < length) {
     const { bytesRead } = await handle.read(buffer, offset, length - offset, position + offset);
@@ -202,7 +204,7 @@ async function slice(stream: Readable, start: number, end: number): Promise<Buff
   } finally {
     stream.destroy();
   }
-  return Buffer.concat(chunks, total);
+  return NodeBuffer.concat(chunks, total);
 }
 
 /** The shallowest entry whose file name is one of `names`, the earlier name first. */
@@ -340,9 +342,9 @@ class ZipArchive implements ExportArchive {
     if (start === 0 && stop === entry.size) {
       const chunks: Buffer[] = [];
       for await (const chunk of this.verified(entry)) chunks.push(chunk);
-      return Buffer.concat(chunks, entry.size);
+      return NodeBuffer.concat(chunks, entry.size);
     }
-    if (stop <= start) return Buffer.alloc(0);
+    if (stop <= start) return NodeBuffer.alloc(0);
     if (entry.method === 0 && start >= 0) {
       const dataStart = await this.dataStart(entry);
       if (stop > entry.compressedSize) throw new ZipError(`ZIP のファイルが壊れています（大きさが合いません）: ${entry.path}`);
@@ -410,7 +412,7 @@ class FolderArchive implements ExportArchive {
     try {
       const { size } = await handle.stat();
       const stop = Math.min(end ?? size, size);
-      return stop <= start ? Buffer.alloc(0) : await readAt(handle, start, stop - start);
+      return stop <= start ? NodeBuffer.alloc(0) : await readAt(handle, start, stop - start);
     } finally {
       await handle.close();
     }
@@ -455,7 +457,7 @@ export async function openExport(input: string): Promise<ExportArchive> {
   try {
     handle = await open(input, 'r');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'EISDIR') return folder();
+    if (dig(err, 'code') === 'EISDIR') return folder();
     throw err;
   }
   try {

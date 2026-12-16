@@ -1,3 +1,4 @@
+import '../css/issue-layout.css';
 import {
   api,
   asText,
@@ -34,6 +35,7 @@ import {
 } from './assignee-ui.ts';
 import { checklistBadgeHtml, checklistItemRowsHtml, expandSubjectLabel, hasChecklistItems, withListedItems } from './checklist-rows.ts';
 import type { ChecklistRowCol } from './checklist-rows.ts';
+import { mountCommentInbox } from './comment-inbox.ts';
 
 interface IssueFilter {
   statusId: string;
@@ -56,6 +58,11 @@ interface IssueFilter {
 
 export async function renderIssuesList(container: HTMLElement, projectKey: string) {
   const meta = state.projectMeta;
+  const actions = container.parentElement?.querySelector<HTMLElement>('#subheader-right');
+  if (actions && !isShareLink()) {
+    if (window.innerWidth <= 820) document.getElementById('project-sidebar')?.classList.add('collapsed');
+    mountCommentInbox(actions, projectKey);
+  }
   const assignees = meta.filterPeople?.assignee ?? meta.members;
   const sp = new URLSearchParams(location.search);
 
