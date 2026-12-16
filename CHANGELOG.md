@@ -1,5 +1,31 @@
 # Changelog
 
+## [3.3.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.2.1...v3.3.0) (2026-12-16)
+
+
+### Features
+
+* **cli:** Jooto の CSV・公開 API・SQLite からプロジェクトを取り込む ([#221](https://github.com/natsumeaurlia/Tasklog/issues/221)) ([475c986](https://github.com/natsumeaurlia/Tasklog/commit/475c986c7b65f673bc3448477a8c29e07f5f1059))
+* **deploy:** README の Deploy to Cloudflare ボタンから Tasklog を導入できるようにする ([#228](https://github.com/natsumeaurlia/Tasklog/issues/228)) ([477f154](https://github.com/natsumeaurlia/Tasklog/commit/477f154fc39d0563232b65e1458761787c7b2979))
+* **diagrams:** 図の作成・共同編集・課題連携を追加 ([#215](https://github.com/natsumeaurlia/Tasklog/issues/215)) ([aa10deb](https://github.com/natsumeaurlia/Tasklog/commit/aa10deb38de4ddff880d42bb259206efb4293088))
+* **issues:** コメント通知をスワイプで確認し、アイコンでの応答と文章の返信を使い分ける ([#222](https://github.com/natsumeaurlia/Tasklog/issues/222)) ([76826cb](https://github.com/natsumeaurlia/Tasklog/commit/76826cb8df5383dc3000f3174164566f91b84a0e))
+* **mcp:** share selected projects over OAuth and deliver task events ([#214](https://github.com/natsumeaurlia/Tasklog/issues/214)) ([2a1ad5f](https://github.com/natsumeaurlia/Tasklog/commit/2a1ad5f7a161ecf8bf2a068c5f3e5480d9898b74))
+* **projects:** edit and reorder statuses and categories, colour categories, hide a status on the board ([#54](https://github.com/natsumeaurlia/Tasklog/issues/54)) ([21aca7d](https://github.com/natsumeaurlia/Tasklog/commit/21aca7dea2b20707028f71a214df8f36fc86bd37))
+
+
+### Bug Fixes
+
+* **audit:** 長い検索語でも監査ログの一覧とCSVを取得できるようにする ([#220](https://github.com/natsumeaurlia/Tasklog/issues/220)) ([edc4dd9](https://github.com/natsumeaurlia/Tasklog/commit/edc4dd9351fa414890b2b0cbac3339e6b7230fa8))
+* **cli:** Jooto 取込の境界で型を検証し Node の Buffer 型を使う ([#234](https://github.com/natsumeaurlia/Tasklog/issues/234)) ([3b57932](https://github.com/natsumeaurlia/Tasklog/commit/3b579320013f47cfef691618c8a5126ca4447579))
+* **connector:** AI 連携の確認と同意で認可パラメーターを固定パスのクエリに限定する ([#224](https://github.com/natsumeaurlia/Tasklog/issues/224)) ([3c0f643](https://github.com/natsumeaurlia/Tasklog/commit/3c0f643a8f6e4f68b387f90f9f6a3df64dd66d1a))
+* **diagrams:** 2 MiBを超える図の一括保存とプレビューの確定を修正 ([#235](https://github.com/natsumeaurlia/Tasklog/issues/235)) ([8c34e21](https://github.com/natsumeaurlia/Tasklog/commit/8c34e21cdcb2619c865085f357a647372a33758c))
+* **github:** 課題の自動完了と変更履歴・活動をまとめて保存する ([#219](https://github.com/natsumeaurlia/Tasklog/issues/219)) ([0335854](https://github.com/natsumeaurlia/Tasklog/commit/03358540dd1a5876881db91f7cd764b0c013dd2a))
+* **git:** 同じプロジェクトへのリポジトリ再登録を409で拒否する ([#217](https://github.com/natsumeaurlia/Tasklog/issues/217)) ([82ca149](https://github.com/natsumeaurlia/Tasklog/commit/82ca149a721059ce9d76be621fd2de152c19d556))
+* **issues:** keep a non-member ball holder in the comment and edit forms ([#208](https://github.com/natsumeaurlia/Tasklog/issues/208)) ([6f13b02](https://github.com/natsumeaurlia/Tasklog/commit/6f13b0273bcb6aebc9d76ab8fe3c405cadb7dbf9))
+* **notifications:** 自分宛ての通知が見つからないときは既読APIで404を返す ([#218](https://github.com/natsumeaurlia/Tasklog/issues/218)) ([cecac5a](https://github.com/natsumeaurlia/Tasklog/commit/cecac5a3985d46be04c9bd218e17a3c3b939dc37))
+* **share:** 共有プロジェクトで担当者の絞り込みと課題検索を使えるようにする ([#212](https://github.com/natsumeaurlia/Tasklog/issues/212)) ([a9b6bda](https://github.com/natsumeaurlia/Tasklog/commit/a9b6bdaccc996dc3d5782cb4a9e14f0c371829e3))
+* **webhooks:** 更新時に明示された null で署名用シークレットを消去する ([#216](https://github.com/natsumeaurlia/Tasklog/issues/216)) ([129f566](https://github.com/natsumeaurlia/Tasklog/commit/129f56615fc4b9823f445b746d7b9914964a3033))
+
 ## [3.2.1](https://github.com/natsumeaurlia/Tasklog/compare/v3.2.0...v3.2.1) (2026-12-14)
 
 

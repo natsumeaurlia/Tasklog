@@ -5,7 +5,7 @@
     "deploy": "node deploy.mjs"
   },
   "dependencies": {
-    "tasklog-cli": "3.2.1"
+    "tasklog-cli": "3.3.0"
   },
   "devDependencies": {
     "wrangler": "4.173.1"
