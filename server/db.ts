@@ -30,6 +30,8 @@ export interface NotifyInput {
   /** What happened, for everyone `reasonFor` does not name otherwise: create, update or comment. */
   reason?: string;
   reasonFor?: (userId: number) => string | undefined;
+  /** Newly requested reviewers, even when another reason takes precedence. */
+  reviewerIds?: number[];
   /** Exclude space guests and project-level guests (used for internal-only notes). */
   excludeGuests?: boolean;
 }
@@ -49,8 +51,6 @@ export interface NotifyAndEmailInput extends Omit<NotifyInput, 'senderId' | 'rea
   assigneeId?: number | null;
   /** Users newly added as assignees are told so. */
   assignedIds?: number[];
-  /** Users newly added as reviewers are told so. */
-  reviewerIds?: number[];
   /** The user newly given the ball is told so. */
   ballHolderId?: number | null;
 }
@@ -225,10 +225,10 @@ async function notifyUsers(db: D1Database, input: NotifyInput): Promise<number[]
     unique.map((uid) =>
       db
         .prepare(
-          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at)
+          `INSERT INTO notifications (user_id, project_id, issue_id, comment_id, activity_id, reason, is_read, sender_id, created_at, review_requested)
            SELECT u.id, ?, ?, ?, ?, ?, 0,
                   CASE WHEN ? IS NULL OR EXISTS (SELECT 1 FROM users s WHERE s.id = ?) THEN ? ELSE NULL END,
-                  ?
+                  ?, ?
              FROM users u
             WHERE u.id = ?
               AND (? IS NULL OR EXISTS (SELECT 1 FROM projects p WHERE p.id = ?))
@@ -247,6 +247,7 @@ async function notifyUsers(db: D1Database, input: NotifyInput): Promise<number[]
           senderId,
           senderId,
           now,
+          Number(input.reviewerIds?.includes(uid) ?? false),
           uid,
           projectId,
           projectId,

@@ -91,7 +91,9 @@ export const POST = defineHandler(async (c) => {
         .where(
           and(
             sql`coalesce(last_reply_id, 0) = ${replyId}`,
-            sql`read_version = ${original.readVersion} AND saved_request IS ${original.savedId}`
+            original.savedId === null
+              ? sql`read_version = ${original.readVersion} AND saved_request IS NULL`
+              : sql`saved_request = ${original.savedId} AND fingerprint = ${fingerprint}`
           )
         )
     );
@@ -103,11 +105,16 @@ export const POST = defineHandler(async (c) => {
     } catch (err) {
       console.error('Reply saved with pending deliveries', replyId, err instanceof AggregateError ? err.errors.length : 1);
     }
-    const current = await db
-      .select({ read_version: notifications.read_version })
-      .from(notifications)
-      .where(and(eq(notifications.id, id), eq(notifications.user_id, user.id)))
-      .get();
+    let current;
+    try {
+      current = await db
+        .select({ read_version: notifications.read_version })
+        .from(notifications)
+        .where(and(eq(notifications.id, id), eq(notifications.user_id, user.id)))
+        .get();
+    } catch (err) {
+      console.warn('Could not verify the read version after saving reply', replyId, err instanceof Error ? err.name : 'unknown');
+    }
     const committed = original.savedId === null ? readVersion : original.committedVersion;
     return json({
       commentId: replyId,

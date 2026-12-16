@@ -133,11 +133,19 @@ export async function api(path: string, options: ApiOptions = {}): Promise<ApiDa
 // The bell and inbox share one order. A late response cannot undo a write or a newer applied count.
 let unreadRequest = 0;
 let appliedUnread = 0;
-export const beginUnreadRequest = () => ++unreadRequest;
+let unreadSession = 0;
+export const beginUnreadRequest = () => ({ order: ++unreadRequest, session: unreadSession, userId: state.user?.id });
+export const isCurrentUnreadSession = (request: ReturnType<typeof beginUnreadRequest>) =>
+  request.session === unreadSession && request.userId === state.user?.id;
 
-export function setUnreadNotifications(count: number, order = beginUnreadRequest()): boolean {
-  if (order < appliedUnread) return false;
-  appliedUnread = order;
+export function resetUnreadNotifications(count: number) {
+  unreadSession++;
+  setUnreadNotifications(count);
+}
+
+export function setUnreadNotifications(count: number, request = beginUnreadRequest()): boolean {
+  if (!isCurrentUnreadSession(request) || request.order < appliedUnread) return false;
+  appliedUnread = request.order;
   renderUnreadNotifications(count);
   return true;
 }

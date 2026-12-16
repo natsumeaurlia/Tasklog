@@ -9,9 +9,9 @@ export const GET = defineHandler(async (c) => {
   const { denied, user, project, role } = await requireProject(c);
   if (denied) return denied;
 
-  const filter = c.req.query('filter') ?? 'unread';
-  const before = c.req.query('before');
   const notificationId = c.req.query('notification_id');
+  const filter = notificationId === undefined ? (c.req.query('filter') ?? 'unread') : 'unread';
+  const before = notificationId === undefined ? c.req.query('before') : undefined;
   if (
     notificationId !== undefined &&
     (!/^\d+$/.test(notificationId) || !Number.isSafeInteger(Number(notificationId)) || Number(notificationId) < 1)
@@ -36,7 +36,7 @@ export const GET = defineHandler(async (c) => {
   const scope = `n.user_id = ? AND n.project_id = ? AND n.reason != 'reaction' AND TRIM(cm.content) != ''
     AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))
     ${visibleCommentsSql(user, role)}`;
-  const attention = "(n.reason IN ('mention', 'review') OR b.user_id = n.user_id)";
+  const attention = "(n.reason IN ('mention', 'review') OR n.review_requested = 1 OR b.user_id = n.user_id)";
   const counts = c.env.DB.prepare(
     `SELECT COUNT(*) AS unreadCount, COUNT(*) FILTER (WHERE ${attention}) AS attentionCount
        ${from} WHERE ${scope} AND n.is_read = 0`
@@ -49,7 +49,7 @@ export const GET = defineHandler(async (c) => {
     : `n.is_read = ? ${filter === 'attention' ? `AND ${attention}` : ''} ${before ? 'AND n.id < ?' : ''}`;
   const params = notificationId ? [Number(notificationId)] : [filter === 'read' ? 1 : 0, ...(before ? [Number(before)] : [])];
   const list = c.env.DB.prepare(
-    `SELECT n.id, n.issue_id, n.reason, n.is_read, n.read_version, n.comment_id, rr.reply_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
+    `SELECT n.id, n.issue_id, n.reason, n.review_requested, n.is_read, n.read_version, n.comment_id, rr.reply_id, cm.created_at, cm.content, cm.is_internal, cm.guest_author_name,
             u.name AS sender_name, u.avatar_color AS sender_color, r.emoji AS my_reaction,
             CASE WHEN json_valid(a.content_json) THEN json_extract(a.content_json, '$.via_connector') END AS via_connector,
             i.issue_key, i.summary AS issue_summary, st.name AS status_name, st.color AS status_color,

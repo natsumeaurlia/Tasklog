@@ -11,10 +11,10 @@ const subscribed = `h.active = 1 AND EXISTS (
   WHERE value IN ('*', 'issue.commented')
 )`;
 
-/** Capture just the subscriptions active when the public reply commits. */
-export function queueReplyWebhooks(db: D1Database, projectId: number, replyId: SQL, guard: SQL) {
+/** Capture the posted text and active subscriptions in the same batch as the public reply. */
+export function queueReplyWebhooks(db: D1Database, projectId: number, replyId: SQL, content: string, guard: SQL) {
   return orm(db).insert(pendingReplyWebhooks).select(sql`
-    SELECT ${replyId}, h.id, 0, lower(hex(randomblob(16))), 0, NULL FROM project_webhooks h
+    SELECT ${replyId}, h.id, 0, lower(hex(randomblob(16))), 0, NULL, ${content} FROM project_webhooks h
     WHERE h.project_id = ${projectId} AND ${sql.raw(subscribed)} AND ${guard}`);
 }
 
@@ -28,9 +28,9 @@ type Hook = ProjectWebhookRow & {
   content: string;
   reply_id: number;
   delivery_id: string;
-  actor_id: number;
-  user_id: string;
-  actor_name: string;
+  actor_id: number | null;
+  user_id: string | null;
+  actor_name: string | null;
 };
 
 /** The scheduled worker and HTTP retries use the same exclusive claim. */
@@ -48,10 +48,10 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
     ).bind(lease, now, ...(replyId === undefined ? [] : [replyId])),
     env.DB.prepare(
       `SELECT h.*, p.project_key, p.name AS project_name, i.id AS issue_id, i.issue_key, i.summary,
-        s.name AS status_name, c.content, w.reply_id, w.delivery_id, u.id AS actor_id, u.user_id, u.name AS actor_name
+        s.name AS status_name, coalesce(w.posted_content, c.content) AS content, w.reply_id, w.delivery_id, u.id AS actor_id, u.user_id, u.name AS actor_name
       FROM pending_reply_webhooks w JOIN project_webhooks h ON h.id = w.webhook_id
       JOIN issue_comments c ON c.id = w.reply_id AND c.is_internal = 0
-      JOIN users u ON u.id = c.created_by
+      LEFT JOIN users u ON u.id = c.created_by
       JOIN issues i ON i.id = c.issue_id AND i.project_id = h.project_id
       JOIN projects p ON p.id = h.project_id LEFT JOIN statuses s ON s.id = i.status_id
       WHERE w.lease_until = ? AND ${subscribed}`
@@ -96,7 +96,7 @@ export async function dispatchReplyWebhooks(env: Env, ctx: BackgroundContext, re
         {
           event: 'issue.commented',
           project: { id: hook.project_id, project_key: hook.project_key, name: hook.project_name },
-          actor: { id: hook.actor_id, user_id: hook.user_id, name: hook.actor_name },
+          actor: hook.actor_id === null ? null : { id: hook.actor_id, user_id: hook.user_id ?? undefined, name: hook.actor_name },
           payload: {
             issue_id: hook.issue_id,
             issue_key: hook.issue_key,

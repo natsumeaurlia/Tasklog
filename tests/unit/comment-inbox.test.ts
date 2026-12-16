@@ -25,6 +25,42 @@ const card = (id: number) => ({
   reason: 'mention',
 });
 
+it('ignores late bell counts and failed-read rollbacks from a previous login but accepts same-session navigation', async () => {
+  const { window } = new JSDOM('<button id="nav-notif-btn"></button>');
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const { state, beginUnreadRequest, setUnreadNotifications, resetUnreadNotifications, isCurrentUnreadSession } = await import(apiPath);
+  const { user, unreadNotifications } = state;
+  try {
+    Object.assign(globalThis, { document: window.document });
+    state.user = { id: 1 };
+    resetUnreadNotifications(6);
+    const write = beginUnreadRequest();
+    setUnreadNotifications(5, write);
+    const count = beginUnreadRequest();
+    state.user = null;
+    resetUnreadNotifications(0);
+    state.user = { id: 2 };
+    resetUnreadNotifications(1);
+    assert.equal(isCurrentUnreadSession(write), false);
+    assert.equal(setUnreadNotifications(6, write), false);
+    assert.equal(setUnreadNotifications(5, count), false);
+    assert.equal(state.unreadNotifications, 1);
+    assert.equal(window.document.querySelector('.badge-dot')?.textContent, '1');
+    const next = beginUnreadRequest();
+    window.document.body.innerHTML = '<button id="nav-notif-btn"></button>';
+    assert.equal(setUnreadNotifications(3, next), true);
+    assert.equal(window.document.querySelector('.badge-dot')?.textContent, '3');
+    resetUnreadNotifications(2);
+    assert.equal(isCurrentUnreadSession(next), false);
+  } finally {
+    state.user = user;
+    resetUnreadNotifications(unreadNotifications);
+    if (saved) Object.defineProperty(globalThis, 'document', saved);
+    else Reflect.deleteProperty(globalThis, 'document');
+    window.close();
+  }
+});
+
 it('previews a reaction, undoes a swipe and retries a private reply without posting it twice', async () => {
   const { window } = new JSDOM('<button id="nav-notif-btn"></button><main></main><div id="modal-root"></div>');
   const { document, HTMLDialogElement, MutationObserver } = window;

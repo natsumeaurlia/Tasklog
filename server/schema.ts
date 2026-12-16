@@ -104,6 +104,7 @@ export const notifications = sqliteTable('notifications', {
   reply_email_due: integer(),
   reply_email_attempts: integer().notNull().default(0),
   reply_email_key: text(),
+  review_requested: integer().notNull().default(0),
 });
 
 export const notificationSnoozes = sqliteTable('notification_snoozes', {
@@ -605,6 +606,7 @@ export const pendingReplyWebhooks = sqliteTable(
     delivery_id: text(),
     attempts: integer().notNull().default(0),
     request_body: text(),
+    posted_content: text(),
   },
   (t) => [primaryKey({ columns: [t.reply_id, t.webhook_id] })]
 );

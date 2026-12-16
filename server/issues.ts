@@ -769,14 +769,14 @@ export async function applyIssueUpdate(
           ${JSON.stringify(activityContent)}, ${user.id}, ${now} WHERE ${stillAsRead}`),
           db.insert(notifications).select(
             sql`SELECT NULL, users.id, ${issue.project_id}, ${issue.id}, a.comment_id, a.id,
-          ${reason}, 0, ${user.id}, ${now}, 0, NULL, 1, NULL, ${origin}, ${Date.now() + REPLY_MAIL_DELAY_MS}, 0, NULL
+          ${reason}, 0, ${user.id}, ${now}, 0, NULL, 1, NULL, ${origin}, ${Date.now() + REPLY_MAIL_DELAY_MS}, 0, NULL, 0
           FROM json_each(${JSON.stringify(rows)}) recipient
           JOIN users ON users.id = json_extract(recipient.value, '$.id')
           JOIN activities a ON a.comment_id = ${replyId} AND a.issue_id = ${issue.id}
           WHERE ${recipientAccess(issue.project_id, isInternal)} AND ${stillAsRead}
             AND ${wantsReplyNotification(issue.id, reason)}`
           ),
-          queueReplyWebhooks(env.DB, issue.project_id, replyId, isInternal ? sql`0` : stillAsRead),
+          queueReplyWebhooks(env.DB, issue.project_id, replyId, commentText, isInternal ? sql`0` : stillAsRead),
           db
             .update(notifications)
             .set({

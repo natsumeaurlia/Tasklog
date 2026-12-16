@@ -160,7 +160,7 @@ export async function deliverSingleWebhook(
     // Pin the complete signed message (including the timestamp) to this delivery ID before its first POST.
     const rows = await orm(env.DB)
       .update(pendingReplyWebhooks)
-      .set({ request_body: sql`coalesce(${pendingReplyWebhooks.request_body}, ${bodyStr})` })
+      .set({ request_body: sql`coalesce(${pendingReplyWebhooks.request_body}, ${bodyStr})`, posted_content: null })
       .where(pendingDelivery(webhook.id, delivery))
       .returning({ body: pendingReplyWebhooks.request_body });
     const prepared = rows.at(0);

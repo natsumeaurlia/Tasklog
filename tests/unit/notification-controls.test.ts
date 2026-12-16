@@ -126,6 +126,21 @@ describe('smart notification controls', () => {
     }
   });
 
+  it('keeps a review request on the assigning comment without flagging later comments', async () => {
+    const { app, as, idOf } = await setup();
+    const send = (body: object) => app.request('/api/issues/TASK-2/comments', { method: 'POST', headers: as('sato'), body });
+    const recipient = [idOf('admin')];
+    assert.equal((await send({ content: '担当と確認をお願いします', assignee_ids: recipient, reviewer_ids: recipient })).status, 200);
+    assert.equal((await send({ content: '補足です' })).status, 200);
+    const { data } = await app.request('/api/projects/TASK/comment-notifications?filter=attention', { headers: as('admin') });
+    assert.equal(data.unreadCount, 2);
+    assert.equal(data.attentionCount, 1);
+    assert.equal(data.notifications.length, 1);
+    assert.equal(data.notifications[0].content, '担当と確認をお願いします');
+    assert.equal(data.notifications[0].reason, 'assign');
+    assert.equal(data.notifications[0].review_requested, 1);
+  });
+
   it('reads a comment and shows the response only on the comment and in the author’s responses', async () => {
     const { app, as, sqlite } = await setup();
     const headers = as('admin');
@@ -192,6 +207,7 @@ describe('smart notification controls', () => {
     assert.equal(latest[0].id, card.id);
     assert.equal(latest[0].is_read, 1);
     assert.ok(latest[0].read_version > card.read_version);
+    assert.deepEqual((await app.request(path + '&before=0&filter=unknown', { headers })).data.notifications, latest);
     assert.deepEqual((await app.request(path, { headers: as('sato') })).data.notifications, []);
     assert.equal((await app.request(deck + '?notification_id=0', { headers })).status, 400);
   });
@@ -441,6 +457,54 @@ describe('smart notification controls', () => {
     assert.equal(mailTo(inbox, 'sato@tasklog.example').length, 1);
   });
 
+  it('acknowledges a committed reply without undo when the final read version lookup fails', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    const body = { content: '確認します', notification_id: card.id, last_reply_id: 0, request_id: 'lookup-failed', is_internal: false };
+    const reply = () => post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, body);
+    const prepare = DB.prepare.bind(DB);
+    let failures = 0;
+    DB.prepare = (query) => {
+      if (
+        query.startsWith('select "read_version" from "notifications"') &&
+        query.includes('"notifications"."user_id"') &&
+        !query.includes('exists')
+      ) {
+        failures++;
+        throw new Error('final lookup unavailable');
+      }
+      return prepare(query);
+    };
+    const first = await reply();
+    assert.equal(first.status, 200);
+    const receipt = sqlite.prepare('SELECT reply_id, read_version FROM comment_reply_requests WHERE notification_id = ?').get(card.id);
+    assert.ok(receipt);
+    assert.deepEqual(first.data, { commentId: receipt.reply_id, read_version: receipt.read_version, undoable: false });
+    assert.deepEqual((await reply()).data, first.data);
+    assert.equal(failures, 2);
+    assert.equal(sqlite.prepare('SELECT id FROM issue_comments WHERE content = ?').all(body.content).length, 1);
+  });
+
+  it('accepts a saved reply if another tab marked the card unread between retry lookups', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    const body = { content: '返信済み', notification_id: card.id, last_reply_id: 0, request_id: 'retry-race', is_internal: false };
+    const reply = () => post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, body);
+    const first = await reply();
+    assert.equal(first.status, 200);
+    const prepare = DB.prepare.bind(DB);
+    DB.prepare = (query) => {
+      if (query.includes('as "card"') || query.includes(') "card"')) {
+        DB.prepare = prepare;
+        sqlite.prepare('UPDATE notifications SET is_read = 0 WHERE id = ?').run(card.id);
+      }
+      return prepare(query);
+    };
+    const retry = await reply();
+    assert.equal(retry.status, 200);
+    assert.deepEqual(retry.data, { ...first.data, read_version: first.data.read_version + 1, undoable: false });
+    assert.equal(sqlite.prepare('SELECT is_read FROM notifications WHERE id = ?').get(card.id)?.is_read, 0);
+    assert.equal(sqlite.prepare('SELECT id FROM issue_comments WHERE content = ?').all(body.content).length, 1);
+  });
+
   it('acknowledges the same saved undo without replaying it over a newer edit', async () => {
     const { card, react, post } = await commentCard();
     const saved = await react({ notification_id: card.id, is_read: true, emoji: EMOJI.checking });
@@ -666,6 +730,37 @@ describe('smart notification controls', () => {
     }
   });
 
+  it('drops a rate-limited reply if regenerating the email would change its delivery key', async () => {
+    const { card, post, sqlite, DB } = await commentCard();
+    sqlite.exec("UPDATE org_settings SET email_provider='resend', resend_api_key='test', resend_from='demo@tasklog.example'");
+    const actualFetch = globalThis.fetch;
+    const keys: (string | null)[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get('Idempotency-Key'));
+      return new Response(null, { status: 429 });
+    }) as typeof fetch;
+    try {
+      const result = await post(`/api/issues/${card.issue_id}/comments/${card.comment_id}/reply`, {
+        content: '@sato 確認',
+        notification_id: card.id,
+        last_reply_id: 0,
+        request_id: 'limited-mail',
+        is_internal: false,
+      });
+      assert.equal(result.status, 200);
+      const pending = sqlite.prepare('SELECT reply_email_key FROM notifications WHERE reply_email_pending = 1');
+      assert.ok(keys[0]);
+      assert.equal(pending.get()?.reply_email_key, keys[0]);
+      sqlite.prepare("UPDATE issues SET summary = '変更後' WHERE id = ?").run(card.issue_id);
+      sqlite.exec('UPDATE notifications SET reply_email_due = 0 WHERE reply_email_pending = 1');
+      await runCron(DB);
+      assert.equal(keys.length, 1);
+      assert.equal(pending.get(), undefined);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
   for (const stage of ['before sending', 'after acceptance']) {
     it(`recovers a stopped mail worker ${stage} using the original delivery key`, async () => {
       const { card, post, sqlite, DB, idOf } = await commentCard();
@@ -808,11 +903,12 @@ describe('smart notification controls', () => {
       END;`);
     const retry = () => runCron(DB);
     const expire = () => sqlite.exec('UPDATE pending_reply_webhooks SET lease_until = 0');
-    const sent: { id: string | null; comment: number }[] = [];
+    const sent: { id: string | null; comment: number; text: string }[] = [];
     const actualFetch = globalThis.fetch;
     globalThis.fetch = (async (_url: string, init: RequestInit) => {
       if (typeof init.body !== 'string') throw new Error('Expected a JSON webhook body');
-      sent.push({ id: new Headers(init.headers).get('X-Tasklog-Delivery'), comment: JSON.parse(init.body).content.comment_id });
+      const { comment_id, comment } = JSON.parse(init.body).content;
+      sent.push({ id: new Headers(init.headers).get('X-Tasklog-Delivery'), comment: comment_id, text: comment });
       return new Response(null, { status: 204 });
     }) as typeof fetch;
     try {
@@ -829,12 +925,14 @@ describe('smart notification controls', () => {
       assert.equal((await reply()).status, 200);
       await retry();
       assert.equal(sent.length, 0);
+      sqlite.prepare("UPDATE issue_comments SET content = '配信前に編集' WHERE id = ?").run(first.data.commentId);
       expire();
       sqlite.exec("CREATE TRIGGER interrupt_receipt BEFORE DELETE ON pending_reply_webhooks BEGIN SELECT RAISE(ABORT,'interrupted'); END;");
       await retry();
       assert.equal(sent.length, 1);
       assert.ok(sent[0].id);
       assert.equal(sent[0].comment, first.data.commentId);
+      assert.equal(sent[0].text, '公開コメントの返信');
       assert.equal(sqlite.prepare('SELECT id FROM webhook_deliveries').get(), undefined);
       sqlite.exec('DROP TRIGGER interrupt_receipt');
       expire();

@@ -44,7 +44,7 @@ const mailPolicy = [
 
 async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSettingsRow | null, mayReload = true): Promise<void> {
   const db = orm(env.DB);
-  const claim = crypto.randomUUID();
+  const claim: { id: string; key: string | null } = { id: crypto.randomUUID(), key: null };
   // A concurrent HTTP retry or scheduled run can only take the exact state it read.
   const pending = and(
     eq(notifications.id, row.id),
@@ -76,8 +76,8 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
       async (provider, message) => {
         const key =
           provider === 'resend' || provider === 'void-platform' ? await sha256Hex(JSON.stringify([provider, row.id, message])) : null;
-        // An interrupted sender may already have reached the provider. Only replay identical requests under the same key.
-        if (row.reply_email_claim && (!key || key !== row.reply_email_key)) return false;
+        // Both interrupted and rate-limited deliveries must reuse the first attempt's key.
+        if (row.reply_email_attempts > 0 && (!key || key !== row.reply_email_key)) return false;
         const eligible = db
           .select({ id: users.id })
           .from(users)
@@ -94,7 +94,7 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
         const taken = await db
           .update(notifications)
           .set({
-            reply_email_claim: claim,
+            reply_email_claim: claim.id,
             reply_email_attempts: row.reply_email_attempts + 1,
             reply_email_due: Date.now() + REPLY_MAIL_DELAY_MS,
             reply_email_origin: origin,
@@ -103,7 +103,8 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
           .where(and(owner, exists(eligible)))
           .returning({ id: notifications.id });
         if (!taken.length) return false;
-        owner = and(eq(notifications.id, row.id), eq(notifications.reply_email_claim, claim));
+        claim.key = key;
+        owner = and(eq(notifications.id, row.id), eq(notifications.reply_email_claim, claim.id));
         return key ? { idempotencyKey: key } : {};
       }
     );
@@ -114,7 +115,7 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
         return deliver(env, row, origin, latest, false);
       }
     }
-    retry = 'sent' in outcome && outcome.rejected === true && row.reply_email_attempts + 1 < MAX_ATTEMPTS;
+    retry = claim.key !== null && 'sent' in outcome && outcome.rejected === true && row.reply_email_attempts + 1 < MAX_ATTEMPTS;
   }
 
   await db
@@ -124,7 +125,7 @@ async function deliver(env: Env, row: ReplyMail, origin: string, org: OrgSetting
       reply_email_due: retry ? Date.now() + REPLY_MAIL_DELAY_MS : null,
       reply_email_origin: retry ? origin : null,
       reply_email_claim: null,
-      reply_email_key: null,
+      reply_email_key: retry ? claim.key : null,
     })
     .where(owner);
 }

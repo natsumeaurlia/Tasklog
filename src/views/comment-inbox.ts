@@ -36,6 +36,7 @@ type Card = {
   comment_id: number;
   my_reaction: Reaction | null;
   reason: string;
+  review_requested: number;
   is_read: number;
   read_version: number;
   swipeRequestId?: string;
@@ -57,7 +58,7 @@ type Page = Counts & { notifications: Card[]; nextBefore: number | null };
 
 function reasonLabel(card: Card) {
   if (card.reason === 'mention') return 'メンション';
-  if (card.reason === 'review') return '確認依頼';
+  if (card.reason === 'review' || card.review_requested) return '確認依頼';
   if (card.has_ball) return '自分のボール';
   return '';
 }

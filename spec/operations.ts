@@ -471,7 +471,7 @@ const SECTIONS = [
     }),
     pj('GET', 'notifications.comments', '/comment-notifications', 'プロジェクト内の自分宛てのコメント通知を取得する', {
       description:
-        'お知らせと既読状態を共有。スヌーズ中と本文のない変更履歴を除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
+        'お知らせと既読状態を共有。スヌーズ中と本文のない変更履歴を除く。attention はメンション・確認依頼・自分がボールを持つ課題の未読コメント。担当と確認を同時に依頼された場合も review_requested は 1。my_reaction は自分が元コメントに付けた絵文字。通知IDの降順で返す。',
       query: {
         notification_id: int('自分宛ての通知を1件再取得する。指定時は filter と before を無視し、既読・未読の両方を対象とする'),
         filter: str('対象。省略時は unread', { enum: ['unread', 'attention', 'read'] }),

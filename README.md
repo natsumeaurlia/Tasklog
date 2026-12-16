@@ -221,7 +221,7 @@ curl -X POST -H "X-API-Key: $TASKLOG_API_KEY" -H "Content-Type: application/json
   -d '{"summary": "API から登録した課題"}' "https://<your-tasklog-domain>/api/projects/TASK/issues"
 ```
 
-コメント通知からの公開返信を Webhook で受け取る場合は、`X-Tasklog-Delivery` ヘッダーで重複を判定できます。送信結果の記録前に中断した場合、同じ ID で再送されることがあります。JSON 形式では `content.comment_id` が返信 ID です。送信先や署名設定、購読内容を変更すると、その購読の保留分は破棄されます。
+コメント通知からの公開返信を Webhook で受け取る場合は、`X-Tasklog-Delivery` ヘッダーで重複を判定できます。送信結果の記録前に中断した場合、同じ ID で再送されることがあります。JSON 形式では `content.comment_id` が返信 ID、`content.comment` が投稿時の本文です。初回配信の準備前に投稿者を削除した場合、`createdUser` は `null` です。送信先や署名設定、購読内容を変更すると、その購読の保留分は破棄されます。購読イベントの並べ替えでは保留分を維持します。
 
 ### tasklog CLI
 

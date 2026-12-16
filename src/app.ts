@@ -5,6 +5,8 @@ import {
   state,
   setUnreadNotifications,
   beginUnreadRequest,
+  isCurrentUnreadSession,
+  resetUnreadNotifications,
   esc,
   safeColor,
   toast,
@@ -291,6 +293,7 @@ function renderResetPasswordScreen() {
     history.replaceState({}, '', '/');
     state.canUpdate = false;
     state.user = null;
+    resetUnreadNotifications(0);
     void renderAuthScreen(notice);
   };
   appEl.querySelector<HTMLElement>('#reset-back')!.onclick = () => leave();
@@ -318,7 +321,7 @@ async function signOut() {
   state.projectMeta = null;
   state.currentProject = null;
   state.pendingUsers = 0;
-  state.unreadNotifications = 0;
+  resetUnreadNotifications(0);
   await clearAiIfLoaded();
   mfaSetupRequired = false;
   closeDropdowns();
@@ -1671,7 +1674,7 @@ async function bootstrap() {
     state.needsSetup = me.needsSetup;
     state.ssoEnabled = !!me.ssoEnabled;
     state.ssoProviderName = me.ssoProviderName || 'SSO';
-    state.unreadNotifications = me.unreadNotifications || 0;
+    resetUnreadNotifications(me.unreadNotifications || 0);
     state.pendingUsers = me.pendingUsers || 0;
     document.body.dataset.ai = me.aiAvailable && !me.user?.link ? 'on' : 'off';
     passwordMinLength = me.passwordMinLength || 8;
@@ -1780,9 +1783,11 @@ async function markNotificationRead(id?: string) {
     throw err;
   } finally {
     // Navigation may replace the inbox trigger before the acknowledgement arrives.
-    const trigger = document.getElementById('comment-inbox-trigger');
-    if (trigger) trigger.dispatchEvent(new Event('refresh'));
-    else void refreshBellCount();
+    if (isCurrentUnreadSession(order)) {
+      const trigger = document.getElementById('comment-inbox-trigger');
+      if (trigger) trigger.dispatchEvent(new Event('refresh'));
+      else void refreshBellCount();
+    }
   }
 }
 

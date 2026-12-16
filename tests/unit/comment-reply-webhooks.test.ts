@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import scheduledDeliveries, { cron } from '../../crons/mcp-events.ts';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { dispatchReplyWebhooks } from '../../server/comment-reply-webhooks.ts';
+import { DEFAULT_EVENTS } from '../../server/project-webhooks.ts';
+import { deleteUserRow } from '../../server/users.ts';
 import { deliverSingleWebhook } from '../../server/webhooks.ts';
 import type { Env, ProjectWebhookRow } from '../../server/types.ts';
 import * as webhookRoute from '../../routes/api/projects/[key]/webhooks/[id]/index.ts';
@@ -14,10 +16,10 @@ async function queuedReply() {
   await seedDemoDataIfEmpty({ DB });
   const reply = sqlite
     .prepare(
-      `SELECT c.id, i.project_id FROM issue_comments c JOIN issues i ON c.issue_id = i.id
+      `SELECT c.id, c.created_by, i.project_id FROM issue_comments c JOIN issues i ON c.issue_id = i.id
     WHERE c.is_internal = 0 AND c.created_by IS NOT NULL LIMIT 1`
     )
-    .get() as { id: number; project_id: number };
+    .get() as { id: number; created_by: number; project_id: number };
   const hook = sqlite
     .prepare(
       `INSERT INTO project_webhooks (project_id, name, url, secret)
@@ -68,6 +70,43 @@ describe('queued comment reply webhooks', () => {
     globalThis.fetch = (async (_url: string) => new Response(null, { status: 204 })) as typeof fetch;
     try {
       await assert.rejects(async () => scheduledDeliveries({ cron, scheduledTime: Date.now(), noRetry() {} }, env, {} as ExecutionContext));
+      assert.equal(deliveries()[0]?.status_code, 204);
+    } finally {
+      globalThis.fetch = actualFetch;
+    }
+  });
+
+  it('preserves pending deliveries on event reordering but discards them on a changed subscription', async () => {
+    const { sqlite, env, hook, pending, reply } = await queuedReply();
+    const app = createRouteApp(env, { '/api/projects/:key/webhooks/:id': webhookRoute });
+    const project = sqlite.prepare('SELECT project_key FROM projects WHERE id = ?').get(reply.project_id);
+    assert.ok(project && typeof project.project_key === 'string');
+    const path = `/api/projects/${project.project_key}/webhooks/${hook.id}`;
+    const patch = (events: string[]) =>
+      app.request(path, {
+        method: 'PATCH',
+        headers: { 'X-API-Key': seededApiKey(sqlite, 'admin') },
+        body: { events },
+      });
+    assert.equal((await patch(DEFAULT_EVENTS.toReversed())).status, 200);
+    assert.equal(pending()[0]?.delivery_id, 'delivery-1');
+    assert.equal((await patch(['issue.created', 'issue.commented'])).status, 200);
+    assert.equal(pending().length, 0);
+  });
+
+  it('delivers a public reply with no actor after its author was removed', async () => {
+    const { env, reply, run, pending, deliveries } = await queuedReply();
+    await deleteUserRow(env.DB, reply.created_by);
+    const actualFetch = globalThis.fetch;
+    const sent: unknown[] = [];
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      if (typeof init.body === 'string') sent.push(JSON.parse(init.body).createdUser);
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+    try {
+      await run();
+      assert.deepEqual(sent, [null]);
+      assert.equal(pending().length, 0);
       assert.equal(deliveries()[0]?.status_code, 204);
     } finally {
       globalThis.fetch = actualFetch;
