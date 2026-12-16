@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.3.3](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.2...v3.3.3) (2026-12-16)
+
+
+### Bug Fixes
+
+* **diagrams:** 作図ボードを追加設定なしで使えるようにする ([#246](https://github.com/natsumeaurlia/Tasklog/issues/246)) ([e77b93e](https://github.com/natsumeaurlia/Tasklog/commit/e77b93e7fa805ab712072a8c57ae2c839de5fa19))
+
 ## [3.3.2](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.1...v3.3.2) (2026-12-16)
 
 

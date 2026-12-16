@@ -1,6 +1,6 @@
 {
   "name": "tasklog-cli",
-  "version": "3.3.2",
+  "version": "3.3.3",
   "description": "Command-line client and MCP server for Tasklog, a self-hosted project management tool.",
   "type": "module",
   "license": "MIT",
