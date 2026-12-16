@@ -253,6 +253,23 @@ describe('smart notification controls', () => {
     assert.equal(mailTo(inbox, 'tanaka@tasklog.example').length, 1);
   });
 
+  it('cannot snooze or mark a notification read after the recipient leaves the project', async () => {
+    const { sqlite, app, as, idOf } = await setup();
+    const userId = idOf('sato');
+    const project = Number(sqlite.prepare("SELECT id FROM projects WHERE project_key='TASK'").get()?.id);
+    const target = sqlite.prepare("INSERT INTO notifications(user_id,project_id,reason) VALUES(?,?,'mention')").run(userId, project);
+    const path = '/api/notifications/' + target.lastInsertRowid;
+    const post = (path: string, body?: unknown) => app.request(path, { method: 'POST', headers: as('sato'), body });
+    assert.equal((await post(path + '/snooze', { preset: '1h' })).status, 200);
+    assert.equal((await post(path + '/snooze', { preset: 'clear' })).status, 200);
+    assert.equal(sqlite.prepare('DELETE FROM project_members WHERE project_id=? AND user_id=?').run(project, userId).changes, 1);
+    assert.equal((await post(path + '/snooze', { preset: '1h' })).status, 404);
+    assert.equal((await post(path + '/read')).status, 404);
+    assert.equal((await post('/api/notifications/read-all')).status, 200);
+    assert.equal(sqlite.prepare('SELECT is_read FROM notifications WHERE id=?').get(target.lastInsertRowid)?.is_read, 0);
+    assert.equal(sqlite.prepare('SELECT 1 FROM notification_snoozes WHERE notification_id=?').get(target.lastInsertRowid), undefined);
+  });
+
   it('supports snooze hide/resurface, unsnooze, tab filtering, and read-all semantics', async () => {
     const { app, as } = await setup();
 

@@ -2,15 +2,7 @@ import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import { union } from 'drizzle-orm/sqlite-core';
 import { nowSql } from './http.ts';
 import { orm } from './orm.ts';
-import {
-  issueAssignees,
-  issueBallHolders,
-  issueComments,
-  issueNotificationMutes,
-  issueWatchers,
-  notificationSnoozes,
-  userNotificationPrefs,
-} from './schema.ts';
+import { issueAssignees, issueBallHolders, issueComments, issueNotificationMutes, issueWatchers, userNotificationPrefs } from './schema.ts';
 import type { NotificationMode, RequestBody } from './types.ts';
 
 export const NOTIFICATION_TABS = ['active', 'snoozed', 'mentions'] as const;
@@ -154,27 +146,6 @@ export async function setIssueMute(db: D1Database, issueId: number, userId: numb
     .delete(issueNotificationMutes)
     .where(and(eq(issueNotificationMutes.issue_id, issueId), eq(issueNotificationMutes.user_id, userId)));
   return false;
-}
-
-export async function setNotificationSnooze(
-  db: D1Database,
-  notificationId: number,
-  userId: number,
-  snoozedUntil: string | null
-): Promise<void> {
-  if (snoozedUntil === null) {
-    await orm(db)
-      .delete(notificationSnoozes)
-      .where(and(eq(notificationSnoozes.notification_id, notificationId), eq(notificationSnoozes.user_id, userId)));
-    return;
-  }
-  await orm(db)
-    .insert(notificationSnoozes)
-    .values({ notification_id: notificationId, user_id: userId, snoozed_until: snoozedUntil, created_at: nowSql() })
-    .onConflictDoUpdate({
-      target: notificationSnoozes.notification_id,
-      set: { snoozed_until: sql`excluded.snoozed_until`, created_at: sql`excluded.created_at` },
-    });
 }
 
 export interface GatherParticipantsInput {
