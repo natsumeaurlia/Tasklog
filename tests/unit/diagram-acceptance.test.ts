@@ -99,7 +99,7 @@ async function publish(id: string, scene = model(), base = 0, epoch = 1) {
 
 async function setup() {
   const bucket = createMemoryBucket();
-  const { env, sqlite } = await seededEnv({ STORAGE: bucket, DIAGRAMS_MODE: 'single' });
+  const { env, sqlite } = await seededEnv({ STORAGE: bucket });
   const project = Number(sqlite.prepare("SELECT id FROM projects WHERE project_key='TASK'").get()?.id);
   const owner = userIdOf(sqlite, 'admin');
   const member = userIdOf(sqlite, 'sato');
@@ -744,10 +744,12 @@ scenario('A15: valid and invalid Mermaid coexist with one folded live embed and 
 });
 
 scenario(
-  'A17: off overrides legacy enablement, ordinary issues need no diagram requests and single mode recovers without Rooms',
+  'A17: single editing works by default, off overrides legacy enablement and re-enabling preserves revisions without Rooms',
   async (f) => {
+    expect(await api('/api/bootstrap')).toMatchObject({ diagramsEnabled: true, diagramsRealtime: false });
     const id = await f.create();
     const before = await readDiagram(id);
+    expect(before.diagram.write_mode).toBe('single');
     Object.assign(f.env, { DIAGRAMS_MODE: 'off', DIAGRAMS_ENABLED: '1' });
     expect((await api('/api/auth/me')).diagramsEnabled).toBe(false);
     await assert.rejects(readDiagram(id), { status: 404 });

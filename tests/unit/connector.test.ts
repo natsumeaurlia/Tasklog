@@ -103,9 +103,11 @@ describe('Tasklog AI connections', () => {
     const names = async (client: Awaited<ReturnType<typeof h.connect>>) =>
       (await client.call('tools/list')).data.result.tools.map((tool: { name: string }) => tool.name) as string[];
     const both = { diagrams: true, diagramsWrite: true };
+    Object.assign(h.env, { DIAGRAMS_MODE: 'off' });
     const disabled = await h.connect(true, true, both);
     assert.ok(!(await names(disabled)).includes('list_diagrams'));
-    Object.assign(h.env, { DIAGRAMS_MODE: 'single' });
+    Object.assign(h.env, { DIAGRAMS_MODE: undefined });
+    assert.ok(!(await names(disabled)).includes('list_diagrams'));
     const existing = await h.connect(true, true, fullAccess);
     assert.ok(!(await names(existing)).includes('list_diagrams'));
     const writeOnly = await h.connect(false, false, { diagramsWrite: true });

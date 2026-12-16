@@ -1,6 +1,6 @@
 # 図の共同編集用 Worker
 
-標準では不要です。アプリの `DIAGRAMS_MODE=single` だけで単独編集を使えます。
+単独編集と共有はアプリの標準機能です。この Worker はリアルタイム共同編集を使う場合にだけ必要です。
 共同編集ではアプリが HTTP セッションと Origin を検証し、非公開 Worker の
 `DiagramRoom` に接続します。ブラウザが接続するのはアプリの
 `GET /api/diagrams/:id/room` だけです。この Worker に公開ルートを割り当てないでください。

@@ -17,7 +17,9 @@ export function diagramsEnabled(env: unknown): boolean {
   const settings = env as { DIAGRAMS_MODE?: unknown; DIAGRAMS_ENABLED?: unknown } | null;
   const mode = settings?.DIAGRAMS_MODE;
   if (mode !== undefined) return mode === 'single' || mode === 'room';
-  return settings?.DIAGRAMS_ENABLED === '1' || settings?.DIAGRAMS_ENABLED === 'true';
+  // Default to single editing at runtime so upgrades preserve explicit deployment settings.
+  const legacy = settings?.DIAGRAMS_ENABLED;
+  return legacy === undefined || legacy === '1' || legacy === 'true';
 }
 
 // One bound actor. This is also used inside conditional INSERTs, so an access

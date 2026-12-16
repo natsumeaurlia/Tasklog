@@ -107,7 +107,7 @@ async function bundled(id: string, model = scene, title = '受付フロー') {
 
 async function fixture(flags: Record<string, unknown> = {}) {
   const bucket = createMemoryBucket();
-  const { env, sqlite } = await seededEnv({ STORAGE: bucket, DIAGRAMS_ENABLED: '1', ...flags });
+  const { env, sqlite } = await seededEnv({ STORAGE: bucket, ...flags });
   const actor = userIdOf(sqlite, 'sato'),
     other = userIdOf(sqlite, 'suzuki'),
     admin = userIdOf(sqlite, 'admin');
@@ -174,11 +174,17 @@ async function fixture(flags: Record<string, unknown> = {}) {
 }
 
 describe('diagram routes with the API middleware and migrated SQLite', () => {
-  test('off by default, sign-in required, and mutations require a UUID', async () => {
-    const disabled = await fixture({ DIAGRAMS_ENABLED: undefined });
-    expect((await disabled.get(root)).status).toBe(404);
-    expect((await disabled.post(root, { personal: true, title: 'test' })).status).toBe(404);
+  test('an explicit legacy opt-out or invalid mode still blocks reads and writes', async () => {
+    for (const flags of [{ DIAGRAMS_ENABLED: '0' }, { DIAGRAMS_MODE: null }, { DIAGRAMS_MODE: 'unknown', DIAGRAMS_ENABLED: '1' }]) {
+      const disabled = await fixture(flags);
+      expect((await disabled.get(root)).status).toBe(404);
+      expect((await disabled.post(root, { personal: true, title: 'test' })).status).toBe(404);
+    }
+  });
+
+  test('default single editing requires sign-in and a UUID for mutations', async () => {
     const f = await fixture();
+    expect(await (await f.get(root)).json()).toMatchObject({ items: [], rooms_enabled: false });
     expect((await f.get(root, 0)).status).toBe(401);
     expect((await f.post(root, { personal: true, title: 'test' }, f.actor, '')).status).toBe(422);
     expect((await f.post(root, { personal: true, title: 'test', write_mode: 'room' })).status).toBe(422);
