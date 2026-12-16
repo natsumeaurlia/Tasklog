@@ -3,6 +3,7 @@ import type { ApiData } from '../api.ts';
 import '../css/email.css';
 import '../css/org.css';
 import { showUpdates } from '../updates.ts';
+import { workersAiModels } from '../../spec/workers-ai.ts';
 
 const PROVIDER_LABELS: Record<string, string> = {
   'dev-inbox': 'ローカル受信箱（開発サーバー）',
@@ -351,12 +352,14 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
       `;
     } else if (section === 'ai') {
       const isOpenAi = org.ai_provider === 'openai';
+      const defaultModel =
+        workersAiModels.find((entry) => entry.id === orgRes.default_workers_ai_model)?.name ?? orgRes.default_workers_ai_model;
       contentHtml = `
         <h2 class="org-section-title">AIアシスタント</h2>
         <form id="org-ai-form" class="card">
           <div class="card-header"><span style="display:inline-flex;align-items:center;gap:6px;">${ICONS.sparkle} AIアシスタント設定</span></div>
           <div class="card-body">
-            ${toggleSwitch('ai_enabled', org.ai_enabled, 'AIアシスタントを有効にする', '課題のAI要約、AIレビュー、AIチャットを使えるようにします。無効にすると画面からも消えます')}
+            ${toggleSwitch('ai_enabled', org.ai_enabled, 'AIアシスタントを有効にする', '課題のAI要約、AIレビュー、AIチャット、作図ボードのAI作図を使えるようにします。無効にすると画面からも消えます')}
             <div class="auth-hint mt-3">現在の状態: <strong>${orgRes.ai_available ? '利用できます' : '利用できません'}</strong>${
               orgRes.ai_available || !org.ai_enabled
                 ? ''
@@ -365,11 +368,24 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
                   : '（Workers AI は Cloudflare にデプロイした環境でだけ動きます）'
             }</div>
             <div class="form-group mt-3" style="max-width:420px;">
-              <label class="form-label">AIプロバイダー</label>
-              <select class="form-control" name="ai_provider">
+              <label class="form-label" for="org-ai-provider">AIプロバイダー</label>
+              <select class="form-control" name="ai_provider" id="org-ai-provider">
                 <option value="cloudflare" ${isOpenAi ? '' : 'selected'}>Cloudflare Workers AI（AI バインディング）</option>
                 <option value="openai" ${isOpenAi ? 'selected' : ''}>OpenAI 互換 Chat Completions API</option>
               </select>
+            </div>
+            <div data-ai-cloudflare ${isOpenAi ? 'hidden' : ''}>
+              <div class="form-group" style="max-width:420px;">
+                <label class="form-label" for="workers-ai-model">Workers AIのモデル</label>
+                <select class="form-control" name="workers_ai_model" id="workers-ai-model" aria-describedby="workers-ai-price workers-ai-help">
+                  <option value="">環境の既定（${esc(defaultModel)}）</option>
+                  ${workersAiModels.map(({ id, name }) => `<option value="${esc(id)}" ${org.workers_ai_model === id ? 'selected' : ''}>${esc(name)}</option>`).join('')}
+                </select>
+              </div>
+              <p class="text-sm" id="workers-ai-price" aria-live="polite"></p>
+              <p class="text-xs text-muted" id="workers-ai-help">このスペースのチャット・作図・課題要約・レビューに適用します。<br>
+                <a href="https://developers.cloudflare.com/workers-ai/platform/pricing/" target="_blank" rel="noopener noreferrer">Cloudflareの最新料金を確認</a>
+              </p>
             </div>
             <div data-ai-openai ${isOpenAi ? '' : 'hidden'}>
               <div class="form-group">
@@ -424,13 +440,29 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     const aiForm = container.querySelector<HTMLFormElement>('#org-ai-form');
     if (aiForm) {
       const providerSel = aiForm.querySelector<HTMLSelectElement>('[name="ai_provider"]')!;
+      const modelSel = aiForm.querySelector<HTMLSelectElement>('[name="workers_ai_model"]')!;
+      const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+      const showPrice = () => {
+        const model = workersAiModels.find((entry) => entry.id === (modelSel.value || orgRes.default_workers_ai_model));
+        aiForm.querySelector<HTMLElement>('#workers-ai-price')!.textContent = model
+          ? `100万トークンあたり 入力 ${usd.format(model.input)} ／ 出力 ${usd.format(model.output)}（無料枠を除く参考単価・2026年12月）`
+          : '環境で指定されたモデルの料金を確認してください。';
+      };
+      showPrice();
+      modelSel.onchange = showPrice;
       providerSel.onchange = () => {
         aiForm.querySelector<HTMLElement>('[data-ai-openai]')!.hidden = providerSel.value !== 'openai';
+        aiForm.querySelector<HTMLElement>('[data-ai-cloudflare]')!.hidden = providerSel.value !== 'cloudflare';
       };
       aiForm.onsubmit = async (e: SubmitEvent) => {
         e.preventDefault();
         const fd: Record<string, unknown> = Object.fromEntries(new FormData(aiForm).entries());
         fd.ai_enabled = aiForm.ai_enabled.checked;
+        if (providerSel.value === 'cloudflare') {
+          delete fd.ai_model;
+          delete fd.ai_api_url;
+          delete fd.ai_api_key;
+        } else delete fd.workers_ai_model;
         if (await saveOrgPatch(fd)) {
           document.body.dataset.ai = (await api('/api/bootstrap')).aiAvailable ? 'on' : 'off';
           await load();

@@ -6,19 +6,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { crc32, deflateSync } from 'node:zlib';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
 import { sqliteAsD1 } from '../../scripts/lib/sqlite-d1.ts';
+import { refreshDiagramMentions } from '../../server/diagrams/mentions.ts';
 import { orphanCandidates, revisionCandidates } from '../../server/diagrams/maintenance.ts';
 import { Hono, type Handler, type MiddlewareHandler } from 'hono';
 import apiMiddleware from '../../middleware/01.api.ts';
 import { measurePage } from '../../spec/diagrams/geometry.ts';
 import type { Scene } from '../../spec/diagrams/scene.ts';
+import { diagramTemplates, templateFields } from '../../spec/diagrams/templates.ts';
 import { diagramAccess, roomAccess, ownsDiagramSpace } from '../../server/diagrams/access.ts';
 import {
   commitRoomCheckpoint,
   editableDiagram,
   getRevision,
   restoreRevision,
-  roomSource,
+  revisionScene,
   saveRevision,
+  saveTarget,
 } from '../../server/diagrams/revisions.ts';
 import { blobUrl, objectKey, readManifest, sha256, type DiagramManifest } from '../../server/diagrams/storage.ts';
 import { createBackgroundContext, createMemoryBucket } from '../helpers/memory-db.ts';
@@ -60,7 +63,7 @@ beforeAll(async () => {
   app.use(apiMiddleware as unknown as MiddlewareHandler);
   for (const [path, module] of Object.entries(await loadApiRoutes())) {
     if (
-      !['/api/org/users/:id', '/api/projects/:key', '/api/projects/:key/members/:id'].includes(path) &&
+      !['/api/issues/:key/diagrams', '/api/org/users/:id', '/api/projects/:key', '/api/projects/:key/members/:id'].includes(path) &&
       !/^(\/api\/(diagram-spaces|diagrams)(\/|$)|\/api\/projects\/:key\/diagrams$)/.test(path)
     )
       continue;
@@ -75,6 +78,29 @@ type Details = CreateResult & {
   pages: { preview_url: string }[];
 };
 type Staged = { source_blob: string; manifest_blob: string; purpose: 'manual'; base_rev: number; epoch: number };
+function manifestFor(model: Scene, previewId: string): DiagramManifest {
+  return {
+    schema: 1,
+    pages: model.pages.map((page) => {
+      const { worldBounds, elements } = measurePage(page);
+      return { pageId: page.id, name: page.name, worldBounds, elements, pixelWidth: 1, pixelHeight: 1, previewId };
+    }),
+  };
+}
+
+// Use the browser's actual hash keys and multipart writer against the route.
+async function bundled(id: string, model = scene, title = '受付フロー') {
+  const client = '../../src/diagrams/client.ts';
+  const { revisionUpload, revisionBody } = await import(client);
+  const upload = revisionUpload(id);
+  const preview = await upload.add('preview', new Blob([png]));
+  const source_blob = await upload.add('source', new Blob([encode(model)]));
+  const manifest_blob = await upload.add('manifest', new Blob([encode(manifestFor(model, preview))]));
+  const files = await upload.finish();
+  const form: FormData = revisionBody({ source_blob, manifest_blob, base_rev: 0, epoch: 1, purpose: 'auto', title }, files);
+  return { form, preview, source_blob };
+}
+
 async function fixture(flags: Record<string, unknown> = {}) {
   const bucket = createMemoryBucket();
   const { env, sqlite } = await seededEnv({ STORAGE: bucket, DIAGRAMS_ENABLED: '1', ...flags });
@@ -87,14 +113,14 @@ async function fixture(flags: Record<string, unknown> = {}) {
   const ctx = { waitUntil: (p: Promise<unknown>) => background.waitUntil(p), passThroughOnException() {}, props: {} };
   async function call(method: string, path: string, body?: unknown, user = actor, key: string = crypto.randomUUID()) {
     const form = body instanceof Uint8Array;
-    const data = body === undefined ? undefined : form ? body : JSON.stringify(body);
+    const data = body === undefined ? undefined : form || body instanceof FormData ? body : JSON.stringify(body);
     const request = new Request('http://localhost:8787' + path, {
       method,
       body: data,
       headers: {
         ...(users.has(user) ? { Cookie: users.get(user)! } : {}),
         ...(key ? headers(key) : {}),
-        'Content-Type': form ? 'application/octet-stream' : 'application/json',
+        ...(body instanceof FormData ? {} : { 'Content-Type': form ? 'application/octet-stream' : 'application/json' }),
       },
     });
     const res = await app.request(request, undefined, env, ctx);
@@ -117,18 +143,30 @@ async function fixture(flags: Record<string, unknown> = {}) {
   async function stage(id: string, model = scene, user = actor) {
     const source_blob = await upload(id, 'source', encode(model), user);
     const previewId = await upload(id, 'preview', png, user);
-    const manifest: DiagramManifest = {
-      schema: 1,
-      pages: model.pages.map((page) => {
-        const { worldBounds, elements } = measurePage(page);
-        return { pageId: page.id, name: page.name, worldBounds, elements, pixelWidth: 1, pixelHeight: 1, previewId };
-      }),
-    };
+    const manifest = manifestFor(model, previewId);
     const manifest_blob = await upload(id, 'manifest', encode(manifest), user);
     const payload: Staged = { source_blob, manifest_blob, base_rev: 0, epoch: 1, purpose: 'manual' };
     return { payload, manifest, previewId };
   }
-  return { env, db: env.DB, storage: env.STORAGE, sqlite, actor, other, admin, project, bucket, call, post, get, create, upload, stage };
+  const queries = () => (env.DB as unknown as { _queries(): number })._queries();
+  return {
+    env,
+    queries,
+    db: env.DB,
+    storage: env.STORAGE,
+    sqlite,
+    actor,
+    other,
+    admin,
+    project,
+    bucket,
+    call,
+    post,
+    get,
+    create,
+    upload,
+    stage,
+  };
 }
 
 describe('diagram routes with the API middleware and migrated SQLite', () => {
@@ -141,6 +179,233 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.post(root, { personal: true, title: 'test' }, f.actor, '')).status).toBe(422);
     expect((await f.post(root, { personal: true, title: 'test', write_mode: 'room' })).status).toBe(422);
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+  });
+
+  test('template search and field keys work without creating diagrams, including across pages', async () => {
+    const f = await fixture();
+    const list = async (query: string) =>
+      (await f.get(root + '/templates?' + query)).json<{
+        items: { id: string; premium: boolean }[];
+        total: number;
+        next_offset: number | null;
+      }>();
+    const first = await list('limit=100');
+    const next = await list('limit=100&offset=' + first.next_offset);
+    expect(first.total).toBe(187);
+    expect(next.next_offset).toBeNull();
+    expect(new Set([...first.items, ...next.items].map((t) => t.id)).size).toBe(first.total);
+    const found = await list('premium=true&q=ＯＫＲ');
+    expect(found.items.map((t) => t.id)).toEqual(['okr']);
+    const info = await (await f.get(root + '/templates/okr')).json<{ fields: { key: string; text: string }[] }>();
+    expect(await (await f.get(root + '/templates/okr')).json()).toEqual(info);
+    expect(info.fields[0].key).toBe('t1');
+    expect((await f.get(root + '/templates/not-a-template')).status).toBe(404);
+    expect((await f.get(root + '/templates?offset=-1')).status).toBe(422);
+    expect((await f.get(root + '/templates', 0)).status).toBe(401);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+  });
+
+  test('every advertised template can be customized and read back as an editable scene', async () => {
+    const f = await fixture();
+    for (const [template_id, title] of diagramTemplates) {
+      const meta = await (await f.get(root + '/templates/' + template_id)).json<{ fields: { key: string; text: string }[] }>();
+      const key = meta.fields[0].key;
+      const response = await f.post(root + '/compose', { title, personal: true, template_id, values: { [key]: '変更済み' } });
+      assert.equal(response.status, 201, template_id);
+      const { diagram } = await response.json<CreateResult>();
+      const stored = await revisionScene(f.db, f.storage, diagram.id, 1);
+      assert.equal(stored.pages[0].name, title);
+      const fields = templateFields(stored.pages[0]);
+      assert.equal(fields[0].element.text, '変更済み', template_id);
+      assert.deepEqual(
+        fields.map((field) => field.key),
+        meta.fields.map((field) => field.key)
+      );
+      const manifest = await readManifest(f.storage, (await getRevision(f.db, diagram.id, 1))!);
+      assert.deepEqual(manifest.pages[0].elements, measurePage(stored.pages[0]).elements);
+    }
+  });
+
+  test('composes a private native diagram atomically, rejects invalid changes and publishes only its matching preview', async () => {
+    const f = await fixture();
+    const create = root + '/compose';
+    const settings = { title: '申し込み', personal: true };
+    const page = { name: '受付', elements: scene.pages[0].elements };
+    const body = { ...settings, page };
+    for (const bad of [
+      {},
+      { page, template_id: 'flow' },
+      { template_id: 'missing' },
+      { template_id: 'flow', values: { unknown: '無効' } },
+      { template_id: 'okr', values: { t1: false } },
+      { page, values: { t1: '無効' } },
+      { page: { name: '画像', elements: [{ id: 'e_img', kind: 'image', box: [0, 0, 1, 1], alt: '', assetId: 'b_a_example' }] } },
+      { page: { name: '重複', elements: [...page.elements, ...page.elements] } },
+    ])
+      expect((await f.post(create, { ...settings, ...bad })).status).toBe(422);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagrams').get()?.n).toBe(0);
+    const key = crypto.randomUUID();
+    const made = await f.post(create, body, f.actor, key);
+    expect(made.status).toBe(201);
+    const { diagram } = await made.json<CreateResult>();
+    const { id } = diagram;
+    const path = root + '/' + id;
+    expect((await (await f.post(create, body, f.actor, key)).json<CreateResult>()).diagram.id).toBe(id);
+    expect(diagram.head).toBe(1);
+    expect((await f.get(path + '/content', f.other)).status).toBe(404);
+    expect((await f.get(path + '/content', f.admin)).status).toBe(404);
+    expect((await f.get(path + '/content?page_id=p_missing')).status).toBe(404);
+    expect(f.sqlite.prepare("SELECT created_rev FROM diagram_anchors WHERE diagram_id=? AND id='whole'").get(id)?.created_rev).toBe(1);
+    const scene1 = await revisionScene(f.db, f.storage, id, 1);
+    expect(scene1.pages[0].elements).toEqual(page.elements);
+    const r = await getRevision(f.db, id, 1);
+    expect(r?.preview_pending).toBe(1);
+    expect(r?.room_seq).toBeNull();
+    const { manifest } = await f.stage(id, scene1);
+    const preview = {
+      rev: 1,
+      through_seq: null,
+      manifest_blob: await f.upload(id, 'manifest', encode(manifest)),
+      source_sha256: r!.sha256,
+    };
+    expect((await f.post(path + '/preview', { ...preview, through_seq: 0 })).status).toBe(409);
+    expect((await f.post(path + '/preview', { ...preview, source_sha256: undefined })).status).toBe(422);
+    expect((await f.post(path + '/preview', preview)).status).toBe(200);
+    expect((await getRevision(f.db, id, 1))?.preview_pending).toBe(0);
+    const update = { base_rev: 1, epoch: diagram.epoch, expected_updated_at: diagram.updated_at };
+    for (const bad of [
+      {},
+      { changes: {} },
+      { changes: { e_1: 1 } },
+      { changes: { unknown: '名称' } },
+      { page },
+      { values: { t1: 'テスト' } },
+      { replace: true },
+    ])
+      expect((await f.post(path + '/content', { ...update, ...bad })).status).toBe(422);
+    expect((await f.post(path + '/content', { ...update, title: '誤った更新', expected_updated_at: '古い日時' })).status).toBe(409);
+    const edit = { ...update, changes: { e_1: '受付完了' }, append_template: 'okr', values: { t1: '目標' } };
+    expect((await f.post(path + '/content', edit)).status).toBe(201);
+    expect((await f.post(path + '/content', edit)).status).toBe(409);
+    const scene2 = await revisionScene(f.db, f.storage, id, 2);
+    expect(scene2.pages[0].elements[0]).toMatchObject({ id: 'e_1', text: '受付完了' });
+    expect(scene2.pages[1].elements[0]).toMatchObject({ text: '目標' });
+    expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene1);
+  });
+
+  test('a bundled autosave commits two pages once and a lost response can be replayed', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id + '/revisions';
+    const key = crypto.randomUUID();
+    const { form, preview } = await bundled(id);
+    expect((await f.post(path, form, f.other)).status).toBe(404);
+    const before = f.queries();
+    const saved = await f.post(path, form, f.actor, key);
+    expect(saved.status).toBe(201);
+    expect(f.queries() - before).toBeLessThanOrEqual(4);
+    const result = await saved.json();
+    expect(result).toMatchObject({ rev: 1 });
+    expect(await (await f.post(path, form, f.actor, key)).json()).toEqual(result);
+    expect((await f.post(path, (await bundled(id, scene, '別タイトル')).form, f.actor, key)).status).toBe(409);
+    expect((await f.post(path, form)).status).toBe(409);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_blob_uploads').get()?.n).toBe(0);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revisions').get()?.n).toBe(1);
+    expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene);
+    expect(new Uint8Array(await (await f.get(blobUrl(id, 1, preview))).arrayBuffer())).toEqual(png);
+  });
+
+  test('incomplete, corrupt, repeated, extra and over-budget parts cannot publish a snapshot', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id + '/revisions';
+    const { form, preview } = await bundled(id);
+    form.delete(preview);
+    expect((await f.post(path, form)).status).toBe(422);
+    form.set(preview, new Blob(['wrong digest']), preview);
+    expect((await f.post(path, form)).status).toBe(422);
+    form.set(preview, new Blob([png]), preview);
+    form.append(preview, new Blob([png]), preview);
+    expect((await f.post(path, form)).status).toBe(422);
+    form.set(preview, new Blob([png]), preview);
+    const extra = 'b_p_' + (await sha256('extra'));
+    form.set(extra, new Blob(['extra']), extra);
+    expect((await f.post(path, form)).status).toBe(422);
+    form.set(extra, new Blob([new Uint8Array(4 * 1024 * 1024 + 1)]), extra);
+    expect((await f.post(path, form)).status).toBe(413);
+    expect(f.bucket.objects.size).toBe(0);
+    form.delete(extra);
+    f.bucket.put = async () => {
+      throw new Error('synthetic bundle failure');
+    };
+    expect((await f.post(path, form)).status).toBe(503);
+    expect(f.sqlite.prepare('SELECT head FROM diagrams WHERE id=?').get(id)?.head).toBe(0);
+    expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revisions').get()?.n).toBe(0);
+  });
+
+  test('bundling preserves the source format and byte limits for imported drawings', async () => {
+    const f = await fixture();
+    for (const [format, source, status] of [
+      ['drawio', '<not-a-drawing />', 422],
+      ['mermaid', 'x'.repeat(200_001), 413],
+    ] as const) {
+      const { id } = await f.create({ personal: true, title: '取り込み', format });
+      const form = new FormData();
+      const manifest = encode({ schema: 1, pages: [] });
+      const source_blob = 'b_s_' + (await sha256(source));
+      const manifest_blob = 'b_m_' + (await sha256(manifest));
+      form.set(source_blob, new Blob([source]), source_blob);
+      form.set(manifest_blob, new Blob([manifest]), manifest_blob);
+      form.set('metadata', JSON.stringify({ source_blob, manifest_blob, purpose: 'import', epoch: 1, base_rev: 0 }));
+      expect((await f.post(root + '/' + id + '/revisions', form)).status).toBe(status);
+    }
+    expect(f.bucket.objects.size).toBe(0);
+  });
+
+  test('a bundle still needs an image grant for this diagram', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const assetId = await f.upload((await f.create()).id, 'asset', png);
+    const model = structuredClone(scene);
+    model.pages[1].elements.push({ id: 'e_2', kind: 'image', box: [1, 2, 3, 4], assetId, alt: '確認' });
+    const { form } = await bundled(id, model);
+    const path = root + '/' + id + '/revisions';
+    expect((await f.post(path, form)).status).toBe(422);
+    expect(await f.upload(id, 'asset', png)).toBe(assetId);
+    expect((await f.post(path, form)).status).toBe(201);
+  });
+
+  test('fifty diagram references use bounded D1 calls and keep visibility and occurrence order', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    expect((await f.post(root + '/' + id + '/revisions', (await bundled(id)).form)).status).toBe(201);
+    const hidden = await f.create({ personal: true, title: '非公開' }, f.other);
+    const requests = Array.from({ length: 50 }, (_, i) => ({ id: i === 0 || i === 49 ? id : i === 1 ? hidden.id : 'd_missing_' + i }));
+    const before = f.queries();
+    const response = await f.post(root + '/resolve', { items: requests });
+    expect(f.queries() - before).toBeLessThanOrEqual(2);
+    const { items } = await response.json<{ items: Array<{ state: string }> }>();
+    expect(items).toHaveLength(50);
+    expect(items[0]).toEqual(items[49]);
+    expect(items[0].state).not.toBe('unavailable');
+    expect(items.slice(1, 49).every((item) => item.state === 'unavailable')).toBe(true);
+
+    const issue = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
+    const update = f.sqlite.prepare('UPDATE issues SET description=? WHERE id=?');
+    const refresh = () => refreshDiagramMentions(f.env, 'issue', issue, f.actor, 'http://localhost:8787');
+    update.run(
+      Array.from({ length: 50 }, (_, i) => '[図](/diagrams/' + (i === 1 ? hidden.id : id) + '?rev=1&anchor=whole)').join(' '),
+      issue
+    );
+    await refresh();
+    const since = f.queries();
+    const linked = await (await f.get('/api/issues/WEB-1/diagrams')).json<{ mentions: Array<{ occurrence: number }> }>();
+    expect(f.queries() - since).toBeLessThanOrEqual(5);
+    expect(linked.mentions.map((m) => m.occurrence)).toEqual([0, ...Array.from({ length: 48 }, (_, i) => i + 2)]);
+    expect(await (await f.get('/api/issues/WEB-1/diagrams', f.admin)).json()).toMatchObject({ mentions: [] });
+    update.run('図へのリンクなし', issue);
+    await refresh();
+    expect(f.sqlite.prepare("SELECT 1 FROM diagram_mentions WHERE source_type='issue' AND source_id=?").get(issue)).toBeUndefined();
   });
 
   test('a reservation is idempotent, private and empty until a complete two-page snapshot is committed', async () => {
@@ -297,13 +562,13 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     const f = await fixture();
     const { id } = await f.create();
     const { payload } = await f.stage(id);
-    const access = await editableDiagram(f.db, id, f.actor);
+    const target = await saveTarget(f.db, id, f.actor, crypto.randomUUID());
     f.sqlite.exec("CREATE TRIGGER fail_index BEFORE INSERT ON diagram_revision_blobs BEGIN SELECT RAISE(ABORT,'test failure'); END");
-    await assert.rejects(saveRevision(f.db, f.storage, access, f.actor, crypto.randomUUID(), payload), /test failure/);
+    await assert.rejects(saveRevision(f.db, f.storage, target, payload), /test failure/);
     expect((await editableDiagram(f.db, id, f.actor)).head).toBe(0);
     expect(await getRevision(f.db, id, 1)).toBeNull();
     f.sqlite.exec('DROP TRIGGER fail_index');
-    await saveRevision(f.db, f.storage, access, f.actor, crypto.randomUUID(), payload);
+    await saveRevision(f.db, f.storage, target, payload);
     f.bucket.objects.delete(objectKey(id, payload.source_blob));
     expect((await f.post(root + '/' + id + '/revisions', { ...payload, base_rev: 1 })).status).toBe(503);
     expect((await editableDiagram(f.db, id, f.actor)).head).toBe(1);
@@ -346,6 +611,97 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect((await f.call('DELETE', member)).status).toBe(204);
     expect((await f.get(viewer.pages[0].preview_url, f.other)).status).toBe(404);
     expect((await f.get(path, f.other)).status).toBe(404);
+  });
+
+  test('searches by title or key inside the diagram project and checks the scope again on link', async () => {
+    const f = await fixture();
+    const { id } = await f.create({ title: '検索', project_id: f.project });
+    const path = root + '/' + id;
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const url = path + '/links';
+    f.sqlite.exec("UPDATE issues SET summary='草案 85%_完成' WHERE issue_key IN ('TASK-1','WEB-1')");
+    f.sqlite.prepare("INSERT INTO issues(project_id,key_id,issue_key,summary) VALUES (?,100,'TASK-100','追加課題')").run(f.project);
+    const first = await f.get(url);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('Cache-Control')).toContain('no-store');
+    type Page = { items: { id: number; issue_key: string; summary: string }[]; next_offset: number | null };
+    const page = await first.json<Page>();
+    expect(page.items.length).toBe(8);
+    expect(page.next_offset).toBe(8);
+    const rest = await (await f.get(url + '?offset=8')).json<Page>();
+    expect(rest.items.length).toBeGreaterThan(0);
+    expect(page.items.some((a) => rest.items.some((b) => b.id === a.id))).toBe(false);
+    const search = async (q: string) => (await (await f.get(url + '?q=' + encodeURIComponent(q))).json<Page>()).items;
+    expect((await search('task-1'))[0].issue_key).toBe('TASK-1');
+    expect((await search('85%_完')).map((i) => i.issue_key)).toEqual(['TASK-1']);
+    expect(await search('WEB-1')).toEqual([]);
+    expect((await f.get(url + '?offset=-1')).status).toBe(422);
+    expect((await f.get(url + '?q=' + 'x'.repeat(201))).status).toBe(422);
+    const web = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
+    expect((await f.post(url, { anchor_id: 'whole', issue_id: web, role: 'work' })).status).toBe(404);
+    f.sqlite.prepare("UPDATE project_members SET role='guest' WHERE project_id=? AND user_id=?").run(f.project, f.actor);
+    expect((await f.get(url)).status).toBe(403);
+    expect((await f.post(url, { anchor_id: 'whole', issue_id: page.items[0].id, role: 'work' })).status).toBe(404);
+  });
+
+  test('linking a personal diagram keeps it private, including on the issue, and requires ongoing project access', async () => {
+    const f = await fixture();
+    const { id } = await f.create();
+    const path = root + '/' + id;
+    expect((await f.post(path + '/revisions', (await f.stage(id)).payload)).status).toBe(201);
+    const url = path + '/links';
+    expect((await f.get(url, f.admin)).status).toBe(404);
+    const found = await (await f.get(url + '?q=web-1')).json<{ items: { id: number; issue_key: string }[] }>();
+    expect(found.items[0].issue_key).toBe('WEB-1');
+    const input = { anchor_id: 'whole', issue_id: found.items[0].id, role: 'work' };
+    const initial = await f.post(url, input);
+    expect(initial.status).toBe(201);
+    const { link } = await initial.json<{ link: { id: string; created: boolean } }>();
+    expect(await (await f.post(url, input)).json()).toEqual({ link: { id: link.id, created: false } });
+    const reverse = async (user: number) =>
+      (await (await f.get('/api/issues/WEB-1/diagrams', user)).json<{ explicit: { diagram_id: string }[] }>()).explicit;
+    expect((await reverse(f.actor)).map((r) => r.diagram_id)).toEqual([id]);
+    expect(await reverse(f.admin)).toEqual([]);
+    const links = async () =>
+      (await f.get(path + '/issues')).json<{ items: { issue_key: string; anchor_id: string }[]; counts: { total: number } }>();
+    expect((await links()).counts.total).toBe(1);
+    const { anchor_id } = await (
+      await f.post(path + '/anchors', { rev: 1, target: { kind: 'page', pageId: 'p_1' } })
+    ).json<{ anchor_id: string }>();
+    const dest = url + '/' + link.id;
+    expect((await f.call('PATCH', dest, { from_anchor_id: 'whole', anchor_id, rev: 1, epoch: 1 })).status).toBe(200);
+    expect((await links()).items[0]).toMatchObject({ issue_key: 'WEB-1', anchor_id });
+    const membership = f.sqlite.prepare(
+      "UPDATE project_members SET role=? WHERE user_id=? AND project_id=(SELECT id FROM projects WHERE project_key='WEB')"
+    );
+    membership.run('guest', f.actor);
+    expect((await links()).counts.total).toBe(0);
+    expect(await (await f.get(url + '?q=web-1')).json()).toMatchObject({ items: [] });
+    expect((await f.post(url, input)).status).toBe(404);
+    expect((await f.call('PATCH', dest, { from_anchor_id: anchor_id, anchor_id: 'whole', rev: 1, epoch: 1 })).status).toBe(404);
+    await f.call('DELETE', dest);
+    membership.run('member', f.actor);
+    expect((await links()).counts.total).toBe(1);
+    expect((await f.call('DELETE', dest)).status).toBe(204);
+    expect((await links()).items).toEqual([]);
+  });
+
+  test('a team link is only visible to team members who also have project access', async () => {
+    const f = await fixture();
+    const { space } = await (await f.post('/api/diagram-spaces', { name: '設計' })).json<{ space: { id: string } }>();
+    const member = `/api/diagram-spaces/${space.id}/members/${f.other}`;
+    await f.call('PUT', member, { role: 'editor' });
+    const { id } = await f.create({ space_id: space.id, title: '図' });
+    const path = root + '/' + id;
+    await f.post(path + '/revisions', (await f.stage(id)).payload);
+    const issue_id = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
+    const input = { anchor_id: 'whole', issue_id, role: 'work' };
+    expect((await f.post(path + '/links', input)).status).toBe(201);
+    expect(await (await f.get(path + '/links?q=WEB-1', f.other)).json()).toMatchObject({ items: [] });
+    expect((await f.post(path + '/links', input, f.other)).status).toBe(404);
+    expect(await (await f.get(path + '/issues', f.other)).json()).toMatchObject({ items: [], counts: { total: 0 } });
+    await f.call('PUT', member, { role: 'viewer' });
+    expect((await f.get(path + '/links?q=TASK-1', f.other)).status).toBe(403);
   });
 
   test('moves only the selected explicit link off a deleted shape, with current permission and optimistic guards', async () => {
@@ -452,8 +808,13 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     const f = await fixture({ DIAGRAMS_REALTIME: '1', DIAGRAM_ROOMS: {} });
     const { id } = await f.create({ title: '会議', personal: true, write_mode: 'room' });
     const path = root + '/' + id;
-    const blank = await roomSource(f.db, f.storage, id, 0);
-    expect(blank).toEqual(await roomSource(f.db, f.storage, id, 0));
+    const info = (await (await f.get(path)).json<CreateResult>()).diagram;
+    expect(
+      (await f.post(path + '/content', { base_rev: 0, epoch: info.epoch, expected_updated_at: info.updated_at, append_template: 'flow' }))
+        .status
+    ).toBe(422);
+    const blank = await revisionScene(f.db, f.storage, id, 0);
+    expect(blank).toEqual(await revisionScene(f.db, f.storage, id, 0));
     const { payload, manifest } = await f.stage(id);
     expect((await f.post(path + '/revisions', payload)).status).toBe(409);
     const checkpoint = {
@@ -468,7 +829,7 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     };
     const published = await commitRoomCheckpoint(f.db, f.storage, checkpoint);
     expect(published.rev).toBe(1);
-    expect(await roomSource(f.db, f.storage, id, 1)).toEqual(scene);
+    expect(await revisionScene(f.db, f.storage, id, 1)).toEqual(scene);
     const r = await getRevision(f.db, id, 1);
     expect(r?.preview_pending).toBe(1);
     const before = await readManifest(f.storage, r!);
@@ -667,7 +1028,7 @@ describe('migration and read-only retention', () => {
     const f = await fixture();
     const { id } = await f.create();
     const { payload } = await f.stage(id);
-    const access = await editableDiagram(f.db, id, f.actor);
+    const target = await saveTarget(f.db, id, f.actor, crypto.randomUUID());
     const db = new Proxy(f.db, {
       get(target, prop) {
         if (prop !== 'batch') return Reflect.get(target, prop);
@@ -677,7 +1038,7 @@ describe('migration and read-only retention', () => {
         };
       },
     });
-    await assert.rejects(saveRevision(db, f.storage, access, f.actor, crypto.randomUUID(), payload));
+    await assert.rejects(saveRevision(db, f.storage, target, payload));
     expect(await getRevision(f.db, id, 1)).toBeNull();
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revision_blobs').get()?.n).toBe(0);
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_anchors').get()?.n).toBe(0);

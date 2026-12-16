@@ -2,10 +2,10 @@ import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { apiContext } from '#server/context.ts';
 import { error, json } from '#server/http.ts';
-import { diagramAccess, diagramsEnabled } from '#server/diagrams/access.ts';
+import { diagramAccess, diagramsEnabled, editable, VISIBLE_SPACES, type SpaceRole } from '#server/diagrams/access.ts';
 import { DiagramError } from '#server/diagrams/errors.ts';
 import { previousRoomPreview } from '#server/diagrams/preview-fallback.ts';
-import { getRevision, type Revision } from '#server/diagrams/revisions.ts';
+import type { Revision } from '#server/diagrams/revisions.ts';
 import { blobUrl, readManifest } from '#server/diagrams/storage.ts';
 import { parseAnchorTarget, type AnchorTarget } from '../../../spec/diagrams/anchor.ts';
 
@@ -87,43 +87,52 @@ export const POST = defineHandler(async (c) => {
   const positions: number[] = [];
   const out: unknown[] = [];
   const budget = { remaining: 16 };
-  // Avoid an unbounded burst of D1/R2 subrequests on a dense issue.
-  for (const item of body.items) {
-    const key = JSON.stringify([item.id, item.rev, item.anchor_id]);
+  const items: ResolveItem[] = [];
+  for (const { id, rev, anchor_id } of body.items) {
+    const key = JSON.stringify([id, rev, anchor_id]);
     const index = indices.get(key);
-    positions.push(index ?? out.length);
+    positions.push(index ?? items.length);
     if (index !== undefined) continue;
-    indices.set(key, out.length);
-    const access = await diagramAccess(env.DB, item.id, user.id);
-    if (!access || access.archived_at) {
-      out.push(unavailable);
-      continue;
-    }
-    const rev = item.rev ?? access.head;
-    const revision = rev > 0 ? await getRevision(env.DB, item.id, rev) : null;
+    indices.set(key, items.length);
+    items.push({ id, rev, anchor_id });
+  }
+  if (!items.length) return json({ items: [] });
+  // Resolve each occurrence against the same snapshot of membership and heads.
+  // Read R2 below only for visible, existing revisions, one manifest at a time.
+  const rows = await env.DB.prepare(
+    `SELECT j.key AS position,d.title,d.head,s.role,r.*,a.target_json
+     FROM json_each(?) j JOIN diagrams d ON d.id=json_extract(j.value,'$.id') AND d.archived_at IS NULL
+     JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
+     JOIN diagram_revisions r ON r.diagram_id=d.id AND r.rev=COALESCE(json_extract(j.value,'$.rev'),d.head)
+     LEFT JOIN diagram_anchors a ON a.diagram_id=d.id AND a.id=json_extract(j.value,'$.anchor_id')
+     WHERE json_extract(j.value,'$.anchor_id') IS NULL OR a.id IS NOT NULL`
+  )
+    .bind(JSON.stringify(items), user.id)
+    .all<Revision & { position: number; title: string; head: number; role: SpaceRole; target_json: string | null }>();
+  const revisions = new Map(rows.results.map((row) => [row.position, row]));
+  let last: { key: string; manifest: Awaited<ReturnType<typeof readManifest>> } | undefined;
+  for (const [index, item] of items.entries()) {
+    const revision = revisions.get(index);
     if (!revision) {
       out.push(unavailable);
       continue;
     }
-    const manifest = await readManifest(env.STORAGE, revision);
+    const { rev, head, title, role } = revision;
+    if (last?.key !== revision.manifest_key) {
+      last = { key: revision.manifest_key, manifest: await readManifest(env.STORAGE, revision) };
+    }
+    const { manifest } = last;
     let page = manifest.pages.at(0);
     let focus;
-    if (item.anchor_id) {
-      const anchor = await env.DB.prepare('SELECT target_json FROM diagram_anchors WHERE diagram_id=? AND id=?')
-        .bind(item.id, item.anchor_id)
-        .first<{ target_json: string }>();
-      if (!anchor) {
-        out.push(unavailable);
-        continue;
-      }
-      const target = parseAnchorTarget(JSON.parse(anchor.target_json));
+    if (revision.target_json !== null) {
+      const target = parseAnchorTarget(JSON.parse(revision.target_json));
       if ('pageId' in target) page = manifest.pages.find((p) => p.pageId === target.pageId);
       if (target.kind === 'region') focus = target.bounds;
       if (target.kind === 'element') focus = page?.elements.find((entry) => entry.id === target.elementId)?.bounds;
       if (!page || (target.kind === 'element' && !focus)) {
         const history = await lastVisible(env.DB, env.STORAGE, revision, target, budget);
         const allowed = await diagramAccess(env.DB, item.id, user.id);
-        out.push(allowed ? { state: 'detached', rev, head: access.head, ...history } : unavailable);
+        out.push(allowed ? { state: 'detached', rev, head, ...history } : unavailable);
         continue;
       }
     }
@@ -135,19 +144,20 @@ export const POST = defineHandler(async (c) => {
     const previousUrl = previous?.urls.get(page.pageId);
     out.push({
       state: 'ok',
-      title: access.title,
+      title,
       rev,
-      head: access.head,
+      head,
       page_id: page.pageId,
       preview_url: page.previewId ? blobUrl(item.id, rev, page.previewId) : (previousUrl ?? null),
       thumbnail_url: page.thumbnailId ? blobUrl(item.id, rev, page.thumbnailId) : (previous?.thumbnails.get(page.pageId) ?? null),
       preview_revision: previousUrl ? previous?.rev : undefined,
       preview_pending: !!revision.preview_pending,
+      render_preview: revision.preview_pending && revision.room_seq === null && editable(role) ? true : undefined,
       world_bounds: page.worldBounds,
       pixel_width: page.pixelWidth,
       pixel_height: page.pixelHeight,
       focus,
-      can_edit: access.canEdit,
+      can_edit: editable(role),
     });
   }
   return json({ items: positions.map((index) => out[index]) }, 200, { 'Cache-Control': 'private, no-store' });

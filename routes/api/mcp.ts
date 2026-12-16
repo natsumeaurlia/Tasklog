@@ -64,6 +64,7 @@ export function inProcessTransport(c: CloudContext, user: AuthUser, routes: Rout
       const value = c.req.header(name);
       if (value) headers.set(name, value);
     }
+    if (request.idempotencyKey) headers.set('Idempotency-Key', request.idempotencyKey);
     const init: RequestInit = { method: request.method, headers, cf: c.req.raw.cf };
     if (request.body) {
       headers.set('Content-Type', 'application/json');

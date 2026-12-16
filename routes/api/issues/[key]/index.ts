@@ -101,7 +101,7 @@ export const GET = defineHandler(async (c) => {
        ORDER BY cm.created_at ASC, cm.id ASC`
     ).bind(issue.id, issue.id),
   ];
-  const [people, ball, categories] = peopleHydrationStatements(env.DB, JSON.stringify([issue.id]));
+  const [people, ball] = peopleHydrationStatements(env.DB, JSON.stringify([issue.id]));
   if (user.connector) {
     const [row, comments, roles, holders] = await env.DB.batch([...common, people, ball]);
     const detail = row.results[0] as IssueDetail | undefined;
@@ -198,13 +198,14 @@ export const GET = defineHandler(async (c) => {
       ) - 1
     : -1;
   const hydrationStart = stmts.length;
-  stmts.push(people, ball, categories);
+  stmts.push(people, ball);
   if (!user.link) {
     stmts.push(
       env.DB.prepare(
         `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
        SELECT ?, 'issue', id, ? FROM issues WHERE id = ?
-       ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
+       ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at
+       WHERE recently_viewed.viewed_at <> excluded.viewed_at`
       ).bind(user.id, nowSql(), issue.id)
     );
   }
@@ -225,7 +226,7 @@ export const GET = defineHandler(async (c) => {
     parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
 
   const [[hydratedDetail], hydratedChildren] = await Promise.all([
-    applyPeopleHydration(env.DB, [detail], [batchRes[hydrationStart], batchRes[hydrationStart + 1], batchRes[hydrationStart + 2]]),
+    applyPeopleHydration(env.DB, [detail], [batchRes[hydrationStart], batchRes[hydrationStart + 1], null]),
     children.length > 0 ? hydrateIssuesWithPeople(env.DB, children) : Promise.resolve([]),
   ]);
 

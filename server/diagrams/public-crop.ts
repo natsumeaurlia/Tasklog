@@ -2,12 +2,12 @@ import * as v from 'valibot';
 import { error, json } from '../http.ts';
 import { clientRateKey, consumeRateLimit, isRateLimited, rateLimitError } from '../rate-limit.ts';
 import type { Env } from '../types.ts';
-import { diagramsEnabled, MANAGED_SPACES } from './access.ts';
+import { diagramsEnabled, spacePermission } from './access.ts';
 import { inputBody, visibleDiagram, type DiagramContext } from './api.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { cropPng, MAX_CROP_BYTES } from './png-crop.ts';
 import type { diagramPublicCrops } from './public-crop-schema.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
+import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
 import { requireRevision } from './revisions.ts';
 import { readBlob, readManifest, sha256 } from './storage.ts';
 
@@ -158,7 +158,7 @@ export async function publishCrop(ctx: DiagramContext) {
        FROM diagrams d JOIN diagram_spaces s ON s.id=d.space_id
        JOIN diagram_revisions r ON r.diagram_id=d.id
        JOIN diagram_revision_blobs b ON b.diagram_id=r.diagram_id AND b.rev=r.rev
-      WHERE d.id=? AND d.archived_at IS NULL AND d.space_id IN (${MANAGED_SPACES}) AND s.project_id=?
+      WHERE d.id=? AND d.archived_at IS NULL AND ${spacePermission('manage', 'd.space_id')} AND s.project_id=?
         AND r.rev=? AND r.manifest_key=? AND r.preview_pending=0 AND b.blob_id=?
         AND EXISTS (${checkLink})
         AND (SELECT count(*) FROM diagram_public_crops WHERE diagram_id=d.id) < 100
@@ -187,7 +187,7 @@ export async function publishCrop(ctx: DiagramContext) {
       issue ? link.issue_id : link.password_hash,
       share.id
     );
-  return json(await applyOnce(db, token, [add], crop), 201);
+  return json(await commitOnce(db, token, [add], crop), 201);
 }
 
 export async function revokeCrop(ctx: DiagramContext) {
@@ -204,7 +204,7 @@ export async function revokeCrop(ctx: DiagramContext) {
   const remove = db
     .prepare(
       `DELETE FROM diagram_public_crops WHERE id=? AND diagram_id=? AND project_id=? AND EXISTS (
-      SELECT 1 FROM diagrams d WHERE d.id=? AND d.archived_at IS NULL AND d.space_id IN (${MANAGED_SPACES})
+      SELECT 1 FROM diagrams d WHERE d.id=? AND d.archived_at IS NULL AND ${spacePermission('manage', 'd.space_id')}
     )`
     )
     .bind(cropId, id, project, id, user.id);

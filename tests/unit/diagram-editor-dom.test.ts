@@ -1,7 +1,8 @@
 import { describe, it } from 'bun:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import type { AnchorTarget, Scene } from '../../spec/diagrams/scene.ts';
+import { parseScene, type AnchorTarget, type Scene } from '../../spec/diagrams/scene.ts';
+import { diagramFromTemplate, diagramTemplates, premiumTemplates, searchTemplates, templateById } from '../../spec/diagrams/templates.ts';
 
 // The client has its own DOM types. These checks exercise user events without
 // pretending that a mock canvas measures actual rendering or native IME timing.
@@ -33,7 +34,7 @@ async function withDom(
       return { canvas: this };
     },
   });
-  Object.assign(window.HTMLElement.prototype, { setPointerCapture() {} });
+  Object.assign(window.HTMLElement.prototype, { setPointerCapture() {}, scrollIntoView() {} });
   Object.defineProperties(window.HTMLElement.prototype, { clientWidth: { value: 800 }, clientHeight: { value: 600 } });
   const env = {
     window,
@@ -73,6 +74,129 @@ async function withDom(
     window.close();
   }
 }
+
+describe('diagram templates', () => {
+  it('builds independent editable scenes with valid links and unique identities', () => {
+    assert.equal(diagramTemplates.length, 187);
+    assert.equal(premiumTemplates.size, 27);
+    const signatures = new Set<string>();
+    for (const [key, name] of diagramTemplates) {
+      assert.equal(templateById(key)?.[1], name);
+      assert.ok(searchTemplates(name).some(([id]) => id === key));
+      assert.equal(
+        searchTemplates(name, '', true).some(([id]) => id === key),
+        premiumTemplates.has(key)
+      );
+      const first = parseScene(diagramFromTemplate(key)).pages[0];
+      const next = parseScene(diagramFromTemplate(key)).pages[0];
+      assert.equal(first.name, name);
+      assert.ok(first.elements.some((e) => 'text' in e && e.text));
+      const signature = JSON.stringify(first.elements).replace(/e_[0-9a-f-]{36}/g, 'shape');
+      assert.ok(!signatures.has(signature), key);
+      signatures.add(signature);
+      assert.notEqual(first.id, next.id);
+      const ids = new Set(first.elements.map((shape) => shape.id));
+      assert.ok(next.elements.every((shape) => !ids.has(shape.id)));
+    }
+  });
+
+  it('filters premium templates, preserves an IME composition and puts the chosen template first in recent items', async () => {
+    await withDom(async ({ document, HTMLCanvasElement, HTMLDialogElement, Event, KeyboardEvent }) => {
+      Object.assign(HTMLCanvasElement.prototype, { getContext: () => null });
+      Object.assign(HTMLDialogElement.prototype, {
+        showModal() {},
+        close(this: { dispatchEvent(event: InstanceType<typeof Event>): void }) {
+          this.dispatchEvent(new Event('close'));
+        },
+      });
+      const templateLibrary = '../../src/diagrams/template-library.ts';
+      const { openTemplateLibrary } = await import(templateLibrary);
+      const selected: string[] = [];
+      const open = () =>
+        openTemplateLibrary(document.querySelector('main'), {
+          useLabel: 'この見本で作成',
+          destination: '開発プロジェクト',
+          onUse: (scene: Scene, title: string) => {
+            const first = scene.pages[0].elements[0];
+            if ('text' in first) selected.push(first.text + ' / ' + title);
+          },
+        });
+      open();
+      const category = (name: string) => [...document.querySelectorAll('[data-category]')].find((el) => el.textContent === name)!.click();
+      category('プレミアム');
+      const cards = () => document.querySelectorAll('.template-grid button:not([hidden])');
+      assert.equal(cards().length, 27);
+      const search = document.querySelector('dialog input[type=search]')!;
+      search.value = '該当する項目はない';
+      search.dispatchEvent(new Event('input'));
+      assert.equal(cards().length, 0);
+      document.querySelector('dialog [data-clear]')!.click();
+      assert.equal(cards().length, diagramTemplates.length);
+      document.querySelector('dialog [data-template=okr]')!.click();
+      const title = document.querySelector('dialog input[name=template-title]')!;
+      title.value = '次の目標';
+      const toggle = document.querySelector('dialog [data-edit-fields]')!;
+      toggle.click();
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+      const area = document.querySelector('dialog textarea[name=t1]')!;
+      const original = area.value;
+      area.value = '目標を変更';
+      area.dispatchEvent(new Event('input'));
+      document.querySelector('[data-restore-fields]')!.click();
+      assert.equal(area.value, original);
+      area.value = '継続率を改善';
+      area.dispatchEvent(new Event('input'));
+      document.querySelector('[data-close-fields]')!.click();
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+      assert.ok(document.querySelector('dialog [data-destination]')!.textContent.includes('開発プロジェクト'));
+      title.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+      assert.deepEqual(selected, []);
+      title.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      assert.deepEqual(selected, ['継続率を改善 / 次の目標']);
+      open();
+      category('最近使った');
+      assert.equal(cards()[0].getAttribute('data-template'), 'okr');
+      document.querySelector('dialog .template-close')!.click();
+    });
+  });
+
+  it('previews without edits, filters by category and name, then adds an undoable page without replacing existing work', async () => {
+    await withDom(({ document, HTMLCanvasElement, HTMLDialogElement, Event }, changes, editor) => {
+      Object.assign(HTMLCanvasElement.prototype, { getContext: () => null });
+      Object.assign(HTMLDialogElement.prototype, {
+        showModal(this: { open: boolean }) {
+          this.open = true;
+        },
+        close(this: { remove(): void }) {
+          this.remove();
+        },
+      });
+      const first = editor.getScene().pages[0];
+      document.querySelector('.tld-palette [data-command=templates]')!.click();
+      const dialog = document.querySelector('dialog')!;
+      const search = dialog.querySelector('input')!;
+      search.value = 'ＫＰＴ';
+      search.dispatchEvent(new Event('input'));
+      assert.equal(dialog.querySelectorAll('.template-grid button:not([hidden])').length, 1);
+      const categories = [...dialog.querySelectorAll('[data-category]')];
+      categories.find((item) => item.textContent === '設計・開発')!.click();
+      assert.equal(dialog.querySelectorAll('.template-grid button:not([hidden])').length, 0);
+      categories.find((item) => item.textContent === '会議・発想')!.click();
+      dialog.querySelector('[data-template=kpt]')!.click();
+      assert.equal(changes.length, 0);
+      dialog.querySelector('.diagram-back')!.click();
+      assert.equal(search.value, 'ＫＰＴ');
+      dialog.querySelector('[data-template=kpt]')!.click();
+      dialog.querySelector('[data-use]')!.click();
+      const pages = editor.getScene().pages;
+      assert.equal(pages.length, 2);
+      assert.deepEqual(pages[0], first);
+      assert.equal(pages[1].name, 'KPT ふりかえり');
+      document.querySelector('[data-command=undo]')!.click();
+      assert.deepEqual(editor.getScene().pages, [first]);
+    });
+  });
+});
 
 describe('diagram editor input', () => {
   it('preserves the zoom label node when a gesture does not change the displayed percentage', async () => {

@@ -3,7 +3,7 @@ import { copySelection, moveShape, removeSelection } from '../../spec/diagrams/c
 import { resolveEnd } from '../../spec/diagrams/geometry.ts';
 import { createId } from '../../spec/diagrams/scene.ts';
 import type { Box, End, Page, Point, Scene, Shape } from '../../spec/diagrams/scene.ts';
-import { add, center, rotate, subtract, union } from './editor-geometry.ts';
+import { add, center, overlaps, pad, rotate, subtract, union } from './editor-geometry.ts';
 import type { BoxShape, CreationTool, PageIndex } from './editor-geometry.ts';
 
 export const labels = {
@@ -21,6 +21,7 @@ export const labels = {
 
 export function shapeName(shape: Shape) {
   if (shape.kind === 'image') return shape.alt || labels.image;
+  if (shape.kind === 'rect' && shape.icon && !shape.text?.trim()) return 'アイコン ' + shape.icon.split(':')[1];
   return ('text' in shape && shape.text?.trim().slice(0, 64)) || labels[shape.kind];
 }
 
@@ -45,6 +46,31 @@ export function createShape(kind: CreationTool, box: Box, parentId?: string): Ex
     default:
       return shape;
   }
+}
+
+/** Keep one-click additions near the center without covering the diagram already there. */
+export function iconPlacement(index: PageIndex, [x, y]: Point, label: string): Box {
+  const width = label ? Math.min(260, Math.max(124, Array.from(label).length * 12 + 16)) : 72;
+  const height = label ? 84 : 72;
+  const stepX = width + 20,
+    stepY = height + 20;
+  const area: Box = [x - stepX * 4, y - stepY * 4, stepX * 8, stepY * 8];
+  const obstacles = index
+    .query(area)
+    .filter((e) => e.kind !== 'group' && e.kind !== 'frame')
+    .map((e) => index.boxes.get(e.id)!);
+  const at = (i: number, j: number): Box => [x + i * stepX - width / 2, y + j * stepY - height / 2, width, height];
+  for (let radius = 0; radius <= 3; radius++) {
+    for (let column = -radius; column <= radius; column++) {
+      const row = radius - Math.abs(column);
+      for (const j of row ? [-row, row] : [0]) {
+        const candidate = at(column, j);
+        const margin = pad(candidate, 8);
+        if (!obstacles.some((box) => overlaps(box, margin))) return candidate;
+      }
+    }
+  }
+  return [x - width / 2, index.worldBounds[1] - height - 20, width, height];
 }
 
 export function insertShape(index: PageIndex, shape: Shape) {

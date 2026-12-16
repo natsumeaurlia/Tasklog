@@ -3,7 +3,8 @@ import type { Scene } from '../../spec/diagrams/scene.ts';
 import { fitsThumbnail } from '../../spec/diagrams/thumbnail.ts';
 import { nextUpdatedAt } from '../http.ts';
 import type { diagramRevisions } from '../schema.ts';
-import { diagramAccess, EDITABLE_SPACES, type Diagram, type DiagramAccess } from './access.ts';
+import { diagramAccess, editable, CAN_EDIT_DIAGRAM, VISIBLE_SPACES, type Diagram, type DiagramAccess, type SpaceRole } from './access.ts';
+import { revisionBytes, storeBundle, type Bundle } from './bundle.ts';
 import { DiagramError, forbidden, invalid, mismatchedRequest, missingObject, unavailable } from './errors.ts';
 import {
   blobId,
@@ -44,6 +45,7 @@ type Commit = RequestIdentity &
     mode: Diagram['write_mode'];
     purpose: Revision['purpose'];
     roomSeq?: number;
+    expectedUpdatedAt?: string;
     title?: string;
   };
 
@@ -60,14 +62,39 @@ export function headConflict(d: Diagram): never {
   throw new DiagramError('最新版を開くか、下書きを別の図に保存してください', 409, 'CONFLICT', { head, epoch, write_mode, updated_at });
 }
 
+type RevisionReceipt = Pick<Revision, 'rev' | 'sha256' | 'request_hash'> & { saved_by: number | null };
+
+function replay(request: RequestIdentity, prior: RevisionReceipt | null): RevisionResult | null {
+  if (!prior) return null;
+  if (prior.saved_by !== request.actor || prior.request_hash !== request.hash) return mismatchedRequest();
+  return { rev: prior.rev, sha256: prior.sha256 };
+}
+
 async function priorRevision(db: D1Database, request: RequestIdentity): Promise<RevisionResult | null> {
   const prior = await db
-    .prepare('SELECT rev,sha256,created_by,request_hash FROM diagram_revisions WHERE diagram_id=? AND request_id=?')
+    .prepare('SELECT rev,sha256,created_by AS saved_by,request_hash FROM diagram_revisions WHERE diagram_id=? AND request_id=?')
     .bind(request.diagramId, request.requestId)
-    .first<Pick<Revision, 'rev' | 'sha256' | 'created_by' | 'request_hash'>>();
-  if (!prior) return null;
-  if (prior.created_by !== request.actor || prior.request_hash !== request.hash) return mismatchedRequest();
-  return { rev: prior.rev, sha256: prior.sha256 };
+    .first<RevisionReceipt>();
+  return replay(request, prior);
+}
+
+// Read the authorized head and any previous receipt in the same snapshot.
+// The conditional batch rechecks access and version after file validation.
+export async function saveTarget(db: D1Database, id: string, actor: number, requestId: string) {
+  type ReceiptColumns = RevisionReceipt | { rev: null; sha256: null; request_hash: null; saved_by: null };
+  const diagram = await db
+    .prepare(
+      `SELECT d.*,s.role,h.sha256 AS head_sha,r.rev,r.sha256,r.request_hash,r.created_by AS saved_by
+     FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
+     LEFT JOIN diagram_revisions h ON h.diagram_id=d.id AND h.rev=d.head
+     LEFT JOIN diagram_revisions r ON r.diagram_id=d.id AND r.request_id=?
+     WHERE d.id=? AND d.archived_at IS NULL`
+    )
+    .bind(actor, requestId, id)
+    .first<Diagram & { role: SpaceRole; head_sha: string | null } & ReceiptColumns>();
+  if (!diagram) return unavailable();
+  if (!editable(diagram.role)) return forbidden();
+  return { diagram, actor, requestId };
 }
 
 export async function editableDiagram(db: D1Database, id: string, actor: number) {
@@ -103,15 +130,15 @@ function assertHead(d: Diagram, baseRev: number, epoch: number, mode: Diagram['w
 
 /** D1 does not roll back a zero-row UPDATE. Insert conditionally, advance only
  * the exact inserted revision and bind attachment/anchor writes to its identity. */
-async function commit(db: D1Database, input: Commit): Promise<RevisionResult> {
+async function commit(db: D1Database, current: Diagram, input: Commit): Promise<RevisionResult> {
   const { diagramId: id, actor, baseRev, epoch, mode, requestId, hash, source, manifest, purpose, attachments, roomSeq, pending } = input;
-  const current = await editableDiagram(db, id, actor);
-  const previous = await priorRevision(db, input);
-  if (previous) return previous;
+  // Callers have checked the request ID. The conditional INSERT checks access and
+  // the observed version atomically. Only a lost race needs another receipt lookup.
   assertHead(current, baseRev, epoch, mode);
+  if (input.expectedUpdatedAt !== undefined && current.updated_at !== input.expectedUpdatedAt) return headConflict(current);
   const rev = baseRev + 1;
   const sha = source.slice(4);
-  const where = `id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND archived_at IS NULL AND space_id IN (${EDITABLE_SPACES})`;
+  const where = `id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND archived_at IS NULL AND ${CAN_EDIT_DIAGRAM}`;
   const scope = [id, baseRev, epoch, mode, current.updated_at, actor];
   const add = db
     .prepare(
@@ -180,12 +207,12 @@ export function previewIds(pages: ManifestPage[]): string[] {
   return [...ids];
 }
 
-export async function checkPreviews(storage: R2Bucket, id: string, pages: ManifestPage[], allowPending = false) {
+export async function checkPreviews(storage: R2Bucket, id: string, pages: ManifestPage[], allowPending = false, files?: Bundle) {
   const checked = new Map<string, { width: number; height: number; bytes: number }>();
   async function inspect(blob: string) {
     const prior = checked.get(blob);
     if (prior) return prior;
-    const data = await readBlob(storage, id, blob);
+    const data = await revisionBytes(storage, id, blob, files);
     const result = { ...pngSize(data), bytes: data.length };
     checked.set(blob, result);
     return result;
@@ -231,56 +258,56 @@ async function checkAssets(storage: R2Bucket, id: string, assets: string[]) {
 async function validateSnapshot(
   db: D1Database,
   storage: R2Bucket,
-  d: DiagramAccess,
+  d: Diagram,
   actor: number,
   source: string,
   manifest: string,
-  revision?: Revision
+  revision?: Revision,
+  files?: Bundle
 ): Promise<Snapshot> {
   const id = d.id;
-  await validateGrants(db, id, actor, [source, manifest]);
-  const scene = sourceScene(await readBlob(storage, id, source, revision?.rev), d.format);
-  const data = revision ? await readManifest(storage, revision) : manifestValue(await readBlob(storage, id, manifest));
+  if (!files) await validateGrants(db, id, actor, [source, manifest]);
+  const scene = sourceScene(await revisionBytes(storage, id, source, files, revision?.rev), d.format);
+  const data = revision ? await readManifest(storage, revision) : manifestValue(await revisionBytes(storage, id, manifest, files));
   if (data.import && (data.import.sha256 !== source.slice(4) || data.import.format !== d.format))
     return invalid('取り込み元の情報が一致しません');
   if (scene) matchPages(scene, data);
   const assets = scene ? sceneAssets(scene) : [];
   const previews = previewIds(data.pages);
   const attachments = [...new Set([...assets, ...previews])];
-  await validateGrants(db, id, actor, attachments);
-  await checkPreviews(storage, id, data.pages, !!revision?.preview_pending);
+  await validateGrants(db, id, actor, files ? assets : attachments);
+  await checkPreviews(storage, id, data.pages, !!revision?.preview_pending, files);
   await checkAssets(storage, id, assets);
+  if (files) await storeBundle(storage, id, files, [source, manifest, ...previews]);
   return { source, manifest, attachments, pending: !!revision?.preview_pending };
 }
 
 /** Never replace a missing or unsupported scene with an empty default. */
-async function verifyHead(db: D1Database, storage: R2Bucket, d: DiagramAccess) {
+async function verifyHead(storage: R2Bucket, d: Diagram & { head_sha: string | null }) {
   if (!d.head) return;
-  const previous = await requireRevision(db, d.id, d.head);
-  const bytes = await readBlob(storage, d.id, blobId('source', previous.sha256), d.head);
+  if (!d.head_sha) return unavailable();
+  const bytes = await readBlob(storage, d.id, blobId('source', d.head_sha), d.head);
   if (d.format === 'scene') sourceScene(bytes, d.format);
 }
 
 export async function saveRevision(
   db: D1Database,
   storage: R2Bucket,
-  d: DiagramAccess,
-  actor: number,
-  requestId: string,
-  input: SaveInput
+  { diagram: d, actor, requestId }: Awaited<ReturnType<typeof saveTarget>>,
+  input: SaveInput,
+  files?: Bundle
 ) {
-  if (!d.canEdit) return forbidden();
   const { base_rev: baseRev, epoch, purpose } = input;
   const source = verifiedBlobId(input.source_blob, 'source');
   const manifest = verifiedBlobId(input.manifest_blob, 'manifest');
   const hash = await sha256(JSON.stringify(['save', d.id, actor, baseRev, epoch, purpose, source, manifest, input.title]));
   const request = { diagramId: d.id, actor, requestId, hash };
-  const prior = await priorRevision(db, request);
+  const prior = replay(request, d.rev === null ? null : d);
   if (prior) return prior;
   assertHead(d, baseRev, epoch, 'single');
-  await verifyHead(db, storage, d);
-  const snapshot = await validateSnapshot(db, storage, d, actor, source, manifest);
-  return commit(db, { ...request, ...snapshot, baseRev, epoch, mode: 'single', purpose, title: input.title });
+  await verifyHead(storage, d);
+  const snapshot = await validateSnapshot(db, storage, d, actor, source, manifest, undefined, files);
+  return commit(db, d, { ...request, ...snapshot, baseRev, epoch, mode: 'single', purpose, title: input.title });
 }
 
 type Pause = (run: (checkpoint: { rev: number; throughSeq: number }) => Promise<RevisionResult>) => Promise<RevisionResult>;
@@ -303,8 +330,9 @@ export async function restoreRevision(
   if (base !== d.head) return headConflict(d);
   const old = await requireRevision(db, d.id, from);
   const snapshot = await validateSnapshot(db, storage, d, actor, blobId('source', old.sha256), manifestId(old), old);
-  const run = ({ rev }: { rev: number }) =>
-    commit(db, {
+  // Pausing a room can publish a checkpoint and advance the head.
+  const run = async ({ rev }: { rev: number }) =>
+    commit(db, d.write_mode === 'room' ? await editableDiagram(db, d.id, actor) : d, {
       ...request,
       ...snapshot,
       epoch: d.epoch,
@@ -316,14 +344,14 @@ export async function restoreRevision(
   return d.write_mode === 'room' ? pause(run) : run({ rev: base });
 }
 
-export async function roomSource(db: D1Database, storage: R2Bucket, diagramId: string, head: number): Promise<Scene> {
+export async function revisionScene(db: D1Database, storage: R2Bucket, diagramId: string, head: number): Promise<Scene> {
   if (head === 0) return { schema: 1, pages: [{ id: `p_${diagramId.slice(2)}`, name: 'ページ 1', elements: [] }] };
   const revision = await requireRevision(db, diagramId, head);
   const scene = sourceScene(await readBlob(storage, diagramId, blobId('source', revision.sha256), head), 'scene');
   return scene ?? invalid();
 }
 
-function roomManifest(scene: Scene): DiagramManifest {
+function pendingManifest(scene: Scene): DiagramManifest {
   return parseManifest(
     {
       schema: 1,
@@ -343,6 +371,48 @@ function roomManifest(scene: Scene): DiagramManifest {
     },
     true
   );
+}
+
+/** The browser renders PNGs later, against the exact stored scene and its geometry. */
+export async function storePendingScene(
+  db: D1Database,
+  storage: R2Bucket,
+  id: string,
+  actor: number,
+  scene: Scene,
+  checkpoint?: { bytes: Uint8Array; source: string }
+): Promise<Snapshot> {
+  const bytes = checkpoint?.bytes ?? new TextEncoder().encode(JSON.stringify(scene));
+  const source = checkpoint?.source ?? blobId('source', await sha256(bytes));
+  const attachments = sceneAssets(scene);
+  await validateGrants(db, id, actor, attachments, !!checkpoint);
+  await checkAssets(storage, id, attachments);
+  const data = new TextEncoder().encode(JSON.stringify(pendingManifest(scene)));
+  const manifest = blobId('manifest', await sha256(data));
+  await Promise.all([storeBlob(storage, id, source, bytes), storeBlob(storage, id, manifest, data)]);
+  return { source, manifest, attachments, pending: true };
+}
+
+export async function editScene(
+  db: D1Database,
+  storage: R2Bucket,
+  d: DiagramAccess,
+  actor: number,
+  key: string,
+  input: { baseRev: number; epoch: number; expectedUpdatedAt: string; title?: string; hash: string },
+  change: (scene: Scene) => void
+) {
+  if (!d.canEdit || !d.canReadSource) return forbidden();
+  const request = { diagramId: d.id, actor, requestId: 'compose:' + key, hash: input.hash };
+  const prior = await priorRevision(db, request);
+  if (prior) return prior;
+  if (d.format !== 'scene' || d.write_mode !== 'single') return invalid('単独編集の作図データだけを更新できます');
+  assertHead(d, input.baseRev, input.epoch, 'single');
+  if (d.updated_at !== input.expectedUpdatedAt) return headConflict(d);
+  const scene = await revisionScene(db, storage, d.id, d.head);
+  change(scene);
+  const snapshot = await storePendingScene(db, storage, d.id, actor, sceneValue(scene));
+  return commit(db, d, { ...request, ...input, ...snapshot, mode: 'single', purpose: 'manual' });
 }
 
 type CheckpointInput = {
@@ -370,19 +440,10 @@ export async function commitRoomCheckpoint(db: D1Database, storage: R2Bucket, in
   const d = await editableDiagram(db, id, actor);
   assertHead(d, baseRev, epoch, 'room');
   if (d.format !== 'scene' || !Number.isSafeInteger(throughSeq) || throughSeq < 0) return invalid();
-  const attachments = sceneAssets(scene);
-  await validateGrants(db, id, actor, attachments, true);
-  await checkAssets(storage, id, attachments);
-  const data = new TextEncoder().encode(JSON.stringify(roomManifest(scene)));
-  const manifest = blobId('manifest', await sha256(data));
-  await storeBlob(storage, id, source, bytes);
-  await storeBlob(storage, id, manifest, data);
-  return commit(db, {
+  const snapshot = await storePendingScene(db, storage, id, actor, scene, { bytes, source });
+  return commit(db, d, {
     ...request,
-    source,
-    manifest,
-    attachments,
-    pending: true,
+    ...snapshot,
     baseRev,
     epoch,
     mode: 'room',

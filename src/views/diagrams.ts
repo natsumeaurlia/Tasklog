@@ -10,16 +10,29 @@ import {
   loadOriginal,
   readDiagram,
   reserveDiagram,
+  revisionUpload,
+  saveRoomTitle,
   uploadDiagramBlob,
   uploadDiagramPreviews,
   type DiagramDetail,
   type DiagramInfo,
   type PreviewPage,
-  type RevisionEntry,
 } from '../diagrams/client.ts';
 import { clearDiagramDraft, draftKey, readDiagramDraft, writeDiagramDraft } from '../diagrams/drafts.ts';
-import { modeControls, mountDiagramModes, sceneChanges, type ViewerTarget } from '../diagrams/view-modes.ts';
+import { modeControls, mountDiagramModes, type ViewerTarget } from '../diagrams/view-modes.ts';
+import { openDiagramPanel } from '../diagrams/dialog.ts';
+import { mountDiagramVotes, mountVotingSettings } from '../diagrams/votes.ts';
+import { openDiagramHistory } from '../diagrams/version-history.ts';
+import { icon } from '../icons.ts';
+import { isImeComposing } from '../ime.ts';
+import { confirmDiagramRemoval, diagramBoard, diagramRow, diagramScope, dismissDiagramMenus } from '../diagrams/board.ts';
+import { diagramTemplates, templateById, type TemplateName } from '../../spec/diagrams/templates.ts';
+import { openDiagramGenerator } from '../diagrams/ai-dialog.ts';
+import { openTemplateLibrary } from '../diagrams/template-library.ts';
+import { paintTemplates } from '../diagrams/template-previews.ts';
+import { observeDiagramEmbeds } from '../diagrams/embeds.ts';
 import '../css/diagrams.css';
+import '../diagrams/icon-fonts.css';
 
 interface Options {
   id?: string;
@@ -50,12 +63,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
   const { signal } = life;
   const stillHere = () => !signal.aborted && host.isConnected;
   const listHref = options.project ? '/projects/' + encodeURIComponent(options.project.key) + '/diagrams' : '/diagrams';
+  let saveProjectId = options.project?.id;
   let disposeEditor: (() => void) | undefined;
-  let disposeVotes: (() => void) | undefined;
 
   function displayError(e: unknown): void {
     if (!stillHere()) return;
-    host.innerHTML = `<div class="card"><p role="alert">${esc(message(e))}</p><a href="${esc(listHref)}" data-nav="${esc(listHref)}">図の一覧へ</a></div>`;
+    host.innerHTML = `<div class="card"><p role="alert">${esc(message(e))}</p><a href="${esc(listHref)}" data-nav="${esc(listHref)}">作図ボードへ</a></div>`;
   }
 
   async function start(): Promise<void> {
@@ -64,7 +77,28 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const search = new URLSearchParams(location.search);
       const rev = Number(search.get('rev'));
       const atRevision = Number.isSafeInteger(rev) && rev > 0 ? rev : undefined;
-      const detail = await readDiagram(id, atRevision, search.get('archived') === '1');
+      let detail = await readDiagram(id, atRevision, search.get('archived') === '1');
+      const revision = detail.revision;
+      if (
+        stillHere() &&
+        !detail.diagram.archived_at &&
+        detail.capabilities.can_edit &&
+        revision?.preview_pending &&
+        revision.room_seq === null
+      ) {
+        const generate = async () => {
+          const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');
+          await finishRevisionPreview(id, revision.rev, null, signal);
+          if (!options.edit && stillHere()) detail = await readDiagram(id, atRevision);
+        };
+        const rendered = generate().catch(() => {
+          if (stillHere()) toast('原本は保存されています。表示用画像を作成できなかったため、再読み込みしてください。', 'error');
+        });
+        if (!options.edit) {
+          host.innerHTML = '<p role="status">保存済みの図から表示用画像を作成しています。</p>';
+          await rendered;
+        }
+      }
       const pinnedAnchor = search.get('anchor');
       let target: ViewerTarget | undefined;
       if (pinnedAnchor && !options.edit && !detail.diagram.archived_at && detail.revision) {
@@ -76,7 +110,13 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         if (target?.page_id) search.set('page', target.page_id);
       }
       if (!stillHere()) return;
-      if (options.edit && atRevision === undefined && detail.capabilities.can_edit && detail.diagram.format === 'scene') {
+      if (
+        options.edit &&
+        atRevision === undefined &&
+        !detail.diagram.archived_at &&
+        detail.capabilities.can_edit &&
+        detail.diagram.format === 'scene'
+      ) {
         const original = detail.revision ? await loadOriginal(id, detail.revision, signal) : null;
         const scene = original ? parseScene(await original.json()) : createBlankScene();
         if (stillHere()) await mountEditor(scene, detail);
@@ -89,20 +129,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
   }
 
   async function showList(): Promise<void> {
-    host.innerHTML = `<section class="diagrams-page">
-      <header class="diagrams-header"><div><h1>${options.project ? esc(options.project.name) + 'の図' : '図'}</h1>
-      <p>課題を選ばずに作図を始められます。</p></div>
-      <div class="diagrams-bar"><button type="button" class="btn btn-primary" name="new">白紙から作成</button>
-      <button type="button" class="btn" data-templates>テンプレート</button>
-      <button type="button" class="btn" data-new-room hidden>共同編集の図を作成</button>
-      <label class="btn" for="diagram-open-file">ファイルを開く</label>
-      <input type="file" id="diagram-open-file" class="diagrams-file" accept=".json,.drawio,.xml,.mmd,.mermaid"></div></header>
-      <form class="diagrams-bar"><label>図を検索 <input name="q" type="search" maxlength="120"></label>
-      <label>形式 <select name="format"><option value="">すべて</option><option value="scene">標準図</option><option value="drawio">draw.io</option><option value="mermaid">Mermaid</option></select></label>
-      <label><input name="archived" type="checkbox" value="1"> アーカイブ済み</label><button class="btn" type="submit">検索</button></form>
-      ${options.project ? '' : '<details data-diagram-updates><summary>購読している図の更新</summary><div data-update-list aria-live="polite"></div></details>'}
-      <div class="diagram-list" aria-live="polite"><p>読み込み中…</p></div>
-      </section>`;
+    host.innerHTML = diagramBoard(options.project);
+    dismissDiagramMenus(host, signal);
     const updates = host.querySelector<HTMLDetailsElement>('[data-diagram-updates]');
     if (updates) {
       const list = updates.querySelector<HTMLElement>('[data-update-list]')!;
@@ -174,10 +202,36 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const form = host.querySelector<HTMLFormElement>('form')!;
     let seq = 0;
     let more: string | undefined;
+    let scope = 'all';
+    const scopes = host.querySelectorAll<HTMLButtonElement>('[data-scope]');
+    for (const button of scopes)
+      button.onclick = () => {
+        scope = button.dataset.scope!;
+        host.querySelector<HTMLElement>('[data-trash-hint]')!.hidden = scope !== 'archived';
+        host.querySelector('[data-scope-title]')!.textContent = button.textContent;
+        for (const item of scopes) item.setAttribute('aria-pressed', String(button === item));
+        void refresh();
+      };
+    const layouts = host.querySelectorAll<HTMLButtonElement>('button[data-layout]');
+    for (const button of layouts)
+      button.onclick = () => {
+        list.dataset.layout = button.dataset.layout;
+        for (const item of layouts) item.setAttribute('aria-pressed', String(item === button));
+      };
     const createRoomButton = host.querySelector<HTMLButtonElement>('[data-new-room]')!;
+    const destination = host.querySelector<HTMLSelectElement>('select[name="destination"]');
+    let roomsEnabled = false;
+    function updateRoomButton() {
+      createRoomButton.hidden = !roomsEnabled || !saveProjectId;
+    }
+    if (destination)
+      destination.onchange = () => {
+        saveProjectId = destination.value ? Number(destination.value) : undefined;
+        updateRoomButton();
+      };
     createRoomButton.onclick = () => {
       createRoomButton.disabled = true;
-      void reserveDiagram('無題の共同編集図', 'scene', options.project?.id, true)
+      void reserveDiagram('無題の共同編集図', 'scene', saveProjectId, true)
         .then((created) => {
           if (stillHere()) navigate(diagramHref(created.id) + '/edit');
         })
@@ -197,7 +251,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const format = data.get('format');
       if (typeof q === 'string' && q.trim()) query.set('q', q.trim());
       if (typeof format === 'string' && format) query.set('format', format);
-      if (data.get('archived') === '1') query.set('archived', '1');
+      if (scope === 'archived') query.set('archived', '1');
+      if (scope === 'mine') query.set('owner_id', 'me');
       if (append && more) query.set('cursor', more);
       const endpoint = options.project ? '/api/projects/' + encodeURIComponent(options.project.key) + '/diagrams' : '/api/diagrams';
       try {
@@ -206,15 +261,26 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         if (!append) list.replaceChildren();
         list.querySelector('[data-more]')?.remove();
         for (const item of result.items) {
-          const row = document.createElement('a');
           const href = diagramHref(item.id) + (item.archived_at ? '?archived=1' : '');
-          row.href = href;
-          row.dataset.nav = href;
-          row.className = 'diagram-list-row';
-          row.innerHTML = `<strong>${esc(item.title)}</strong><span>${esc(item.format)} · ${item.head ? '版' + item.head : '未保存'}</span>`;
+          const row = diagramRow(item, href);
+          const remove = row.querySelector<HTMLButtonElement>('[data-archive]');
+          if (remove)
+            remove.onclick = () =>
+              confirmDiagramRemoval(item, signal, () => {
+                if (!row.isConnected) {
+                  void refresh();
+                  return;
+                }
+                const adjacent = row.nextElementSibling ?? row.previousElementSibling;
+                row.remove();
+                if (!list.querySelector('article')) void refresh();
+                else adjacent?.querySelector<HTMLElement>('.diagram-open')?.focus({ preventScroll: true });
+              });
           list.append(row);
         }
-        createRoomButton.hidden = !(options.realtime && result.rooms_enabled && options.project);
+        observeDiagramEmbeds(list);
+        roomsEnabled = options.realtime && !!result.rooms_enabled;
+        updateRoomButton();
         more = result.next_cursor ?? undefined;
         if (more) {
           const next = document.createElement('button');
@@ -227,7 +293,20 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           };
           list.append(next);
         }
-        if (!list.childElementCount) list.textContent = 'まだ図がありません。白紙、テンプレート、ファイルから始められます。';
+        if (!list.childElementCount) {
+          const filtered = query.has('q') || query.has('format');
+          list.innerHTML = filtered
+            ? '<p>条件に合う図がありません。<button type="button" class="btn" data-reset>絞り込みを解除</button></p>'
+            : scope === 'archived'
+              ? '<p>ゴミ箱は空です。</p>'
+              : '<p>保存した図がここに表示されます。</p>';
+          const reset = list.querySelector<HTMLButtonElement>('[data-reset]');
+          if (reset)
+            reset.onclick = () => {
+              form.reset();
+              void refresh();
+            };
+        }
       } catch (e) {
         if (turn === seq && !signal.aborted) list.textContent = message(e);
       }
@@ -237,32 +316,63 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       event.preventDefault();
       void refresh();
     };
-    host.querySelector<HTMLButtonElement>('button[name="new"]')!.onclick = () => {
+    form.onchange = (event) => {
+      const el = event.target;
+      if (el instanceof HTMLSelectElement) void refresh();
+    };
+    form.querySelector('input[type="search"]')!.addEventListener(
+      'search',
+      (event) => {
+        if (event.target instanceof HTMLInputElement && !event.target.value) void refresh();
+      },
+      { signal }
+    );
+    const createBlank = () => {
       void mountEditor(createBlankScene(), undefined).catch(displayError);
     };
-    host.querySelector<HTMLButtonElement>('[data-templates]')!.onclick = () => {
-      void import('../diagrams/templates.ts')
-        .then(({ diagramTemplates, diagramFromTemplate }) => {
-          if (!stillHere()) return;
-          const panel = document.createElement('div');
-          panel.className = 'diagrams-bar';
-          panel.setAttribute('aria-label', '図のテンプレート');
-          for (const [key, name] of diagramTemplates) {
-            const button = document.createElement('button');
-            button.type = 'button';
-            button.className = 'btn';
-            button.textContent = name;
-            button.onclick = () => {
-              void mountEditor(diagramFromTemplate(key), undefined, name).catch(displayError);
-            };
-            panel.append(button);
-          }
-          host.querySelector('[aria-label="図のテンプレート"]')?.remove();
-          form.after(panel);
-        })
-        .catch(displayError);
-    };
+    host.querySelector<HTMLButtonElement>('button[name="new"]')!.onclick = createBlank;
+    const generator = host.querySelector<HTMLButtonElement>('[data-ai-diagram]')!;
+    const destinationName = () => options.project?.name ?? state.projects.find((p) => p.id === saveProjectId)?.name ?? '個人用（自分のみ）';
+    function generateDiagram() {
+      if (!stillHere() || host.querySelector('.diagram-create[hidden]')) return;
+      openDiagramGenerator(signal, {
+        destinations: destination,
+        destination: destinationName(),
+        onUse(scene, title, projectId) {
+          saveProjectId = options.project?.id ?? projectId;
+          void mountEditor(scene, undefined, title, true).catch(displayError);
+        },
+      });
+    }
+    generator.onclick = generateDiagram;
+    function library(start?: TemplateName, premiumOnly = false) {
+      openTemplateLibrary(host, {
+        start,
+        useLabel: 'このテンプレートを使う',
+        onBlank: createBlank,
+        premiumOnly,
+        destinations: destination,
+        destination: destinationName(),
+        onUse(scene, title, projectId) {
+          saveProjectId = options.project?.id ?? projectId;
+          void mountEditor(scene, undefined, title ?? scene.pages[0].name).catch(displayError);
+        },
+      });
+    }
+    host.querySelector<HTMLButtonElement>('[data-templates]')!.onclick = () => library();
+    for (const [key] of diagramTemplates.slice(0, 5)) {
+      const button = host.querySelector<HTMLButtonElement>(`[data-template="${key}"]`);
+      if (button) button.onclick = () => library(key);
+    }
+    if (!host.querySelector('.diagram-create[hidden]')) {
+      paintTemplates(host);
+      const params = new URLSearchParams(location.search);
+      const template = templateById(params.get('template') ?? '');
+      if (params.get('ai') === '1') generateDiagram();
+      else if (template || params.has('templates')) library(template?.[0], params.get('templates') === 'premium');
+    }
     const picker = host.querySelector<HTMLInputElement>('#diagram-open-file')!;
+    host.querySelector<HTMLButtonElement>('[data-import]')!.onclick = () => picker.click();
     picker.onchange = () => {
       const file = picker.files?.[0];
       if (file)
@@ -312,7 +422,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const saveKey = crypto.randomUUID();
       let diagram: DiagramInfo | undefined;
       startImport = async () => {
-        diagram ??= await reserveDiagram(title, 'mermaid', options.project?.id, false, reservation);
+        diagram ??= await reserveDiagram(title, 'mermaid', saveProjectId, false, reservation);
         const { id, epoch } = diagram;
         await publishMermaidSnapshot(id, 0, epoch, title, saveKey, snapshot);
         if (stillHere()) navigate(diagramHref(id));
@@ -324,12 +434,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       const copyReservation = crypto.randomUUID();
       startImport = async (convert) => {
         const snapshot = review.snapshot();
-        const original = await reserveDiagram(title, 'drawio', options.project?.id, false, reservation);
+        const original = await reserveDiagram(title, 'drawio', saveProjectId, false, reservation);
         // A retry after publication (e.g. when converting assets failed) must not append a duplicate revision.
         if (!original.head) await snapshot(original);
         if (!stillHere()) return;
         if (convert) {
-          const copy = await reserveDiagram(title.slice(0, 196) + '（変換）', 'scene', options.project?.id, false, copyReservation);
+          const copy = await reserveDiagram(title.slice(0, 196) + '（変換）', 'scene', saveProjectId, false, copyReservation);
           if (!copy.head) await review.copyTo(copy);
           if (stillHere()) navigate(diagramHref(copy.id) + '/edit');
         } else navigate(diagramHref(original.id));
@@ -366,24 +476,35 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       fallback.url.startsWith(diagramsPath(diagram.id) + '/revisions/' + fallback.rev + '/blobs/')
         ? fallback
         : undefined;
-    const voteRevision = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at ? revision?.rev : undefined;
-    host.innerHTML = `<section class="diagrams-page">
-      <header class="diagrams-header"><div><a href="${esc(listHref)}" data-nav="${esc(listHref)}">図の一覧</a>
-      <h1>${esc(diagram.title)}</h1><p>${revision ? '版' + revision.rev + (revision.rev < diagram.head ? '・最新版あり' : '') : 'まだ保存されていません'}</p></div>
-      <div class="diagrams-bar">
-      ${capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${revision && revision.rev < diagram.head ? '最新版で編集' : '編集'}</a>` : ''}
+    const shared = (diagram.kind === 'team' || diagram.kind === 'project') && !diagram.archived_at;
+    const voteRevision = shared && (diagram.voting_enabled || capabilities.can_manage) ? revision?.rev : undefined;
+    const moreActions = [
+      !diagram.archived_at && capabilities.can_read_source && revision
+        ? `<button type="button" class="btn" data-copy>${icon('copy')}複製</button>
+        <button type="button" class="btn" data-download>${icon('download')}原本をダウンロード</button>
+        <button type="button" class="btn" data-git-file>${icon('git')}Git用にダウンロード</button>`
+        : '',
+      safePreview ? `<button type="button" class="btn" data-print>${icon('printer')}印刷・PDFに保存</button>` : '',
+      capabilities.can_manage && !diagram.archived_at
+        ? `<button type="button" class="btn" data-archive>${icon('trash')}図を削除</button>`
+        : '',
+    ].join('');
+    host.innerHTML = `<section class="diagrams-page diagram-detail">
+      <header class="diagrams-header"><div><a class="diagram-back" href="${esc(listHref)}" data-nav="${esc(listHref)}">${icon('chevronLeft')}作図ボード</a>
+      <h1>${esc(diagram.title)}</h1><p>${esc(diagramScope(diagram))} · ${revision ? '第' + revision.rev + '版' + (revision.rev < diagram.head ? '・最新版あり' : '') : '未保存'}${diagram.archived_at ? ' · ゴミ箱' : ''}</p></div>
+      <div class="diagrams-bar diagram-actions">
+      ${diagram.archived_at && capabilities.can_manage ? `<button type="button" class="btn btn-primary" data-archive>${icon('undo')}図を復元</button>` : ''}
+      ${!diagram.archived_at && capabilities.can_edit && diagram.format === 'scene' ? `<a class="btn btn-primary" href="${esc(href)}/edit" data-nav="${esc(href)}/edit">${icon('edit')}${revision && revision.rev < diagram.head ? '最新版で編集' : '図を編集'}</a>` : ''}
       ${detail.drawio_editor && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision && !diagram.archived_at ? `<a class="btn btn-primary" href="${esc(diagramsPath(diagram.id))}/drawio-editor" data-external-editor>${revision.rev < diagram.head ? '最新版を' : ''}draw.ioで編集（外部）</a>` : ''}
-      ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision?.rev === diagram.head && !params.has('rev') ? '<button class="btn" type="button" data-reupload>ファイルで新しい版を保存</button>' : ''}
-      ${capabilities.can_read_source && revision ? '<button type="button" class="btn" data-download>原本を取得</button><button type="button" class="btn" data-git-file>Git用に取得</button><button type="button" class="btn" data-copy>複製</button>' : ''}
-      ${capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
-      ${!diagram.archived_at ? '<button type="button" class="btn" data-history>履歴</button>' : ''}
-      ${!diagram.archived_at && revision ? '<button type="button" class="btn" data-subscription aria-pressed="' + (detail.seen_rev != null) + '">更新を購読</button>' : ''}
-      ${capabilities.can_manage ? `<button type="button" class="btn" data-archive>${diagram.archived_at ? 'アーカイブ解除' : 'アーカイブ'}</button>` : ''}
-      ${capabilities.can_manage && !diagram.archived_at && page && revision ? '<button type="button" class="btn" data-public-crops>固定範囲の共有</button>' : ''}
-      ${safePreview ? '<button type="button" class="btn" data-print>印刷・PDF</button>' : ''}
+      ${!diagram.archived_at && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'drawio' && revision?.rev === diagram.head && !params.has('rev') ? '<button class="btn" type="button" data-reupload>ファイルで新しい版を保存</button>' : ''}
+      ${!diagram.archived_at && capabilities.can_edit && capabilities.can_read_source && diagram.format === 'mermaid' && revision?.rev === diagram.head ? '<button type="button" class="btn btn-primary" data-mermaid-revise>Mermaidの原本を編集</button>' : ''}
+      ${!diagram.archived_at ? `<button type="button" class="btn" data-history aria-haspopup="dialog" title="過去の版を開く・比較する">${icon('clock')}変更履歴</button>` : ''}
+      ${!diagram.archived_at && revision ? `<button type="button" class="btn" data-subscription title="${detail.seen_rev != null ? 'クリックして購読を解除します' : '作図ボードの「購読中の更新」に表示します'}" aria-pressed="${detail.seen_rev != null}">${icon('bell')}<span>${detail.seen_rev != null ? '購読中' : '更新を購読'}</span></button>` : ''}
+      ${capabilities.can_manage && diagram.kind === 'project' && !diagram.archived_at && page && revision ? `<button type="button" class="btn" data-public-crops aria-haspopup="dialog" title="この版の一部を画像にして既存の共有リンクに追加します">${icon('link')}範囲を外部共有</button>` : ''}
+      ${moreActions ? `<details class="diagram-menu"><summary class="btn">${icon('dots')}その他</summary><div class="diagram-menu-panel">${moreActions}</div></details>` : ''}
       </div></header>
       <div data-drawio-files></div>
-      <nav class="diagrams-pages" aria-label="図のページ">${detail.pages
+      <nav class="diagrams-pages" aria-label="図のページ" ${diagram.archived_at || detail.pages.length <= 1 ? 'hidden' : ''}>${detail.pages
         .map((item) => {
           const query = new URLSearchParams({ page: item.page_id });
           if (diagram.archived_at) query.set('archived', '1');
@@ -393,24 +514,35 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         })
         .join('')}</nav>
       <p role="status" data-detached hidden></p>
-      <div class="diagrams-bar">${!diagram.archived_at ? modeControls : ''}
-      ${voteRevision ? '<button type="button" class="btn" data-votes>投票</button>' : ''}</div>
+      ${
+        !diagram.archived_at
+          ? `<div class="diagram-view-toolbar">${modeControls(detail, params)}
+      <div class="diagrams-bar">
+        ${voteRevision ? `<button type="button" class="btn" data-votes aria-haspopup="dialog" ${diagram.voting_enabled ? '' : 'hidden'}>${icon('checkSquare')}投票</button>` : ''}
+        ${shared && capabilities.can_manage ? `<button type="button" class="btn" data-diagram-settings aria-haspopup="dialog" title="この図の投票を設定">${icon('settings')}図の設定</button>` : ''}
+        <button type="button" class="btn" data-view-help aria-haspopup="dialog">${icon('help')}使い方</button>
+      </div></div>`
+          : ''
+      }
       <div class="diagram-view-layout">
       <div class="diagram-preview">${
-        safePreview
-          ? `<div class="diagram-preview-surface"><img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" /><div data-diagram-overlay></div></div>`
-          : previousPreview
-            ? `<figure><img src="${esc(previousPreview.url)}" alt="ひとつ前の表示可能な版" decoding="async"><figcaption role="status">最新の版の画像を準備中。表示は版${previousPreview.rev}です。</figcaption></figure>`
-            : revision?.preview_pending
-              ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
-              : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
+        diagram.archived_at
+          ? '<p>この図はゴミ箱にあります。復元すると、図と変更履歴を再び開けます。</p>'
+          : safePreview
+            ? `<div class="diagram-preview-surface"><img src="${esc(safePreview)}" alt="${esc(page?.name ?? '図')}" decoding="async" /><div data-diagram-overlay></div></div>`
+            : previousPreview
+              ? `<figure><img src="${esc(previousPreview.url)}" alt="ひとつ前の表示可能な版" decoding="async"><figcaption role="status">最新の版の画像を準備中。表示は版${previousPreview.rev}です。</figcaption></figure>`
+              : revision?.preview_pending
+                ? '<p role="status">保存済みの版の表示用画像を準備中です。</p>'
+                : '<p>表示用画像はまだありません。原本の保存状態は維持されています。</p>'
       }</div>
       <aside data-inspector hidden aria-label="図の情報"></aside></div>
-      <div data-vote-panel></div>
-      <div data-history-panel></div>
-      <div data-public-panel></div>
     </section>`;
-    mountDiagramModes(host, detail, params, page, target, signal);
+    dismissDiagramMenus(host, signal);
+    const openHistory = (compare = false) => openDiagramHistory(detail, page?.page_id, signal, compare);
+    mountDiagramModes(host, detail, params, page, target, signal, () => openHistory(true));
+    const historyButton = host.querySelector<HTMLButtonElement>('[data-history]');
+    if (historyButton) historyButton.onclick = () => openHistory();
     const action = (selector: string, run: () => Promise<void>) => {
       const button = host.querySelector<HTMLButtonElement>(selector);
       if (button)
@@ -436,34 +568,39 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       });
       if (!stillHere()) return;
       detail.seen_rev = result.seen_rev;
-      host.querySelector('[data-subscription]')?.setAttribute('aria-pressed', String(result.seen_rev != null));
-      toast(result.seen_rev == null ? '図の更新購読を解除しました' : '図の更新を購読しました');
+      const button = host.querySelector('[data-subscription]')!;
+      button.setAttribute('aria-pressed', String(result.seen_rev != null));
+      button.querySelector('span')!.textContent = result.seen_rev != null ? '購読中' : '更新を購読';
+      button.setAttribute('title', next ? 'クリックして購読を解除します' : '作図ボードの「購読中の更新」に表示します');
+      toast(result.seen_rev == null ? '図の更新購読を解除しました' : '作図ボードの「購読中の更新」で確認できます');
     });
-    action('[data-votes]', async () => {
-      const panel = host.querySelector<HTMLElement>('[data-vote-panel]');
-      if (!panel || !voteRevision) return;
-      const { mountDiagramVotes } = await import('../diagrams/votes.ts');
-      if (!stillHere()) return;
-      disposeVotes?.();
-      disposeVotes = mountDiagramVotes(panel, { id: diagram.id, rev: voteRevision, anchor: 'whole', canEdit: capabilities.can_edit });
-    });
-    action('[data-public-crops]', async () => {
-      if (!revision || !page || !capabilities.can_manage) return;
-      const panel = host.querySelector<HTMLElement>('[data-public-panel]');
-      if (!panel) return;
-      const { mountPublicCrops } = await import('../diagrams/public-crops.ts');
-      if (stillHere()) await mountPublicCrops(panel, diagram.id, revision.rev, page);
-    });
-    action('[data-archive]', async () => {
-      const archived = !diagram.archived_at;
-      if (archived && !window.confirm('図をアーカイブします。後から解除できます。')) return;
-      await api(diagramsPath(diagram.id), {
-        method: 'PATCH',
-        headers: { 'Idempotency-Key': crypto.randomUUID() },
-        body: { archived, expected_updated_at: diagram.updated_at },
-      });
-      if (stillHere()) navigate(listHref);
-    });
+    const votes = host.querySelector<HTMLButtonElement>('[data-votes]');
+    const settings = host.querySelector<HTMLButtonElement>('[data-diagram-settings]');
+    if (settings)
+      settings.onclick = () => {
+        openDiagramPanel('図の設定', signal, (panel) => mountVotingSettings(panel, diagram, settings, votes, signal));
+      };
+    if (votes && voteRevision)
+      votes.onclick = () => {
+        if (!diagram.voting_enabled) return;
+        openDiagramPanel('第' + voteRevision + '版への投票', signal, (panel, _close, dialog) => {
+          panel.classList.add('diagram-vote-panel');
+          const stop = mountDiagramVotes(panel, { id: diagram.id, rev: voteRevision, anchor: 'whole', canEdit: capabilities.can_edit });
+          dialog.addEventListener('close', stop, { once: true });
+        });
+      };
+    const share = host.querySelector<HTMLButtonElement>('[data-public-crops]');
+    if (share && revision && page)
+      share.onclick = () => {
+        openDiagramPanel('図の一部を外部共有', signal, async (panel, _close, dialog) => {
+          const { mountPublicCrops } = await import('../diagrams/public-crops.ts');
+          if (!dialog.open || signal.aborted) return;
+          panel.classList.add('diagram-share-panel');
+          await mountPublicCrops(panel, diagram.id, revision.rev, page);
+        });
+      };
+    const remove = host.querySelector<HTMLButtonElement>('[data-archive]');
+    if (remove) remove.onclick = () => confirmDiagramRemoval(diagram, signal, () => navigate(listHref));
     action('[data-mermaid-revise]', async () => {
       if (
         !revision ||
@@ -478,7 +615,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       if (!stillHere()) return;
       openModal(
         'Mermaidの原本を編集',
-        `<form><label>Mermaidの原本 <textarea name="source" required maxlength="200000"></textarea></label>
+        `<form class="diagram-form"><label>Mermaidの原本 <textarea class="form-control" name="source" rows="8" required maxlength="200000"></textarea></label>
         <button type="submit" class="btn btn-primary">新しい版として保存</button><p role="status"></p><div data-preview></div></form>`,
         (dialog, close) => {
           const form = dialog.querySelector<HTMLFormElement>('form')!;
@@ -573,8 +710,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       ];
       openModal(
         '図を複製',
-        `<form><p>版${source}の原本・素材をコピーします。元の課題リンク、指摘、購読、共有権限は引き継ぎません。</p>
-        <label for="diagram-copy-destination">複製先</label> <select id="diagram-copy-destination" name="destination">${destinations.map((d) => `<option value="${esc(d.key)}">${esc(d.label)}</option>`).join('')}</select>
+        `<form class="diagram-form"><p>版${source}の原本・素材をコピーします。元の課題リンク、指摘、購読、共有権限は引き継ぎません。</p>
+        <label for="diagram-copy-destination">複製先</label> <select class="form-control" id="diagram-copy-destination" name="destination">${destinations.map((d) => `<option value="${esc(d.key)}">${esc(d.label)}</option>`).join('')}</select>
         <p role="status"></p><button type="submit" class="btn btn-primary">複製する</button></form>`,
         (dialog, close) => {
           const form = dialog.querySelector<HTMLFormElement>('form')!;
@@ -606,94 +743,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         }
       );
     });
-    action('[data-history]', async () => {
-      const response: { items: RevisionEntry[] } = await api(diagramsPath(diagram.id) + '/revisions');
-      if (!stillHere()) return;
-      const panel = host.querySelector<HTMLElement>('[data-history-panel]');
-      if (!panel) return;
-      panel.innerHTML =
-        '<h2>履歴</h2>' +
-        response.items
-          .map((item) => {
-            const dest = href + '?rev=' + item.rev;
-            const compare =
-              item.rev < diagram.head ? ` <button type="button" class="btn btn-sm" data-compare="${item.rev}">最新版と比較</button>` : '';
-            const restore =
-              capabilities.can_manage && item.rev < diagram.head
-                ? ` <button type="button" class="btn btn-sm" data-restore="${item.rev}">この版を復元</button>`
-                : '';
-            return `<p><a href="${esc(dest)}" data-nav="${esc(dest)}">版${item.rev}</a> · ${esc(item.purpose)} · ${esc(item.created_at)}${compare}${restore}</p>`;
-          })
-          .join('');
-      const compareResult = document.createElement('div');
-      compareResult.className = 'diagrams-compare';
-      panel.append(compareResult);
-      panel.tabIndex = -1;
-      panel.focus();
-      for (const button of panel.querySelectorAll<HTMLButtonElement>('button[data-compare]')) {
-        button.onclick = () => {
-          button.disabled = true;
-          void (async () => {
-            const versions = await Promise.all([readDiagram(diagram.id, Number(button.dataset.compare)), readDiagram(diagram.id)]);
-            if (!stillHere()) return;
-            const pairs = versions.map((item) => {
-              const match = item.pages.find((candidate) => candidate.page_id === page?.page_id) ?? item.pages.at(0);
-              const url = match?.preview_url;
-              return `<figure><figcaption>版${item.revision?.rev ?? '未保存'}</figcaption>${url?.startsWith(diagramsPath(diagram.id) + '/revisions/') ? `<img src="${esc(url)}" alt="図の版プレビュー" decoding="async">` : '<p>表示画像なし</p>'}</figure>`;
-            });
-            compareResult.innerHTML = pairs.join('');
-            if (diagram.format === 'scene' && versions.every((item) => item.capabilities.can_read_source && item.revision)) {
-              const [old, fresh] = await Promise.all(
-                versions.map(async (item) => {
-                  const data = await loadOriginal(diagram.id, item.revision!, signal);
-                  return parseScene(await data.json());
-                })
-              );
-              if (!stillHere()) return;
-              const { summary, changes } = sceneChanges(old, fresh);
-              const list = document.createElement('details');
-              list.innerHTML = `<summary>${esc(summary)}</summary><ul>${[...changes].map(([id, labels]) => `<li>${esc(id)}：${labels.join('・')}</li>`).join('')}</ul>`;
-              compareResult.append(list);
-            }
-          })()
-            .catch((e: unknown) => {
-              if (stillHere()) toast(message(e), 'error');
-            })
-            .finally(() => {
-              button.disabled = false;
-            });
-        };
-      }
-      for (const button of panel.querySelectorAll<HTMLButtonElement>('button[data-restore]')) {
-        button.onclick = () => {
-          const from = Number(button.dataset.restore);
-          if (!window.confirm('版' + from + 'を新しい版として復元します。現在の版は履歴に残ります。')) return;
-          button.disabled = true;
-          void api(diagramsPath(diagram.id) + '/restore', {
-            method: 'POST',
-            headers: { 'Idempotency-Key': crypto.randomUUID() },
-            body: { from_rev: from, base_rev: diagram.head, epoch: diagram.epoch },
-          })
-            .then(() => {
-              if (stillHere()) navigate(href);
-            })
-            .catch((e: unknown) => {
-              if (stillHere()) toast(message(e), 'error');
-            })
-            .finally(() => {
-              button.disabled = false;
-            });
-        };
-      }
-    });
   }
 
-  async function mountEditor(
-    initial: Scene,
-    detail?: DiagramDetail,
-    defaultTitle = '無題の図',
-    assets = new Map<string, Blob>()
-  ): Promise<void> {
+  async function mountEditor(initial: Scene, detail?: DiagramDetail, defaultTitle = '無題の図', createNow = false): Promise<void> {
     disposeEditor?.();
     const { mountDiagramEditor } = await import('../diagrams/editor.ts');
     if (!stillHere()) return;
@@ -701,7 +753,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let base = info?.head ?? 0;
     let local = initial;
     const userId = Number(state.user?.id);
-    let key = draftKey(userId, info?.id ?? 'new:' + (options.project?.id ?? 'personal'));
+    // Creating an approved preview must never recover or clear another unsaved drawing.
+    const newDraft = createNow ? initial.pages[0].id : (saveProjectId ?? 'personal');
+    let key = draftKey(userId, info?.id ?? 'new:' + newDraft);
     let pending: import('../diagrams/drafts.ts').DiagramDraft['pending'];
     let createKey: string = crypto.randomUUID();
     let lastSaveTitle = info?.title ?? defaultTitle;
@@ -709,6 +763,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let locked = false;
     let failed = 0;
     let firstChange = dirty ? Date.now() : 0;
+    let lastChange = firstChange;
     let timer: number | undefined;
     let writing: Promise<void> | undefined;
     let creating: Promise<DiagramInfo> | undefined;
@@ -716,7 +771,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let activeEditor = true;
     let recoveredTitle: string | undefined;
     const roomMode = info?.write_mode === 'room';
-    const memories = assets;
+    const memories = new Map<string, Blob>();
     if (!roomMode) {
       try {
         const draft = await readDiagramDraft(key);
@@ -727,7 +782,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             pending = draft.pending;
             createKey = draft.createKey ?? createKey;
             dirty = true;
-            firstChange = Date.now();
+            firstChange = lastChange = Date.now();
           } else {
             memories.set('conflict', new Blob([JSON.stringify(draft.scene)], { type: 'application/json' }));
             locked = true;
@@ -739,26 +794,87 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     }
     if (!stillHere()) return;
 
+    const backHref = info ? diagramHref(info.id) : listHref;
+    const destination = info
+      ? diagramScope(info)
+      : (options.project?.name ?? state.projects.find((p) => p.id === saveProjectId)?.name ?? '自分のみ');
     host.innerHTML = `<section class="diagrams-page diagrams-editor-page">
-      <header class="diagrams-header">
-      <div><a href="${esc(info ? diagramHref(info.id) : listHref)}" data-nav="${esc(info ? diagramHref(info.id) : listHref)}">戻る</a>
-        <label>図の名前 <input name="diagram-title" type="text" maxlength="200" value="${esc(recoveredTitle ?? lastSaveTitle)}"></label></div>
-      <div class="diagrams-bar"><button type="button" class="btn btn-primary" data-save>保存</button>
-      <button type="button" class="btn" data-json>JSONを取得</button><button type="button" class="btn" data-png>PNGを取得</button></div>
-      </header><p class="diagram-notice" role="status"></p><div class="diagram-stage" data-editor></div>
+      <header class="diagram-editor-header">
+        <a class="diagram-back" href="${esc(backHref)}" data-nav="${esc(backHref)}">${icon('chevronLeft')}${info ? '図の詳細' : '作図ボード'}</a>
+        <label class="diagram-title">図の名前
+          <input class="form-control" name="diagram-title" type="text" autocomplete="off" maxlength="200" placeholder="例：公開までの流れ" value="${esc(recoveredTitle ?? lastSaveTitle)}">
+        </label>
+        <div class="diagrams-bar diagram-editor-actions">
+          <details class="diagram-menu">
+            <summary class="btn">${icon('download')}書き出し</summary>
+            <div class="diagram-menu-panel">
+              <button type="button" class="btn" data-png>${icon('image')}このページをPNGで保存</button>
+              <button type="button" class="btn" data-json>${icon('file')}図全体をJSONで保存</button>
+            </div>
+          </details>
+          <button type="button" class="btn btn-primary" data-save>${icon('check')}保存</button>
+        </div>
+      </header>
+      <div class="diagram-editor-meta"><span>${icon(roomMode ? 'users' : 'folder', 14)}${esc(destination)}${roomMode ? ' · 共同編集中' : ''}</span>
+        <p class="diagram-notice" role="status"></p>
+        <span role="status" data-title-status hidden></span></div>
+      <div class="diagram-stage" data-editor></div>
       </section>`;
+    dismissDiagramMenus(host, signal);
     const input = host.querySelector<HTMLInputElement>('input[name="diagram-title"]')!;
     let titleComposing = false;
     let committedTitle = input.value;
     const msg = host.querySelector<HTMLElement>('.diagram-notice')!;
+    const titleStatus = host.querySelector<HTMLElement>('[data-title-status]')!;
+    let titleWrite: Promise<void> | undefined;
+    let titleTimer: number | undefined;
+    function showTitleStatus(text: string) {
+      titleStatus.hidden = !text;
+      titleStatus.textContent = text;
+    }
+    async function flushRoomTitle(): Promise<void> {
+      if (!roomMode || !info) return;
+      clearTimeout(titleTimer);
+      while (titleWrite) await titleWrite;
+      if (titleComposing || signal.aborted || !activeEditor) return;
+      const title = committedTitle.trim() || lastSaveTitle;
+      if (title === lastSaveTitle) return;
+      showTitleStatus('名前を保存中…');
+      titleWrite = saveRoomTitle(info, lastSaveTitle, title, signal)
+        .then(() => {
+          lastSaveTitle = title;
+          showTitleStatus((committedTitle.trim() || lastSaveTitle) === title ? '' : '名前は未保存です');
+        })
+        .catch((error: unknown) => {
+          showTitleStatus('名前を保存できません。' + message(error));
+          throw error;
+        })
+        .finally(() => {
+          titleWrite = undefined;
+        });
+      await titleWrite;
+    }
     const stage = host.querySelector<HTMLElement>('[data-editor]')!;
     const saveButton = host.querySelector<HTMLButtonElement>('[data-save]')!;
+    const saveDialog = document.createElement('dialog');
+    saveDialog.className = 'diagram-save-progress';
+    saveDialog.setAttribute('aria-labelledby', 'diagram-saving-title');
+    saveDialog.setAttribute('aria-describedby', 'diagram-saving-step');
+    saveDialog.innerHTML = `<div class="diagram-spinner" aria-hidden="true"></div>
+        <h2 id="diagram-saving-title">図を保存しています</h2>
+        <p id="diagram-saving-step" role="status"></p>
+        <form method="dialog"><button type="submit" class="btn">保存を続けたまま閉じる</button></form>`;
+    const saveStep = saveDialog.querySelector<HTMLElement>('[role=status]')!;
     const rescued = memories.get('conflict');
     let room: ReturnType<typeof import('../diagrams/sync.ts').connectRoom> | undefined;
 
     const status = (label: string) => {
       if (activeEditor && !signal.aborted) msg.textContent = label;
     };
+    function savingStep(text: string) {
+      saveStep.textContent = text;
+      status(saveButton.disabled ? '保存中…' : '自動保存中…');
+    }
     status(locked ? '別の版の端末下書きがあります。JSONを取得してから再読込してください。' : dirty ? '新規・未保存' : '同期済み');
     const offerConflictRecovery = () => {
       if (!stillHere() || !info) return;
@@ -775,6 +891,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       msg.after(latest, exportDraft);
     };
     if (locked) {
+      input.readOnly = true;
       saveButton.disabled = true;
       offerConflictRecovery();
     }
@@ -782,7 +899,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     async function ensureDiagram(): Promise<DiagramInfo> {
       if (info) return info;
       const priorKey = key;
-      creating ??= reserveDiagram(committedTitle.trim() || defaultTitle, 'scene', options.project?.id, false, createKey);
+      creating ??= reserveDiagram(committedTitle.trim() || defaultTitle, 'scene', saveProjectId, false, createKey);
       try {
         info = await creating;
         key = draftKey(userId, info.id);
@@ -822,13 +939,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     }
     function queue(): void {
       if (timer !== undefined) clearTimeout(timer);
+      if (roomMode || locked || !activeEditor || writing) return;
+      // Edits made in flight have already spent part of their quiet period waiting.
       const delay = failed
         ? Math.min(30_000, 1000 * 2 ** (failed - 1)) + Math.random() * 200
-        : Math.max(0, Math.min(2000, 30_000 - (Date.now() - firstChange)));
-      if (!roomMode && !locked && activeEditor)
-        timer = window.setTimeout(() => {
-          void save(false);
-        }, delay);
+        : Math.max(0, Math.min(lastChange + 500, firstChange + 8_000) - Date.now());
+      timer = window.setTimeout(() => void writeSnapshot(false), delay);
     }
     function update(scene: Scene): void {
       if (!activeEditor || locked || signal.aborted) return;
@@ -837,27 +953,28 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         room?.edit(scene);
         return;
       }
-      if (!dirty) firstChange = Date.now();
+      lastChange = Date.now();
+      if (!dirty || !firstChange) firstChange = lastChange;
       dirty = true;
-      status('端末に保存中…');
+      if (!writing) status('端末に保存中…');
       void persist().then(() => {
         if (dirty && !writing && !failed) status('保存待ち');
       });
       queue();
     }
-    const projectId = info ? (info.kind === 'project' ? info.project_id : null) : options.project?.id;
+    const projectId = info ? (info.kind === 'project' ? info.project_id : null) : saveProjectId;
     const batchButton = document.createElement('button');
     let openingBatch = false;
     function selectionCount(count: number) {
       batchButton.disabled = openingBatch || locked || !count;
-      batchButton.textContent = count ? '一括課題化（' + count + '件）' : '一括課題化';
+      batchButton.textContent = count ? '課題を作成（' + count + '件）' : '図形から課題を作成';
     }
     if (projectId && !state.user?.link && state.user?.role !== 'guest') {
       batchButton.type = 'button';
       batchButton.className = 'btn';
       batchButton.dataset.batchIssues = '';
       batchButton.title = '図形を選択し、図の保存後に課題の内容を確認します';
-      saveButton.after(batchButton);
+      saveButton.parentElement!.prepend(batchButton);
       batchButton.onclick = async () => {
         if (openingBatch || locked || !prepareExplicitSnapshot()) return;
         const { pageId, ids } = editor.getSelection();
@@ -870,6 +987,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         try {
           if (roomMode) {
             if (!room) throw new Error('共同編集の同期後に再試行してください');
+            await flushRoomTitle();
             const checkpoint = await room.checkpoint();
             base = checkpoint.rev;
             status('版' + base + 'を保存しました');
@@ -877,7 +995,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             // A previous write can be saving an older scene. Do not attach to
             // that revision while this selection is still a local draft.
             if (writing) await writing;
-            if (dirty && !failed && live()) await save(false);
+            if (dirty && !failed && live()) await writeSnapshot(false);
           }
           if (!live()) return;
           if (!info || !base || dirty || pending || failed) throw new Error('図の保存を確認できません。保存後に再試行してください');
@@ -953,48 +1071,84 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       return false;
     }
 
-    function save(manual: boolean): Promise<void> {
-      // A timed save persists the last committed snapshot without stealing focus
-      // or prematurely committing an inline label or IME composition.
-      if (manual && !prepareExplicitSnapshot()) return Promise.resolve();
-      if (roomMode) {
-        if (!room) return Promise.resolve();
-        return room
-          .checkpoint()
-          .then(({ rev }) => {
-            base = rev;
-            status('版' + rev + 'を保存しました');
-          })
-          .catch((e: unknown) => status(message(e)));
+    async function saveExplicitly(): Promise<void> {
+      const canSave = () => activeEditor && stillHere() && !locked;
+      if (!canSave() || saveButton.disabled || !prepareExplicitSnapshot()) return;
+      saveButton.disabled = true;
+      saveButton.setAttribute('aria-busy', 'true');
+      const prior = writing;
+      savingStep(roomMode ? '共同編集の変更を同期しています' : prior ? '自動保存の完了を待っています' : '保存の準備をしています');
+      try {
+        stage.after(saveDialog);
+        saveDialog.showModal();
+        if (roomMode) {
+          if (!room) throw new Error('共同編集に接続してから保存してください。');
+          await flushRoomTitle();
+          const { rev } = await room.checkpoint();
+          base = rev;
+          status('版' + rev + 'を保存しました');
+        } else {
+          // A click during autosave must also cover edits newer than its snapshot.
+          if (prior) await prior;
+          if (!canSave() || (prior && failed)) return;
+          if (!prior || dirty) {
+            const replay = !!pending;
+            await writeSnapshot(true);
+            if (replay && dirty && !failed && canSave()) await writeSnapshot(true);
+          }
+          if (locked || failed || dirty) return;
+        }
+        if (activeEditor && stillHere()) toast('第' + base + '版を保存しました');
+      } catch (e) {
+        status(message(e));
+        if (activeEditor && stillHere()) toast(message(e), 'error');
+      } finally {
+        saveButton.disabled = locked;
+        saveButton.removeAttribute('aria-busy');
+        if (saveDialog.open) saveDialog.close();
+        saveDialog.remove();
       }
+    }
+
+    // A timed save persists the last committed snapshot without stealing focus
+    // or prematurely committing an inline label or IME composition.
+    function writeSnapshot(manual: boolean): Promise<void> {
       if (signal.aborted || locked || (!dirty && !manual)) return Promise.resolve();
       if (writing) return writing;
       if (timer !== undefined) clearTimeout(timer);
       writing = (async () => {
-        status('保存中…');
+        msg.classList.add('is-saving');
+        savingStep('保存先を確認しています');
         const title = committedTitle.trim() || defaultTitle;
         const current = await ensureDiagram();
-        pending ??= { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
+        if (!pending) {
+          pending = { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
+          firstChange = 0;
+        }
         const snapshot = pending;
         const snapshotContent = JSON.stringify(snapshot.scene);
         await persist();
         if (!snapshot.blobs) {
+          const upload = revisionUpload(current.id);
           const pages: PreviewPage[] = [];
           for (const page of snapshot.scene.pages) {
+            savingStep('プレビューを保存しています　' + (pages.length + 1) + ' / ' + snapshot.scene.pages.length + ' ページ');
             const data = await editor.getPreview(page.id, snapshot.scene);
             pages.push({
               page_id: page.id,
               name: page.name,
-              ...(await uploadDiagramPreviews(current.id, data)),
+              ...(await uploadDiagramPreviews(current.id, data, upload)),
               world_bounds: data.bounds,
               pixel_width: data.width,
               pixel_height: data.height,
               elements: data.elements,
             });
           }
-          snapshot.blobs = await prepareDiagramBlobs(current.id, snapshot.scene, pages);
+          savingStep('図のデータを送信しています');
+          snapshot.blobs = await prepareDiagramBlobs(current.id, snapshot.scene, pages, undefined, undefined, upload);
           await persist();
         }
+        savingStep('変更を確定しています');
         const next = await commitDiagramRevision(
           current.id,
           base,
@@ -1011,31 +1165,36 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || defaultTitle) !== lastSaveTitle;
         if (dirty) await persist();
         else {
-          await clientStore.catch(() => undefined);
+          const savedKey = key;
+          // Order the delete before any newer edits queued while IndexedDB is busy.
+          clientStore = clientStore.catch(() => undefined).then(() => clearDiagramDraft(savedKey));
           try {
-            await clearDiagramDraft(key);
+            await clientStore;
           } catch (e) {
             console.error('保存済みの下書きを整理できません', e);
           }
         }
         if (activeEditor && !signal.aborted) {
           if (!options.id) history.replaceState(null, '', diagramHref(current.id) + '/edit');
-          status('同期済み · 版' + next);
+          status(dirty ? '次の変更を保存待ち' : '同期済み · 版' + next);
         }
       })()
         .catch((e: unknown) => {
+          if (activeEditor && stillHere() && saveButton.disabled) toast('図を保存できませんでした。' + message(e), 'error');
           if (e instanceof Error && 'status' in e && e.status === 409) {
             locked = true;
             saveButton.disabled = true;
             status('他の版が先に保存されました。端末の下書きは保持しています。');
             offerConflictRecovery();
           } else {
+            dirty = true;
             failed++;
             status('サーバーへの保存を再試行します。' + message(e));
           }
         })
         .finally(() => {
           writing = undefined;
+          msg.classList.remove('is-saving');
           if (dirty) queue();
         });
       return writing;
@@ -1044,7 +1203,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     function commitTitleInput(): void {
       if (titleComposing || input.value === committedTitle) return;
       committedTitle = input.value;
-      update(editor.getScene());
+      if (roomMode) {
+        showTitleStatus((committedTitle.trim() || lastSaveTitle) !== lastSaveTitle ? '名前は未保存です' : '');
+        clearTimeout(titleTimer);
+        titleTimer = window.setTimeout(() => void flushRoomTitle().catch(() => status('図の名前を確認してください。')), 500);
+      } else update(editor.getScene());
     }
     input.addEventListener(
       'compositionstart',
@@ -1064,8 +1227,35 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     input.oninput = (event) => {
       if (!event.isComposing) commitTitleInput();
     };
+    input.onfocus = () => {
+      if (!detail && !recoveredTitle && input.value === defaultTitle) input.select();
+    };
+    input.onblur = () => {
+      if (titleComposing) return;
+      input.value = input.value.trim() || lastSaveTitle;
+      commitTitleInput();
+      if (roomMode) void flushRoomTitle().catch(() => status('図の名前を確認してください。'));
+    };
+    input.onkeydown = (event) => {
+      if (event.key === 'Enter' && !titleComposing && !isImeComposing(event)) input.blur();
+    };
+    if (roomMode) {
+      const back = host.querySelector<HTMLAnchorElement>('.diagram-back')!;
+      back.onclick = (event) => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || (!titleWrite && committedTitle.trim() === lastSaveTitle))
+          return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (titleComposing) return;
+        void flushRoomTitle()
+          .then(() => {
+            if (stillHere() && committedTitle.trim() === lastSaveTitle) navigate(backHref);
+          })
+          .catch(() => input.focus());
+      };
+    }
     saveButton.onclick = () => {
-      void save(true);
+      void saveExplicitly();
     };
     host.querySelector<HTMLButtonElement>('[data-json]')!.onclick = () => {
       if (!prepareExplicitSnapshot()) return;
@@ -1089,7 +1279,9 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
 
     disposeEditor = () => {
       activeEditor = false;
+      if (saveDialog.open) saveDialog.close();
       if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(titleTimer);
       editor.dispose();
       room?.dispose();
     };
@@ -1103,8 +1295,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         previewJob = previewJob
           .then(async () => {
             if (rev !== newestRequested || !stillHere()) return;
-            const { finishRoomPreview } = await import('../diagrams/room-preview.ts');
-            await finishRoomPreview(roomId, rev, throughSeq, signal);
+            const { finishRevisionPreview } = await import('../diagrams/revision-preview.ts');
+            await finishRevisionPreview(roomId, rev, throughSeq, signal);
           })
           .catch((e: unknown) => {
             if (!stillHere()) return;
@@ -1124,7 +1316,10 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
           editor.setReadOnly(false);
         },
         onStatus: (s) => {
-          if (s === 'denied' || s === 'reset') editor.setReadOnly(true);
+          if (s === 'denied' || s === 'reset') {
+            editor.setReadOnly(true);
+            input.readOnly = true;
+          } else if (s === 'synced') input.readOnly = false;
           status(
             {
               connecting: '接続待ち',
@@ -1158,13 +1353,13 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
       }
     }
-    if (recoveredTitle !== undefined) queue();
+    if (createNow) await saveExplicitly();
+    else if (recoveredTitle !== undefined) queue();
   }
 
   void start().catch(displayError);
   return () => {
     life.abort();
     disposeEditor?.();
-    disposeVotes?.();
   };
 }

@@ -1,5 +1,6 @@
 import { asc, eq } from 'drizzle-orm';
 import { defineHandler } from 'void';
+import { PROJECT_PEOPLE } from '#server/issue-selection.ts';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { CHECKLIST_COUNT_COLUMNS, CHECKLIST_COUNTS_JOIN } from '#server/checklists.ts';
@@ -84,9 +85,7 @@ export const GET = defineHandler(async (c) => {
     const nums = assigneeParam.split(',').map(Number).filter(Boolean);
     if (nums.length) {
       const jsonNums = JSON.stringify(nums);
-      where.push(
-        "(i.assignee_id IN (SELECT value FROM json_each(?)) OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id IN (SELECT value FROM json_each(?))))"
-      );
+      where.push(PROJECT_PEOPLE.assignee);
       params.push(jsonNums, jsonNums);
     }
   }
@@ -95,9 +94,7 @@ export const GET = defineHandler(async (c) => {
   if (reviewerParam) {
     const nums = reviewerParam.split(',').map(Number).filter(Boolean);
     if (nums.length) {
-      where.push(
-        "EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'reviewer' AND ia.user_id IN (SELECT value FROM json_each(?)))"
-      );
+      where.push(PROJECT_PEOPLE.reviewer);
       params.push(JSON.stringify(nums));
     }
   }
@@ -108,9 +105,7 @@ export const GET = defineHandler(async (c) => {
   } else if (ballParam) {
     const nums = ballParam.split(',').map(Number).filter(Boolean);
     if (nums.length) {
-      where.push(
-        'EXISTS (SELECT 1 FROM issue_ball_holders ib WHERE ib.issue_id = i.id AND ib.user_id IN (SELECT value FROM json_each(?)))'
-      );
+      where.push(PROJECT_PEOPLE.ballHolder);
       params.push(JSON.stringify(nums));
     }
   }
@@ -315,7 +310,8 @@ export const GET = defineHandler(async (c) => {
               COALESCE(src.star_count, 0) as star_count,
               ${CHECKLIST_COUNT_COLUMNS}
          FROM page
-         JOIN issues i ON i.id = page.id
+         -- Keep the limited page first, even when the outer ORDER BY matches a global issues index.
+         CROSS JOIN issues i ON i.id = page.id
          JOIN projects p ON p.id = i.project_id
          LEFT JOIN statuses st ON st.id = i.status_id
          LEFT JOIN issue_types it ON it.id = i.issue_type_id

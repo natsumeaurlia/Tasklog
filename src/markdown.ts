@@ -431,7 +431,7 @@ export function renderMarkdownToolbarHtml(prefix = 'md', { mention = true, showP
         ${mention ? '<button type="button" class="md-tool-btn" data-md-act="mention" title="メンバーにメンション (@)">@</button>' : ''}
         <button type="button" class="md-tool-btn" data-md-act="image" title="画像・ファイルをアップロード挿入（コピペ/D&Dも対応）">${ICONS.image}</button>
         <input type="file" id="${prefix}-inline-upload" style="display:none;" multiple />
-        ${state.diagramsEnabled ? '<button type="button" class="md-tool-btn" data-md-act="diagram" title="図を挿入">図</button>' : ''}
+        ${state.diagramsEnabled ? `<button type="button" class="md-tool-btn" data-md-act="diagram" title="作図ボードから図を挿入">${ICONS.diagram}図を挿入</button>` : ''}
         <button type="button" class="md-tool-btn" data-md-act="toggle" title="折りたたみトグル (:::details)">${ICONS.sliders}</button>
       </div>
       <div class="md-toolbar-group">

@@ -1,0 +1,16 @@
+@font-face {
+  font-family: Tasklog-mdi;
+  src: url('@mdi/font/fonts/materialdesignicons-webfont.woff2') format('woff2');
+}
+@font-face {
+  font-family: Tasklog-tabler;
+  src: url('@tabler/icons-webfont/dist/fonts/tabler-icons.woff2') format('woff2');
+}
+@font-face {
+  font-family: Tasklog-bi;
+  src: url('bootstrap-icons/font/fonts/bootstrap-icons.woff2') format('woff2');
+}
+@font-face {
+  font-family: Tasklog-simple;
+  src: url('simple-icons-font/font/SimpleIcons.woff2') format('woff2');
+}

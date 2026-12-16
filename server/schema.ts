@@ -137,6 +137,7 @@ export const orgSettings = sqliteTable('org_settings', {
   sso_userinfo_url: text().default(''),
   resend_from: text().notNull().default(''),
   sso_issuer: text().default(''),
+  workers_ai_model: text().notNull().default(''),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {
@@ -392,7 +393,7 @@ export const projectMembers = sqliteTable(
   {
     project_id: integer().notNull(),
     user_id: integer().notNull(),
-    role: text().notNull().default('member'),
+    role: text().$type<UserRole>().notNull().default('member'),
     pinned: integer().notNull().default(0),
     created_at: text().notNull().default(now),
   },
@@ -755,6 +756,7 @@ export const diagrams = sqliteTable(
     created_by: integer().references(() => users.id, { onDelete: 'set null' }),
     updated_at: text().notNull().default(now),
     archived_at: text(),
+    voting_enabled: integer().notNull().default(0),
   },
   (t) => [
     index('dg_list').on(t.space_id, t.archived_at, sql`${t.updated_at} DESC`, sql`${t.id} DESC`),
@@ -763,6 +765,7 @@ export const diagrams = sqliteTable(
     check('diagram_mode', sql`${t.write_mode} IN ('single','room')`),
     check('diagram_epoch', sql`${t.epoch}>=1`),
     check('diagram_head', sql`${t.head}>=0`),
+    check('diagram_voting', sql`${t.voting_enabled} IN (0,1)`),
   ]
 );
 

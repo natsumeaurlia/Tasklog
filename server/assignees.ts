@@ -262,10 +262,7 @@ export function sameIdList(a: number[], b: number[]): boolean {
   return a.length === b.length && a.every((v, idx) => v === b[idx]);
 }
 
-export function peopleHydrationStatements(
-  db: D1Database,
-  idsJson: string
-): [D1PreparedStatement, D1PreparedStatement, D1PreparedStatement] {
+export function peopleHydrationStatements(db: D1Database, idsJson: string): [D1PreparedStatement, D1PreparedStatement] {
   return [
     db
       .prepare(
@@ -285,7 +282,6 @@ export function peopleHydrationStatements(
             AND ib.user_id IS NOT NULL`
       )
       .bind(idsJson),
-    categoryHydrationStatement(db, idsJson),
   ];
 }
 
@@ -365,12 +361,12 @@ export async function applyPeopleHydration<T extends HydratableIssue>(
 export async function hydrateIssuesWithPeople<T extends HydratableIssue>(db: D1Database, issues: T[]): Promise<HydratedIssue<T>[]> {
   if (issues.length === 0) return [];
   const idsJson = JSON.stringify([...new Set(issues.map((i) => i.id))]);
-  const [roleStmt, ballStmt, categoryStmt] = peopleHydrationStatements(db, idsJson);
+  const [roleStmt, ballStmt] = peopleHydrationStatements(db, idsJson);
   if (issues.every((i) => typeof i.categories_json === 'string')) {
     const [roleRes, ballRes] = await db.batch([roleStmt, ballStmt]);
     return applyPeopleHydration(db, issues, [roleRes, ballRes, null]);
   }
-  const [roleRes, ballRes, categoryRes] = await db.batch([roleStmt, ballStmt, categoryStmt]);
+  const [roleRes, ballRes, categoryRes] = await db.batch([roleStmt, ballStmt, categoryHydrationStatement(db, idsJson)]);
   return applyPeopleHydration(db, issues, [roleRes, ballRes, categoryRes]);
 }
 

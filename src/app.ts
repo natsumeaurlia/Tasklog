@@ -1,4 +1,5 @@
 import './css/notifications.css';
+import { recoverRouteAsset } from './route-assets.ts';
 import { bindVersionMenu, showUpdates, versionMenu } from './updates.ts';
 import {
   api,
@@ -529,7 +530,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           ? [{ id: 'gantt', label: 'ガントチャート', icon: ICONS.gantt, href: `/projects/${proj.project_key}/gantt` }]
           : []),
         ...(diagramsEnabled && !state.user?.link
-          ? [{ id: 'diagrams', label: '図', icon: ICONS.grid, href: `/projects/${proj.project_key}/diagrams` }]
+          ? [{ id: 'diagrams', label: '作図ボード', icon: ICONS.diagram, href: `/projects/${proj.project_key}/diagrams` }]
           : []),
         { id: 'docs', label: 'ドキュメント', icon: ICONS.docs, href: `/projects/${proj.project_key}/docs` },
         ...(proj.wiki_enabled !== 0 ? [{ id: 'wiki', label: 'Wiki', icon: ICONS.wiki, href: `/projects/${proj.project_key}/wiki` }] : []),
@@ -570,9 +571,10 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           <a href="/" data-nav="/" class="space-logo-btn" title="${esc(state.space?.space_name || 'Tasklog')} ダッシュボード">
             <svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="currentColor" /><path d="M8 7h16v4.5h-5.75V25h-4.5V11.5H8z" fill="#fff" /></svg>
           </a>
+          ${diagramsEnabled && !state.user?.link ? `<button type="button" class="icon-btn" id="compact-nav-toggle" aria-expanded="false" aria-label="ナビゲーションを開閉">${ICONS.menu}</button>` : ''}
           <a href="/" data-nav="/" class="topbar-nav-item ${location.pathname === '/' ? 'active' : ''}">ダッシュボード</a>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-projects-btn">プロジェクト</button></div>
-          ${diagramsEnabled && !state.user?.link ? '<a href="/diagrams" data-nav="/diagrams" class="topbar-nav-item">図</a>' : ''}
+          ${diagramsEnabled && !state.user?.link ? `<a href="/diagrams" data-nav="/diagrams" class="topbar-nav-item nav-diagrams" ${/^\/(?:projects\/[^/]+\/)?diagrams(?:\/|$)/.test(location.pathname) ? 'aria-current="page"' : ''}>${ICONS.diagram}作図ボード</a>` : ''}
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-recent-btn">最近見た項目</button></div>
           <div style="position:relative;"><button type="button" class="topbar-nav-item" id="nav-filters-btn">フィルタ</button></div>
           <div style="position:relative;"><button type="button" class="topbar-plus-btn" id="nav-quick-add" title="課題・プロジェクトを追加" aria-label="クイック追加">${ICONS.plus}</button></div>
@@ -692,6 +694,23 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
       </div>
     </div>
   `;
+
+  const compactNav = appEl.querySelector<HTMLButtonElement>('#compact-nav-toggle');
+  if (compactNav) {
+    const header = compactNav.closest('header')!;
+    compactNav.onclick = () => {
+      compactNav.setAttribute('aria-expanded', String(compactNav.getAttribute('aria-expanded') !== 'true'));
+    };
+    header.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && compactNav.getAttribute('aria-expanded') === 'true') {
+        compactNav.setAttribute('aria-expanded', 'false');
+        compactNav.focus();
+      }
+    });
+    header.addEventListener('focusout', (event) => {
+      if (event.relatedTarget instanceof Node && !header.contains(event.relatedTarget)) compactNav.setAttribute('aria-expanded', 'false');
+    });
+  }
 
   const versionRow = appEl.querySelector<HTMLElement>('#sidebar-version');
   if (versionRow) showUpdates(versionRow);
@@ -1568,7 +1587,7 @@ async function route() {
       state.projectMeta = null;
       const content = buildShell(null, null);
       if (!diagramsEnabled) {
-        content.innerHTML = forbiddenHtml('この環境では図が無効になっています。');
+        content.innerHTML = forbiddenHtml('この環境では作図ボードを利用できません。');
         return;
       }
       const { renderDiagrams } = await import('./views/diagrams.ts');
@@ -1665,7 +1684,7 @@ async function route() {
       const disabledFeature = { gantt: 'chart', wiki: 'wiki', files: 'files', git: 'git' }[section];
       if (section === 'diagrams') {
         if (!diagramsEnabled) {
-          content.innerHTML = forbiddenHtml('この環境では図が無効になっています。');
+          content.innerHTML = forbiddenHtml('この環境では作図ボードを利用できません。');
           return;
         }
         const { renderDiagrams } = await import('./views/diagrams.ts');
@@ -1706,8 +1725,9 @@ async function route() {
     navigate('/');
   } catch (err) {
     if (seq !== navSeq) return;
-    toast((err as ApiError).message || 'ページの読み込みに失敗しました', 'error');
     const content = appEl.querySelector<HTMLElement>('#page-content') || appEl;
+    if (recoverRouteAsset(err, content)) return;
+    toast((err as ApiError).message || 'ページの読み込みに失敗しました', 'error');
     content.innerHTML = `<div class="card"><div class="empty-state">${esc((err as ApiError).message)}</div></div>`;
   }
 }

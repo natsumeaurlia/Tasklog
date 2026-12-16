@@ -1,12 +1,22 @@
 import * as v from 'valibot';
 import { anchorTargetSchema, containsBounds } from '../../spec/diagrams/anchor.ts';
 import { json } from '../http.ts';
-import { diagramAccess, diagramInfo, VISIBLE_SPACES } from './access.ts';
+import { DIAGRAM_ISSUE_SCOPE, diagramAccess, diagramInfo, spacePermission } from './access.ts';
 import { inputBody, nameField, numberParam, visibleDiagram, type DiagramContext } from './api.ts';
+import { revisionInput } from './bundle.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
-import { attachBlobs, editableDiagram, headConflict, requireRevision, restoreRevision, saveRevision, wholeAnchor } from './revisions.ts';
+import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
+import {
+  attachBlobs,
+  editableDiagram,
+  headConflict,
+  requireRevision,
+  restoreRevision,
+  saveRevision,
+  saveTarget,
+  wholeAnchor,
+} from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, manifestId, objectKey, readBlob, readManifest, sha256, storeBlob } from './storage.ts';
 
@@ -28,10 +38,11 @@ const saveSchema = v.strictObject({
 });
 export async function save(ctx: DiagramContext) {
   const { env, id, key, user } = ctx;
-  const d = await editableDiagram(env.DB, id, user.id);
-  const body = v.safeParse(saveSchema, await inputBody(ctx), { abortEarly: true });
+  const target = await saveTarget(env.DB, id, user.id, key);
+  const { body: input, files } = await revisionInput(ctx);
+  const body = v.safeParse(saveSchema, input, { abortEarly: true });
   if (!body.success) return invalid('保存する版の指定が正しくありません');
-  return json(await saveRevision(env.DB, env.STORAGE, d, user.id, key, body.output), 201);
+  return json(await saveRevision(env.DB, env.STORAGE, target, body.output, files), 201);
 }
 
 export async function restore(ctx: DiagramContext) {
@@ -78,7 +89,7 @@ export async function anchor(ctx: DiagramContext) {
   const stmt = env.DB.prepare(
     `INSERT INTO diagram_anchors(diagram_id,id,target_json,created_rev)
     SELECT id,?,?,? FROM diagrams WHERE id=? AND archived_at IS NULL
-      AND space_id IN (SELECT id FROM (${VISIBLE_SPACES}) WHERE role<>'viewer')
+      AND ${spacePermission('comment', 'diagrams.space_id')}
     ON CONFLICT(diagram_id,id) DO UPDATE SET target_json=excluded.target_json WHERE target_json=excluded.target_json`
   ).bind(anchor_id, normalized, rev, id, user.id);
   return json(await applyOnce(env.DB, token, [stmt], { anchor_id }), 201);
@@ -95,15 +106,15 @@ const moveSchema = v.strictObject({
 export async function reassignLink(ctx: DiagramContext) {
   const { env, id, user, key, params } = ctx;
   const d = await editableDiagram(env.DB, id, user.id);
-  if (d.project_id === null) return unavailable();
   const input = v.safeParse(moveSchema, await inputBody(ctx));
   if (!input.success) return invalid('変更前と変更後の位置、図の版を確認してください');
   const { from_anchor_id: from, anchor_id: to, rev, epoch } = input.output;
   const link = await env.DB.prepare(
     `SELECT l.issue_id,l.role FROM diagram_issue_links l JOIN issues i ON i.id=l.issue_id
-     WHERE l.diagram_id=? AND l.id=? AND i.project_id=?`
+     JOIN (${DIAGRAM_ISSUE_SCOPE}) scope ON scope.diagram_id=l.diagram_id AND scope.project_id=i.project_id
+     WHERE l.diagram_id=? AND l.id=? AND scope.role IN ('owner','editor')`
   )
-    .bind(id, params.link, d.project_id)
+    .bind(user.id, user.id, id, params.link)
     .first<{ issue_id: number; role: string }>();
   if (!link) return unavailable();
   const token = await receipt(user.id, 'diagram.reassign', key, [id, params.link, from, to, rev, epoch]);
@@ -123,13 +134,12 @@ export async function reassignLink(ctx: DiagramContext) {
   const move = env.DB.prepare(
     `UPDATE OR IGNORE diagram_issue_links SET anchor_id=?
      WHERE diagram_id=? AND id=? AND anchor_id=? AND issue_id=? AND role=?
-       AND EXISTS (SELECT 1 FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
-         JOIN issues i ON i.project_id=s.project_id
-         JOIN diagram_anchors a ON a.diagram_id=d.id AND a.id=? AND a.target_json=? AND a.created_rev<=d.head
-         WHERE d.id=? AND d.archived_at IS NULL AND d.head=? AND d.epoch=?
-           AND s.role IN ('owner','editor') AND s.project_id=? AND i.id=?)`
-  ).bind(to, id, params.link, from, link.issue_id, link.role, user.id, to, anchor.target_json, id, rev, epoch, d.project_id, link.issue_id);
-  return json(await applyOnce(env.DB, token, [move], result));
+       AND EXISTS (SELECT 1 FROM (${DIAGRAM_ISSUE_SCOPE}) scope JOIN issues i ON i.project_id=scope.project_id
+         JOIN diagram_anchors a ON a.diagram_id=scope.diagram_id AND a.id=? AND a.target_json=? AND a.created_rev<=scope.head
+         WHERE scope.diagram_id=? AND scope.head=? AND scope.epoch=?
+           AND scope.role IN ('owner','editor') AND i.id=?)`
+  ).bind(to, id, params.link, from, link.issue_id, link.role, user.id, user.id, to, anchor.target_json, id, rev, epoch, link.issue_id);
+  return json(await commitOnce(env.DB, token, [move], result));
 }
 
 export async function copy(ctx: DiagramContext) {
@@ -172,7 +182,7 @@ export async function copy(ctx: DiagramContext) {
       `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,created_by)
       SELECT id,1,?,?,?,?,?,'import',? FROM diagrams WHERE id=?`
     ).bind(key, token.hash, objectKey(newId, source), objectKey(newId, manifest), old.sha256, user.id, newId);
-    result = await applyOnce(
+    result = await commitOnce(
       env.DB,
       token,
       [create, saveCopy, attachBlobs(env.DB, newId, 1, key, token.hash, blobs), wholeAnchor(env.DB, newId, token.hash)],

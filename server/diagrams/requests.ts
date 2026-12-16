@@ -1,10 +1,10 @@
+import { isRequestId } from '../../spec/idempotency.ts';
 import { DiagramError, invalid, mismatchedRequest } from './errors.ts';
 import { sha256 } from './storage.ts';
 
 export function requestId(request: Request) {
   const key = request.headers.get('Idempotency-Key');
-  if (!key || !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(key))
-    return invalid('Idempotency-Key に UUID を指定してください');
+  if (!isRequestId(key)) return invalid('Idempotency-Key に UUID を指定してください');
   return key.toLowerCase();
 }
 
@@ -44,6 +44,17 @@ export async function applyOnce<T extends object>(
 ): Promise<T> {
   const prior = await priorResult<T>(db, token);
   if (prior) return prior;
+  return commitOnce(db, token, statements, result, options);
+}
+
+/** For operations which already checked priorResult before preparing data in R2. */
+export async function commitOnce<T extends object>(
+  db: D1Database,
+  token: Receipt,
+  statements: D1PreparedStatement[],
+  result: T,
+  options: { onlyAfterChange?: boolean; after?: D1PreparedStatement[]; current?: unknown } = {}
+): Promise<T> {
   const record = receiptStatement(db, token, result, options.onlyAfterChange);
   try {
     const batch = await db.batch([...statements, record, ...(options.after ?? [])]);

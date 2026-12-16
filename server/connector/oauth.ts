@@ -1,4 +1,5 @@
 import { hmacSha256Hex, randomHex, requestSession } from '../auth.ts';
+import { diagramsEnabled } from '../diagrams/access.ts';
 import { error, json, parseBody } from '../http.ts';
 import { visibleProjects } from '../projects.ts';
 import { clientRateKey, consumeRateLimit, rateLimitError } from '../rate-limit.ts';
@@ -7,12 +8,26 @@ import type { AuthUser } from '../types.ts';
 import { eventOrigins, type EventEnv as ConnectorEnv } from './webhook.ts';
 
 export const RESOURCE_PATH = '/api/connector/mcp';
-const SCOPES = ['tasks:read', 'tasks:write', 'content:read', 'content:write', 'items:delete', 'events:subscribe', 'offline_access'];
+const SCOPES = [
+  'tasks:read',
+  'tasks:write',
+  'content:read',
+  'content:write',
+  'diagrams:read',
+  'diagrams:write',
+  'items:delete',
+  'events:subscribe',
+  'offline_access',
+];
 const CODE_MS = 5 * 60_000;
 const ACCESS_SECONDS = 3600;
 const REFRESH_MS = 90 * 86400_000;
 const utf8 = new TextEncoder();
-const scopesFor = (env: ConnectorEnv) => (eventOrigins(env).length ? SCOPES : SCOPES.filter((s) => s !== 'events:subscribe'));
+const scopesFor = (env: ConnectorEnv) =>
+  SCOPES.filter((scope) => {
+    if (scope === 'events:subscribe') return eventOrigins(env).length > 0;
+    return !scope.startsWith('diagrams:') || diagramsEnabled(env);
+  });
 export const configured = (env: ConnectorEnv) => (env.MCP_CONNECTOR_SECRET?.length ?? 0) >= 32;
 export const unavailable = () => error('このスペースでは AI 連携の設定が完了していません。', 503, 'CONNECTOR_DISABLED');
 const invalid = (code = 'invalid_request') => json({ error: code }, 400);
@@ -165,6 +180,10 @@ export async function grantAccess(env: ConnectorEnv, request: Request, user: Aut
   if (canWrite) allowed.add('tasks:write');
   if (canReadContent) allowed.add('content:read');
   if (canWriteContent) allowed.add('content:write');
+  if (client.scope.includes('diagrams:read') && body.diagrams === true) {
+    allowed.add('diagrams:read');
+    if (body.diagramsWrite === true) allowed.add('diagrams:write');
+  }
   if ((canWrite || canWriteContent) && body.delete === true) allowed.add('items:delete');
   if (body.events === true) allowed.add('events:subscribe');
   const scope = client.scope.filter((s) => allowed.has(s)).join(' ');
@@ -276,7 +295,7 @@ export async function connection(env: ConnectorEnv, request: Request): Promise<C
   const { grant_id, scope, project_ids, client_name, ...user } = row;
   return {
     id: grant_id,
-    scope: scope.split(' '),
+    scope: scope.split(' ').filter((s) => !s.startsWith('diagrams:') || diagramsEnabled(env)),
     user: { ...user, connector: { grantId: grant_id, name: client_name } },
     projects: await availableProjects(env.DB, user, project_ids),
     resource,

@@ -127,7 +127,11 @@ export function httpTransport(connection: Connection, options?: { sameOriginOnly
     const query = new URLSearchParams(request.query).toString();
     const init: RequestInit = { method: request.method, headers: { Accept: 'application/json' }, signal: request.signal };
     if (request.body) {
-      init.headers = { Accept: 'application/json', 'Content-Type': 'application/json' };
+      init.headers = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        ...(request.idempotencyKey ? { 'Idempotency-Key': request.idempotencyKey } : {}),
+      };
       init.body = JSON.stringify(request.body);
     }
     const response = await fetchFrom(connection, query ? `${request.path}?${query}` : request.path, init, options);

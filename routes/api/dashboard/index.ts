@@ -1,4 +1,5 @@
 import { defineHandler } from 'void';
+import { ASSIGNED_TO_USER, FROM_ISSUES, FROM_PROJECTS, assignmentCandidates, selectIssueRows } from '#server/issue-selection.ts';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { requireAuth } from '#server/auth.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
@@ -6,7 +7,7 @@ import { apiContext } from '#server/context.ts';
 import { buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
 import { json, safeJsonParse } from '#server/http.ts';
-import { visibleInternalSql, visibleProjects } from '#server/projects.ts';
+import { visibleInternalSql, visibleJoinedProject, visibleProjects } from '#server/projects.ts';
 import { dueTimeOrderSql } from '#server/time-of-day.ts';
 import type { IssueRow, ProjectRow } from '#server/types.ts';
 
@@ -55,7 +56,12 @@ export const GET = defineHandler(async (c) => {
   const todayStr = new Date().toISOString().slice(0, 10);
   const plus4Str = addDaysYmd(todayStr, 4);
   const visibleIssue = visibleProjects(user, 'i.project_id');
-  const visibleAct = visibleProjects(user, 'a.project_id');
+  // Admins can usually fill the feed from recent activities. Members may have
+  // no recent entries, so keep the project index usable for those viewers.
+  const visibleAct =
+    user.role === 'admin' && !user.link
+      ? { sql: 'EXISTS (SELECT 1 FROM projects p WHERE p.id=a.project_id AND p.importing=0)', params: [] }
+      : visibleProjects(user, 'a.project_id');
   const actTypeClause = buildActivityTypeClause(activityFilter);
 
   const dueAggSelect = `COUNT(*) as c,
@@ -78,14 +84,16 @@ export const GET = defineHandler(async (c) => {
            ORDER BY pm.pinned DESC, p.created_at ASC`
   ).bind(user.id);
 
-  const assignedPredicate =
-    "(i.assignee_id = ? OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id = ?))";
-
-  const assignedStmt = env.DB.prepare(
-    `SELECT ${myFilter === 'assigned' ? dueAggSelect : 'COUNT(*) as c'}
-       FROM issues i LEFT JOIN statuses st ON st.id = i.status_id
-       WHERE COALESCE(st.is_closed, 0) = 0 AND ${visibleIssue.sql} AND ${assignedPredicate}`
-  ).bind(...(myFilter === 'assigned' ? dueAggParams : []), ...visibleIssue.params, user.id, user.id);
+  const candidates = assignmentCandidates(user);
+  const joined = visibleJoinedProject(user);
+  const assigned = selectIssueRows({
+    select: (ids) => `SELECT ${myFilter === 'assigned' ? dueAggSelect : 'COUNT(*) as c'}
+       ${ids ? FROM_ISSUES : FROM_PROJECTS} LEFT JOIN statuses st ON st.id = i.status_id
+       WHERE COALESCE(st.is_closed, 0) = 0 AND ${joined.sql} AND ${ASSIGNED_TO_USER} ${ids}`,
+    params: [...(myFilter === 'assigned' ? dueAggParams : []), ...joined.params, user.id, user.id],
+    candidates,
+  });
+  const assignedStmt = env.DB.prepare(assigned.sql).bind(...assigned.params);
 
   const reviewingStmt = env.DB.prepare(
     `SELECT ${myFilter === 'reviewing' ? dueAggSelect : 'COUNT(*) as c'}
@@ -117,27 +125,27 @@ export const GET = defineHandler(async (c) => {
        WHERE w.user_id = ? AND COALESCE(st.is_closed, 0) = 0 AND ${visibleIssue.sql}`
   ).bind(...(myFilter === 'watching' ? dueAggParams : []), user.id, ...visibleIssue.params);
 
-  const issueWhere = [`COALESCE(st.is_closed, 0) = 0`, visibleIssue.sql];
+  const issueWhere = [`COALESCE(st.is_closed, 0) = 0`, joined.sql];
   const issueParams: (string | number)[] = [];
   let myFrom = 'FROM issues i';
   if (myFilter === 'assigned') {
-    issueWhere.push(assignedPredicate);
-    issueParams.push(...visibleIssue.params, user.id, user.id);
+    issueWhere.push(ASSIGNED_TO_USER);
+    issueParams.push(...joined.params, user.id, user.id);
   } else if (myFilter === 'reviewing') {
     myFrom = 'FROM issue_assignees ia JOIN issues i ON i.id = ia.issue_id';
     issueWhere.unshift("ia.user_id = ? AND ia.role = 'reviewer'");
-    issueParams.push(user.id, ...visibleIssue.params);
+    issueParams.push(user.id, ...joined.params);
   } else if (myFilter === 'ball_holder') {
     myFrom = 'FROM issue_ball_holders ib JOIN issues i ON i.id = ib.issue_id';
     issueWhere.unshift('ib.user_id = ?');
-    issueParams.push(user.id, ...visibleIssue.params);
+    issueParams.push(user.id, ...joined.params);
   } else if (myFilter === 'created') {
     issueWhere.push('i.created_by = ?');
-    issueParams.push(...visibleIssue.params, user.id);
+    issueParams.push(...joined.params, user.id);
   } else {
     myFrom = 'FROM issue_watchers w JOIN issues i ON i.id = w.issue_id';
     issueWhere.unshift('w.user_id = ?');
-    issueParams.push(user.id, ...visibleIssue.params);
+    issueParams.push(user.id, ...joined.params);
   }
 
   if (dueFilter === 'today') {
@@ -151,20 +159,23 @@ export const GET = defineHandler(async (c) => {
     issueParams.push(todayStr);
   }
 
-  const myIssuesStmt = env.DB.prepare(
-    `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time, i.due_time, i.assignee_id, i.category_id,
+  const mine = selectIssueRows({
+    select: (ids) => `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time,
+              i.due_time, i.assignee_id, i.category_id,
               ${CATEGORIES_JSON_COLUMN},
               p.project_key, p.name as project_name,
               st.id as status_id, st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color
-       ${myFrom}
-       JOIN projects p ON p.id = i.project_id
+       ${myFilter === 'assigned' && !ids ? FROM_PROJECTS : myFrom + ' JOIN projects p ON p.id=i.project_id'}
        LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
-       WHERE ${issueWhere.join(' AND ')}
-       ORDER BY CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC
-       LIMIT 50`
-  ).bind(...issueParams);
+       WHERE ${issueWhere.join(' AND ')} ${ids}
+       ORDER BY CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC`,
+    params: issueParams,
+    candidates: myFilter === 'assigned' ? candidates : undefined,
+    limit: 50,
+  });
+  const myIssuesStmt = env.DB.prepare(mine.sql).bind(...mine.params);
 
   const visibleInternalAct = visibleInternalSql(
     user,
@@ -178,7 +189,7 @@ export const GET = defineHandler(async (c) => {
   const internalActWhere = user.role === 'admin' ? '' : `AND ${visibleInternalAct.sql}`;
 
   const activitiesStmt = env.DB.prepare(
-    `WITH page AS (
+    `WITH page AS MATERIALIZED (
        SELECT a.*
          FROM activities a
          ${internalActJoin}

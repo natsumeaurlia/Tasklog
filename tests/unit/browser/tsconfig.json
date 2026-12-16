@@ -3,5 +3,5 @@
   "compilerOptions": {
     "types": ["vite/client", "node", "bun"]
   },
-  "include": ["."]
+  "include": [".", "../../../src/**/*.d.ts"]
 }

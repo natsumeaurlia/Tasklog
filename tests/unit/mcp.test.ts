@@ -140,6 +140,37 @@ describe('MCP server', () => {
     assert.equal(listTools({ toolsets: [] }).length, listTools().length);
   });
 
+  it('publishes template and diagram tools and propagates write retry keys without exposing writes in read-only mode', async () => {
+    const options = { toolsets: ['diagram'] };
+    const available = listTools(options).map((t) => t.name);
+    assert.ok(available.includes('tasklog_create_diagram') && available.includes('tasklog_update_diagram'));
+    const read = listTools({ ...options, readOnly: true });
+    assert.ok(read.some((t) => t.name === 'tasklog_get_diagram_content'));
+    assert.ok(read.some((t) => t.name === 'tasklog_list_diagram_templates'));
+    assert.ok(read.every((t) => t.annotations.readOnlyHint));
+    const sent: ApiRequest[] = [];
+    const answer = createMcpServer({
+      ...options,
+      version: 'test',
+      transport: async (req) => {
+        sent.push(req);
+        return { status: 201, data: { id: 'd_test' } };
+      },
+    });
+    const create = (args: Record<string, unknown>) =>
+      answer({ jsonrpc: '2.0', method: 'tools/call', id: 1, params: { name: 'tasklog_create_diagram', arguments: args } });
+    const key = crypto.randomUUID();
+    const item = { title: '年度目標', project_id: 1, template_id: 'okr', values: { t1: '今年の目標' } };
+    await create({ ...item, request_id: key });
+    await create(item);
+    await create({ ...item, request_id: 'bad-key' });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].idempotencyKey, key);
+    assert.deepEqual(sent[0].body, item);
+    assert.equal(sent[0].path, '/api/diagrams/compose');
+    assert.match(sent[1].idempotencyKey!, /^[a-f0-9-]{36}$/);
+  });
+
   it('refuses a tool that is outside the options, as if it did not exist', async () => {
     const { answer, requests } = connect({ readOnly: true });
     const refused = await answer({

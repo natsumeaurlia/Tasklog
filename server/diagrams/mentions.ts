@@ -1,6 +1,6 @@
 import { diagramRefs } from '../../spec/diagrams/markdown.ts';
 import type { Env } from '../types.ts';
-import { diagramAccess, diagramsEnabled } from './access.ts';
+import { diagramsEnabled, VISIBLE_SPACES } from './access.ts';
 
 type MentionSource = 'issue' | 'comment' | 'wiki' | 'document';
 const SOURCE: Record<MentionSource, { table: string; column: string }> = {
@@ -15,51 +15,40 @@ export async function refreshDiagramMentions(env: Env, source: MentionSource, id
   if (!diagramsEnabled(env) || !Number.isSafeInteger(id) || id <= 0) return;
   try {
     const { table, column } = SOURCE[source];
-    const row = await env.DB.prepare(`SELECT COALESCE(${column}, '') AS body FROM ${table} WHERE id=?`).bind(id).first<{ body: string }>();
-    if (!row) return;
-    const previous = await env.DB.prepare('SELECT body_hash FROM diagram_mentions WHERE source_type=? AND source_id=? LIMIT 1')
-      .bind(source, id)
-      .first<{ body_hash: string }>();
-    if (!previous && !row.body.includes('/diagrams/')) return;
+    const row = await env.DB.prepare(
+      `SELECT COALESCE(${column}, '') AS body,
+       (SELECT body_hash FROM diagram_mentions WHERE source_type=? AND source_id=? LIMIT 1) AS previous
+       FROM ${table} WHERE id=?`
+    )
+      .bind(source, id, id)
+      .first<{ body: string; previous: string | null }>();
+    if (!row || (!row.previous && !row.body.includes('/diagrams/'))) return;
     const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(row.body))), (byte) =>
       byte.toString(16).padStart(2, '0')
     ).join('');
-    if (digest === previous?.body_hash) return;
+    if (digest === row.previous) return;
     const condition = `EXISTS (SELECT 1 FROM ${table} WHERE id=? AND COALESCE(${column}, '')=?)`;
     const stmts = [
       env.DB.prepare(`DELETE FROM diagram_mentions WHERE source_type=? AND source_id=? AND ${condition}`).bind(source, id, id, row.body),
     ];
-    const seen = new Map<string, boolean>();
-    for (const [i, ref] of diagramRefs(row.body, origin).slice(0, 80).entries()) {
-      if (!seen.has(ref.id)) seen.set(ref.id, !!(await diagramAccess(env.DB, ref.id, actor)));
-      if (!seen.get(ref.id)) continue;
+    const refs = diagramRefs(row.body, origin).slice(0, 80);
+    if (refs.length) {
+      // The JSON array index preserves the original occurrence, including gaps
+      // for references the author cannot see. Check access in the write itself.
       stmts.push(
         env.DB.prepare(
           `INSERT OR IGNORE INTO diagram_mentions
-          (source_type,source_id,occurrence,body_hash,diagram_id,anchor_id,pinned_rev,embedded)
-        SELECT ?,?,?,?,?,?,?,? WHERE ${condition}
-          AND EXISTS(SELECT 1 FROM diagrams WHERE id=? AND archived_at IS NULL)
-          AND (? IS NULL OR EXISTS(SELECT 1 FROM diagram_anchors WHERE diagram_id=? AND id=?))
-          AND (? IS NULL OR EXISTS(SELECT 1 FROM diagram_revisions WHERE diagram_id=? AND rev=?))`
-        ).bind(
-          source,
-          id,
-          i,
-          digest,
-          ref.id,
-          ref.anchor_id ?? null,
-          ref.rev ?? null,
-          ref.view === 'embed' ? 1 : 0,
-          id,
-          row.body,
-          ref.id,
-          ref.anchor_id ?? null,
-          ref.id,
-          ref.anchor_id ?? null,
-          ref.rev ?? null,
-          ref.id,
-          ref.rev ?? null
-        )
+             (source_type,source_id,occurrence,body_hash,diagram_id,anchor_id,pinned_rev,embedded)
+           SELECT ?,?,j.key,?,d.id,a.id,r.rev,json_extract(j.value,'$.view')='embed'
+           FROM json_each(?) j
+           JOIN diagrams d ON d.id=json_extract(j.value,'$.id') AND d.archived_at IS NULL
+           JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
+           LEFT JOIN diagram_anchors a ON a.diagram_id=d.id AND a.id=json_extract(j.value,'$.anchor_id')
+           LEFT JOIN diagram_revisions r ON r.diagram_id=d.id AND r.rev=json_extract(j.value,'$.rev')
+           WHERE ${condition}
+             AND (json_extract(j.value,'$.anchor_id') IS NULL OR a.id IS NOT NULL)
+             AND (json_extract(j.value,'$.rev') IS NULL OR r.rev IS NOT NULL)`
+        ).bind(source, id, digest, JSON.stringify(refs), actor, id, row.body)
       );
     }
     await env.DB.batch(stmts);

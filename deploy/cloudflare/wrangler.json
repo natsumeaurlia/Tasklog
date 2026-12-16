@@ -21,7 +21,7 @@
   ],
   "r2_buckets": [{ "binding": "STORAGE", "bucket_name": "tasklog-web-storage" }],
   "ai": { "binding": "AI" },
-  "vars": { "WORKERS_AI_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast" },
+  "vars": { "WORKERS_AI_MODEL": "@cf/google/gemma-4-26b-a4b-it" },
   "version_metadata": { "binding": "TASKLOG_VERSION_METADATA" },
   "secrets": { "required": ["SETUP_TOKEN"] }
 }

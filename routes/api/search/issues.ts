@@ -1,4 +1,12 @@
 import { defineHandler } from 'void';
+import {
+  ASSIGNED_ISSUE_IDS,
+  FROM_ISSUES,
+  FROM_PROJECTS,
+  PROJECT_PEOPLE,
+  selectIssueRows,
+  type IssueQuery,
+} from '#server/issue-selection.ts';
 import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
@@ -7,7 +15,7 @@ import { apiContext } from '#server/context.ts';
 import { csvEscape, error, json } from '#server/http.ts';
 import { PRIORITY_MAP, RESOLUTION_MAP } from '#server/issues.ts';
 import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled } from '#server/jp-search.ts';
-import { visibleInternalSql, visibleProjects } from '#server/projects.ts';
+import { visibleInternalSql, visibleJoinedProject } from '#server/projects.ts';
 import type { AuthUser, IssueRow } from '#server/types.ts';
 
 type SqlValue = string | number;
@@ -130,7 +138,7 @@ const SORTS: Record<string, { expr: string; nullable: boolean }[]> = {
   actualHours: [{ expr: 'i.actual_hours', nullable: true }],
   updated: [{ expr: 'i.updated_at', nullable: false }],
   createdUser: [{ expr: 'cu.name', nullable: true }],
-  attachment: [{ expr: 'COALESCE(att.attachment_count, 0)', nullable: false }],
+  attachment: [{ expr: '(SELECT COUNT(*) FROM attachments a WHERE a.issue_id = i.id)', nullable: false }],
 };
 
 const COUNT_MAX = 100;
@@ -185,6 +193,8 @@ interface SearchFilter {
   where: string;
   params: SqlValue[];
   hasStatusFilter: boolean;
+  projectFirst: boolean;
+  candidates?: IssueQuery;
   needsSearchIndex: boolean;
 }
 
@@ -210,7 +220,7 @@ function parseDate(raw: string): string | null {
 
 /** Reads the search conditions of `sp` and narrows them to the projects `user` may see. */
 function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFilter> {
-  const visible = visibleProjects(user, 'i.project_id');
+  const visible = visibleJoinedProject(user);
   const where = ['p.archived = 0', visible.sql];
   const params: SqlValue[] = [...visible.params];
 
@@ -228,6 +238,10 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (ids.length) params.push(...Array<string>(isCategory ? 2 : 1).fill(JSON.stringify(ids.map(Number))));
   }
 
+  const projectFirst =
+    (user.role !== 'admin' || !!user.link || sp.has('projectId')) &&
+    (sp.has('assigneeId') || sp.has('reviewerId') || sp.has('ballHolderId'));
+  let candidates: SearchFilter['candidates'];
   const assigneeValues = sp.getAll('assigneeId');
   if (assigneeValues.length > 0) {
     const ids = assigneeValues.filter((v) => v !== NONE);
@@ -237,9 +251,8 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     const terms: string[] = [];
     if (ids.length) {
       const jsonIds = JSON.stringify(ids.map(Number));
-      terms.push(
-        `i.assignee_id ${IN_JSON_LIST} OR EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id ${IN_JSON_LIST})`
-      );
+      terms.push(PROJECT_PEOPLE.assignee);
+      if (ids.length === assigneeValues.length) candidates = { sql: ASSIGNED_ISSUE_IDS, params: [jsonIds, jsonIds] };
       params.push(jsonIds, jsonIds);
     }
     if (ids.length < assigneeValues.length) {
@@ -255,10 +268,10 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     if (reviewerValues.some((v) => !/^\d+$/.test(v))) {
       return { value: null, problem: 'reviewerId には数値を指定してください' };
     }
-    where.push(
-      `EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.role = 'reviewer' AND ia.user_id ${IN_JSON_LIST})`
-    );
-    params.push(JSON.stringify(reviewerValues.map(Number)));
+    const jsonIds = JSON.stringify(reviewerValues.map(Number));
+    where.push(PROJECT_PEOPLE.reviewer);
+    candidates ??= { sql: `SELECT issue_id FROM issue_assignees WHERE role = 'reviewer' AND user_id ${IN_JSON_LIST}`, params: [jsonIds] };
+    params.push(jsonIds);
   }
 
   const ballValues = sp.getAll('ballHolderId');
@@ -269,8 +282,11 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     }
     const terms: string[] = [];
     if (ids.length) {
-      terms.push(`EXISTS (SELECT 1 FROM issue_ball_holders ib WHERE ib.issue_id = i.id AND ib.user_id ${IN_JSON_LIST})`);
-      params.push(JSON.stringify(ids.map(Number)));
+      const jsonIds = JSON.stringify(ids.map(Number));
+      terms.push(PROJECT_PEOPLE.ballHolder);
+      if (ids.length === ballValues.length)
+        candidates ??= { sql: `SELECT issue_id FROM issue_ball_holders WHERE user_id ${IN_JSON_LIST}`, params: [jsonIds] };
+      params.push(jsonIds);
     }
     if (ids.length < ballValues.length) {
       terms.push('NOT EXISTS (SELECT 1 FROM issue_ball_holders ib WHERE ib.issue_id = i.id AND ib.user_id IS NOT NULL)');
@@ -346,7 +362,11 @@ function parseFilter(sp: URLSearchParams, user: AuthUser): ParseResult<SearchFil
     }
   }
 
-  return { value: { where: where.join(' AND '), params, hasStatusFilter: statuses.length > 0, needsSearchIndex }, problem: null };
+  if (user.link || sp.has('projectId') || needsSearchIndex) candidates = undefined;
+  return {
+    value: { where: where.join(' AND '), params, projectFirst, candidates, hasStatusFilter: statuses.length > 0, needsSearchIndex },
+    problem: null,
+  };
 }
 
 function parseOrder(sp: URLSearchParams): ParseResult<SearchOrder> {
@@ -371,8 +391,6 @@ const SORT_JOINS: Record<string, string> = {
   category: 'LEFT JOIN categories c ON c.id = i.category_id',
   milestone: 'LEFT JOIN milestones m ON m.id = i.milestone_id',
   createdUser: 'LEFT JOIN users cu ON cu.id = i.created_by',
-  attachment:
-    'LEFT JOIN (SELECT issue_id, COUNT(*) AS attachment_count FROM attachments WHERE issue_id IS NOT NULL GROUP BY issue_id) att ON att.issue_id = i.id',
 };
 
 function pageSortJoins(filter: SearchFilter, sort: string): string {
@@ -394,15 +412,9 @@ async function csvResponse(
   order: SearchOrder,
   withComments: boolean
 ): Promise<Response> {
-  const attSortJoin =
-    order.sort === 'attachment'
-      ? 'LEFT JOIN (SELECT issue_id, COUNT(*) AS attachment_count FROM attachments WHERE issue_id IS NOT NULL GROUP BY issue_id) att ON att.issue_id = i.id'
-      : '';
   const stmts: D1PreparedStatement[] = [
     db
-      .prepare(
-        `SELECT ${HIT_BASE_COLUMNS}, i.description ${FROM} ${DETAIL_JOINS} ${attSortJoin} WHERE ${filter.where} ORDER BY ${order.orderBy}`
-      )
+      .prepare(`SELECT ${HIT_BASE_COLUMNS}, i.description ${FROM} ${DETAIL_JOINS} WHERE ${filter.where} ORDER BY ${order.orderBy}`)
       .bind(...filter.params),
   ];
   if (withComments) {
@@ -498,6 +510,23 @@ async function csvResponse(
   });
 }
 
+function issueSelection(filter: SearchFilter, page?: SearchOrder) {
+  const { candidates, where, params, projectFirst } = filter;
+  const fields = page ? 'i.id' : 'COUNT(*) AS total';
+  const joins = pageSortJoins(filter, page?.sort ?? '');
+  const byProject = projectFirst || (!page && !!candidates) || (page?.sort === 'attachment' && !params.length);
+  return selectIssueRows({
+    select: (ids) => {
+      const from = byProject && !ids ? FROM_PROJECTS : FROM_ISSUES;
+      return `SELECT ${fields} ${from} ${joins} WHERE ${where} ${ids} ${page ? 'ORDER BY ' + page.orderBy : ''}`;
+    },
+    params,
+    candidates,
+    limit: page?.count,
+    offset: page?.offset,
+  });
+}
+
 /**
  * Cross-project issue search over the projects the caller belongs to (every project for a space admin).
  * The conditions are repeatable query parameters; `format=csv` answers every match as CSV instead of one page.
@@ -512,32 +541,24 @@ export const GET = defineHandler(async (c) => {
   if (filter.problem !== null) return error(filter.problem, 400, 'INVALID_PARAMETER');
   const order = parseOrder(sp);
   if (order.problem !== null) return error(order.problem, 400, 'INVALID_PARAMETER');
-  const { where, params, hasStatusFilter, needsSearchIndex } = filter.value;
-  if (needsSearchIndex) await ensureSearchIndexBackfilled(env.DB);
+  if (filter.value.needsSearchIndex) await ensureSearchIndexBackfilled(env.DB);
 
   if (sp.get('format') === 'csv') return csvResponse(env.DB, user, filter.value, order.value, sp.get('comments') === 'true');
 
-  const countFrom = hasStatusFilter ? FROM : 'FROM issues i JOIN projects p ON p.id = i.project_id';
-  const extraPageJoins = pageSortJoins(filter.value, order.value.sort);
+  const count = issueSelection(filter.value);
+  const page = issueSelection(filter.value, order.value);
   const [totalRes, issuesRes] = await env.DB.batch([
-    env.DB.prepare(`SELECT COUNT(*) AS total ${countFrom} WHERE ${where}`).bind(...params),
+    env.DB.prepare(count.sql).bind(...count.params),
     env.DB.prepare(
-      `WITH page AS (
-         SELECT i.id
-           FROM issues i
-           JOIN projects p ON p.id = i.project_id
-           ${extraPageJoins}
-           WHERE ${where}
-           ORDER BY ${order.value.orderBy}
-           LIMIT ? OFFSET ?
-       )
+      `WITH page AS MATERIALIZED (${page.sql})
        SELECT ${HIT_BASE_COLUMNS},
               COALESCE(chc.child_count, 0) AS child_count,
               COALESCE(chc.child_closed_count, 0) AS child_closed_count,
               COALESCE(att.attachment_count, 0) AS attachment_count,
               ${CHECKLIST_COUNT_COLUMNS}
          FROM page
-         JOIN issues i ON i.id = page.id
+         -- Keep the limited page first, even when the outer ORDER BY matches a global issues index.
+         CROSS JOIN issues i ON i.id = page.id
          JOIN projects p ON p.id = i.project_id
          LEFT JOIN statuses st ON st.id = i.status_id
          ${DETAIL_JOINS}
@@ -545,7 +566,7 @@ export const GET = defineHandler(async (c) => {
          ${ATTACHMENT_COUNTS_JOIN}
          ${CHECKLIST_COUNTS_JOIN}
          ORDER BY ${order.value.orderBy}`
-    ).bind(...params, order.value.count, order.value.offset),
+    ).bind(...page.params),
   ]);
 
   const totalRow = totalRes.results[0] as { total: number } | undefined;

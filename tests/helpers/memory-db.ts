@@ -65,7 +65,9 @@ export function createMemoryBucket() {
   return {
     objects,
     async put(key: string, value: ArrayBuffer | ArrayBufferView | string) {
-      objects.set(key, toBytes(value).slice());
+      const bytes = toBytes(value).slice();
+      objects.set(key, bytes);
+      return meta(key, bytes.byteLength);
     },
     async head(key: string) {
       const data = objects.get(key);

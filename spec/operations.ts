@@ -162,8 +162,13 @@ const section = (id: string, title: string, description: string, ops: SectionOp[
 const DIAGRAM = '/api/diagrams/{diagram}';
 const DIAGRAM_PARAMS: Fields = { diagram: reqStr('図のID') };
 
+const diagramPage = obj(
+  '独自ページ {name, elements}。例 {"name":"開始","elements":[{"id":"e_start","kind":"rect","box":[0,0,160,64],"text":"開始"}]}。画像は追加できません'
+);
+const templateValues = obj('テンプレートの fields のキーを指定して文字を差し替える。例 {"t1":"今月の目標"}');
+
 const SECTIONS = [
-  section('diagram', '図', '閲覧権限のある図を一覧・詳細・履歴から確認する。', [
+  section('diagram', '作図・テンプレート', '図の閲覧、テンプレート検索、作成と編集。作成・更新時は Idempotency-Key に UUID を指定する。', [
     get('diagram.updates', '/api/diagrams/updates', '購読中の図の未読更新を確認する', { access: 'session' }),
     put('diagram.subscription', DIAGRAM + '/subscription', '図の更新購読を設定する', {
       access: 'session',
@@ -206,11 +211,13 @@ const SECTIONS = [
       cli: 'diagram project-list',
       tool: 'tasklog_project_diagrams',
     }),
-    patch('diagram.configure', DIAGRAM, '図の名前・アーカイブ・編集モードを更新する', {
+    patch('diagram.configure', DIAGRAM, '図の名前・アーカイブ・編集モード・投票設定を更新する', {
       params: DIAGRAM_PARAMS,
       body: {
         title: str('名前'),
         archived: bool('アーカイブ'),
+        voting_enabled: bool('共有図で投票を使う（管理者のみ、初期値はオフ）'),
+        expected_updated_at: str('設定を開いたときの図の更新時刻'),
         write_mode: str('保存方式'),
         base_rev: int('保存済みの最新版'),
         epoch: int('編集世代'),
@@ -222,6 +229,8 @@ const SECTIONS = [
       query: { purpose: reqStr('source、preview、asset、manifest'), sha256: reqStr('64桁のSHA-256') },
     }),
     post('diagram.save', DIAGRAM + '/revisions', '図の版を確定する', {
+      description:
+        'アップロード済みのIDをJSONで指定する。合計4 MiB以下なら、同じJSONをmetadataに、原本・表示情報・プレビューを各IDのフィールドに入れたmultipart/form-dataでも保存できる。画像素材は先にアップロードする。',
       params: DIAGRAM_PARAMS,
       body: {
         base_rev: reqInt('編集を始めた版'),
@@ -255,6 +264,13 @@ const SECTIONS = [
     }),
     get('diagram.backlinks', DIAGRAM + '/backlinks', '図の参照元を一覧する', { params: DIAGRAM_PARAMS }),
     get('diagram.issueRefs', ISS + '/diagrams', '課題本文とコメントの図参照、明示リンクを取得する', { params: IS }),
+    get('diagram.linkCandidates', DIAGRAM + '/links', '図に紐付けられる課題を検索する', {
+      description:
+        '編集者向け。プロジェクトの図は同じプロジェクトに限定し、個人図とチームの図は自分が編集できるプロジェクトを対象にします。1回に8件まで返します。',
+      params: DIAGRAM_PARAMS,
+      query: { q: str('課題キーまたは件名の一部。省略時は更新順'), offset: int('続きの next_offset') },
+      list: ls('items', 'issue_key', 'summary', 'project_name', 'status_name'),
+    }),
     post('diagram.link', DIAGRAM + '/links', '図と既存の課題を関連付ける', {
       params: DIAGRAM_PARAMS,
       body: { anchor_id: reqStr('対象ID'), issue_id: reqInt('課題ID'), role: reqStr('関連の種類') },
@@ -271,11 +287,11 @@ const SECTIONS = [
     del('diagram.unlink', DIAGRAM + '/links/{link}', '図と課題の関連付けを解除する', {
       params: { ...DIAGRAM_PARAMS, link: reqStr('関連ID') },
     }),
-    get('diagram.votes', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版・アンカーの票数を取得する', {
+    get('diagram.votes', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '投票が有効な共有図の指定版・アンカーの票数を取得する', {
       access: 'session',
       params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
     }),
-    put('diagram.vote', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '共有図の指定版で自分の投票を設定する', {
+    put('diagram.vote', DIAGRAM + '/revisions/{rev}/votes/{anchor}', '投票が有効な共有図の指定版で自分の投票を設定する', {
       access: 'session',
       params: { ...DIAGRAM_PARAMS, rev: reqInt('版番号'), anchor: reqStr('図の対象ID') },
       body: { voted: bool('投票する。false は取消', { required: true }) },
@@ -307,9 +323,16 @@ const SECTIONS = [
       description: '管理者が外部編集を許可した環境で、原本の取得権・編集権を持つ利用者だけが開ける専用画面。',
     }),
     get('diagram.room', DIAGRAM + '/room', '図の共同編集室へ WebSocket 接続する', { access: 'session', params: DIAGRAM_PARAMS }),
-    post('diagram.roomPreview', DIAGRAM + '/preview', '共同編集の確定版のプレビューを登録する', {
+    post('diagram.roomPreview', DIAGRAM + '/preview', '確定版のプレビューを登録する', {
+      description:
+        'アップロード済みのIDをJSONで指定する。合計4 MiB以下なら、同じJSONをmetadataに、表示情報とプレビューを各IDのフィールドに入れたmultipart/form-dataでも登録できる。',
       params: DIAGRAM_PARAMS,
-      body: { rev: reqInt('版'), through_seq: reqInt('確定更新番号'), manifest_blob: reqStr('表示情報ID') },
+      body: {
+        rev: reqInt('版'),
+        through_seq: reqInt('共同編集の確定更新番号。単独編集は null', { nullable: true }),
+        source_sha256: str('原本のハッシュ。単独編集では必須'),
+        manifest_blob: reqStr('表示情報ID'),
+      },
     }),
     get('diagram.crops', DIAGRAM + '/public-crops', '明示的に公開した図の切り抜きを確認する', {
       params: DIAGRAM_PARAMS,
@@ -348,12 +371,80 @@ const SECTIONS = [
         issue: obj('課題の内容。親課題は同じプロジェクトの parent_issue_key または parent_issue_id で指定'),
       },
     }),
+    get('diagram.templates', '/api/diagrams/templates', '作図テンプレートを用途やキーワードで検索する。プレミアムも全て利用可能', {
+      cli: 'diagram templates',
+      tool: 'tasklog_list_diagram_templates',
+      query: {
+        q: str('用途、名前、略称'),
+        category: str('categories のいずれか'),
+        premium: bool('プレミアムだけを検索'),
+        offset: int('先頭は 0。続きは next_offset'),
+        limit: int('件数上限。既定 30、最大 100'),
+      },
+      list: ls('items', 'id', 'name', 'category', 'premium', 'description'),
+    }),
+    get(
+      'diagram.template',
+      '/api/diagrams/templates/{template}',
+      'テンプレートの記入欄と初期値を確認する。fields の key を作成時の values に使う',
+      {
+        cli: 'diagram template',
+        tool: 'tasklog_get_diagram_template',
+        params: { template: reqStr('テンプレートID。例 okr、flow、kpt') },
+      }
+    ),
+    post('diagram.compose', '/api/diagrams/compose', 'テンプレートまたは独自ページから編集可能な図を作成する。保存先を1つ指定する', {
+      cli: 'diagram create',
+      tool: 'tasklog_create_diagram',
+      idempotencyKey: true,
+      body: {
+        title: reqStr('図の名前'),
+        project_id: int('保存先のプロジェクトID'),
+        space_id: str('保存先の共有スペースID'),
+        personal: bool('個人の図として保存'),
+        template_id: str('検索で取得したテンプレートID。page といずれか一方'),
+        values: templateValues,
+        page: diagramPage,
+      },
+    }),
+    get('diagram.content', DIAGRAM + '/content', '編集権限のある図のページ・図形・文字と更新用の版情報を読む。共同編集では確定版のみ', {
+      cli: 'diagram content',
+      tool: 'tasklog_get_diagram_content',
+      params: DIAGRAM_PARAMS,
+      query: {
+        page_id: str('対象ページID。省略時は先頭'),
+        offset: int('図形の開始位置。続きは next_offset'),
+        limit: int('件数上限。既定 30、最大 100'),
+      },
+    }),
+    post(
+      'diagram.update',
+      DIAGRAM + '/content',
+      '単独編集の図の名前・文字を変更、またはページを追加する。先に get_diagram_content で最新版を確認する',
+      {
+        cli: 'diagram update',
+        tool: 'tasklog_update_diagram',
+        idempotencyKey: true,
+        params: DIAGRAM_PARAMS,
+        body: {
+          base_rev: reqInt('取得した head'),
+          epoch: reqInt('取得した epoch'),
+          expected_updated_at: reqStr('取得した updated_at'),
+          title: str('新しい図の名前'),
+          changes: obj('図形ID と新しい文字の組。例 {"e_start":"受付"}'),
+          append_template: str('末尾に追加するテンプレートID。page とは併用不可'),
+          values: templateValues,
+          page: diagramPage,
+        },
+      }
+    ),
     get('diagram.list', '/api/diagrams', '自分に見える図を一覧する', {
       cli: 'diagram list',
       tool: 'tasklog_list_diagrams',
       query: {
         q: str('検索語'),
         owner_id: str('所有者ID、または me'),
+        project_id: int('プロジェクトID'),
         archived: str('アーカイブ済みだけ表示する場合は 1'),
         space_id: str('共有先のID'),
         format: str('形式', { enum: ['scene', 'drawio', 'mermaid'] }),
@@ -1382,7 +1473,12 @@ const SECTIONS = [
     }),
   ]),
 
-  section('ai', 'AI アシスタント', 'チャット、課題の要約、文章レビュー。', [
+  section('ai', 'AI アシスタント', 'チャット、課題の要約、文章レビュー、作図。', [
+    post('ai.diagram', '/api/ai/diagram', '入力した説明から編集用の図案を生成する', {
+      access: 'session',
+      description: '図や保存先は作成されません。AIアシスタントと作図ボードの有効化が必要です。',
+      body: { prompt: reqStr('図の説明（2,000文字以内）'), kind: str('auto、flow、mindmap、organization、architecture のいずれか') },
+    }),
     post('ai.chat', '/api/ai/chat', 'AI アシスタントに質問する', {
       body: { message: reqStr('質問'), projectKey: str('文脈にするプロジェクトのキー') },
     }),

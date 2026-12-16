@@ -105,9 +105,12 @@ function maxBytes(purpose: BlobPurpose) {
 }
 
 /** Enforce actual bytes even for chunked requests or an inaccurate Content-Length. */
-export async function uploadBytes(request: Request, purpose: BlobPurpose) {
+export function uploadBytes(request: Request, purpose: BlobPurpose) {
+  return limitedBytes(request, maxBytes(purpose));
+}
+
+export async function limitedBytes(request: Request, limit: number) {
   const length = request.headers.get('content-length');
-  const limit = maxBytes(purpose);
   if (length !== null && Number(length) > limit) return tooLarge();
   const reader = request.body?.getReader();
   if (!reader) return invalid();
@@ -240,8 +243,8 @@ export async function storeBlob(storage: R2Bucket, id: string, blob: string, byt
   try {
     const existing = await storage.head(key);
     if (existing?.size === bytes.length) return;
-    await storage.put(key, bytes, { httpMetadata: { contentType: 'application/octet-stream' } });
-    if ((await storage.head(key))?.size !== bytes.length) return missingObject();
+    const written = await storage.put(key, bytes, { httpMetadata: { contentType: 'application/octet-stream' } });
+    if (written.size !== bytes.length) return missingObject();
   } catch (err) {
     if (err instanceof DiagramError) throw err;
     throw new DiagramError('ファイルを保存できません。下書きを残したまま再試行してください', 503, 'DIAGRAM_STORAGE_UNAVAILABLE');

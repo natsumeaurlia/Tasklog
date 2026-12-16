@@ -26,7 +26,6 @@ export function validEmail(email: string | undefined): email is string {
 
 export const AVATAR_COLORS = ['#4263EB', '#1C7ED6', '#7048E8', '#AE3EC9', '#D6336C', '#E03131', '#E8590C', '#495057'];
 
-/** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 /** Deletes a user. `projects.created_by` is the one reference to users without ON DELETE, so it is cleared first. */
 export async function deleteUserRow(db: D1Database, userId: number): Promise<void> {
   const database = orm(db);
@@ -36,6 +35,7 @@ export async function deleteUserRow(db: D1Database, userId: number): Promise<voi
   ]);
 }
 
+/** GET /api/bootstrap and GET /api/auth/me answer with the same payload. */
 export async function bootstrapResponse({
   request,
   env,
@@ -45,18 +45,25 @@ export async function bootstrapResponse({
   const db = orm(env.DB);
   const { id, space_name, theme, allow_signup } = spaceSettings;
   const spaceItem = rawBatchItem(env.DB, db.select({ id, space_name, theme, allow_signup }).from(spaceSettings).where(eq(id, 1)));
-  const has_user = sql`1`.as('has_user');
-  const anyUserItem = rawBatchItem(env.DB, db.select({ has_user }).from(users).limit(1));
+  // A real authenticated user already proves setup is complete. A share-link
+  // visitor is synthetic and still needs the same setup check as an anonymous visit.
+  const account = user && !user.link;
+  const accountItem = rawBatchItem(
+    env.DB,
+    db
+      .select({ email_notifications: account ? users.email_notifications : sql<number>`1`.as('email_notifications') })
+      .from(users)
+      .where(account ? eq(users.id, user.id) : undefined)
+      .limit(1)
+  );
   const orgItem = rawBatchItem(env.DB, db.select().from(orgSettings).where(eq(orgSettings.id, 1)));
-  const stmts: D1PreparedStatement[] = [spaceItem.statement, anyUserItem.statement, orgItem.statement];
+  const stmts: D1PreparedStatement[] = [spaceItem.statement, accountItem.statement, orgItem.statement];
   let batchRes: D1Result[];
   let unreadNotifications = 0;
   let pendingUsers = 0;
   let fullUser: (AuthUser & { email_notifications?: number }) | null = user;
   if (user) {
     const visible = visibleNotifications(user);
-    const { email_notifications } = users;
-    const mailItem = rawBatchItem(env.DB, db.select({ email_notifications }).from(users).where(eq(users.id, user.id)));
     const cnt = count().as('cnt');
     const pendingItem = user.role === 'admin' && rawBatchItem(env.DB, db.select({ cnt }).from(users).where(eq(users.status, 'pending')));
     stmts.push(
@@ -66,20 +73,20 @@ export async function bootstrapResponse({
          LEFT JOIN notification_snoozes ns ON ns.notification_id = n.id AND ns.user_id = n.user_id
          WHERE ${visible.sql} AND n.is_read = 0
            AND (ns.snoozed_until IS NULL OR ns.snoozed_until <= datetime('now'))`
-      ).bind(...visible.params),
-      mailItem.statement
+      ).bind(...visible.params)
     );
     if (pendingItem) stmts.push(pendingItem.statement);
     batchRes = await env.DB.batch(stmts);
     const nRow = batchRes[3].results[0] as { cnt: number } | undefined;
     unreadNotifications = nRow?.cnt || 0;
-    fullUser = { ...user, email_notifications: mailItem.rows(batchRes[4]).at(0)?.email_notifications ?? 1 };
-    if (pendingItem) pendingUsers = pendingItem.rows(batchRes[5]).at(0)?.cnt || 0;
+    if (pendingItem) pendingUsers = pendingItem.rows(batchRes[4]).at(0)?.cnt || 0;
   } else {
     batchRes = await env.DB.batch(stmts);
   }
   const space = spaceItem.rows(batchRes[0]).at(0) ?? null;
-  const hasUser = anyUserItem.rows(batchRes[1]).length > 0;
+  const accountRow = accountItem.rows(batchRes[1]).at(0);
+  const hasUser = account || !!accountRow;
+  if (user) fullUser = { ...user, email_notifications: account ? (accountRow?.email_notifications ?? 1) : 1 };
   const org = orgItem.rows(batchRes[2]).at(0) ?? null;
   const sso = ssoReady(org) ? org : null;
   const policy = accountPolicyFromOrg(org);

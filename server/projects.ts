@@ -23,12 +23,16 @@ export async function projectRole(db: D1Database, user: AuthUser, projectId: num
     )
     .bind(user.id, projectId)
     .first<{ importing: number; role: UserRole | null }>();
-  if (!row || row.importing) return null;
+  return row && !row.importing ? membershipRole(user, projectId, row.role) : null;
+}
+
+/** The caller has already checked that the project exists and is not being imported. */
+export function membershipRole(user: AuthUser, projectId: number, role: UserRole | null): UserRole | null {
   if (user.link) return user.link.project_id === projectId ? 'guest' : null;
   if (user.role === 'admin') return 'admin';
-  if (!row.role) return null;
+  if (!role) return null;
   // A stored `admin` can outlive the user's demotion to guest, or arrive with an import.
-  return user.role === 'guest' ? 'member' : row.role;
+  return user.role === 'guest' ? 'member' : role;
 }
 
 // Every project page loads its milestones and categories whole, and any member can add to them.
@@ -83,6 +87,13 @@ export function visibleProjects(user: AuthUser, column: string): { sql: string; 
   return render(visibleProjectsWhere(user, sql.raw(column)));
 }
 
+// Queries already joining projects as p can check publication on that row.
+export function visibleJoinedProject(user: AuthUser): { sql: string; params: number[] } {
+  if (user.link) return { sql: '(p.importing=0 AND p.id=?)', params: [user.link.project_id] };
+  if (user.role === 'admin') return { sql: 'p.importing=0', params: [] };
+  return { sql: '(p.importing=0 AND p.id IN (SELECT project_id FROM project_members WHERE user_id=?))', params: [user.id] };
+}
+
 /** A public comment can become internal after notification delivery. Apply the
  * same current audience to the inbox, its counters and the initial page badge. */
 export function visibleNotifications(user: AuthUser) {
@@ -127,7 +138,8 @@ export function visibleProjectsWhere(user: AuthUser, column: SQLWrapper): SQL {
     qb
       .select({ project_id: projectMembers.project_id })
       .from(projectMembers)
-      .where(and(eq(projectMembers.user_id, user.id), inArray(projectMembers.project_id, published)))
+      .innerJoin(visible, eq(visible.id, projectMembers.project_id))
+      .where(and(eq(projectMembers.user_id, user.id), eq(visible.importing, 0)))
   );
 }
 

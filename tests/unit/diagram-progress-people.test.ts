@@ -33,8 +33,11 @@ test('A06: the linked-issue result and unique counts include secondary assignees
     const app = createRouteApp(env, { '/api/diagrams/:id/issues': issues });
     const headers = { Cookie: sessionCookieFor(sqlite, first) };
     const get = async (person: number) => (await app.request('/api/diagrams/d_test/issues?assignee_id=' + person, { headers })).data;
+    const queries = () => (env.DB as unknown as { _queries(): number })._queries();
     for (const user of [first, second]) {
+      const before = queries();
       const result = await get(user);
+      expect(queries() - before).toBeLessThanOrEqual(3);
       expect(result.items).toHaveLength(2);
       expect(result.counts).toEqual({ total: 1, open: 0, closed: 0, unknown: 1 });
       for (const row of result.items) {
@@ -43,6 +46,9 @@ test('A06: the linked-issue result and unique counts include secondary assignees
         expect(row.secondary_json).toBeUndefined();
       }
     }
+    const end = (await app.request('/api/diagrams/d_test/issues?cursor=l_2', { headers })).data;
+    expect(end.items).toEqual([]);
+    expect(end.counts).toEqual({ total: 1, open: 0, closed: 0, unknown: 1 });
     expect((await get(reviewer)).counts.total).toBe(0);
     sqlite.prepare('DELETE FROM issue_assignees WHERE issue_id=?').run(issue);
     expect((await get(first)).items[0].assignees).toMatchObject([{ id: first }]);

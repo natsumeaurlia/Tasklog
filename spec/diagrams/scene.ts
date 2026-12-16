@@ -40,7 +40,12 @@ function boxShape<const Kind extends string>(kind: Kind) {
 }
 
 export const shapeSchema = v.variant('kind', [
-  boxShape('rect'),
+  v.strictObject({
+    ...positioned,
+    kind: v.literal('rect'),
+    text,
+    icon: v.optional(v.pipe(v.string(), v.regex(/^(mdi|tabler|bi|simple):[a-z0-9][a-z0-9_-]{0,90}$/))),
+  }),
   boxShape('ellipse'),
   boxShape('diamond'),
   boxShape('note'),
@@ -56,6 +61,7 @@ export const shapeSchema = v.variant('kind', [
     to: endSchema,
     route: v.picklist(['straight', 'orthogonal', 'curve']),
     via: v.array(pointSchema),
+    labelAt: v.optional(v.pipe(v.number(), v.finite(), v.minValue(0), v.maxValue(1))),
     text,
   }),
 ]);

@@ -101,6 +101,8 @@ const projectDeleted = proj('プロジェクトを削除');
  */
 export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   'POST /api/diagrams': proj('図を作成', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
+  'POST /api/diagrams/compose': proj('図を作成', (s) => numbered('図', s.result?.diagram?.id)),
+  'POST /api/diagrams/:id/content': proj('図の版を保存', (s) => numbered('図', s.params.id)),
   'PATCH /api/diagrams/:id': proj('図の設定を更新', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/anchors': proj('図にアンカーを追加', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
   'POST /api/diagrams/:id/blobs': proj('図のデータを保存', (s) => numbered('図', s.params.id ?? s.result?.diagram?.id)),
@@ -330,6 +332,7 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   },
 
   'POST /api/users': { category: 'user', action: 'ユーザーを追加', target: (s) => text(s.result?.user?.email) },
+  'POST /api/ai/diagram': { category: 'ai', action: 'AIで図案を生成', target: () => '作図ボード' },
   'POST /api/ai/review': {
     category: 'ai',
     action: 'AI文章レビューを実行',

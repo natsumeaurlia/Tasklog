@@ -1,4 +1,4 @@
-import { api, esc, openModal, toast } from '../api.ts';
+import { api, esc, ICONS, openModal, toast } from '../api.ts';
 import { listDiagrams, readDiagram, reserveDiagram, type DiagramInfo } from './client.ts';
 
 export { selectedTopLevelMermaid } from '../../spec/diagrams/mermaid-fence.ts';
@@ -16,12 +16,12 @@ export function openDiagramPicker(
 ): void {
   openModal(
     '図を挿入',
-    `<form class="diagrams-bar"><label>検索 <input name="q" type="search" maxlength="120"></label><button class="btn">検索</button></form>
-    <div data-results aria-live="polite"></div>${
+    `<form class="diagram-picker-search"><label>作図ボードから選択<input class="form-control" name="q" type="search" maxlength="120" placeholder="図の名前で検索" autofocus></label><button class="btn">${ICONS.search}検索</button></form>
+    <div class="diagram-form" data-results aria-live="polite"></div>${
       projectKey && mermaid
-        ? `<form data-save-mermaid><h2>選択したMermaidを共有図として保存</h2>
-      <label>図の名前 <input name="title" required maxlength="200"></label>
-      <label>Mermaidの原本 <textarea name="source" required maxlength="200000"></textarea></label>
+        ? `<form class="diagram-form" data-save-mermaid><h2>選択したMermaidを共有図として保存</h2>
+      <label>図の名前 <input class="form-control" name="title" placeholder="例：公開までの流れ" required maxlength="200"></label>
+      <label>Mermaidの原本 <textarea class="form-control" name="source" rows="6" required maxlength="200000"></textarea></label>
       <label><input type="checkbox" name="replace"> 元のコードブロックを図へのリンクに置き換える</label>
       <button class="btn btn-primary">プロジェクトに保存</button><p data-mermaid-status role="status"></p><div data-mermaid-image></div></form>`
         : ''
@@ -38,13 +38,13 @@ export function openDiagramPicker(
           if (cursor !== seq || !dialog.isConnected) return;
           const pages = detail.pages;
           root.innerHTML = `<h2>${esc(item.title)}</h2><p>図の閲覧権限がある人にだけ表示します。</p>
-          <label>対象 <select name="page"><option value="">全体</option>${
+          <label>挿入する範囲<select class="form-control" name="page"><option value="">図全体</option>${
             detail.capabilities.can_edit
               ? pages.map((page) => `<option value="${esc(page.page_id)}">${esc(page.name)}</option>`).join('')
               : ''
           }</select></label>
-          <label><input type="checkbox" name="fixed" ${fixed ? 'checked' : ''}> 版${item.head}で固定</label>
-          <button type="button" class="btn btn-primary" data-insert>挿入</button>`;
+          <label><input type="checkbox" name="fixed" ${fixed ? 'checked' : ''}> 第${detail.revision?.rev ?? item.head}版に固定する（更新を反映しない）</label>
+          <button type="button" class="btn btn-primary" data-insert>この図を挿入</button>`;
           const button = root.querySelector<HTMLButtonElement>('[data-insert]')!;
           button.onclick = () => {
             button.disabled = true;
@@ -88,15 +88,19 @@ export function openDiagramPicker(
           root.textContent = '';
           for (const item of data.items.filter((row) => row.head > 0)) {
             const button = document.createElement('button');
-            button.className = 'btn';
+            button.className = 'btn diagram-picker-result';
             button.type = 'button';
-            button.textContent = item.title;
+            button.innerHTML = `${ICONS.diagram}<span>${esc(item.title)}</span>${ICONS.chevronRight}`;
             button.onclick = () => {
               void select(item);
             };
             root.append(button);
           }
-          if (!root.childElementCount) root.textContent = '保存済みの図が見つかりません。検索または図の一覧から作成してください。';
+          if (!root.childElementCount) {
+            const href = projectKey ? '/projects/' + encodeURIComponent(projectKey) + '/diagrams' : '/diagrams';
+            root.innerHTML = `<p>${q ? '条件に合う図がありません。' : '挿入できる図がまだありません。'}</p>
+              <a href="${esc(href)}" target="_blank" rel="noopener">作図ボードを別のタブで開く ${ICONS.externalLink}</a>`;
+          }
         } catch (e) {
           if (dialog.isConnected) root.textContent = e instanceof Error ? e.message : '図を検索できません';
         }

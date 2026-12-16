@@ -1,7 +1,8 @@
 import { linkLabel } from '../../spec/diagrams/geometry.ts';
 import { DEFAULT_STYLE } from '../../spec/diagrams/scene.ts';
 import type { Box, Point, Shape, Style } from '../../spec/diagrams/scene.ts';
-import { center, PageIndex } from './editor-geometry.ts';
+import { center, iconBoxes, PageIndex } from './editor-geometry.ts';
+import { paintIcon, prepareIcons } from './icon-fonts.ts';
 
 export type ImageLoader = (assetId: string) => Promise<Blob>;
 export type Preview = { blob: Blob; bounds: Box; width: number; height: number; elements: Record<string, Box> };
@@ -152,6 +153,7 @@ export function textBox(shape: Shape, path?: Point[]): Box | undefined {
   if (shape.kind === 'pen' || shape.kind === 'image') return;
   if (shape.kind === 'connector') return path && linkLabel(shape, path);
   const [x, y, w, h] = shape.box;
+  if (shape.kind === 'rect' && shape.icon) return iconBoxes(shape.box, true, shape.style?.fontSize ?? DEFAULT_STYLE.fontSize).caption;
   if (shape.kind === 'frame') return [x, y, w, Math.min(h, 24)];
   if (shape.kind === 'diamond') return [x + w / 5, y + h / 4, w * 0.6, h / 2];
   if (shape.kind === 'ellipse') return [x + w * 0.1, y + h * 0.15, w * 0.8, h * 0.7];
@@ -236,6 +238,9 @@ export function paint(ctx: Context, shape: Shape, path?: Point[], image?: ImageB
           ctx.fill();
         }
       }
+      if (shape.kind === 'rect' && shape.icon) {
+        paintIcon(ctx, shape.icon, iconBoxes(shape.box, !!shape.text, style.fontSize).glyph, style.stroke);
+      }
       if (showText && shape.text) drawText(ctx, shape.text, textBox(shape)!, style);
     }
   }
@@ -294,6 +299,7 @@ export async function renderPreview(index: PageIndex, load?: ImageLoader, reques
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('PNGを作成できません。');
   try {
+    await prepareIcons(index.page);
     await document.fonts.ready;
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, width, height);
