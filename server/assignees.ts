@@ -12,24 +12,6 @@ import { issueAssignees, issueBallHolders, issueComments, issues, users } from '
 import type { AuthUser, Env, IssueAssigneeRole, IssueRow, RequestBody, UserRow } from './types.ts';
 import { dispatchProjectWebhooks } from './webhooks.ts';
 
-// Look up the user's rows via both covering indexes. IN de-duplicates issues
-// whose primary assignee is also present in the multi-assignee table.
-function assignedTo(filter: '= ?' | 'IN (SELECT value FROM json_each(?))') {
-  return `i.id IN (SELECT id FROM issues WHERE assignee_id ${filter}
-     UNION ALL SELECT issue_id FROM issue_assignees WHERE user_id ${filter} AND role='assignee')`;
-}
-const indexedAssignments = assignedTo('= ?');
-
-// Use project indexes for restricted viewers. They may still be assigned to
-// many issues in projects they no longer have access to.
-export function assignedToUser(viewer: AuthUser): string {
-  return viewer.role === 'admin' && !viewer.link
-    ? indexedAssignments
-    : `(i.assignee_id = ? OR EXISTS (SELECT 1 FROM issue_assignees ia
-        WHERE ia.issue_id = i.id AND ia.role = 'assignee' AND ia.user_id = ?))`;
-}
-export const ASSIGNED_TO_USERS = assignedTo('IN (SELECT value FROM json_each(?))');
-
 export interface IssuePerson {
   id: number;
   user_id: string;

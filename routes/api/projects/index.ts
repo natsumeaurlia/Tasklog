@@ -18,24 +18,20 @@ export const GET = defineHandler(async (c) => {
 
   const admin = user.role === 'admin';
   const role = admin ? "'admin'" : user.role === 'guest' ? "'member'" : 'pm.role';
-  const visibleIds = admin
-    ? 'SELECT id FROM projects WHERE archived=0 AND importing=0'
-    : `SELECT m.project_id FROM project_members m JOIN projects v ON v.id=m.project_id
-       WHERE m.user_id=? AND v.archived=0 AND v.importing=0`;
-  const stats = `SELECT i.project_id, COUNT(*) AS total_issues,
-                        SUM(CASE WHEN COALESCE(s.is_closed, 0) = 0 THEN 1 ELSE 0 END) AS open_issues
-                 FROM issues i LEFT JOIN statuses s ON s.id=i.status_id
-                 WHERE i.project_id IN (${visibleIds})
-                 GROUP BY i.project_id`;
+  // Group on the leading table's project key so the membership or rowid
+  // index delivers contiguous groups. COUNT(i.id) excludes the empty LEFT JOIN.
   const stmt = env.DB.prepare(
     `SELECT p.*, COALESCE(pm.pinned, 0) AS pinned, ${role} AS my_role,
-            COALESCE(ic.open_issues,0) AS open_issues, COALESCE(ic.total_issues,0) AS total_issues
+            COUNT(i.id) FILTER (WHERE COALESCE(s.is_closed,0)=0) AS open_issues,
+            COUNT(i.id) AS total_issues
        FROM projects p
        ${admin ? 'LEFT JOIN' : 'JOIN'} project_members pm ON pm.project_id=p.id AND pm.user_id=?
-       LEFT JOIN (${stats}) ic ON ic.project_id=p.id
+       LEFT JOIN issues i ON i.project_id=p.id
+       LEFT JOIN statuses s ON s.id=i.status_id
        WHERE p.archived=0 AND p.importing=0
+       GROUP BY ${admin ? 'p.id' : 'pm.project_id'}
        ORDER BY pinned DESC, p.created_at ASC`
-  ).bind(user.id, ...(admin ? [] : [user.id]));
+  ).bind(user.id);
   const { results } = await stmt.all<ProjectListItem>();
   return json({ projects: results });
 });

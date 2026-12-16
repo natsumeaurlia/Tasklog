@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
-import { ASSIGNED_TO_USERS } from '../../server/assignees.ts';
+import { ASSIGNED_ISSUE_IDS } from '../../server/issue-selection.ts';
 import { hashPassword, sha256Hex, verifyHmacSha256 } from '../../server/auth.ts';
 import type { Env } from '../../server/types.ts';
 import * as bootstrapRoute from '../../routes/api/bootstrap.ts';
@@ -44,7 +44,7 @@ describe('D1 query optimization & index plans', () => {
         plan.join('\n')
       );
     }
-    const plan = queryPlanDetails(sqlite, `SELECT i.id FROM issues i WHERE ${ASSIGNED_TO_USERS}`, '[1,2]', '[1,2]');
+    const plan = queryPlanDetails(sqlite, `SELECT i.id FROM issues i WHERE i.id IN (${ASSIGNED_ISSUE_IDS})`, '[1,2]', '[1,2]');
     assert.ok(
       plan.some((step) => step.includes('SEARCH issues USING COVERING INDEX idx_issues_assignee')),
       plan.join('\n')
@@ -54,6 +54,48 @@ describe('D1 query optimization & index plans', () => {
       plan.join('\n')
     );
     assert.ok(!plan.some((step) => /^SCAN (i|issues|issue_assignees)\b/.test(step)), plan.join('\n'));
+  });
+
+  it('keeps access, counts and pagination for both sparse and heavily assigned users', async () => {
+    const { DB, sqlite } = createMemoryDb();
+    sqlite.exec(`
+      INSERT INTO users(id, user_id, email, name, password_hash, role) VALUES
+        (1,'owner','a@example.invalid','A','h','admin'), (2,'member','b@example.invalid','B','h','member');
+      INSERT INTO projects(id, project_key, name) VALUES (1,'ONE','One'),(2,'TWO','Two'),(3,'EMPTY','Empty');
+      INSERT INTO project_members(project_id,user_id) VALUES (1,2),(3,2);
+      WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<610)
+      INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by)
+        SELECT n, CASE WHEN n<=520 THEN 1 ELSE 2 END, n, 'T-'||n, 'Task '||n, 1, 1 FROM seq;
+      INSERT INTO issue_assignees(issue_id,user_id,role) VALUES
+        (1,1,'assignee'), (1,2,'assignee'), (2,2,'assignee'), (600,2,'assignee');
+      INSERT INTO issue_assignees(issue_id,user_id,role) SELECT id,2,'reviewer' FROM issues;
+      INSERT INTO issue_ball_holders(issue_id,user_id) SELECT id,2 FROM issues;
+    `);
+    const app = createRouteApp({ DB } as unknown as Env, { '/api/search/issues': searchIssuesRoute, '/api/projects': projectsRoute });
+    const headers = { 'X-API-Key': issueApiKey(sqlite, 2) };
+    const search = async (query: string) => {
+      const res = await app.request('/api/search/issues?sort=key&order=asc&count=3&' + query, { headers });
+      assert.equal(res.status, 200);
+      return { total: res.data.total, ids: res.data.issues.map((row: { id: number }) => row.id) };
+    };
+    for (const query of ['assigneeId=1', 'reviewerId=2', 'ballHolderId=2', 'assigneeId=1&assigneeId=2&reviewerId=2']) {
+      assert.deepEqual(await search(query + '&offset=518'), { total: 520, ids: [519, 520] });
+    }
+    assert.deepEqual(await search('assigneeId=2&offset=1'), { total: 2, ids: [2] });
+    assert.deepEqual(await search('assigneeId=1&offset=520'), { total: 520, ids: [] });
+    assert.deepEqual(await search('projectId=2&assigneeId=1'), { total: 0, ids: [] });
+    assert.deepEqual(await search('projectId=1&assigneeId=2&assigneeId=none'), { total: 2, ids: [1, 2] });
+    const projects = await app.request('/api/projects', { headers });
+    assert.equal(projects.status, 200);
+    const totals = projects.data.projects.map((p: { id: number; total_issues: number; open_issues: number }) => [
+      p.id,
+      p.total_issues,
+      p.open_issues,
+    ]);
+    assert.deepEqual(totals.sort(), [
+      [1, 520, 520],
+      [3, 0, 0],
+    ]);
   });
 
   it('uses composite/covering/expression indexes instead of full scans or temp B-trees', () => {

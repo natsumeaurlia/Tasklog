@@ -1,5 +1,13 @@
 import { defineHandler } from 'void';
-import { assignedToUser, applyPeopleHydration, peopleHydrationStatements } from '#server/assignees.ts';
+import {
+  ASSIGNED_TO_USER,
+  FROM_ISSUES,
+  FROM_PROJECTS,
+  assignmentCandidates,
+  selectIssueRows,
+  type IssueQuery,
+} from '#server/issue-selection.ts';
+import { applyPeopleHydration, peopleHydrationStatements } from '#server/assignees.ts';
 import type { HydratedIssue } from '#server/assignees.ts';
 import { ANY_CATEGORY_SQL, CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { requireAuth } from '#server/auth.ts';
@@ -106,9 +114,11 @@ export const GET = defineHandler(async (c) => {
     where.push('p.project_key IN (SELECT value FROM json_each(?))');
     params.push(JSON.stringify(projectKeys.map((k) => k.toUpperCase())));
   }
+  let candidates: IssueQuery | undefined;
   if (assigneeId) {
     const aid = assigneeId === 'me' ? user.id : Number(assigneeId);
-    where.push(assignedToUser(user));
+    if (!projectKeys.length) candidates = assignmentCandidates(user, aid);
+    where.push(ASSIGNED_TO_USER);
     params.push(aid, aid);
   }
   if (issueTypeId) {
@@ -140,32 +150,35 @@ export const GET = defineHandler(async (c) => {
               m.id as milestone_id, m.name as milestone_name,
               c.id as category_id, c.name as category_name,
               ${CATEGORIES_JSON_COLUMN}`;
-  // Without a global assignee index lookup, exclude archived or inaccessible
-  // projects before scanning their issues (also used by the undated count).
-  const from =
-    assigneeId && user.role === 'admin' && !user.link
-      ? 'FROM issues i JOIN projects p ON p.id = i.project_id'
-      : 'FROM projects p CROSS JOIN issues i ON i.project_id = p.id';
-  const joins = `${from}
-       LEFT JOIN statuses st ON st.id = i.status_id
+  const joins = `LEFT JOIN statuses st ON st.id = i.status_id
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
        LEFT JOIN users u ON u.id = i.assignee_id
        LEFT JOIN milestones m ON m.id = i.milestone_id
        LEFT JOIN categories c ON c.id = i.category_id`;
-  const countJoins = statusIds.length === 0 && !includeClosed ? `${from} LEFT JOIN statuses st ON st.id = i.status_id` : from;
+  const countJoins = statusIds.length === 0 && !includeClosed ? 'LEFT JOIN statuses st ON st.id = i.status_id' : '';
   const dated = withItems ? DATED_WITH_ITEMS : DATED;
 
+  function selectBars(condition: string, orderBy?: string, limit?: number) {
+    const query = selectIssueRows({
+      select: (ids) => {
+        const from = ids ? FROM_ISSUES : FROM_PROJECTS;
+        return `SELECT ${orderBy ? columns : 'COUNT(*) AS c'} ${from} ${orderBy ? joins : countJoins}
+          WHERE ${where.join(' AND ')} ${ids} AND ${condition} ${orderBy ? 'ORDER BY ' + orderBy : ''}`;
+      },
+      params,
+      candidates,
+      limit,
+    });
+    return env.DB.prepare(query.sql).bind(...query.params);
+  }
   const stmts: D1PreparedStatement[] = [
-    env.DB.prepare(
-      `SELECT ${columns} ${joins}
-       WHERE ${where.join(' AND ')} AND ${dated}
-       ORDER BY p.id ASC, COALESCE(i.parent_issue_id, i.id) ASC, CASE WHEN i.parent_issue_id IS NULL THEN 0 ELSE 1 END ASC, i.key_id ASC
-       LIMIT ${MAX_BARS + 1}`
-    ).bind(...params),
-    env.DB.prepare(
-      `SELECT ${columns} ${joins} WHERE ${where.join(' AND ')} AND NOT ${dated} ORDER BY p.id ASC, i.key_id ASC LIMIT ${MAX_UNDATED}`
-    ).bind(...params),
-    env.DB.prepare(`SELECT COUNT(*) AS c ${countJoins} WHERE ${where.join(' AND ')} AND NOT ${dated}`).bind(...params),
+    selectBars(
+      dated,
+      'p.id ASC, COALESCE(i.parent_issue_id, i.id) ASC, CASE WHEN i.parent_issue_id IS NULL THEN 0 ELSE 1 END ASC, i.key_id ASC',
+      MAX_BARS + 1
+    ),
+    selectBars(`NOT ${dated}`, 'p.id ASC, i.key_id ASC', MAX_UNDATED),
+    selectBars(`NOT ${dated}`),
   ];
   if (projectKeys.length > 0) {
     stmts.push(
