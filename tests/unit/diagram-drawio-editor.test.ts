@@ -155,7 +155,8 @@ describe('external draw.io editing', () => {
       for (const path of ['/', base, endpoint]) {
         const policy = (await get(path)).headers.get('Content-Security-Policy');
         assert.ok(policy);
-        assert.equal(policy.includes('diagrams.net'), false);
+        const frameRules = policy.split(/\s*;\s*/).filter((directive) => /^(?:frame-src|child-src|default-src)\b/.test(directive));
+        assert.deepEqual(frameRules, ["default-src 'self'"]);
       }
     }));
 

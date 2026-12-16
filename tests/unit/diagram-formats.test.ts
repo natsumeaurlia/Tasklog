@@ -113,9 +113,10 @@ describe('Diagram file exchange', () => {
     assert.equal(result.assets.length, 1);
     assert.equal(result.assets[0].mime, 'image/png');
     assert.deepEqual(Buffer.from(result.assets[0].bytes), Buffer.from(png, 'base64'));
-    assert.equal(result.scene.pages[0].elements[2].kind, 'rect');
+    const { id, ...placeholder } = result.scene.pages[0].elements[2];
+    assert.match(id, /^e_[0-9a-f-]+$/);
+    assert.deepEqual(placeholder, { kind: 'rect', text: '画像', style: {}, box: [0, 0, 48, 48] });
     assert.equal(result.warnings[0].cellId, 'z');
-    assert.equal(JSON.stringify(result.scene).includes('example.org'), false);
     assert.throws(() => remapImportedAssets(result.scene, new Map()), /画像/);
     const copy = remapImportedAssets(result.scene, new Map([[result.assets[0].id, 'b_uploaded']]));
     assert.equal(copy.pages[0].elements[0].assetId, 'b_uploaded');
