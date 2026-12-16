@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { UsageError } from '../../../spec/client.ts';
+import { isRecord } from '../../../spec/values.ts';
 import type { BundleUser, UserLinkChoices } from '../../../importers/bundle.ts';
 
 /** A user map file: Jooto email or `name:<display name>` to a Tasklog email, a user id or null. */
@@ -40,7 +41,7 @@ export function readUserMap(file: string | undefined): UserMap {
   try {
     text = readFileSync(file, 'utf8');
   } catch (err) {
-    throw new UsageError(`--user-map のファイルを読み込めません: ${file}（${(err as Error).message}）`);
+    throw new UsageError(`--user-map のファイルを読み込めません: ${file}（${err instanceof Error ? err.message : String(err)}）`);
   }
   let map: unknown;
   try {
@@ -48,9 +49,9 @@ export function readUserMap(file: string | undefined): UserMap {
   } catch {
     throw new UsageError(`--user-map の内容が JSON として正しくありません: ${file}`);
   }
-  if (typeof map !== 'object' || map === null || Array.isArray(map))
-    throw new UsageError('--user-map は JSON のオブジェクトにしてください');
-  const normalized: UserMap = Object.create(null);
+  if (!isRecord(map)) throw new UsageError('--user-map は JSON のオブジェクトにしてください');
+  const normalized: UserMap = {};
+  Object.setPrototypeOf(normalized, null);
   for (const [key, value] of Object.entries(map)) {
     if (!key.trim() || key.trim() === 'name:')
       throw new UsageError('--user-map のキーにメールアドレスまたは name:<表示名> を指定してください');

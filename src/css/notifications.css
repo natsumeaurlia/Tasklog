@@ -10,6 +10,15 @@
   overflow: hidden;
 }
 
+@media (max-width: 620px) {
+  .dropdown-menu.notif-dropdown.align-right {
+    position: fixed;
+    top: var(--global-header-h);
+    right: 12px;
+    max-height: min(540px, calc(100dvh - var(--global-header-h) - 12px));
+  }
+}
+
 .notif-panel-header {
   flex-shrink: 0;
   background: var(--surface);
