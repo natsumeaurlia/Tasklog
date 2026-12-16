@@ -1,6 +1,6 @@
 import { parseScene } from '../../spec/diagrams/scene.ts';
 import { api } from '../api.ts';
-import { blobPath, diagramsPath, loadOriginal, readDiagram, uploadDiagramBlob, uploadDiagramPreviews } from './client.ts';
+import { blobPath, diagramsPath, loadOriginal, readDiagram, revisionBody, revisionUpload, uploadDiagramPreviews } from './client.ts';
 import { PageIndex } from './editor-geometry.ts';
 import { renderPreview } from './editor-paint.ts';
 
@@ -22,11 +22,12 @@ export async function finishRevisionPreview(id: string, rev: number, seq: number
     return file;
   };
   const pages = [];
+  const upload = revisionUpload(id);
   for (const page of scene.pages) {
     signal.throwIfAborted();
     const { blob, width, height, bounds, elements } = await renderPreview(new PageIndex(page), load);
     signal.throwIfAborted();
-    const { preview_blob, thumbnail_blob } = await uploadDiagramPreviews(id, { blob, width, height });
+    const { preview_blob, thumbnail_blob } = await uploadDiagramPreviews(id, { blob, width, height }, upload);
     pages.push({
       pageId: page.id,
       name: page.name,
@@ -39,17 +40,13 @@ export async function finishRevisionPreview(id: string, rev: number, seq: number
     });
   }
   signal.throwIfAborted();
-  const manifest_blob = await uploadDiagramBlob(
-    id,
-    'manifest',
-    new Blob([JSON.stringify({ schema: 1, pages })], { type: 'application/json' })
-  );
+  const manifest_blob = await upload.add('manifest', new Blob([JSON.stringify({ schema: 1, pages })], { type: 'application/json' }));
   signal.throwIfAborted();
   try {
     await api(diagramsPath(id) + '/preview', {
       method: 'POST',
       headers: { 'Idempotency-Key': crypto.randomUUID() },
-      body: { rev, through_seq: seq, source_sha256: revision.sha256, manifest_blob },
+      body: revisionBody({ rev, through_seq: seq, source_sha256: revision.sha256, manifest_blob }, await upload.finish()),
     });
   } catch (err) {
     // A reconnect or another authorized editor can finish the same immutable revision first.

@@ -20,8 +20,17 @@ const { diagramGitFile } = await import(client + 'diagrams/git-export.ts');
 const { importDiagram } = await import(client + 'diagrams/formats/index.ts');
 const { drawDiagram, renderMarkdown } = await import(client + 'markdown.ts');
 const { api, state } = await import(client + 'api.ts');
-const { loadOriginal, publishDiagramRevision, reserveDiagram, readDiagram, prepareDiagramBlobs, uploadDiagramBlob, commitDiagramRevision } =
-  await import(client + 'diagrams/client.ts');
+const {
+  loadOriginal,
+  publishDiagramRevision,
+  reserveDiagram,
+  readDiagram,
+  prepareDiagramBlobs,
+  uploadDiagramBlob,
+  commitDiagramRevision,
+  revisionUpload,
+  revisionBody,
+} = await import(client + 'diagrams/client.ts');
 const app = new Hono();
 const root = '/api/diagrams';
 const issue1 = '/api/issues/TASK-1';
@@ -194,6 +203,22 @@ function displayed(window: JSDOM['window'], selector: string): Promise<void> {
     observer.observe(document.body, { childList: true, subtree: true });
   });
 }
+
+scenario('a large save switches from buffered parts to staged uploads without losing the first preview', async (f) => {
+  const { id } = await reserveDiagram('大きな図', 'scene', f.project);
+  const upload = revisionUpload(id);
+  const preview = await upload.add('preview', new Blob([png]));
+  expect(f.requests.filter((path) => path.includes('/blobs?'))).toHaveLength(0);
+  const source = new Blob([JSON.stringify(model()), ' '.repeat(4 * 1024 * 1024)]);
+  const sourceId = await upload.add('source', source);
+  const files = await upload.finish();
+  expect(files).toBeUndefined();
+  const metadata = { source_blob: sourceId };
+  expect(revisionBody(metadata, files)).toBe(metadata);
+  expect(f.requests.filter((path) => path.includes('/blobs?'))).toHaveLength(2);
+  expect(f.bucket.objects.has(objectKey(id, sourceId))).toBe(true);
+  expect(f.bucket.objects.has(objectKey(id, preview))).toBe(true);
+});
 
 scenario('A01: a blank personal diagram gains two pages and a copied asset survives archive and reload', async (f) => {
   const { id } = await reserveDiagram('白紙', 'scene');

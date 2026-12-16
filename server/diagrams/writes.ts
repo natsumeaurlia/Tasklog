@@ -1,12 +1,22 @@
 import * as v from 'valibot';
 import { anchorTargetSchema, containsBounds } from '../../spec/diagrams/anchor.ts';
 import { json } from '../http.ts';
-import { DIAGRAM_ISSUE_SCOPE, diagramAccess, diagramInfo, VISIBLE_SPACES } from './access.ts';
+import { DIAGRAM_ISSUE_SCOPE, diagramAccess, diagramInfo, spacePermission } from './access.ts';
 import { inputBody, nameField, numberParam, visibleDiagram, type DiagramContext } from './api.ts';
+import { revisionInput } from './bundle.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
-import { attachBlobs, editableDiagram, headConflict, requireRevision, restoreRevision, saveRevision, wholeAnchor } from './revisions.ts';
+import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
+import {
+  attachBlobs,
+  editableDiagram,
+  headConflict,
+  requireRevision,
+  restoreRevision,
+  saveRevision,
+  saveTarget,
+  wholeAnchor,
+} from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, manifestId, objectKey, readBlob, readManifest, sha256, storeBlob } from './storage.ts';
 
@@ -28,10 +38,11 @@ const saveSchema = v.strictObject({
 });
 export async function save(ctx: DiagramContext) {
   const { env, id, key, user } = ctx;
-  const d = await editableDiagram(env.DB, id, user.id);
-  const body = v.safeParse(saveSchema, await inputBody(ctx), { abortEarly: true });
+  const target = await saveTarget(env.DB, id, user.id, key);
+  const { body: input, files } = await revisionInput(ctx);
+  const body = v.safeParse(saveSchema, input, { abortEarly: true });
   if (!body.success) return invalid('保存する版の指定が正しくありません');
-  return json(await saveRevision(env.DB, env.STORAGE, d, user.id, key, body.output), 201);
+  return json(await saveRevision(env.DB, env.STORAGE, target, body.output, files), 201);
 }
 
 export async function restore(ctx: DiagramContext) {
@@ -78,7 +89,7 @@ export async function anchor(ctx: DiagramContext) {
   const stmt = env.DB.prepare(
     `INSERT INTO diagram_anchors(diagram_id,id,target_json,created_rev)
     SELECT id,?,?,? FROM diagrams WHERE id=? AND archived_at IS NULL
-      AND space_id IN (SELECT id FROM (${VISIBLE_SPACES}) WHERE role<>'viewer')
+      AND ${spacePermission('comment', 'diagrams.space_id')}
     ON CONFLICT(diagram_id,id) DO UPDATE SET target_json=excluded.target_json WHERE target_json=excluded.target_json`
   ).bind(anchor_id, normalized, rev, id, user.id);
   return json(await applyOnce(env.DB, token, [stmt], { anchor_id }), 201);
@@ -128,7 +139,7 @@ export async function reassignLink(ctx: DiagramContext) {
          WHERE scope.diagram_id=? AND scope.head=? AND scope.epoch=?
            AND scope.role IN ('owner','editor') AND i.id=?)`
   ).bind(to, id, params.link, from, link.issue_id, link.role, user.id, user.id, to, anchor.target_json, id, rev, epoch, link.issue_id);
-  return json(await applyOnce(env.DB, token, [move], result));
+  return json(await commitOnce(env.DB, token, [move], result));
 }
 
 export async function copy(ctx: DiagramContext) {
@@ -171,7 +182,7 @@ export async function copy(ctx: DiagramContext) {
       `INSERT INTO diagram_revisions(diagram_id,rev,request_id,request_hash,source_key,manifest_key,sha256,purpose,created_by)
       SELECT id,1,?,?,?,?,?,'import',? FROM diagrams WHERE id=?`
     ).bind(key, token.hash, objectKey(newId, source), objectKey(newId, manifest), old.sha256, user.id, newId);
-    result = await applyOnce(
+    result = await commitOnce(
       env.DB,
       token,
       [create, saveCopy, attachBlobs(env.DB, newId, 1, key, token.hash, blobs), wholeAnchor(env.DB, newId, token.hash)],

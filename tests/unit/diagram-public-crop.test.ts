@@ -309,8 +309,9 @@ describe('A16: fixed-revision PNG shares', () => {
     const f = await fixture();
     const put = f.bucket.put.bind(f.bucket);
     f.bucket.put = async (name, bytes) => {
-      await put(name, bytes);
+      const stored = await put(name, bytes);
       f.sqlite.prepare('DELETE FROM issue_share_links WHERE id=?').run(f.link.id);
+      return stored;
     };
     assert.equal((await f.publish()).status, 409);
     assert.deepEqual((await f.raw(root)).body.items, []);

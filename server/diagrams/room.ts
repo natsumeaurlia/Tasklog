@@ -9,7 +9,7 @@ import {
   type Presence,
 } from '../../spec/diagrams/collaboration.ts';
 import { evaluateIpRestriction } from '../ip-guard.ts';
-import { EDITABLE_SPACES, roomAccess } from './access.ts';
+import { CAN_EDIT_ROOM, roomAccess } from './access.ts';
 import { commitRoomCheckpoint, revisionScene } from './revisions.ts';
 import { validateSceneAssets } from './storage.ts';
 import { RoomLog, InvalidOperation } from './room-log.ts';
@@ -27,6 +27,18 @@ type Control = Partial<Presence> & {
   throughSeq?: number;
 };
 type Admin = { diagramId: string; actor: number; epoch: number; requestId: string };
+
+function parseControl(text: string): Control {
+  if (text.length > 16384) throw new InvalidOperation('Control too large');
+  let message: Control | null;
+  try {
+    message = JSON.parse(text) as Control | null;
+  } catch {
+    throw new InvalidOperation('Invalid control');
+  }
+  if (!message) throw new InvalidOperation('Missing control');
+  return message;
+}
 
 function attachment(ws: RoomSocket): Identity {
   return ws.deserializeAttachment() as Identity;
@@ -51,22 +63,23 @@ type AccessRow = {
   head: number;
 };
 
-// Use the same space policy as HTTP writes. Fold active session and membership
-// checks into one query, so a 20-person broadcast needs a single D1 round trip.
-function accessQuery(db: D1Database, who: Identity) {
+// Session and membership are always live. Preserve positions so duplicate tabs
+// and missing or revoked sessions cannot shift another recipient's result.
+function accessQuery(db: D1Database, identities: Identity[]) {
+  const keys = identities.map(({ diagramId, sessionId, actor }) => [diagramId, sessionId, actor]);
   return db
     .prepare(
-      `
-    SELECT o.ip_restriction_enabled,o.allowed_ips_json,d.head,d.epoch,d.format,d.write_mode
-    FROM sessions s
-    JOIN users u ON u.id=s.user_id AND u.status='active'
-    JOIN org_settings o ON o.id=1
-    JOIN diagrams d ON d.id=? AND d.archived_at IS NULL AND d.space_id IN (${EDITABLE_SPACES})
-    WHERE s.id=? AND s.user_id=? AND s.expires_at > datetime('now')
-      AND (s.auth_method='sso' OR NOT o.require_mfa OR u.mfa_enabled_at IS NOT NULL)
-  `
+      `SELECT j.key AS position, o.ip_restriction_enabled,o.allowed_ips_json,
+       diagrams.head,diagrams.epoch,diagrams.format,diagrams.write_mode
+     FROM json_each(?) j
+     JOIN sessions s ON s.id=json_extract(j.value,'$[1]') AND s.user_id=json_extract(j.value,'$[2]')
+     JOIN users u ON u.id=s.user_id AND u.status='active'
+     JOIN org_settings o ON o.id=1
+     JOIN diagrams ON diagrams.id=json_extract(j.value,'$[0]') AND diagrams.archived_at IS NULL
+     WHERE s.expires_at > datetime('now') AND ${CAN_EDIT_ROOM}
+       AND (s.auth_method='sso' OR NOT o.require_mfa OR u.mfa_enabled_at IS NOT NULL)`
     )
-    .bind(who.diagramId, who.actor, who.sessionId, who.actor);
+    .bind(JSON.stringify(keys));
 }
 
 function allowed(who: Identity, row: AccessRow | null | undefined, ws?: RoomSocket) {
@@ -117,24 +130,49 @@ export class DiagramRoom {
   }
 
   private async authorize(who: Identity, ws?: RoomSocket) {
-    return allowed(who, await accessQuery(this.env.DB, who).first<AccessRow>(), ws);
+    return allowed(who, await accessQuery(this.env.DB, [who]).first<AccessRow>(), ws);
   }
 
   /** A socket's attachment is a lookup key, never a durable authorization grant. */
-  private async recipients(except?: RoomSocket, includePending = false) {
+  private async liveAccess(except?: RoomSocket, includePending = false) {
     const candidates = this.state
       .getWebSockets()
       .filter((ws) => ws !== except && ws.readyState === 1 && (includePending || attachment(ws).phase === 'live'));
-    const recipients: RoomSocket[] = [];
+    const recipients = new Map<RoomSocket, AccessRow>();
     for (let offset = 0; offset < candidates.length; offset += 25) {
       const sockets = candidates.slice(offset, offset + 25);
       const identities = sockets.map(attachment);
-      const access = await this.env.DB.batch<AccessRow>(identities.map((who) => accessQuery(this.env.DB, who)));
+      const { results } = await accessQuery(this.env.DB, identities).all<AccessRow & { position: number }>();
+      const access = new Map(results.map((row) => [row.position, row]));
       for (const [index, ws] of sockets.entries()) {
-        if (ws.readyState === 1 && allowed(identities[index], access[index].results[0], ws)) recipients.push(ws);
+        if (ws.readyState !== 1) continue;
+        const row = allowed(identities[index], access.get(index), ws);
+        if (row) recipients.set(ws, row);
       }
     }
     return recipients;
+  }
+
+  private async recipients(except?: RoomSocket, includePending = false) {
+    return [...(await this.liveAccess(except, includePending)).keys()];
+  }
+
+  // Presence does not mutate the document. Check sender and receivers together
+  // before forwarding, without retaining any access decisions between frames.
+  private async presence(ws: RoomSocket, who: Identity, message: Control) {
+    if (who.phase !== 'live' || !validPresence(message)) throw new InvalidOperation('Invalid presence');
+    const now = Date.now();
+    if (now - (this.lastPresence.get(ws) ?? 0) < 100 || this.state.getWebSockets().length < 2) return;
+    this.lastPresence.set(ws, now);
+    const peers = await this.liveAccess();
+    const access = peers.get(ws);
+    if (!access) return;
+    await this.log.load(who.diagramId, who.epoch, access.head);
+    if (this.log.paused) return ws.close(1012, 'Room switch pending');
+    const { pageId, point, selectedIds } = message;
+    for (const peer of peers.keys()) {
+      if (peer !== ws) send(peer, { type: 'presence', actor: who.actor, pageId, point, selectedIds });
+    }
   }
 
   private async broadcast(body: object, except?: RoomSocket) {
@@ -201,15 +239,7 @@ export class DiagramRoom {
     });
   }
 
-  private async control(ws: RoomSocket, who: Identity, text: string) {
-    if (text.length > 16384) throw new InvalidOperation('Control too large');
-    let message: Control | null;
-    try {
-      message = JSON.parse(text) as Control | null;
-    } catch {
-      throw new InvalidOperation('Invalid control');
-    }
-    if (!message) throw new InvalidOperation('Missing control');
+  private async control(ws: RoomSocket, who: Identity, message: Control) {
     if (
       message.type === 'hello' &&
       who.phase === 'new' &&
@@ -230,16 +260,6 @@ export class DiagramRoom {
       return;
     }
     if (who.phase !== 'live') throw new InvalidOperation('Handshake required');
-    if (message.type === 'presence' && validPresence(message)) {
-      const now = Date.now();
-      if (now - (this.lastPresence.get(ws) ?? 0) < 100 || this.state.getWebSockets().length < 2) return;
-      this.lastPresence.set(ws, now);
-      await this.broadcast(
-        { type: 'presence', actor: who.actor, pageId: message.pageId, point: message.point, selectedIds: message.selectedIds },
-        ws
-      );
-      return;
-    }
     if (message.type === 'checkpoint' && validId(message.requestId) && validSeq(message.throughSeq)) {
       const result = await this.log.checkpoint(who.actor, message.requestId, 'manual', message.throughSeq);
       await this.announceCheckpoint(result, message.requestId, ws);
@@ -279,12 +299,17 @@ export class DiagramRoom {
     return this.serialized(async () => {
       try {
         const who = attachment(ws);
+        const control = typeof message === 'string' ? parseControl(message) : null;
+        if (control?.type === 'presence') {
+          await this.presence(ws, who, control);
+          return;
+        }
         const access = await this.authorize(who, ws);
         if (!access) return;
         await this.log.load(who.diagramId, who.epoch, access.head);
         if (this.log.paused) return ws.close(1012, 'Room switch pending');
-        if (typeof message === 'string') await this.control(ws, who, message);
-        else await this.binary(ws, who, message);
+        if (control) await this.control(ws, who, control);
+        else if (typeof message !== 'string') await this.binary(ws, who, message);
       } catch (err) {
         if (ws.readyState !== 1) return;
         if (err instanceof InvalidOperation) {

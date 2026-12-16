@@ -1,20 +1,11 @@
 import { json, nextUpdatedAt, nowSql } from '../http.ts';
-import {
-  capabilities,
-  diagramAccess,
-  diagramInfo,
-  EDITABLE_SPACES,
-  MANAGED_SPACES,
-  VISIBLE_SPACES,
-  type Diagram,
-  type DiagramAccess,
-} from './access.ts';
+import { capabilities, diagramAccess, diagramInfo, spacePermission, VISIBLE_SPACES, type Diagram, type DiagramAccess } from './access.ts';
 import { inputBody, nameField, numberParam, pageSize, visibleDiagram, type DiagramContext } from './api.ts';
 import { canOpenDrawioEditor } from './drawio-editor.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
 import { hasDiagramRooms, withRoomPaused } from './realtime.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
-import { headConflict, requireRevision } from './revisions.ts';
+import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
+import { headConflict, type Revision } from './revisions.ts';
 import { previousRoomPreview } from './preview-fallback.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { blobId, blobUrl, manifestId, readManifest } from './storage.ts';
@@ -117,9 +108,19 @@ export async function getDiagram(ctx: DiagramContext) {
   const { env, url, id } = ctx;
   const d = await visibleDiagram(ctx, url.searchParams.get('archived') === '1');
   const rev = url.searchParams.has('rev') ? numberParam(url.searchParams.get('rev')) : d.head;
-  const seen_rev = d.archived_at ? null : await diagramSubscription(env.DB, ctx.user.id, id);
-  if (rev === 0) return json({ ...info(d), revision: null, pages: [], seen_rev });
-  const r = await requireRevision(env.DB, id, rev);
+  if (rev === 0) {
+    const seen_rev = d.archived_at ? null : await diagramSubscription(env.DB, ctx.user.id, id);
+    return json({ ...info(d), revision: null, pages: [], seen_rev });
+  }
+  const r = await env.DB.prepare(
+    `SELECT r.*,w.seen_rev FROM diagram_revisions r
+     LEFT JOIN diagram_watchers w ON w.diagram_id=r.diagram_id AND w.user_id=?
+     WHERE r.diagram_id=? AND r.rev=?`
+  )
+    .bind(ctx.user.id, id, rev)
+    .first<Revision & { seen_rev: number | null }>();
+  if (!r) return unavailable();
+  const seen_rev = d.archived_at ? null : r.seen_rev;
   const data = await readManifest(env.STORAGE, r);
   const source = blobId('source', r.sha256);
   const revision = {
@@ -211,10 +212,10 @@ export async function patchDiagram(ctx: DiagramContext) {
         current.voting_enabled !== d.voting_enabled
       )
         return headConflict(current);
-      const permitted = manage ? MANAGED_SPACES : EDITABLE_SPACES;
+      const permitted = spacePermission(manage ? 'manage' : 'edit', 'diagrams.space_id');
       const stmt = env.DB.prepare(
         `UPDATE diagrams SET title=?,archived_at=?,write_mode=?,voting_enabled=?,epoch=epoch+?,updated_at=?
-       WHERE id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND space_id IN (${permitted})`
+       WHERE id=? AND head=? AND epoch=? AND write_mode=? AND updated_at=? AND ${permitted}`
       ).bind(
         title,
         archivedAt,
@@ -229,7 +230,7 @@ export async function patchDiagram(ctx: DiagramContext) {
         current.updated_at,
         user.id
       );
-      return applyOnce(env.DB, token, [stmt], { id }, { current: diagramInfo(current) });
+      return commitOnce(env.DB, token, [stmt], { id }, { current: diagramInfo(current) });
     };
     if (pause) await withRoomPaused(env, id, user.id, d.epoch, change, key);
     else await change({ rev: d.head });

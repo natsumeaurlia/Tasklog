@@ -12,7 +12,7 @@ import { json } from '../http.ts';
 import { diagramAccess, diagramInfo } from './access.ts';
 import { inputBody, nameField, numberParam, pageSize, visibleDiagram, type DiagramContext } from './api.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
+import { commitOnce, priorResult, receipt } from './requests.ts';
 import { attachBlobs, editScene, revisionScene, storePendingScene, wholeAnchor } from './revisions.ts';
 import { destination, insertDiagram } from './spaces.ts';
 import { objectKey, sceneValue, sha256 } from './storage.ts';
@@ -122,7 +122,7 @@ export async function composeDiagram(ctx: DiagramContext) {
           "SELECT id,1,?,?,?,?,?,'manual',?,1 FROM diagrams WHERE id=?"
       )
       .bind(key, token.hash, objectKey(id, source), objectKey(id, manifest), source.slice(4), user.id, id);
-    result = await applyOnce(
+    result = await commitOnce(
       db,
       token,
       [create, save],

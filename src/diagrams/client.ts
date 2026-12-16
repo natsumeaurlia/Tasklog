@@ -1,3 +1,4 @@
+import { MAX_BUNDLE_BYTES } from '../../spec/diagrams/bundle.ts';
 import { api } from '../api-request.ts';
 import type { Box, Scene } from '../../spec/diagrams/scene.ts';
 import { thumbnailPng, type PreviewPng } from './thumbnail.ts';
@@ -133,9 +134,15 @@ export async function loadOriginal(id: string, version: DiagramRevision, signal?
   return res;
 }
 
-export async function uploadDiagramBlob(id: string, purpose: 'source' | 'preview' | 'asset' | 'manifest', file: Blob): Promise<string> {
+type SnapshotPart = 'source' | 'preview' | 'manifest';
+
+async function fileDigest(file: Blob) {
   const sha = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-  const digest = Array.from(new Uint8Array(sha), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return Array.from(new Uint8Array(sha), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+export async function uploadDiagramBlob(id: string, purpose: SnapshotPart | 'asset', file: Blob): Promise<string> {
+  const digest = await fileDigest(file);
   const res = await fetch(diagramsPath(id) + '/blobs?' + new URLSearchParams({ purpose, sha256: digest }), {
     method: 'POST',
     credentials: 'same-origin',
@@ -152,13 +159,48 @@ export async function uploadDiagramBlob(id: string, purpose: 'source' | 'preview
   return data.blob_id;
 }
 
+/** A small revision travels in one request. Stop buffering as soon as it needs the staged upload path. */
+export function revisionUpload(id: string) {
+  const parts = new Map<string, { purpose: SnapshotPart; file: Blob }>();
+  let bytes = 0;
+  return {
+    async add(purpose: SnapshotPart, file: Blob): Promise<string> {
+      bytes += file.size;
+      if (bytes > MAX_BUNDLE_BYTES) return uploadDiagramBlob(id, purpose, file);
+      const key = 'b_' + purpose[0] + '_' + (await fileDigest(file));
+      parts.set(key, { purpose, file });
+      return key;
+    },
+    async finish() {
+      if (bytes <= MAX_BUNDLE_BYTES) return new Map(Array.from(parts, ([key, part]) => [key, part.file]));
+      for (const [key, { purpose, file }] of parts) {
+        if ((await uploadDiagramBlob(id, purpose, file)) !== key) throw new Error('図の保存先が一致しません。');
+      }
+      return undefined;
+    },
+  };
+}
+
+export function revisionBody(metadata: object, files?: Map<string, Blob>) {
+  if (!files) return metadata;
+  const form = new FormData();
+  form.set('metadata', JSON.stringify(metadata));
+  for (const [key, file] of files) form.set(key, file, key);
+  return form;
+}
+
 /** Only the full preview is required to save. A small preview needs one upload. */
-export async function uploadDiagramPreviews(id: string, data: PreviewPng): Promise<{ preview_blob: string; thumbnail_blob?: string }> {
-  const preview_blob = await uploadDiagramBlob(id, 'preview', data.blob);
+export async function uploadDiagramPreviews(
+  id: string,
+  data: PreviewPng,
+  upload?: ReturnType<typeof revisionUpload>
+): Promise<{ preview_blob: string; thumbnail_blob?: string }> {
+  const add = (file: Blob) => (upload ? upload.add('preview', file) : uploadDiagramBlob(id, 'preview', file));
+  const preview_blob = await add(data.blob);
   try {
     const small = await thumbnailPng(data);
     if (small) {
-      const thumbnail_blob = small === data.blob ? preview_blob : await uploadDiagramBlob(id, 'preview', small);
+      const thumbnail_blob = small === data.blob ? preview_blob : await add(small);
       return { preview_blob, thumbnail_blob };
     }
   } catch (err) {
@@ -170,6 +212,7 @@ export async function uploadDiagramPreviews(id: string, data: PreviewPng): Promi
 export interface DiagramBlobs {
   source_blob: string;
   manifest_blob: string;
+  files?: Map<string, Blob>;
 }
 
 export async function prepareDiagramBlobs(
@@ -177,12 +220,13 @@ export async function prepareDiagramBlobs(
   scene: Scene,
   pages: PreviewPage[],
   original?: Blob,
-  importManifest?: unknown
+  importManifest?: unknown,
+  upload?: ReturnType<typeof revisionUpload>
 ): Promise<DiagramBlobs> {
+  const add = (purpose: SnapshotPart, file: Blob) => (upload ? upload.add(purpose, file) : uploadDiagramBlob(id, purpose, file));
   const source = original ?? new Blob([JSON.stringify(scene)], { type: 'application/json' });
-  const source_blob = await uploadDiagramBlob(id, 'source', source);
-  const manifest_blob = await uploadDiagramBlob(
-    id,
+  const source_blob = await add('source', source);
+  const manifest_blob = await add(
     'manifest',
     new Blob(
       [
@@ -204,7 +248,7 @@ export async function prepareDiagramBlobs(
       { type: 'application/json' }
     )
   );
-  return { source_blob, manifest_blob };
+  return { source_blob, manifest_blob, files: await upload?.finish() };
 }
 
 export async function commitDiagramRevision(
@@ -219,7 +263,10 @@ export async function commitDiagramRevision(
   const result: { rev: number } = await api(diagramsPath(id) + '/revisions', {
     method: 'POST',
     headers: { 'Idempotency-Key': key },
-    body: { base_rev, epoch, purpose, title, ...blobs },
+    body: revisionBody(
+      { base_rev, epoch, purpose, title, source_blob: blobs.source_blob, manifest_blob: blobs.manifest_blob },
+      blobs.files
+    ),
   });
   return result.rev;
 }

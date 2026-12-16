@@ -356,6 +356,73 @@ async function measureRoomBrowser() {
   }
 }
 
+async function checkSingleAutosave(page, base) {
+  const created = await page.request.post(base + '/api/diagrams', {
+    headers: { Origin: base, 'Idempotency-Key': crypto.randomUUID() },
+    data: { personal: true, title: '自動保存', format: 'scene', write_mode: 'single' },
+  });
+  assert.equal(created.status(), 201);
+  const { diagram } = await created.json();
+  const path = base + '/api/diagrams/' + diagram.id;
+  await page.goto(base + '/diagrams/' + diagram.id + '/edit');
+  const stage = page.locator('.tld-stage');
+  await stage.waitFor();
+  const keys = [];
+  const uploads = [];
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().startsWith(path + '/blobs?')) uploads.push(request.url());
+  });
+  const first = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  await page.route(path + '/revisions', async (route) => {
+    const headers = route.request().headers();
+    keys.push(headers['idempotency-key']);
+    if (keys.length > 1) return route.continue();
+    // The server commits, but the client never receives the first response.
+    const response = await route.fetch();
+    first.resolve(response);
+    await resume.promise;
+    await route.abort('failed');
+  });
+  const edit = async (text) => {
+    await stage.focus();
+    await stage.press('n');
+    await stage.press('Enter');
+    const input = page.getByRole('textbox', { name: '図形の文字を編集' });
+    await input.fill(text);
+    await input.press('Enter');
+  };
+  await edit('先の変更');
+  try {
+    const response = await Promise.race([
+      first.promise,
+      page.waitForTimeout(5000).then(() => {
+        throw new Error('autosave did not start');
+      }),
+    ]);
+    assert.equal(response.status(), 201);
+    await edit('保存中の変更');
+  } finally {
+    resume.resolve();
+  }
+  await page.getByText('同期済み · 版2', { exact: true }).waitFor({ timeout: 10000 });
+  assert.deepEqual(uploads, []);
+  assert.equal(keys.length, 3);
+  assert.ok(keys[0]);
+  assert.equal(keys[0], keys[1]);
+  assert.notEqual(keys[1], keys[2]);
+  const detail = await (await page.request.get(path)).json();
+  assert.equal(detail.revision.rev, 2);
+  const scene = await (await page.request.get(base + detail.revision.source_url)).json();
+  assert.deepEqual(
+    scene.pages[0].elements.map((item) => item.text),
+    ['先の変更', '保存中の変更']
+  );
+  await page.reload();
+  await page.getByText('保存中の変更', { exact: true }).first().waitFor();
+  console.log('PASS: single autosave retried a lost response, kept in-flight changes and saved exactly two revisions');
+}
+
 async function checkRoomBrowser() {
   // No browser runtime is installed by this test. The caller selects an existing isolated test browser.
   const module = process.env.TASKLOG_PLAYWRIGHT_MODULE;
@@ -469,11 +536,10 @@ async function checkRoomBrowser() {
     await peer.goto(base + '/diagrams/d_local/edit');
     await peer.getByText('同期済み', { exact: true }).waitFor();
     const title = editor.getByRole('textbox', { name: '図の名前' });
-    await title.fill('申請フロー');
     const renamed = editor.waitForResponse(
       (response) => response.request().method() === 'PATCH' && new URL(response.url()).pathname === '/api/diagrams/d_local'
     );
-    await editor.getByRole('button', { name: '保存', exact: true }).click();
+    await title.fill('申請フロー');
     assert.ok((await renamed).ok());
     const stale = peer.getByRole('textbox', { name: '図の名前' });
     await stale.fill('古い名前で上書き');
@@ -482,7 +548,8 @@ async function checkRoomBrowser() {
     await peer.reload();
     await peer.getByText('同期済み', { exact: true }).waitFor();
     assert.equal(await stale.inputValue(), '申請フロー');
-    console.log('PASS: room title persists after Save and a stale editor cannot overwrite it');
+    console.log('PASS: room title autosaves while focused and a stale editor cannot overwrite it');
+    await checkSingleAutosave(editor, base);
     console.log(
       'PASS: two local browsers edited a room, one editor rendered the committed snapshot; the peer read fixed JSON and PNG, followed changes, and copied into a team'
     );
@@ -495,6 +562,9 @@ async function checkRoomCorrectness(db) {
   const clients = [];
   for (let i = 0; i < count; i++) clients.push(await open(i));
   const first = clients[0];
+  const presence = { type: 'presence', pageId: 'p_1', point: [43, 20], selectedIds: [] };
+  first.socket.send(JSON.stringify(presence));
+  for (const peer of clients.slice(1)) assert.deepEqual(await peer.wait('presence'), { ...presence, actor: 1 });
   const ops = clients.map((client, index) => addNote(client, index + 1));
   const acknowledgments = await Promise.all(clients.map((client) => client.wait('ack')));
   assert.deepEqual(

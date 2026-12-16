@@ -44,6 +44,17 @@ export async function applyOnce<T extends object>(
 ): Promise<T> {
   const prior = await priorResult<T>(db, token);
   if (prior) return prior;
+  return commitOnce(db, token, statements, result, options);
+}
+
+/** For operations which already checked priorResult before preparing data in R2. */
+export async function commitOnce<T extends object>(
+  db: D1Database,
+  token: Receipt,
+  statements: D1PreparedStatement[],
+  result: T,
+  options: { onlyAfterChange?: boolean; after?: D1PreparedStatement[]; current?: unknown } = {}
+): Promise<T> {
   const record = receiptStatement(db, token, result, options.onlyAfterChange);
   try {
     const batch = await db.batch([...statements, record, ...(options.after ?? [])]);

@@ -1,10 +1,10 @@
 import { json } from '../http.ts';
 import { projectRole } from '../projects.ts';
-import { EDITABLE_PROJECTS, EDITABLE_SPACES, VISIBLE_SPACES, editable, type AccessibleSpace } from './access.ts';
+import { EDITABLE_PROJECTS, CAN_EDIT_DIAGRAM, spacePermission, VISIBLE_SPACES, editable, type AccessibleSpace } from './access.ts';
 import { inputBody, nameField, numberParam, type DiagramContext } from './api.ts';
 import { forbidden, invalid, unavailable } from './errors.ts';
 import { snapshotRooms } from './recheck.ts';
-import { applyOnce, priorResult, receipt } from './requests.ts';
+import { applyOnce, commitOnce, priorResult, receipt } from './requests.ts';
 
 export async function listSpaces({ env, user, url }: DiagramContext) {
   const rows = await env.DB.prepare(`SELECT * FROM (${VISIBLE_SPACES}) ORDER BY kind,name,id`).bind(user.id).all<AccessibleSpace>();
@@ -129,17 +129,17 @@ export async function setMember(ctx: DiagramContext) {
     ? db
         .prepare(
           `DELETE FROM diagram_members WHERE space_id=? AND user_id=?
-    AND space_id IN (SELECT id FROM (${VISIBLE_SPACES}) WHERE kind='team' AND role='owner')`
+    AND ${spacePermission('manageTeam', 'diagram_members.space_id')}`
         )
         .bind(id, target, user.id)
     : db
         .prepare(
           `INSERT INTO diagram_members(space_id,user_id,role)
       SELECT ?,u.id,? FROM users u WHERE u.id=? AND u.status='active' AND u.import_staging=0 AND u.role<>'guest'
-      AND ? IN (SELECT id FROM (${VISIBLE_SPACES}) WHERE kind='team' AND role='owner')
+      AND ${spacePermission('manageTeam', '?')}
       ON CONFLICT(space_id,user_id) DO UPDATE SET role=excluded.role`
         )
-        .bind(id, role, target, id, user.id);
+        .bind(id, role, target, user.id, id);
   const refresh = await snapshotRooms(ctx, { space: id });
   const result = await applyOnce(db, token, [write], { space_id: id, user_id: target, role }, { onlyAfterChange: !remove });
   refresh?.();
@@ -160,13 +160,11 @@ export function insertDiagram(
   }
 ) {
   const { id, space, title, format, mode, actor, copyFrom } = info;
-  const guard = copyFrom
-    ? ` AND EXISTS(SELECT 1 FROM diagrams WHERE id=? AND archived_at IS NULL AND space_id IN (${EDITABLE_SPACES}))`
-    : '';
+  const guard = copyFrom ? ` AND EXISTS(SELECT 1 FROM diagrams WHERE id=? AND archived_at IS NULL AND ${CAN_EDIT_DIAGRAM})` : '';
   return db
     .prepare(
       `INSERT INTO diagrams(id,space_id,title,format,write_mode,created_by,head)
-    SELECT ?,?,?,?,?,?,? WHERE ? IN (${EDITABLE_SPACES})${guard}`
+    SELECT ?,?,?,?,?,?,? WHERE ${spacePermission('edit', '?')}${guard}`
     )
     .bind(
       id,
@@ -176,8 +174,8 @@ export function insertDiagram(
       mode,
       actor,
       copyFrom || info.initialRevision ? 1 : 0,
-      space,
       actor,
+      space,
       ...(copyFrom ? [copyFrom, actor] : [])
     );
 }
@@ -208,7 +206,7 @@ export async function transferSpace(ctx: DiagramContext) {
     WHERE id=? AND owner_id=? AND kind=?
       AND EXISTS(SELECT 1 FROM users WHERE id=? AND status='active' AND role<>'guest' AND import_staging=0)
       AND (kind='personal' OR EXISTS(SELECT 1 FROM diagram_members WHERE space_id=? AND user_id=? AND role='editor'))
-      AND id IN (SELECT id FROM (${VISIBLE_SPACES}) WHERE role='owner')`
+      AND ${spacePermission('manage', 'diagram_spaces.id')}`
     )
     .bind(owner, name, id, user.id, current.kind, owner, id, owner, user.id);
   const tidy = db
@@ -218,7 +216,7 @@ export async function transferSpace(ctx: DiagramContext) {
     )
     .bind(id, owner, token.actor, token.op, token.key, token.hash);
   const refresh = await snapshotRooms(ctx, { space: id });
-  const result = await applyOnce(db, token, [write], { id, owner_id: owner }, { after: [tidy] });
+  const result = await commitOnce(db, token, [write], { id, owner_id: owner }, { after: [tidy] });
   refresh?.();
   return json(result);
 }

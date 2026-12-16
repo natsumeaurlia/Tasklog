@@ -23,21 +23,41 @@ export function diagramsEnabled(env: unknown): boolean {
 // One bound actor. This is also used inside conditional INSERTs, so an access
 // change during an R2 upload cannot be bypassed by a stale session role.
 // Space admins manage every published project, never someone else's personal space.
-export const VISIBLE_SPACES = `SELECT ds.id, ds.kind, COALESCE(p.name,ds.name) AS name, ds.owner_id, ds.project_id,
+function visibleSpaces(actor: '?' | 's.user_id') {
+  return `SELECT ds.id, ds.kind, COALESCE(p.name,ds.name) AS name, ds.owner_id, ds.project_id,
   CASE WHEN u.role='guest' OR p.archived=1 THEN 'viewer'
        WHEN ds.owner_id=u.id THEN 'owner'
        WHEN ds.kind='team' THEN dm.role
        WHEN u.role='admin' OR pm.role='admin' THEN 'owner'
        WHEN pm.role='member' THEN 'editor' ELSE 'viewer' END AS role
  FROM diagram_spaces ds
- JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
+ JOIN users u ON u.id=${actor} AND u.status='active' AND u.import_staging=0
  LEFT JOIN projects p ON p.id=ds.project_id
  LEFT JOIN project_members pm ON pm.project_id=p.id AND pm.user_id=u.id
  LEFT JOIN diagram_members dm ON dm.space_id=ds.id AND dm.user_id=u.id
  WHERE (ds.kind='project' AND p.importing=0 AND (u.role='admin' OR pm.user_id IS NOT NULL))
     OR (ds.kind<>'project' AND u.role<>'guest' AND (ds.owner_id=u.id OR (ds.kind='team' AND dm.role IS NOT NULL)))`;
+}
+export const VISIBLE_SPACES = visibleSpaces('?');
 export const EDITABLE_SPACES = `SELECT id FROM (${VISIBLE_SPACES}) WHERE role IN ('editor','owner')`;
-export const MANAGED_SPACES = `SELECT id FROM (${VISIBLE_SPACES}) WHERE role='owner'`;
+// An individual write checks exactly one space, even for an editor who can
+// see thousands. For a bound space id, bind the actor first and then the id.
+const permissions = {
+  edit: "role IN ('editor','owner')",
+  manage: "role='owner'",
+  manageTeam: "kind='team' AND role='owner'",
+  comment: "role<>'viewer'",
+};
+export function spacePermission(
+  permission: keyof typeof permissions,
+  id: 'diagrams.space_id' | 'd.space_id' | 'diagram_spaces.id' | 'diagram_members.space_id' | '?',
+  actor: '?' | 's.user_id' = '?'
+) {
+  return `EXISTS(SELECT 1 FROM (${visibleSpaces(actor)}) allowed
+    WHERE allowed.id=${id} AND ${permissions[permission]})`;
+}
+export const CAN_EDIT_DIAGRAM = spacePermission('edit', 'diagrams.space_id');
+export const CAN_EDIT_ROOM = spacePermission('edit', 'diagrams.space_id', 's.user_id');
 
 export const EDITABLE_PROJECTS = `SELECT p.id,p.name FROM projects p JOIN users u ON u.id=? AND u.status='active' AND u.import_staging=0
  LEFT JOIN project_members pm ON pm.user_id=u.id AND pm.project_id=p.id
@@ -45,7 +65,7 @@ export const EDITABLE_PROJECTS = `SELECT p.id,p.name FROM projects p JOIN users 
 
 // Bind the current actor twice. A project diagram never reaches outside its project.
 // For personal/team diagrams, check the viewer’s own project membership on every read and write.
-export const DIAGRAM_ISSUE_SCOPE = `SELECT d.id AS diagram_id, d.head, d.epoch, s.role, p.id AS project_id, p.name AS project_name
+export const DIAGRAM_ISSUE_SCOPE = `SELECT d.id AS diagram_id, d.head, d.epoch, d.title, s.role, p.id AS project_id, p.name AS project_name
  FROM diagrams d JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
  JOIN projects p ON (s.project_id=p.id OR
    (s.kind IN ('personal','team') AND p.id IN (SELECT id FROM (${EDITABLE_PROJECTS}))))

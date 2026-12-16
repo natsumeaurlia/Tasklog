@@ -229,6 +229,8 @@ const SECTIONS = [
       query: { purpose: reqStr('source、preview、asset、manifest'), sha256: reqStr('64桁のSHA-256') },
     }),
     post('diagram.save', DIAGRAM + '/revisions', '図の版を確定する', {
+      description:
+        'アップロード済みのIDをJSONで指定する。合計4 MiB以下なら、同じJSONをmetadataに、原本・表示情報・プレビューを各IDのフィールドに入れたmultipart/form-dataでも保存できる。画像素材は先にアップロードする。',
       params: DIAGRAM_PARAMS,
       body: {
         base_rev: reqInt('編集を始めた版'),
@@ -322,6 +324,8 @@ const SECTIONS = [
     }),
     get('diagram.room', DIAGRAM + '/room', '図の共同編集室へ WebSocket 接続する', { access: 'session', params: DIAGRAM_PARAMS }),
     post('diagram.roomPreview', DIAGRAM + '/preview', '確定版のプレビューを登録する', {
+      description:
+        'アップロード済みのIDをJSONで指定する。合計4 MiB以下なら、同じJSONをmetadataに、表示情報とプレビューを各IDのフィールドに入れたmultipart/form-dataでも登録できる。',
       params: DIAGRAM_PARAMS,
       body: {
         rev: reqInt('版'),

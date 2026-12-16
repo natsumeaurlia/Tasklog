@@ -10,6 +10,7 @@ import {
   loadOriginal,
   readDiagram,
   reserveDiagram,
+  revisionUpload,
   saveRoomTitle,
   uploadDiagramBlob,
   uploadDiagramPreviews,
@@ -762,6 +763,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     let locked = false;
     let failed = 0;
     let firstChange = dirty ? Date.now() : 0;
+    let lastChange = firstChange;
     let timer: number | undefined;
     let writing: Promise<void> | undefined;
     let creating: Promise<DiagramInfo> | undefined;
@@ -780,7 +782,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             pending = draft.pending;
             createKey = draft.createKey ?? createKey;
             dirty = true;
-            firstChange = Date.now();
+            firstChange = lastChange = Date.now();
           } else {
             memories.set('conflict', new Blob([JSON.stringify(draft.scene)], { type: 'application/json' }));
             locked = true;
@@ -825,12 +827,14 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     const msg = host.querySelector<HTMLElement>('.diagram-notice')!;
     const titleStatus = host.querySelector<HTMLElement>('[data-title-status]')!;
     let titleWrite: Promise<void> | undefined;
+    let titleTimer: number | undefined;
     function showTitleStatus(text: string) {
       titleStatus.hidden = !text;
       titleStatus.textContent = text;
     }
     async function flushRoomTitle(): Promise<void> {
       if (!roomMode || !info) return;
+      clearTimeout(titleTimer);
       while (titleWrite) await titleWrite;
       if (titleComposing || signal.aborted || !activeEditor) return;
       const title = committedTitle.trim() || lastSaveTitle;
@@ -935,13 +939,12 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     }
     function queue(): void {
       if (timer !== undefined) clearTimeout(timer);
+      if (roomMode || locked || !activeEditor || writing) return;
+      // Edits made in flight have already spent part of their quiet period waiting.
       const delay = failed
         ? Math.min(30_000, 1000 * 2 ** (failed - 1)) + Math.random() * 200
-        : Math.max(0, Math.min(2000, 30_000 - (Date.now() - firstChange)));
-      if (!roomMode && !locked && activeEditor)
-        timer = window.setTimeout(() => {
-          void writeSnapshot(false);
-        }, delay);
+        : Math.max(0, Math.min(lastChange + 500, firstChange + 8_000) - Date.now());
+      timer = window.setTimeout(() => void writeSnapshot(false), delay);
     }
     function update(scene: Scene): void {
       if (!activeEditor || locked || signal.aborted) return;
@@ -950,7 +953,8 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         room?.edit(scene);
         return;
       }
-      if (!dirty) firstChange = Date.now();
+      lastChange = Date.now();
+      if (!dirty || !firstChange) firstChange = lastChange;
       dirty = true;
       if (!writing) status('端末に保存中…');
       void persist().then(() => {
@@ -1117,11 +1121,15 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         savingStep('保存先を確認しています');
         const title = committedTitle.trim() || defaultTitle;
         const current = await ensureDiagram();
-        pending ??= { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
+        if (!pending) {
+          pending = { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
+          firstChange = 0;
+        }
         const snapshot = pending;
         const snapshotContent = JSON.stringify(snapshot.scene);
         await persist();
         if (!snapshot.blobs) {
+          const upload = revisionUpload(current.id);
           const pages: PreviewPage[] = [];
           for (const page of snapshot.scene.pages) {
             savingStep('プレビューを保存しています　' + (pages.length + 1) + ' / ' + snapshot.scene.pages.length + ' ページ');
@@ -1129,7 +1137,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             pages.push({
               page_id: page.id,
               name: page.name,
-              ...(await uploadDiagramPreviews(current.id, data)),
+              ...(await uploadDiagramPreviews(current.id, data, upload)),
               world_bounds: data.bounds,
               pixel_width: data.width,
               pixel_height: data.height,
@@ -1137,7 +1145,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             });
           }
           savingStep('図のデータを送信しています');
-          snapshot.blobs = await prepareDiagramBlobs(current.id, snapshot.scene, pages);
+          snapshot.blobs = await prepareDiagramBlobs(current.id, snapshot.scene, pages, undefined, undefined, upload);
           await persist();
         }
         savingStep('変更を確定しています');
@@ -1157,9 +1165,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
         dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || defaultTitle) !== lastSaveTitle;
         if (dirty) await persist();
         else {
-          await clientStore.catch(() => undefined);
+          const savedKey = key;
+          // Order the delete before any newer edits queued while IndexedDB is busy.
+          clientStore = clientStore.catch(() => undefined).then(() => clearDiagramDraft(savedKey));
           try {
-            await clearDiagramDraft(key);
+            await clientStore;
           } catch (e) {
             console.error('保存済みの下書きを整理できません', e);
           }
@@ -1177,6 +1187,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
             status('他の版が先に保存されました。端末の下書きは保持しています。');
             offerConflictRecovery();
           } else {
+            dirty = true;
             failed++;
             status('サーバーへの保存を再試行します。' + message(e));
           }
@@ -1192,8 +1203,11 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
     function commitTitleInput(): void {
       if (titleComposing || input.value === committedTitle) return;
       committedTitle = input.value;
-      if (roomMode) showTitleStatus((committedTitle.trim() || lastSaveTitle) !== lastSaveTitle ? '名前は未保存です' : '');
-      else update(editor.getScene());
+      if (roomMode) {
+        showTitleStatus((committedTitle.trim() || lastSaveTitle) !== lastSaveTitle ? '名前は未保存です' : '');
+        clearTimeout(titleTimer);
+        titleTimer = window.setTimeout(() => void flushRoomTitle().catch(() => status('図の名前を確認してください。')), 500);
+      } else update(editor.getScene());
     }
     input.addEventListener(
       'compositionstart',
@@ -1267,6 +1281,7 @@ export function renderDiagrams(host: HTMLElement, options: Options): () => void 
       activeEditor = false;
       if (saveDialog.open) saveDialog.close();
       if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(titleTimer);
       editor.dispose();
       room?.dispose();
     };
