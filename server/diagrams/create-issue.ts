@@ -14,6 +14,7 @@ import type { IssueRow, ProjectRow } from '../types.ts';
 import { VISIBLE_SPACES } from './access.ts';
 import { diagramRoute, inputBody, visibleDiagram, type DiagramContext } from './api.ts';
 import { DiagramError, forbidden, invalid, unavailable } from './errors.ts';
+import { MAX_DIAGRAM_REFERENCES } from './mentions.ts';
 import { issueEffectWrites, runDiagramIssueEffects } from './issue-effects.ts';
 import { priorResult, receipt, type Receipt } from './requests.ts';
 import { requireRevision } from './revisions.ts';
@@ -45,19 +46,20 @@ async function projectDiagram(ctx: DiagramContext) {
 }
 
 /** Keep all valid body links, in their original occurrence order, independently of the explicit link. */
-function insertMentions(db: D1Database, issueKey: string, hash: string, refs: ReturnType<typeof diagramRefs>) {
+function insertMentions(db: D1Database, actor: number, issueKey: string, hash: string, refs: ReturnType<typeof diagramRefs>) {
   return db
     .prepare(
       `INSERT INTO diagram_mentions(source_type,source_id,occurrence,body_hash,diagram_id,anchor_id,pinned_rev,embedded)
      SELECT 'issue',i.id,r.key,?,d.id,a.id,v.rev,json_extract(r.value,'$.view')='embed'
        FROM issues i, json_each(?) r
-       JOIN diagrams d ON d.id=json_extract(r.value,'$.id')
+       JOIN diagrams d ON d.id=json_extract(r.value,'$.id') AND d.archived_at IS NULL
+       JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
        LEFT JOIN diagram_anchors a ON a.diagram_id=d.id AND a.id=json_extract(r.value,'$.anchor_id')
        LEFT JOIN diagram_revisions v ON v.diagram_id=d.id AND v.rev=json_extract(r.value,'$.rev')
       WHERE i.issue_key=? AND (json_extract(r.value,'$.anchor_id') IS NULL OR a.id IS NOT NULL)
         AND (json_extract(r.value,'$.rev') IS NULL OR v.rev IS NOT NULL)`
     )
-    .bind(hash, JSON.stringify(refs), issueKey);
+    .bind(hash, JSON.stringify(refs), actor, issueKey);
 }
 
 type Target = { projectId: number; head: number; anchorId: string; target: string; role: Input['role']; linkId: string };
@@ -125,7 +127,7 @@ function relatedWrites(
     .bind(token.actor, token.op, token.key, token.hash, linkId);
   return [
     link,
-    ...(refs.length ? [insertMentions(db, issueKey, hash, refs)] : []),
+    ...(refs.length ? [insertMentions(db, ctx.user.id, issueKey, hash, refs)] : []),
     activity,
     ...issueEffectWrites(db, eventId, plan, projectId, ctx.user, explicit, ctx.url.origin),
     saved,
@@ -183,7 +185,13 @@ async function createLinkedIssue(
   if (checked.error !== null) return invalid(checked.error);
   const fields = await mergeCustomFields(env.DB, projectId, issue.custom_fields, {});
   if (fields.error !== null) return invalid(fields.error);
-  const refs = diagramRefs(description, url.origin);
+  let refs: ReturnType<typeof diagramRefs>;
+  try {
+    refs = diagramRefs(description, url.origin).slice(0, MAX_DIAGRAM_REFERENCES);
+  } catch (err) {
+    if (err instanceof RangeError) return invalid('本文の入れ子が深すぎます');
+    throw err;
+  }
   if (embed && !refs.some((r) => r.id === id && r.anchor_id === anchorId && r.view === 'embed')) return invalid();
   const hash = await sha256(description);
   const explicit = Array.isArray(issue.notify_user_ids) ? issue.notify_user_ids.map(Number) : [];

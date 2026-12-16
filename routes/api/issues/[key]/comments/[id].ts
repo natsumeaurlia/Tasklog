@@ -85,7 +85,8 @@ export const PATCH = defineHandler(async (c) => {
   }
   if (!result.meta.changes) return apiNotFound(c);
   const currentUser = c.get('currentUser');
-  if (currentUser) await refreshDiagramMentions(env, 'comment', comment.id, currentUser.id, new URL(request.url).origin);
+  if (currentUser && body.content !== undefined)
+    await refreshDiagramMentions(env, 'comment', comment.id, currentUser.id, new URL(request.url).origin, String(body.content ?? ''));
   await reindexIssue(env.DB, comment.issue_id);
   return json({ ok: true });
 });

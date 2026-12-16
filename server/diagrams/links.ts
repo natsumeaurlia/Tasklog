@@ -146,14 +146,13 @@ export async function readIssueDiagrams(db: D1Database, issueId: number, actor: 
     .prepare(
       `WITH refs AS (
       SELECT m.diagram_id, m.anchor_id, m.pinned_rev, m.source_type, m.source_id, m.occurrence
-      FROM diagram_mentions m WHERE (m.source_type='issue' AND m.source_id=?)
-      OR (m.source_type='comment' AND m.source_id IN (SELECT cm.id FROM issue_comments cm WHERE cm.issue_id=? ${visibleCommentsSql(actor, role)}))
-      ORDER BY m.source_type, m.source_id, m.occurrence LIMIT 100
+      FROM diagram_mentions m WHERE m.body_hash<>'' AND ((m.source_type='issue' AND m.source_id=?)
+      OR (m.source_type='comment' AND m.source_id IN (SELECT cm.id FROM issue_comments cm WHERE cm.issue_id=? ${visibleCommentsSql(actor, role)})))
     )
     SELECT refs.*,d.title FROM refs
     JOIN diagrams d ON d.id=refs.diagram_id AND d.archived_at IS NULL
     JOIN (${VISIBLE_SPACES}) s ON s.id=d.space_id
-    ORDER BY refs.source_type,refs.source_id,refs.occurrence`
+    ORDER BY refs.source_type,refs.source_id,refs.occurrence LIMIT 100`
     )
     .bind(issueId, issueId, actor.id);
   const links = db
@@ -182,7 +181,7 @@ export async function readDiagramBacklinks(db: D1Database, id: string, actor: Au
       LEFT JOIN issues i ON i.id=CASE m.source_type WHEN 'issue' THEN m.source_id WHEN 'comment' THEN cm.issue_id END
       LEFT JOIN wikis w ON m.source_type='wiki' AND w.id=m.source_id
       LEFT JOIN documents doc ON m.source_type='document' AND doc.id=m.source_id
-      WHERE m.diagram_id=? AND (? IS NULL OR m.anchor_id=?) AND m.rowid>?
+      WHERE m.body_hash<>'' AND m.diagram_id=? AND (? IS NULL OR m.anchor_id=?) AND m.rowid>?
     )
     SELECT a.cursor,a.source_type,a.source_id,a.occurrence,a.body_hash,a.pinned_rev,a.embedded,a.anchor_id,a.label,a.project_id
     FROM a JOIN projects p ON p.id=a.project_id AND p.archived=0

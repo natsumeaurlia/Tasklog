@@ -791,8 +791,9 @@ export async function applyIssueUpdate(
   }
 
   const [hydrated] = await hydrateIssuesWithPeople(env.DB, [updated]);
-  await refreshDiagramMentions(env, 'issue', issue.id, user.id, origin);
-  if (commentId !== null) await refreshDiagramMentions(env, 'comment', commentId, user.id, origin);
+  if (written && body.description !== undefined)
+    await refreshDiagramMentions(env, 'issue', issue.id, user.id, origin, updated.description ?? '');
+  if (commentId !== null) await refreshDiagramMentions(env, 'comment', commentId, user.id, origin, commentText);
   return { error: null, issue: hydrated, changeLog, commentId };
 }
 
@@ -974,7 +975,7 @@ export async function createIssue(
   const { created, plan, change, queued } = await insertNewIssue(env, user, project, body, customFields, times);
   const { issueKey, summary, description } = plan;
   const issueId = created.id;
-  await refreshDiagramMentions(env, 'issue', issueId, user.id, origin);
+  await refreshDiagramMentions(env, 'issue', issueId, user.id, origin, description);
   await upsertSearchIndex(env.DB, {
     entityType: 'issue',
     entityId: issueId,

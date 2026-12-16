@@ -98,7 +98,8 @@ export const PATCH = defineHandler(async (c) => {
     body: updated.content || '',
     updatedAt: updated.updated_at,
   });
-  await refreshDiagramMentions(env, 'document', docId, user.id, new URL(request.url).origin);
+  if (body.content !== undefined)
+    await refreshDiagramMentions(env, 'document', docId, user.id, new URL(request.url).origin, updated.content ?? '');
   return json({ document: updated });
 });
 

@@ -57,6 +57,17 @@ async function fixture() {
 }
 
 describe('creating an issue at a committed diagram anchor', () => {
+  test('indexes only visible references from the first 80 occurrences when creating a linked issue', async () => {
+    const { sqlite, post, body } = await fixture();
+    sqlite.exec("UPDATE diagrams SET archived_at=CURRENT_TIMESTAMP WHERE id='d_2'; UPDATE diagram_spaces SET owner_id=2 WHERE id='s_2'");
+    const description = ['[非公開](/diagrams/d_3)', '[保管済み](/diagrams/d_2)', ...Array(90).fill('[可視](/diagrams/d_1)')].join(' ');
+    expect((await post({ ...body, embed: false, issue: { summary: '確認', description } })).status).toBe(201);
+    const rows = sqlite.prepare('SELECT diagram_id,occurrence FROM diagram_mentions ORDER BY occurrence').all();
+    expect(rows).toHaveLength(78);
+    expect(rows.every((r) => r.diagram_id === 'd_1')).toBe(true);
+    expect(rows.at(-1)?.occurrence).toBe(79);
+  });
+
   test('A08: lost response and concurrent retries return the same hydrated issue and link, with one activity', async () => {
     const { post, sqlite, count, body } = await fixture();
     const results = await Promise.all([post(), post(), post()]);

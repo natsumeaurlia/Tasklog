@@ -402,6 +402,55 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     assert.equal(reads.length, 2);
   });
 
+  test('a later edit preserves only verified references and immediately hides obsolete backlinks', async () => {
+    const f = await fixture();
+    const own = await f.create();
+    const other = await f.create({ personal: true, title: '別の図' }, f.other);
+    for (const [diagram, actor] of [
+      [own, f.actor],
+      [other, f.other],
+    ] as const) {
+      expect((await f.post(root + '/' + diagram.id + '/revisions', (await bundled(diagram.id)).form, actor)).status).toBe(201);
+    }
+    const issue = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='TASK-1'").get()?.id);
+    const update = f.sqlite.prepare('UPDATE issues SET description=? WHERE id=?');
+    const refresh = (actor: number, body: string) => refreshDiagramMentions(f.env, 'issue', issue, actor, 'http://localhost:8787', body);
+    const mentions = async (actor: number) =>
+      (await (await f.get('/api/issues/TASK-1/diagrams', actor)).json<{ mentions: { diagram_id: string; occurrence: number }[] }>())
+        .mentions;
+    const a = '[A](/diagrams/' + own.id + ')';
+    const b = '[B](/diagrams/' + other.id + ')';
+    update.run(a, issue);
+    await refresh(f.actor, a);
+    assert.equal((await mentions(f.actor)).length, 1);
+    const latest = b + ' ' + a + ' ' + a;
+    update.run(latest, issue);
+    await refresh(f.actor, a);
+    assert.deepEqual(await mentions(f.actor), []);
+    await refresh(f.other, latest);
+    assert.deepEqual(
+      (await mentions(f.actor)).map((r) => r.occurrence),
+      [1]
+    );
+    assert.deepEqual(
+      (await mentions(f.other)).map((r) => r.occurrence),
+      [0]
+    );
+    await refresh(f.actor, a);
+    assert.deepEqual(
+      (await mentions(f.other)).map((r) => r.diagram_id),
+      [other.id]
+    );
+    update.run(b, issue);
+    // Even if no index job ran after this edit, neither list can expose old rows.
+    assert.deepEqual(await mentions(f.actor), []);
+    const backlinks = await (await f.get(root + '/' + own.id + '/backlinks')).json<{ items: unknown[] }>();
+    assert.deepEqual(backlinks.items, []);
+    const before = f.queries();
+    await refresh(f.other, '図を含まない本文');
+    assert.equal(f.queries(), before);
+  });
+
   test('fifty diagram references use bounded D1 calls and keep visibility and occurrence order', async () => {
     const f = await fixture();
     const { id } = await f.create();
@@ -419,7 +468,15 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
 
     const issue = Number(f.sqlite.prepare("SELECT id FROM issues WHERE issue_key='WEB-1'").get()?.id);
     const update = f.sqlite.prepare('UPDATE issues SET description=? WHERE id=?');
-    const refresh = () => refreshDiagramMentions(f.env, 'issue', issue, f.actor, 'http://localhost:8787');
+    const refresh = () =>
+      refreshDiagramMentions(
+        f.env,
+        'issue',
+        issue,
+        f.actor,
+        'http://localhost:8787',
+        String(f.sqlite.prepare('SELECT description FROM issues WHERE id=?').get(issue)?.description)
+      );
     update.run(
       Array.from({ length: 50 }, (_, i) => '[図](/diagrams/' + (i === 1 ? hidden.id : id) + '?rev=1&anchor=whole)').join(' '),
       issue

@@ -60,6 +60,6 @@ export const POST = defineHandler(async (c) => {
       updatedAt: created.updated_at,
     });
   }
-  if (created) await refreshDiagramMentions(env, 'document', created.id, user.id, new URL(request.url).origin);
+  if (created) await refreshDiagramMentions(env, 'document', created.id, user.id, new URL(request.url).origin, String(body.content || ''));
   return json({ document: created }, 201);
 });

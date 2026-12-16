@@ -239,7 +239,8 @@ export const PATCH = defineHandler(async (c) => {
     updatedAt: now,
     isInternal: updated.is_internal ? 1 : 0,
   });
-  await refreshDiagramMentions(env, 'wiki', updated.id, user.id, new URL(request.url).origin);
+  if (body.content !== undefined)
+    await refreshDiagramMentions(env, 'wiki', updated.id, user.id, new URL(request.url).origin, updated.content ?? '');
   return json({ wiki: { ...updated, tags: nextTags } });
 });
 
