@@ -841,6 +841,20 @@ describe('tasklog CLI: HTTP', () => {
     };
   };
 
+  it('sends the operation key even for a request without a JSON body', async () => {
+    const server = await listen(({ headers }) => ({
+      status: 200,
+      body: JSON.stringify({ key: headers['idempotency-key'], type: headers['content-type'] }),
+    }));
+    try {
+      const idempotencyKey = crypto.randomUUID();
+      const response = await httpTransport({ url: server.url })({ method: 'DELETE', path: '/link', query: {}, idempotencyKey });
+      assert.deepEqual(response.data, { key: idempotencyKey });
+    } finally {
+      await server.close();
+    }
+  });
+
   it('parses Retry-After, refuses URL credentials, follows same-origin redirects, and blocks cross-origin redirects', async () => {
     let retryAfter = '';
     const elsewhere = await listen(() => ({ status: 200 }));

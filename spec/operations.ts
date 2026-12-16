@@ -142,6 +142,7 @@ const op = (method: Method, id: string, path: string, summary: string, extra?: O
   path,
   summary,
   access: 'user',
+  ...(id.startsWith('diagram.') && method !== 'GET' && id !== 'diagram.resolve' ? { idempotencyKey: true } : undefined),
   ...(method === 'DELETE' ? { destructive: true } : undefined),
   ...extra,
 });
@@ -191,7 +192,7 @@ const SECTIONS = [
       },
     }),
     post('diagram.resolve', '/api/diagrams/resolve', '閲覧可能な図の表示情報を最大50件解決する', {
-      body: { items: f('object[]', '図ID・アンカー・版の参照') },
+      body: { items: f('object[]', '図ID・アンカー・版の参照', { required: true }) },
     }),
     get('diagram.spaceList', '/api/diagram-spaces', '閲覧可能な図の共有先を一覧する', {
       query: { copy_targets: int('1で複製可能なプロジェクトも含める') },
@@ -226,6 +227,7 @@ const SECTIONS = [
     post('diagram.blobUpload', DIAGRAM + '/blobs', 'ハッシュ付きの原本・PNG・素材・表示情報をアップロードする', {
       description: 'ボディは用途に応じたバイナリ。図の更新系リクエストは Idempotency-Key に UUID を指定する。',
       params: DIAGRAM_PARAMS,
+      binaryBody: true,
       query: { purpose: reqStr('source、preview、asset、manifest'), sha256: reqStr('64桁のSHA-256') },
     }),
     post('diagram.save', DIAGRAM + '/revisions', '図の版を確定する', {
@@ -247,7 +249,7 @@ const SECTIONS = [
     }),
     post('diagram.restore', DIAGRAM + '/restore', '以前の版を新しい版として復元する', {
       params: DIAGRAM_PARAMS,
-      body: { base_rev: reqInt('現在版'), from_rev: reqInt('復元元の版') },
+      body: { base_rev: reqInt('現在版'), from_rev: reqInt('復元元の版'), epoch: int('復元前の編集世代') },
     }),
     post('diagram.copy', DIAGRAM + '/copy', '図を別の原本として複製する', {
       description: '202 で pending が true の間は同じ Idempotency-Key と本文を再送します。201 で複製が確定します。',
@@ -261,7 +263,7 @@ const SECTIONS = [
     }),
     post('diagram.anchor', DIAGRAM + '/anchors', 'ページ・要素・範囲の参照を確定する', {
       params: DIAGRAM_PARAMS,
-      body: { rev: reqInt('版'), target: obj('参照対象') },
+      body: { rev: reqInt('版'), target: obj('参照対象', { required: true }) },
     }),
     get('diagram.backlinks', DIAGRAM + '/backlinks', '図の参照元を一覧する', { params: DIAGRAM_PARAMS }),
     get('diagram.issueRefs', ISS + '/diagrams', '課題本文とコメントの図参照、明示リンクを取得する', { params: IS }),
@@ -315,7 +317,7 @@ const SECTIONS = [
     }),
     patch('diagram.threadStatus', DIAGRAM + '/threads/{thread}', '図の指摘を解決または再開する', {
       params: { ...DIAGRAM_PARAMS, thread: reqStr('指摘ID') },
-      body: { resolved: bool('解決済みにする') },
+      body: { resolved: bool('解決済みにする', { required: true }) },
     }),
     put('diagram.member', '/api/diagram-spaces/{space}/members/{user}', '図スペースのメンバー権限を設定する', {
       params: { space: reqStr('共有スペースID'), user: reqInt('ユーザーID') },
@@ -338,7 +340,7 @@ const SECTIONS = [
       body: {
         rev: reqInt('版'),
         through_seq: reqInt('共同編集の確定更新番号。単独編集は null', { nullable: true }),
-        source_sha256: str('原本のハッシュ。単独編集では必須'),
+        source_sha256: reqStr('原本のSHA-256'),
         manifest_blob: reqStr('表示情報ID'),
       },
     }),
@@ -351,9 +353,9 @@ const SECTIONS = [
       body: {
         rev: reqInt('固定する版番号'),
         page_id: reqStr('ページID'),
-        region: f('integer[]', '図座標の x、y、幅、高さ'),
-        share: obj('確認済みの共有リンク'),
-        confirmed: bool('公開範囲の確認'),
+        region: f('number[]', '図座標の x、y、幅、高さ', { required: true, length: 4 }),
+        share: obj('確認済みの共有リンク', { required: true }),
+        confirmed: bool('公開範囲の確認。公開するには true を指定', { required: true }),
       },
     }),
     del('diagram.cropRevoke', DIAGRAM + '/public-crops/{crop}', '図の切り抜きの公開を止める', {
@@ -366,7 +368,7 @@ const SECTIONS = [
     }),
     get('diagram.publicProjectCrop', '/api/share/project/diagram-crops/{crop}', '認証済みプロジェクト共有で明示された図の切り抜きを読む', {
       params: { crop: reqStr('切り抜きID') },
-
+      access: 'project-share',
       produces: 'image/png',
     }),
     post('diagram.issueCreate', DIAGRAM + '/issues', '図の対象から関連する課題を作成する', {
@@ -374,9 +376,12 @@ const SECTIONS = [
       body: {
         anchor_id: reqStr('図の対象ID'),
         rev: int('図形を確認した確定版。指定時は最新版の図形のみ起票可能'),
-        role: reqStr('関連の種類'),
+        role: str('関連の種類。省略時は work', { enum: ['work', 'bug', 'review', 'test'] }),
         embed: bool('詳細に図を挿入する'),
-        issue: obj('課題の内容。親課題は同じプロジェクトの parent_issue_key または parent_issue_id で指定'),
+        issue: obj('課題の内容。issue.summary は必須。親課題は同じプロジェクトの parent_issue_key または parent_issue_id で指定', {
+          required: true,
+          properties: { summary: reqStr('課題の件名') },
+        }),
       },
     }),
     get('diagram.templates', '/api/diagrams/templates', '作図テンプレートを用途やキーワードで検索する。プレミアムも全て利用可能', {
@@ -404,7 +409,6 @@ const SECTIONS = [
     post('diagram.compose', '/api/diagrams/compose', 'テンプレートまたは独自ページから編集可能な図を作成する。保存先を1つ指定する', {
       cli: 'diagram create',
       tool: 'tasklog_create_diagram',
-      idempotencyKey: true,
       body: {
         title: reqStr('図の名前'),
         project_id: int('保存先のプロジェクトID'),
@@ -432,7 +436,6 @@ const SECTIONS = [
       {
         cli: 'diagram update',
         tool: 'tasklog_update_diagram',
-        idempotencyKey: true,
         params: DIAGRAM_PARAMS,
         body: {
           base_rev: reqInt('取得した head'),

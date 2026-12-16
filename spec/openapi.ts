@@ -26,11 +26,19 @@ const SECURITY_BY_ACCESS: Record<Operation['access'], Security> = {
   user: SECURITY,
   admin: SECURITY,
   session: [{ sessionCookie: [] }],
+  'project-share': [{ projectShareCookie: [] }],
 };
 
 function schemaOf(field: Field): Record<string, unknown> {
   const description = field.lookup ? `${field.description}（ID で指定）` : field.description;
-  if (field.type.endsWith('[]')) return { type: 'array', description, items: { type: field.type.slice(0, -2) } };
+  if (field.type.endsWith('[]'))
+    return {
+      type: 'array',
+      description,
+      items: { type: field.type.slice(0, -2) },
+      ...(field.length === undefined ? {} : { minItems: field.length, maxItems: field.length }),
+    };
+  if (field.properties) return { ...objectSchema(field.properties), description };
   const schema: Record<string, unknown> = { type: field.nullable ? [field.type, 'null'] : field.type, description };
   if (field.type === 'object') schema.additionalProperties = true;
   if (field.enum) schema.enum = field.nullable ? [...field.enum, null] : field.enum;
@@ -44,17 +52,23 @@ function parametersOf(fields: Fields | undefined, where: 'path' | 'query'): Reco
   });
 }
 
-function requestBodyOf(op: Operation): Record<string, unknown> | undefined {
-  if (!op.body) return undefined;
-  const required = Object.entries(op.body)
+function objectSchema(fields: Fields): Record<string, unknown> {
+  const required = Object.entries(fields)
     .filter(([, field]) => field.required)
     .map(([name]) => name);
   const schema: Record<string, unknown> = {
     type: 'object',
-    properties: mapValues(op.body, schemaOf),
+    properties: mapValues(fields, schemaOf),
   };
   if (required.length > 0) schema.required = required;
-  return { required: required.length > 0, content: { 'application/json': { schema } } };
+  return schema;
+}
+
+function requestBodyOf(op: Operation): Record<string, unknown> | undefined {
+  if (op.binaryBody) return { required: true, content: { 'application/octet-stream': { schema: { type: 'string', format: 'binary' } } } };
+  if (!op.body) return undefined;
+  const schema = objectSchema(op.body);
+  return { required: !!schema.required, content: { 'application/json': { schema } } };
 }
 
 function describe(op: Operation): Record<string, unknown> {
@@ -102,6 +116,7 @@ export function buildOpenApi(options: { version: string; serverUrl: string }): R
         apiKeyHeader: { type: 'apiKey', in: 'header', name: 'X-API-Key' },
         bearer: { type: 'http', scheme: 'bearer', description: 'API キー（pk_...）を Bearer トークンとして送る' },
         apiKeyQuery: { type: 'apiKey', in: 'query', name: 'apiKey' },
+        projectShareCookie: { type: 'apiKey', in: 'cookie', name: 'tasklog_pshare' },
         sessionCookie: { type: 'apiKey', in: 'cookie', name: 'tasklog_session' },
       },
       schemas: {

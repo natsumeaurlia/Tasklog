@@ -77,7 +77,7 @@ export interface ToolDefinition {
 
 function schemaOf(field: Field): JsonSchema {
   const description = field.lookup ? `${field.description}（名前または ID）` : field.description;
-  if (field.type === 'string[]' || field.type === 'integer[]' || field.type === 'object[]') {
+  if (field.type.endsWith('[]')) {
     const items = field.lookup ? 'string' : field.type.slice(0, -2);
     return { type: 'array', description, items: { type: items } };
   }

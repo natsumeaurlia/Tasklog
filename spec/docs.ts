@@ -8,6 +8,7 @@ const ACCESS_LABELS: Record<Access, string> = {
   admin: '管理者のみ',
   token: '専用の認証',
   session: '画面のログインのみ',
+  'project-share': 'プロジェクト共有 Cookie（tasklog_pshare）',
 };
 
 const STYLE = `
@@ -51,6 +52,11 @@ function parameterRows(op: Operation): string {
     ['ボディ', op.body],
   ] as const;
   const rows: string[] = [];
+  if (op.idempotencyKey)
+    rows.push(
+      '<tr><td><code>Idempotency-Key</code></td><td>ヘッダー</td><td>UUID</td><td>必須</td><td>同じ操作の再送には同じ値を指定</td></tr>'
+    );
+  if (op.binaryBody) rows.push('<tr><td>ファイル</td><td>ボディ</td><td>binary</td><td>必須</td><td>application/octet-stream</td></tr>');
   for (const [where, fields] of sections) {
     for (const [name, field] of Object.entries<Field>(fields ?? {})) {
       const required = where === 'パス' || field.required ? '必須' : '';

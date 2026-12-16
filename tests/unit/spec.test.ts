@@ -8,6 +8,7 @@ import { PRIORITIES, RESOLUTIONS } from '../../server/db.ts';
 import { argumentsOf, buildRequest } from '../../spec/client.ts';
 import type { Transport } from '../../spec/client.ts';
 import { renderDocs } from '../../spec/docs.ts';
+import { createMcpServer, listTools } from '../../spec/mcp.ts';
 import { buildOpenApi } from '../../spec/openapi.ts';
 import { GROUPS, OPERATIONS } from '../../spec/operations.ts';
 import { findRouteFile, routePattern } from '../../spec/routes.ts';
@@ -42,12 +43,29 @@ const UNDOCUMENTED = new Set(
 
 const unused: Transport = () => Promise.reject(new Error('This test sends no request'));
 
-it('keeps pagination available to both the CLI and MCP projection of diagram reads', () => {
-  for (const id of ['diagram.projectList', 'diagram.issues']) {
+it('forwards the page cursor in CLI requests and exposes it to the matching MCP tools', async () => {
+  const tools = listTools();
+  for (const [id, args] of [
+    ['diagram.projectList', { project: 'TASK' }],
+    ['diagram.issues', { diagram: 'd_1' }],
+  ] as const) {
     const operation = OPERATIONS.find((op) => op.id === id);
     assert.ok(operation?.cli && operation.tool);
-    assert.ok(operation.query && Object.hasOwn(operation.query, 'cursor'));
-    assert.equal(operation.query.cursor.type, 'string');
+    const cursor = '2026-01-01+next=';
+    assert.deepEqual((await buildRequest(operation, { ...args, cursor }, unused)).query, { cursor });
+    const tool = tools.find((item) => item.name === operation.tool);
+    assert.equal(tool?.inputSchema.properties.cursor?.type, 'string');
+    assert.ok(!tool.inputSchema.required.includes('cursor'));
+    const queries: unknown[] = [];
+    const mcp = createMcpServer({
+      version: VERSION,
+      transport: async (request) => {
+        queries.push(request.query);
+        return { status: 200, data: { items: [] } };
+      },
+    });
+    await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: tool.name, arguments: { ...args, cursor } } });
+    assert.deepEqual(queries, [{ cursor }]);
   }
 });
 describe('API catalogue', () => {
@@ -160,6 +178,29 @@ describe('OpenAPI document and reference page', () => {
       assert.equal(document.paths[op.path][op.method.toLowerCase()].operationId, op.id);
     }
     assert.equal(Object.values(document.paths).flatMap((item) => Object.keys(item as object)).length, OPERATIONS.length);
+  });
+
+  it('describes diagram write headers, binary uploads, crop coordinates and nested issue fields', () => {
+    const diagram = '/api/diagrams/{diagram}';
+    const paths = document.paths;
+    for (const operation of OPERATIONS.filter((op) => op.id.startsWith('diagram.'))) {
+      const api = paths[operation.path][operation.method.toLowerCase()];
+      const key = api.parameters.find((field: { name: string }) => field.name === 'Idempotency-Key');
+      assert.equal(key?.required ?? false, operation.method !== 'GET' && operation.id !== 'diagram.resolve', operation.id);
+    }
+    const binary = paths[diagram + '/blobs'].post.requestBody;
+    assert.equal(binary.required, true);
+    assert.equal(binary.content['application/octet-stream'].schema.format, 'binary');
+    const crops = paths[diagram + '/public-crops'].post.requestBody.content['application/json'].schema;
+    assert.deepEqual(crops.required, ['rev', 'page_id', 'region', 'share', 'confirmed']);
+    const { items, minItems, maxItems } = crops.properties.region;
+    assert.deepEqual([items.type, minItems, maxItems], ['number', 4, 4]);
+    const issue = paths[diagram + '/issues'].post.requestBody.content['application/json'].schema;
+    assert.deepEqual(issue.required, ['anchor_id', 'issue']);
+    assert.deepEqual(issue.properties.issue.required, ['summary']);
+    assert.deepEqual(paths['/api/share/project/diagram-crops/{crop}'].get.security, [{ projectShareCookie: [] }]);
+    assert.equal(document.components.securitySchemes.projectShareCookie.name, 'tasklog_pshare');
+    assert.deepEqual(paths['/api/diagrams/resolve'].post.requestBody.content['application/json'].schema.required, ['items']);
   });
 
   it('describes parameters, bodies and who may call', () => {

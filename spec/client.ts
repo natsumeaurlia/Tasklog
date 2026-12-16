@@ -266,6 +266,8 @@ function coerce(value: unknown, field: Field, name: string) {
     }
     case 'string[]':
       return splitList(value, name).map((item) => argumentText(item, name));
+    case 'number[]':
+      return splitList(value, name).map((item) => toNumber(item, name, 'number'));
     case 'integer[]':
       return splitList(value, name).map((item) => toNumber(item, name, 'integer'));
     case 'object': {

@@ -5,7 +5,7 @@
 
 export type Method = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
 
-export type FieldType = 'string' | 'integer' | 'number' | 'boolean' | 'string[]' | 'integer[]' | 'object' | 'object[]';
+export type FieldType = 'string' | 'integer' | 'number' | 'boolean' | 'string[]' | 'integer[]' | 'number[]' | 'object' | 'object[]';
 
 /** A project or space setting an argument is looked up in, so the CLI and the tools take a name where the API takes an id. */
 export type Lookup = 'status' | 'issueType' | 'category' | 'milestone' | 'user' | 'priority' | 'resolution' | 'issue';
@@ -14,6 +14,10 @@ export interface Field {
   type: FieldType;
   description: string;
   required?: boolean;
+  /** Documented fields inside an object. Other properties are allowed. */
+  properties?: Fields;
+  /** Exact number of entries for a fixed-size array. */
+  length?: number;
   enum?: readonly (string | number)[];
   /** Also takes `null`, whose meaning the description gives, such as a key lifetime of null for one that never expires. */
   nullable?: boolean;
@@ -39,7 +43,7 @@ export type Fields = Record<string, Field>;
  * Who may call an operation: anyone, a signed-in user, an administrator, the holder of a credential of its own,
  * or a user signed in on the screen, whose personal API key is refused (`session`).
  */
-export type Access = 'public' | 'user' | 'admin' | 'token' | 'session';
+export type Access = 'public' | 'user' | 'admin' | 'token' | 'session' | 'project-share';
 
 export interface Operation {
   /** Unique id, also the OpenAPI `operationId`. */
@@ -54,6 +58,7 @@ export interface Operation {
   params?: Fields;
   query?: Fields;
   body?: Fields;
+  binaryBody?: boolean;
   /** Requires an Idempotency-Key UUID. CLI/MCP may supply request_id or let the client generate one. */
   idempotencyKey?: boolean;
   /** The CLI command, such as `issue list`. Operations without one are reached with `tasklog api`. */
