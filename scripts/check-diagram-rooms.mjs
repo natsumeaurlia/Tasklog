@@ -559,10 +559,18 @@ async function checkRoomBrowser() {
 }
 
 async function checkRoomCorrectness(db) {
+  const presence = { type: 'presence', pageId: 'p_1', point: [43, 20], selectedIds: [] };
+  // A delayed cursor update can arrive after the last peer has disconnected.
+  const solo = await open(1);
+  await db.prepare("UPDATE diagram_members SET role='viewer' WHERE user_id=2").run();
+  solo.socket.send(JSON.stringify(presence));
+  await solo.wait('denied');
+  await db.prepare("UPDATE diagram_members SET role='editor' WHERE user_id=2").run();
+  console.log('PASS: a lone socket with a revoked role was denied on a presence message');
+
   const clients = [];
   for (let i = 0; i < count; i++) clients.push(await open(i));
   const first = clients[0];
-  const presence = { type: 'presence', pageId: 'p_1', point: [43, 20], selectedIds: [] };
   first.socket.send(JSON.stringify(presence));
   for (const peer of clients.slice(1)) assert.deepEqual(await peer.wait('presence'), { ...presence, actor: 1 });
   const ops = clients.map((client, index) => addNote(client, index + 1));

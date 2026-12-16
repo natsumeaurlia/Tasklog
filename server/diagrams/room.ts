@@ -162,7 +162,7 @@ export class DiagramRoom {
   private async presence(ws: RoomSocket, who: Identity, message: Control) {
     if (who.phase !== 'live' || !validPresence(message)) throw new InvalidOperation('Invalid presence');
     const now = Date.now();
-    if (now - (this.lastPresence.get(ws) ?? 0) < 100 || this.state.getWebSockets().length < 2) return;
+    if (now - (this.lastPresence.get(ws) ?? 0) < 100) return;
     this.lastPresence.set(ws, now);
     const peers = await this.liveAccess();
     const access = peers.get(ws);

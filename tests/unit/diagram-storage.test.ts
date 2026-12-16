@@ -343,6 +343,25 @@ describe('diagram routes with the API middleware and migrated SQLite', () => {
     expect(f.sqlite.prepare('SELECT count(*) AS n FROM diagram_revisions').get()?.n).toBe(0);
   });
 
+  test('bundling preserves the source format and byte limits for imported drawings', async () => {
+    const f = await fixture();
+    for (const [format, source, status] of [
+      ['drawio', '<not-a-drawing />', 422],
+      ['mermaid', 'x'.repeat(200_001), 413],
+    ] as const) {
+      const { id } = await f.create({ personal: true, title: '取り込み', format });
+      const form = new FormData();
+      const manifest = encode({ schema: 1, pages: [] });
+      const source_blob = 'b_s_' + (await sha256(source));
+      const manifest_blob = 'b_m_' + (await sha256(manifest));
+      form.set(source_blob, new Blob([source]), source_blob);
+      form.set(manifest_blob, new Blob([manifest]), manifest_blob);
+      form.set('metadata', JSON.stringify({ source_blob, manifest_blob, purpose: 'import', epoch: 1, base_rev: 0 }));
+      expect((await f.post(root + '/' + id + '/revisions', form)).status).toBe(status);
+    }
+    expect(f.bucket.objects.size).toBe(0);
+  });
+
   test('a bundle still needs an image grant for this diagram', async () => {
     const f = await fixture();
     const { id } = await f.create();
