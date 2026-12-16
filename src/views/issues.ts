@@ -172,7 +172,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
             </div>
           </div>
           <div class="md-body" style="padding:10px 12px;background:#fafafa;border:1px solid #ececec;border-radius:4px;margin-bottom:14px;max-height:240px;overflow-y:auto;">
-            ${renderMarkdown(i.description || '（詳細なし）')}
+            ${renderMarkdown(i.description || '（詳細なし）', { diagrams: true })}
           </div>
           <div style="font-weight:700;font-size:12px;margin-bottom:8px;">コメント (${data.comments.length})</div>
           <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
@@ -192,7 +192,7 @@ export async function renderIssuesList(container: HTMLElement, projectKey: strin
                         ? `<div class="text-xs text-muted">${c.change_log.map((ch: ApiData) => `○ ${esc(ch.label)}: ${esc(ch.old)} → <strong>${esc(ch.new)}</strong>`).join('<br/>')}</div>`
                         : ''
                     }
-                    ${c.content ? `<div class="md-body text-sm">${renderMarkdown(c.content)}</div>` : ''}
+                    ${c.content ? `<div class="md-body text-sm">${renderMarkdown(c.content, { diagrams: true })}</div>` : ''}
                   </div>
                 `
                     )

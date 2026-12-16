@@ -187,6 +187,24 @@ test('batches are limited by unique references and aborted only when the final m
   });
 });
 
+test('a missing or inaccessible diagram explains why only the original link remains', async () => {
+  await markdown(async ({ add, near, batches }) => {
+    const missing = add();
+    const failed = add('&anchor=a_2');
+    near(missing, failed);
+    await turn();
+    expect(missing.getAttribute('aria-busy')).toBe('true');
+    batches[0].finish([{ state: 'unavailable' }]);
+    await turn();
+    for (const p of [missing, failed]) {
+      expect(p.getAttribute('aria-busy')).toBeNull();
+      expect(p.querySelector('small')?.textContent).toContain('図を表示できません');
+      expect(p.querySelector('a')?.textContent).toBe('詳細へ');
+      expect(p.querySelector('img')).toBeNull();
+    }
+  });
+});
+
 test('a thumbnail must be the preview type in the same diagram and revision', async () => {
   await markdown(async ({ add, near, batches }) => {
     const bad = [blobUrl('d_other', 1, small), blobUrl('d_test', 2, small), blobUrl('d_test', 1, 'b_s_' + '0'.repeat(64))];

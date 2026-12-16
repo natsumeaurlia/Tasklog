@@ -544,6 +544,7 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
 
     bindMarkdownToolbar(editorRoot, descInput, descPreview, 'issue', meta.members, {
       projectKey,
+      previewButtons: container.querySelectorAll<HTMLElement>('#top-preview-btn, #bottom-preview-btn'),
       issueId: existing?.id || null,
     });
     bindNotifyChips(notifyHost, notifyUserIds);
@@ -626,9 +627,6 @@ export async function renderIssueForm(container: HTMLElement, projectKey: string
       },
     });
 
-    const togglePreview = () => container.querySelector<HTMLElement>('#issue-toggle-preview')?.click();
-    container.querySelector<HTMLElement>('#top-preview-btn')!.onclick = togglePreview;
-    container.querySelector<HTMLElement>('#bottom-preview-btn')!.onclick = togglePreview;
     container.querySelector<HTMLElement>('#top-submit-btn')!.onclick = () => form.requestSubmit();
     container.querySelector<HTMLElement>('#cancel-issue-btn')!.onclick = () => history.back();
 

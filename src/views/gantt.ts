@@ -106,7 +106,7 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
           </div>
           <div class="text-xs text-muted mb-3">期間: <strong>${esc(formatDateWithTime(i.start_date, i.start_time) || '未設定')}</strong> 〜 <strong>${esc(formatDateWithTime(i.due_date, i.due_time) || '未設定')}</strong></div>
           <div class="md-body issue-slideover-desc">
-            ${renderMarkdown(i.description || '（詳細なし）')}
+            ${renderMarkdown(i.description || '（詳細なし）', { diagrams: true })}
           </div>
           <a href="/view/${esc(i.issue_key)}" data-nav="/view/${esc(i.issue_key)}" class="btn btn-primary btn-sm issue-slideover-cta">課題詳細ページを開く</a>
         </div>

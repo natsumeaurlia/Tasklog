@@ -273,7 +273,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
           ${card.guest_author_name ? '<span>外部共有</span>' : ''}
           ${reason ? `<span class="notif-count-pill">${reason}</span>` : ''}
         </div>
-        <div class="md-body">${renderMarkdown(card.content, { allowExternalImages: false })}</div>
+        <div class="md-body">${renderMarkdown(card.content, { allowExternalImages: false, diagrams: true })}</div>
         ${card.reply_id ? `<a class="inbox-reacted" href="/view/${encodeURIComponent(card.issue_key)}?comment=${card.reply_id}">返信済み ${icon('externalLink', 13)}</a>` : ''}
         ${isReaction(card.my_reaction) ? `<div class="inbox-reacted"><span role="img" aria-label="${REACTIONS[card.my_reaction]}">${card.my_reaction}</span> 送信済み</div>` : ''}
       </article>`;
