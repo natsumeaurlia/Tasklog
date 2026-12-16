@@ -378,3 +378,17 @@
     animation: none;
   }
 }
+
+.diagram-menu-panel.diagram-drafts {
+  width: min(380px, calc(100vw - 32px));
+  max-height: 55vh;
+  overflow: auto;
+  padding: 12px;
+}
+
+.diagram-drafts > div {
+  display: grid;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  padding: 8px 0;
+}

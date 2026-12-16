@@ -305,17 +305,17 @@ describe('diagram room SQLite journal', () => {
     );
     store.sqlite.close();
   });
-  it('requests an automatic checkpoint at exactly 100 accepted edits independently of wall time', async ()=>{
-    const store=fixture();
-    const log=store.wake();
-    await log.load('d_a',1,0);
-    const doc=replica(log);
-    for (let i=1;i<=100;i++) {
-      await log.accept(1, crypto.randomUUID(),1,rename(doc,String(i)),validate);
-      assert.equal(log.autoCheckpointDue,i===100);
+  it('requests an automatic checkpoint at exactly 100 accepted edits independently of wall time', async () => {
+    const store = fixture();
+    const log = store.wake();
+    await log.load('d_a', 1, 0);
+    const doc = replica(log);
+    for (let i = 1; i <= 100; i++) {
+      await log.accept(1, crypto.randomUUID(), 1, rename(doc, String(i)), validate);
+      assert.equal(log.autoCheckpointDue, i === 100);
     }
-    assert.deepEqual(await log.checkpoint(1),{rev:1,throughSeq:100});
-    assert.equal(log.autoCheckpointDue,false);
+    assert.deepEqual(await log.checkpoint(1), { rev: 1, throughSeq: 100 });
+    assert.equal(log.autoCheckpointDue, false);
     store.sqlite.close();
   });
   it('recovers the first manual save with no pending edits before validating a new operation', async () => {

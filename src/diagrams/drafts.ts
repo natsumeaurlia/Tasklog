@@ -10,6 +10,8 @@ export interface DiagramDraft {
   /** When present, replay the same immutable snapshot with the same server request key. */
   pending?: { scene: Scene; title: string; key: string; purpose: 'manual' | 'auto'; blobs?: DiagramBlobs };
   createKey?: string;
+  createTitle?: string;
+  assets?: Map<string, Blob>;
 }
 
 function openDrafts(): Promise<IDBDatabase> {
@@ -41,20 +43,65 @@ export function draftKey(userId: number, diagram: string): string {
   return JSON.stringify([location.origin, userId, diagram]);
 }
 
-export async function readDiagramDraft(key: string): Promise<DiagramDraft | undefined> {
-  const draft: DiagramDraft | undefined = await transact('readonly', (store) => store.get(key));
-  if (!draft) return;
+export type StoredDraft = DiagramDraft & { key: string; version: string };
+
+/** Each editor owns a unique slot, including tabs cloned from the same browser
+ * session. The session pointer is just a hint for resuming after a reload. */
+export function sceneDrafts(user: number, diagram: string) {
+  const prefix = draftKey(user, diagram) + ':';
+  const key = prefix + crypto.randomUUID();
+  function previousKey() {
+    try {
+      return window.sessionStorage.getItem(prefix);
+    } catch (err) {
+      console.warn('Could not look up the last diagram tab', err instanceof Error ? err.name : 'Error');
+      return null;
+    }
+  }
+
+  async function list() {
+    const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
+    const rows: StoredDraft[] = await transact('readonly', (store) => store.getAll(range));
+    return rows.filter((row) => row.key.startsWith(prefix)).sort((a, b) => b.changed - a.changed);
+  }
+
+  async function write(draft: DiagramDraft) {
+    const row = { ...draft, key, version: crypto.randomUUID() };
+    await transact('readwrite', (store) => store.put(row, key));
+    try {
+      window.sessionStorage.setItem(prefix, key);
+    } catch (err) {
+      // The draft can still be selected explicitly when storage is disabled.
+      console.warn('Could not remember the current diagram tab', err instanceof Error ? err.name : 'Error');
+    }
+  }
+
+  async function clear() {
+    await transact('readwrite', (store) => store.delete(key));
+  }
+
+  return { key, previousKey, list, write, clear };
+}
+
+/** Removing a restored copy must not erase edits made in its original tab. */
+export async function removeDraftVersion(draft: StoredDraft) {
+  let removed = false;
+  await transact('readwrite', (store) => {
+    const read: IDBRequest<StoredDraft | undefined> = store.get(draft.key);
+    read.onsuccess = () => {
+      if (read.result?.version !== draft.version) return;
+      store.delete(draft.key);
+      removed = true;
+    };
+    return read;
+  });
+  return removed;
+}
+
+export function checkedDraft(row: StoredDraft): StoredDraft {
   return {
-    ...draft,
-    scene: parseScene(draft.scene),
-    pending: draft.pending ? { ...draft.pending, scene: parseScene(draft.pending.scene) } : undefined,
+    ...row,
+    scene: parseScene(row.scene),
+    pending: row.pending ? { ...row.pending, scene: parseScene(row.pending.scene) } : undefined,
   };
-}
-
-export async function writeDiagramDraft(key: string, draft: DiagramDraft): Promise<void> {
-  await transact('readwrite', (store) => store.put(draft, key));
-}
-
-export async function clearDiagramDraft(key: string): Promise<void> {
-  await transact('readwrite', (store) => store.delete(key));
 }

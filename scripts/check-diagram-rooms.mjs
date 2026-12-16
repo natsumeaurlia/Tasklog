@@ -421,6 +421,116 @@ async function checkSingleAutosave(page, base) {
   await page.reload();
   await page.getByText('保存中の変更', { exact: true }).first().waitFor();
   console.log('PASS: single autosave retried a lost response, kept in-flight changes and saved exactly two revisions');
+  await page.unroute(path + '/revisions');
+  await checkLocalDrafts(page, path);
+  await checkReservationRetry(page, base);
+}
+
+async function checkReservationRetry(page, base) {
+  await page.goto(base + '/diagrams');
+  const path = base + '/api/diagrams';
+  const attempts = [];
+  await page.route(path, async (route) => {
+    const request = route.request();
+    if (request.method() !== 'POST') return route.continue();
+    attempts.push({ key: request.headers()['idempotency-key'], data: request.postDataJSON() });
+    if (attempts.length > 1) return route.continue();
+    assert.equal((await route.fetch()).status(), 201);
+    await route.abort('failed');
+  });
+  await page.locator('button[name="new"]').click({ timeout: 8000 });
+  const title = page.getByRole('textbox', { name: '図の名前' });
+  await title.fill('最初の予約名');
+  const notice = page.locator('.diagram-notice');
+  await notice.filter({ hasText: '再試行' }).waitFor({ timeout: 10000 });
+  await title.fill('予約後の変更');
+  await notice.filter({ hasText: '同期済み' }).waitFor({ timeout: 10000 });
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].key);
+  assert.equal(attempts[0].data.title, '最初の予約名');
+  assert.deepEqual(attempts[0], attempts[1]);
+  const id = new URL(page.url()).pathname.split('/')[2];
+  assert.ok(id);
+  const stored = await (await page.request.get(path + '/' + id)).json();
+  assert.equal(stored.diagram.title, '予約後の変更');
+  assert.equal(stored.diagram.head, 1);
+  await page.unroute(path);
+  console.log('PASS: a lost reservation retries the original key and payload, then commits the edited title once');
+}
+
+async function checkLocalDrafts(page, path) {
+  const commits = path + '/revisions';
+  const title = page.getByRole('textbox', { name: '図の名前' });
+  const status = (text) => page.locator('.diagram-notice').filter({ hasText: text }).waitFor({ timeout: 10000 });
+  const store = async () => (await page.request.get(path)).json();
+  const lost = [];
+  await page.route(commits, async (route) => {
+    lost.push(route.request().headers()['idempotency-key']);
+    if (lost.length > 1) return route.continue();
+    assert.equal((await route.fetch()).status(), 201);
+    await route.abort('failed');
+  });
+  await title.fill('応答が消えた保存');
+  await status('再試行');
+  await page.reload();
+  await status('同期済み');
+  assert.equal(await title.inputValue(), '応答が消えた保存');
+  assert.equal((await store()).revision.rev, 3);
+  assert.equal(lost.length, 2);
+  assert.equal(lost[0], lost[1]);
+  await page.unroute(commits);
+  console.log('PASS: reload reconciles a lost commit receipt without duplicating or locking the revision');
+
+  await page.route(commits, (route) => route.abort('failed'));
+  const png = await page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    canvas.getContext('2d').fillRect(0, 0, 64, 64);
+    return canvas.toDataURL().split(',')[1];
+  });
+  await page.locator('input.tld-upload').setInputFiles({ name: '下書き.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64') });
+  await status('再試行');
+  await page.reload();
+  await status('再試行');
+  await page.getByText('書き出し', { exact: true }).click();
+  const download = page.waitForEvent('download', { timeout: 8000 });
+  await page.locator('[data-png]').click();
+  assert.equal(await (await download).failure(), null);
+  await page.unroute(commits);
+  await page.locator('[data-save]').click();
+  await status('同期済み · 版4');
+  assert.equal((await store()).revision.rev, 4);
+  console.log('PASS: a staged image survives reload, renders a PNG offline and commits with its draft');
+
+  // Both tabs share IndexedDB, but only the second one can publish this revision.
+  const next = await page.context().newPage();
+  try {
+    await next.goto(page.url());
+    await next.locator('.tld-stage').waitFor();
+    await page.route(commits, (route) => route.abort('failed'));
+    await title.fill('先のタブだけの下書き');
+    await status('再試行');
+    await next.getByRole('textbox', { name: '図の名前' }).fill('別のタブが保存した図');
+    await next.getByText('同期済み · 版5', { exact: true }).waitFor({ timeout: 10000 });
+    await page.unroute(commits);
+    await page.locator('[data-save]').click();
+    await page.getByRole('button', { name: '下書きを破棄して最新版を編集' }).waitFor({ timeout: 8000 });
+    await page.reload();
+    await page.getByText('端末の下書き', { exact: true }).click({ timeout: 8000 });
+    await page.getByText('先のタブだけの下書き', { exact: true }).waitFor();
+    assert.equal(await title.inputValue(), '別のタブが保存した図');
+    assert.equal(await title.isEditable(), true);
+    assert.equal(await page.locator('[data-save]').isEnabled(), true);
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.locator('.diagram-drafts').getByRole('button', { name: '破棄', exact: true }).click();
+    await page.locator('.diagram-drafts').waitFor({ state: 'detached', timeout: 3000 });
+    await title.fill('最新版で編集を再開');
+    await status('同期済み · 版6');
+    assert.equal((await store()).diagram.title, '最新版で編集を再開');
+    console.log('PASS: separate tabs keep conflicting drafts and the latest revision stays editable after reload');
+  } finally {
+    await next.close();
+  }
 }
 
 async function checkNavigationAndRetry(page, base) {

@@ -18,7 +18,8 @@ import {
   type DiagramInfo,
   type PreviewPage,
 } from '../diagrams/client.ts';
-import { clearDiagramDraft, draftKey, readDiagramDraft, writeDiagramDraft } from '../diagrams/drafts.ts';
+import { checkedDraft, removeDraftVersion, sceneDrafts, type DiagramDraft, type StoredDraft } from '../diagrams/drafts.ts';
+import { reconcileDraft, showOtherDrafts } from '../diagrams/draft-recovery.ts';
 import { modeControls, mountDiagramModes, type ViewerTarget } from '../diagrams/view-modes.ts';
 import { openDiagramPanel } from '../diagrams/dialog.ts';
 import { mountDiagramVotes, mountVotingSettings } from '../diagrams/votes.ts';
@@ -761,7 +762,8 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
   async function mountEditor(
     initial: Scene,
     detail?: DiagramDetail,
-    source?: { title?: string; projectId?: number; createNow?: boolean }
+    source?: { title?: string; projectId?: number; createNow?: boolean },
+    resume?: StoredDraft
   ): Promise<void> {
     const turn = ++opening;
     const defaultTitle = source?.title ?? '無題の図';
@@ -773,11 +775,12 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
     let base = info?.head ?? 0;
     let local = initial;
     const userId = Number(state.user?.id);
-    // Creating an approved preview must never recover or clear another unsaved drawing.
-    const newDraft = source?.title !== undefined ? crypto.randomUUID() : (saveProjectId ?? 'personal');
-    let key = draftKey(userId, info?.id ?? 'new:' + newDraft);
-    let pending: import('../diagrams/drafts.ts').DiagramDraft['pending'];
+    let drafts = sceneDrafts(userId, info?.id ?? 'new:' + (saveProjectId ?? 'personal'));
+    let pending: DiagramDraft['pending'];
     let createKey: string = crypto.randomUUID();
+    let createTitle: string | undefined;
+    let restored: StoredDraft | undefined;
+    let others: StoredDraft[] = [];
     let lastSaveTitle = info?.title ?? defaultTitle;
     let dirty = !detail;
     let locked = false;
@@ -789,24 +792,43 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
     let creating: Promise<DiagramInfo> | undefined;
     let clientStore = Promise.resolve();
     let activeEditor = true;
+    const editorLive = () => activeEditor && stillHere() && turn === opening && state.user?.id === userId;
     let recoveredTitle: string | undefined;
     const roomMode = info?.write_mode === 'room';
     const memories = new Map<string, Blob>();
+    const uploads = new Map<string, Blob>();
     if (!roomMode) {
       try {
-        const draft = await readDiagramDraft(key);
+        others = await drafts.list();
+        // A template, an AI preview or an imported file always wins. Drafts
+        // from other tabs and versions remain available by explicit choice.
+        const previous = info && !resume ? drafts.previousKey() : undefined;
+        let draft = resume ?? others.find((row) => row.key === previous);
         if (draft) {
-          if (draft.base === base && draft.epoch === (info?.epoch ?? 1)) {
-            local = draft.scene;
-            recoveredTitle = draft.title;
-            pending = draft.pending;
-            createKey = draft.createKey ?? createKey;
-            dirty = true;
-            firstChange = lastChange = Date.now();
-          } else {
-            memories.set('conflict', new Blob([JSON.stringify(draft.scene)], { type: 'application/json' }));
-            locked = true;
+          draft = checkedDraft(draft);
+          const oldKey = draft.key;
+          if (info && draft.base < base && draft.pending?.blobs && stillHere() && turn === opening) {
+            try {
+              draft = await reconcileDraft(draft, info);
+            } catch (err) {
+              // A conflict or an offline receipt lookup never destroys the local copy.
+              console.warn('Could not confirm diagram receipt', err instanceof Error ? err.name : 'Error');
+            }
           }
+          if (!draft || (draft.base === base && draft.epoch === (info?.epoch ?? 1))) {
+            others = others.filter((row) => row.key !== oldKey);
+            restored = draft;
+          }
+        }
+        if (restored) {
+          local = restored.scene;
+          recoveredTitle = restored.title;
+          pending = restored.pending;
+          createKey = restored.createKey ?? createKey;
+          createTitle = restored.createTitle;
+          for (const [id, blob] of restored.assets ?? []) uploads.set(id, blob);
+          dirty = true;
+          firstChange = lastChange = Date.now();
         }
       } catch (e) {
         if (stillHere()) toast(message(e), 'error');
@@ -885,7 +907,6 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         <p id="diagram-saving-step" role="status"></p>
         <form method="dialog"><button type="submit" class="btn">保存を続けたまま閉じる</button></form>`;
     const saveStep = saveDialog.querySelector<HTMLElement>('[role=status]')!;
-    const rescued = memories.get('conflict');
     let room: ReturnType<typeof import('../diagrams/sync.ts').connectRoom> | undefined;
 
     const status = (label: string) => {
@@ -895,7 +916,30 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       saveStep.textContent = text;
       status(saveButton.disabled ? '保存中…' : '自動保存中…');
     }
-    status(locked ? '別の版の端末下書きがあります。JSONを取得してから再読込してください。' : dirty ? '新規・未保存' : '同期済み');
+    status(
+      restored
+        ? '端末の下書きから再開しました'
+        : others.length
+          ? 'ほかの下書きは「端末の下書き」から確認できます'
+          : dirty
+            ? '新規・未保存'
+            : '同期済み'
+    );
+    showOtherDrafts(
+      host.querySelector<HTMLElement>('.diagram-editor-actions')!,
+      others,
+      base,
+      info?.epoch ?? 1,
+      (row) => {
+        if (writing || locked || base !== row.base || info?.id !== detail?.diagram.id) {
+          status('最新の保存状態を確認して、編集画面を開き直してください。');
+          return;
+        }
+        if (dirty && !window.confirm('今の図から離れて端末の下書きの編集を再開しますか？')) return;
+        void mountEditor(initial, detail, source && { projectId: source.projectId }, row).catch(displayError);
+      },
+      (row) => download(new Blob([JSON.stringify(row.scene)], { type: 'application/json' }), '図の下書き.json')
+    );
     const offerConflictRecovery = () => {
       if (!stillHere() || !info) return;
       const latest = document.createElement('a');
@@ -907,40 +951,61 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       exportDraft.className = 'btn';
       exportDraft.type = 'button';
       exportDraft.textContent = '端末の下書きJSONを取得';
-      exportDraft.onclick = () => download(rescued ?? new Blob([JSON.stringify(local)], { type: 'application/json' }), '図の下書き.json');
-      msg.after(latest, exportDraft);
+      exportDraft.onclick = () => download(new Blob([JSON.stringify(local)], { type: 'application/json' }), '図の下書き.json');
+      const discard = document.createElement('button');
+      discard.className = 'btn';
+      discard.type = 'button';
+      discard.textContent = '下書きを破棄して最新版を編集';
+      const href = diagramHref(info.id) + '/edit';
+      discard.onclick = async () => {
+        if (!window.confirm('この端末の下書きを破棄して、サーバーの最新版を開きますか？')) return;
+        discard.disabled = true;
+        try {
+          await clientStore.catch(() => undefined);
+          await drafts.clear();
+          if (restored) await removeDraftVersion(restored);
+          if (stillHere()) location.replace(href);
+        } catch (err) {
+          discard.disabled = false;
+          status(message(err));
+        }
+      };
+      msg.after(latest, exportDraft, discard);
     };
-    if (locked) {
-      input.readOnly = true;
-      saveButton.disabled = true;
-      offerConflictRecovery();
-    }
 
     async function ensureDiagram(): Promise<DiagramInfo> {
       if (info) return info;
-      const priorKey = key;
-      creating ??= reserveDiagram(committedTitle.trim() || lastSaveTitle, 'scene', saveProjectId, false, createKey);
-      try {
-        info = await creating;
-        key = draftKey(userId, info.id);
-        if (priorKey !== key) {
-          await persist();
+      if (creating) return creating;
+      createTitle ??= committedTitle.trim() || lastSaveTitle;
+      const reservedTitle = createTitle;
+      creating = (async () => {
+        // Save the reservation identity before sending it. Renaming after a
+        // lost response must not change the payload associated with the key.
+        await persist();
+        if (!editorLive()) throw new Error('編集画面を開き直してください。');
+        info = await reserveDiagram(reservedTitle, 'scene', saveProjectId, false, createKey);
+        const prior = drafts;
+        drafts = sceneDrafts(userId, info.id);
+        if (await persist()) {
           try {
-            await clearDiagramDraft(priorKey);
+            await prior.clear();
           } catch (e) {
             console.error('図の新規下書き整理に失敗', e);
           }
         }
+        if (editorLive()) history.replaceState(null, '', diagramHref(info.id) + '/edit');
         return info;
-      } catch (e) {
+      })();
+      try {
+        return await creating;
+      } finally {
         creating = undefined;
-        throw e;
       }
     }
 
-    async function persist(): Promise<void> {
-      if (roomMode || locked) return;
-      const snapshot = {
+    async function persist(): Promise<boolean> {
+      if (roomMode || locked) return false;
+      const snapshot: DiagramDraft = {
         scene: structuredClone(local),
         title: committedTitle,
         base,
@@ -948,13 +1013,22 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         changed: Date.now(),
         pending,
         createKey,
+        createTitle,
+        assets: uploads.size ? new Map(uploads) : undefined,
       };
-      const target = key;
-      clientStore = clientStore.catch(() => undefined).then(() => writeDiagramDraft(target, snapshot));
+      const target = drafts;
+      clientStore = clientStore.catch(() => undefined).then(() => target.write(snapshot));
       try {
         await clientStore;
+        if (restored) {
+          const prior = restored;
+          restored = undefined;
+          await removeDraftVersion(prior);
+        }
+        return true;
       } catch (e) {
         status('端末保存に失敗しました。JSONを取得してください。' + message(e));
+        return false;
       }
     }
     function queue(): void {
@@ -977,8 +1051,8 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       if (!dirty || !firstChange) firstChange = lastChange;
       dirty = true;
       if (!writing) status('端末に保存中…');
-      void persist().then(() => {
-        if (dirty && !writing && !failed) status('保存待ち');
+      void persist().then((stored) => {
+        if (stored && dirty && !writing && !failed) status('保存待ち');
       });
       queue();
     }
@@ -1051,7 +1125,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
     }
 
     const editor = mountDiagramEditor(stage, local, {
-      readOnly: locked || roomMode,
+      readOnly: roomMode,
       onChange: update,
       onSelectionCount: selectionCount,
       onPresence: (pageId, point, selectedIds) => {
@@ -1061,11 +1135,11 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
       saveImage: async (file) => {
         const current = await ensureDiagram();
         const id = await uploadDiagramBlob(current.id, 'asset', file);
-        memories.set(id, file);
+        uploads.set(id, file);
         return id;
       },
       loadImage: async (asset) => {
-        const cached = memories.get(asset);
+        const cached = uploads.get(asset) ?? memories.get(asset);
         if (cached) return cached;
         if (!info || !base) throw new Error('画像を取得できません');
         const result = await fetch(blobPath(info.id, base, asset), { signal, credentials: 'same-origin' });
@@ -1141,6 +1215,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         savingStep('保存先を確認しています');
         const title = committedTitle.trim() || lastSaveTitle;
         const current = await ensureDiagram();
+        if (!editorLive()) return;
         // Only a snapshot with prepared blobs could already have reached the commit endpoint.
         if (!pending || (!pending.blobs && (pending.title !== title || JSON.stringify(pending.scene) !== JSON.stringify(local)))) {
           pending = { scene: structuredClone(local), title, key: crypto.randomUUID(), purpose: manual ? 'manual' : 'auto' };
@@ -1169,6 +1244,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
           snapshot.blobs = await prepareDiagramBlobs(current.id, snapshot.scene, pages, undefined, undefined, upload);
           await persist();
         }
+        if (!editorLive()) return;
         savingStep('変更を確定しています');
         const next = await commitDiagramRevision(
           current.id,
@@ -1186,17 +1262,16 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
         dirty = snapshotContent !== JSON.stringify(local) || (committedTitle.trim() || lastSaveTitle) !== lastSaveTitle;
         if (dirty) await persist();
         else {
-          const savedKey = key;
+          const saved = drafts;
           // Order the delete before any newer edits queued while IndexedDB is busy.
-          clientStore = clientStore.catch(() => undefined).then(() => clearDiagramDraft(savedKey));
+          clientStore = clientStore.catch(() => undefined).then(() => saved.clear());
           try {
             await clientStore;
           } catch (e) {
             console.error('保存済みの下書きを整理できません', e);
           }
         }
-        if (activeEditor && !signal.aborted) {
-          if (!options.id) history.replaceState(null, '', diagramHref(current.id) + '/edit');
+        if (editorLive()) {
           status(dirty ? '次の変更を保存待ち' : '同期済み · 版' + next);
         }
       })()
@@ -1204,6 +1279,8 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
           if (activeEditor && stillHere() && saveButton.disabled) toast('図を保存できませんでした。' + message(e), 'error');
           if (e instanceof Error && 'status' in e && e.status === 409) {
             locked = true;
+            input.readOnly = true;
+            editor.setReadOnly(true);
             saveButton.disabled = true;
             status('他の版が先に保存されました。端末の下書きは保持しています。');
             offerConflictRecovery();
@@ -1289,7 +1366,7 @@ export function renderDiagrams(host: HTMLElement, options: Options) {
     host.querySelector<HTMLButtonElement>('[data-json]')!.onclick = () => {
       if (!prepareExplicitSnapshot()) return;
       download(
-        rescued ?? new Blob([JSON.stringify(editor.getScene(), null, 2)], { type: 'application/json' }),
+        new Blob([JSON.stringify(editor.getScene(), null, 2)], { type: 'application/json' }),
         (committedTitle.trim() || lastSaveTitle) + '.json'
       );
     };

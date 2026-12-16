@@ -322,7 +322,7 @@ export function mountDiagramEditor(host: HTMLElement, initial: Scene, opts: Edit
     const w = image.width * ratio,
       h = image.height * ratio;
     image.close();
-    if (signal.aborted || current !== epoch) return;
+    if (signal.aborted || current !== epoch || !scene.pages.some((page) => page.id === id)) return;
     panel.notify('画像を保存しています');
     const assetId = await opts.saveImage(file);
     const page = scene.pages.find((page) => page.id === id);
