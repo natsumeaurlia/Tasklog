@@ -115,8 +115,10 @@ export function attachImeGuard(el: EventTarget): () => void {
     const st = states.get(target);
 
     if (ke.isComposing || ke.keyCode === 229 || st?.composing) {
-      // Process/229 identifies any IME key, not necessarily the confirmation Enter.
-      if (st && (ke.key === 'Enter' || ke.code === 'Enter' || ke.code === 'NumpadEnter')) {
+      // Android soft keyboards can hide both identifiers on confirmation. Preserve the
+      // immediate next Enter there while still guarding ordinary IME keys such as KeyN.
+      const unidentified = ke.keyCode === 229 && ke.key === 'Unidentified' && !ke.code;
+      if (st && (unidentified || ke.key === 'Enter' || ke.code === 'Enter' || ke.code === 'NumpadEnter')) {
         st.sawComposingEnter = true;
       }
       if (!ke.isComposing && ke.keyCode === 229 && ke.key === 'Enter' && isFormInputTarget(ke.target)) {

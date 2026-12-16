@@ -88,6 +88,22 @@ describe('IME composition guard (src/ime.ts)', () => {
     }
   });
 
+  it('keeps a follow-up Enter after an unidentified soft-keyboard confirmation', () => {
+    const input = Object.assign(new EventTarget(), { tagName: 'INPUT' });
+    const detach = attachImeGuard(input);
+    try {
+      input.dispatchEvent(new Event('compositionstart'));
+      input.dispatchEvent(Object.assign(makeKeyEvent('keydown', { key: 'Unidentified', keyCode: 229, isComposing: true }), { code: '' }));
+      input.dispatchEvent(new Event('compositionend'));
+      const submit = makeKeyEvent('keydown', { key: 'Enter' });
+      input.dispatchEvent(submit);
+      assert.equal(submit.defaultPrevented, false);
+      assert.equal(isImeComposing(submit), false);
+    } finally {
+      detach();
+    }
+  });
+
   it('does not block a quick follow-up Enter in Chrome/Firefox where composing Enter fired before compositionend', () => {
     const input = new EventTarget() as EventTarget & { tagName: string };
     input.tagName = 'INPUT';
