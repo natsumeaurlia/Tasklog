@@ -22,6 +22,7 @@ import * as notifUnreadRoute from '../../routes/api/notifications/[id]/unread.ts
 import * as notificationsRoute from '../../routes/api/notifications/index.ts';
 import * as notifPrefsRoute from '../../routes/api/notifications/preferences.ts';
 import * as readAllRoute from '../../routes/api/notifications/read-all.ts';
+import * as readFilteredRoute from '../../routes/api/notifications/read-filtered.ts';
 import * as commentNotificationsRoute from '../../routes/api/projects/[key]/comment-notifications.ts';
 import * as projectIssuesRoute from '../../routes/api/projects/[key]/issues/index.ts';
 import { resolveSnoozeTarget } from '../../server/notification-prefs.ts';
@@ -55,6 +56,7 @@ async function setup() {
       '/api/issues/:key/mute': muteRoute,
       '/api/notifications': notificationsRoute,
       '/api/notifications/read-all': readAllRoute,
+      '/api/notifications/read-filtered': readFilteredRoute,
       '/api/notifications/preferences': notifPrefsRoute,
       '/api/notifications/:id/read': notifReadRoute,
       '/api/notifications/:id/unread': notifUnreadRoute,
@@ -136,9 +138,12 @@ describe('smart notification controls', () => {
     ]) {
       await app.request('/api/issues/' + key + '/comments', { method: 'POST', headers: as('sato'), body: { content } });
     }
-    const mark = (query: string) => app.request('/api/notifications/read-all?' + query, { method: 'POST', headers });
+    const mark = (query: string) => app.request('/api/notifications/read-filtered?' + query, { method: 'POST', headers });
+    assert.equal((await app.request('/api/notifications/read-all?project=TASK', { method: 'POST', headers })).status, 400);
+    for (const query of ['', 'project=', 'filter=unread', 'filter=bogus', 'project=&filter=attention']) {
+      assert.equal((await mark(query)).status, 400);
+    }
     assert.equal((await get()).unreadCount, 3);
-    assert.equal((await mark('filter=bogus')).status, 400);
     assert.equal((await mark('project=TASK&filter=attention')).status, 200);
     const current = await get();
     assert.deepEqual(
@@ -148,6 +153,8 @@ describe('smart notification controls', () => {
     assert.equal(current.unreadNotifications, 2);
     assert.equal((await mark('project=TASK')).status, 200);
     assert.equal((await get()).unreadNotifications, 1);
+    assert.equal((await mark('filter=attention')).status, 200);
+    assert.equal((await get()).unreadNotifications, 0);
   });
 
   it('shows a reviewer only their active handoffs and visible pins, once per issue', async () => {
@@ -177,7 +184,7 @@ describe('smart notification controls', () => {
     const pin = await app.request('/api/dashboard/work', {
       method: 'PATCH',
       headers,
-      body: { issue_id: issue, if_work_version: 0, pinned: true, completed: false },
+      body: { issue_id: issue, if_work_version: mine[0].work_version, pinned: true, completed: false },
     });
     assert.equal(pin.status, 200);
     assert.equal((await work())[0].pinned, 1);
@@ -202,7 +209,7 @@ describe('smart notification controls', () => {
       (await app.request('/api/dashboard/work', { headers: as(user) })).data.issues.filter((i: { id: number }) => i.id === card.issue_id);
     const update = (body: object, user = 'admin') =>
       app.request('/api/notifications/' + card.id + '/state', { method: 'POST', headers: as(user), body });
-    const pin = { if_read_version: 0, is_read: true, if_work_version: 0, pinned: true, completed: false };
+    const pin = { if_read_version: 0, is_read: true, if_work_version: card.work_version, pinned: true, completed: false };
     const snapshot = () =>
       sqlite
         .prepare(
@@ -212,7 +219,7 @@ describe('smart notification controls', () => {
     const shared = snapshot();
     assert.equal((await update(pin, 'sato')).status, 409);
     assert.equal((await update({ ...pin, if_read_version: 4 })).status, 409);
-    assert.equal((await update({ ...pin, if_work_version: 4 })).status, 409);
+    assert.equal((await update({ ...pin, if_work_version: card.work_version + 1 })).status, 409);
     assert.equal((await get()).data.notifications[0].is_read, 0);
     assert.equal((await work())[0].pinned, 0);
     const saved = await update(pin);
@@ -224,24 +231,82 @@ describe('smart notification controls', () => {
     assert.equal(mine[0].pinned, 1);
     assert.equal(mine[0].has_ball, 1);
     assert.equal((await work('sato'))[0]?.pinned ?? 0, 0);
-    const undo = { ...pin, is_read: false, pinned: false, if_read_version: 1, if_work_version: 1 };
-    assert.equal((await update(undo)).status, 200);
-    assert.equal((await get()).data.notifications[0].work_version, 2);
+    const undo = { ...pin, is_read: false, pinned: false, if_read_version: 1, if_work_version: saved.data.work_version };
+    const undone = await update(undo);
+    assert.equal(undone.status, 200);
+    assert.equal(undone.data.work_version, card.work_version + 2);
+    assert.equal((await get()).data.notifications[0].work_version, undone.data.work_version);
     assert.equal((await work())[0].pinned, 0);
     const complete = await app.request('/api/dashboard/work', {
       method: 'PATCH',
       headers,
-      body: { issue_id: card.issue_id, if_work_version: 2, pinned: false, completed: true },
+      body: { issue_id: card.issue_id, if_work_version: undone.data.work_version, pinned: false, completed: true },
     });
     assert.equal(complete.status, 200);
     assert.equal((await work())[0].completed, 1);
-    assert.equal((await update({ ...pin, if_read_version: 2, if_work_version: 2 })).status, 409);
+    assert.equal((await update({ ...pin, if_read_version: 2, if_work_version: undone.data.work_version })).status, 409);
     assert.equal((await get()).data.unreadCount, 1);
     assert.deepEqual(snapshot(), shared);
     const handoff = sqlite.prepare('UPDATE issue_ball_holders SET user_id=? WHERE issue_id=?');
     handoff.run(idOf('sato'), card.issue_id);
     handoff.run(idOf('admin'), card.issue_id);
     assert.equal((await work())[0].completed, 0);
+  });
+
+  it('invalidates stale completion and pin undo on a new turn, even with no previous work row', async () => {
+    const { app, sqlite, as, idOf } = await setup();
+    const headers = as('admin');
+    const owner = idOf('admin');
+    const sent = await app.request('/api/issues/TASK-3/comments', {
+      method: 'POST',
+      headers: as('sato'),
+      body: { content: '@admin 確認をお願いします' },
+    });
+    assert.equal(sent.status, 200);
+    const inbox = async (filter: string) => (await app.request('/api/notifications/inbox?filter=' + filter, { headers })).data;
+    const card = (await inbox('unread')).notifications[0];
+    const issue = card.issue_id;
+    sqlite.prepare('DELETE FROM issue_ball_holders WHERE issue_id=?').run(issue);
+    sqlite.prepare('DELETE FROM personal_work WHERE user_id=? AND issue_id=?').run(owner, issue);
+    const complete = (version: number) =>
+      app.request('/api/dashboard/work', {
+        method: 'PATCH',
+        headers,
+        body: { issue_id: issue, if_work_version: version, pinned: false, completed: true },
+      });
+    const save = (body: object) => app.request('/api/notifications/' + card.id + '/state', { method: 'POST', headers, body });
+    const handoff = sqlite.prepare('UPDATE issue_ball_holders SET user_id=? WHERE issue_id=?');
+    sqlite.prepare('INSERT INTO issue_ball_holders(issue_id,user_id) VALUES(?,?)').run(issue, owner);
+    assert.equal((await complete(0)).status, 409);
+    const initial = (await inbox('unread')).notifications[0];
+    assert.equal(initial.work_version, 1);
+    handoff.run(owner, issue);
+    const done = await complete(initial.work_version);
+    assert.equal(done.status, 200);
+    const pin = await save({
+      is_read: true,
+      if_read_version: card.read_version,
+      pinned: true,
+      completed: false,
+      if_work_version: done.data.work_version,
+    });
+    assert.equal(pin.status, 200);
+    handoff.run(null, issue);
+    handoff.run(owner, issue);
+    assert.equal((await complete(pin.data.work_version)).status, 409);
+    const undo = await save({
+      is_read: false,
+      if_read_version: pin.data.read_version,
+      pinned: false,
+      completed: true,
+      if_work_version: pin.data.work_version,
+    });
+    assert.equal(undo.status, 409);
+    const latest = (await inbox('read')).notifications[0];
+    assert.equal(latest.id, card.id);
+    assert.equal(latest.pinned, 1);
+    assert.equal(latest.completed, 0);
+    assert.equal(latest.work_version, pin.data.work_version + 1);
   });
 
   it('pages through personal comment notifications without skipping unread cards after a swipe', async () => {

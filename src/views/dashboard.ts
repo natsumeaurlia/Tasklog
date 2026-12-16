@@ -1,4 +1,5 @@
 import { mountPersonalWork } from './personal-work.ts';
+import { commentSnippet } from './comment-snippet.ts';
 import {
   api,
   state,
@@ -82,7 +83,7 @@ export function renderActivityList(activities: ApiData[] | null | undefined, new
           if (Array.isArray(c.change_log) && c.change_log.length > 0) {
             snippetParts.push(`[ ${c.change_log.map((ch: ApiData) => `${ch.label}: ${ch.new}`).join(' / ')} ]`);
           }
-          if (c.comment) snippetParts.push(c.comment);
+          if (c.comment) snippetParts.push(commentSnippet(String(c.comment)));
           const snippetHtml = snippetParts.length ? `<div class="activity-snippet">${esc(snippetParts.join('\n'))}</div>` : '';
 
           return `

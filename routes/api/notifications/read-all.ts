@@ -1,21 +1,21 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { error, json } from '#server/http.ts';
-import { inboxSelection } from '#server/notification-inbox.ts';
+import { visibleNotifications } from '#server/projects.ts';
 
 export const POST = defineHandler(async (c) => {
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  const project = c.req.query('project');
-  const filter = c.req.query('filter') ?? 'unread';
-  if (project === '' || (filter !== 'unread' && filter !== 'attention')) return error('通知の対象を確認してください', 400, 'INVALID_QUERY');
-  const { from, scope, params, attention } = inboxSelection(user, project);
+  if (c.req.query('project') !== undefined || c.req.query('filter') !== undefined)
+    return error('対象を絞るときは read-filtered を使用してください', 400, 'INVALID_QUERY');
+  const visible = visibleNotifications(user);
   await c.env.DB.prepare(
-    `UPDATE notifications SET is_read=1 WHERE id IN (
-    SELECT n.id ${from} WHERE ${scope} AND n.is_read=0 ${filter === 'attention' ? `AND ${attention}` : ''}
-  )`
+    `UPDATE notifications AS n SET is_read=1
+     WHERE n.is_read=0 AND ${visible.sql} AND NOT EXISTS(
+       SELECT 1 FROM notification_snoozes ns WHERE ns.notification_id=n.id AND ns.user_id=n.user_id
+       AND ns.snoozed_until>datetime('now'))`
   )
-    .bind(...params)
+    .bind(...visible.params)
     .run();
   return json({ ok: true });
 });

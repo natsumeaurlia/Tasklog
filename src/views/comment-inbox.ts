@@ -18,6 +18,7 @@ import {
   state,
 } from '../api.ts';
 import { projectSelect, refreshPersonalWork } from './personal-work.ts';
+import { commentSnippet } from './comment-snippet.ts';
 import { isImeComposing } from '../ime.ts';
 import { reactionChoices, saveReaction } from './comment-reactions.ts';
 
@@ -281,6 +282,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
   let attention = 0;
   let skipped = 0;
   let busy = false;
+  const pendingWork = new Set<number>();
   let renderMarkdown: typeof import('../markdown.ts').renderMarkdown;
 
   function updateCounts(counts: Counts) {
@@ -298,6 +300,13 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     readAll.hidden = view !== 'list' || !count || !cards.length;
     readAll.querySelector('span')!.textContent =
       `${scope?.value ? 'このプロジェクトの' : ''}${filter === 'attention' ? '要確認' : '未読'} ${count}件をすべて既読にする`;
+  }
+
+  function refreshChangedWork() {
+    if (busy || !form.hidden || !pendingWork.size) return;
+    const affected = cards.some((card) => card.issue_id !== null && pendingWork.has(card.issue_id));
+    pendingWork.clear();
+    if (affected && dialog.open && dialog.isConnected) void load();
   }
 
   function updateControls() {
@@ -346,6 +355,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     ) {
       (form.hidden ? dialog : text).focus({ preventScroll: true });
     }
+    refreshChangedWork();
   }
 
   function message(content = '') {
@@ -393,7 +403,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
        <div><a href="${link}" data-nav="${link}" data-open="${index}">
        <div class="inbox-author"><strong>${esc(author)}</strong>${card.via_connector ? '<span>AI連携</span>' : ''}<span>${esc(reasonLabel(card))}</span><time>${esc(formatRelativeTimeJa(card.created_at))}</time></div>
        <b>${esc(card.issue_key || card.project_name || '')}　${esc(card.issue_summary || reasonLabel(card))}</b>
-       <p>${card.is_internal ? '社内メモ · ' : ''}${esc(card.content || changeSummary(card))}</p></a>
+       <p>${card.is_internal ? '社内メモ · ' : ''}${esc(card.content ? commentSnippet(card.content) : changeSummary(card))}</p></a>
        <div class="inbox-item-buttons">
        <button type="button" data-toggle="${index}">${icon('mail', 13)} ${card.is_read ? '未読に戻す' : '既読にする'}</button>
        ${card.issue_id ? `<button type="button" data-save="${index}">${icon(saved ? 'pinOff' : 'pin', 13)} ${saved ? 'ピンを外す' : 'ピン留め'}</button>` : ''}
@@ -788,8 +798,8 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
       void load();
     };
     dialog.addEventListener('workchanged', (event) => {
-      const id = (event as CustomEvent<number>).detail;
-      if (!busy && form.hidden && cards.some((card) => card.issue_id === id)) void load();
+      pendingWork.add((event as CustomEvent<number>).detail);
+      refreshChangedWork();
     });
   }
   dialog.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
@@ -807,7 +817,9 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     try {
       const query = new URLSearchParams({ filter });
       if (scope?.value) query.set('project', scope.value);
-      await api('/api/notifications/read-all?' + query, { method: 'POST' });
+      // An older Worker ignores query parameters on read-all. A separate path fails closed on rollback.
+      const target = scope?.value || filter === 'attention' ? 'read-filtered?' + query : 'read-all';
+      await api('/api/notifications/' + target, { method: 'POST' });
       document.getElementById('comment-inbox-trigger')?.dispatchEvent(new window.Event('refresh'));
     } catch (err) {
       message((err as Error).message);
@@ -831,7 +843,7 @@ function bindInbox(dialog: HTMLDialogElement, project: string, fetchPage: (query
     const card = cards.at(index);
     if (!card) return;
     if ('open' in data) {
-      if (!card.is_read) void saveState(card, true).catch((err) => toast((err as Error).message, 'error'));
+      if (!card.is_read) void advance(true, undefined, undefined, index);
     } else if ('toggle' in data) void advance(!card.is_read, undefined, undefined, index);
     else if ('save' in data) {
       const adding = !card.pinned || !!card.completed;

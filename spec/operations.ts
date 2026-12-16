@@ -859,9 +859,14 @@ const SECTIONS = [
       list: ls('reactions', 'id', 'issue_key', 'comment_id', 'sender_name', 'emoji', 'label', 'content', 'responded_at'),
     }),
     post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
-      query: { project: str('対象のプロジェクトキー。省略時はすべて'), filter: str('対象の未読通知', { enum: ['unread', 'attention'] }) },
       cli: 'notification read-all',
       tool: 'mark_all_notifications_read',
+    }),
+    post('notifications.readFiltered', '/api/notifications/read-filtered', '指定した範囲のお知らせを既読にする', {
+      description: 'プロジェクトキーか filter=attention の指定が必要。スヌーズ中のお知らせを除く。',
+      query: { project: str('対象のプロジェクトキー'), filter: str('対象の未読通知', { enum: ['unread', 'attention'] }) },
+      cli: 'notification read-filtered',
+      tool: 'mark_filtered_notifications_read',
     }),
     post('notifications.snooze', '/api/notifications/{notification}/snooze', 'お知らせをスヌーズまたは解除する', {
       params: { notification: id('お知らせ') },
