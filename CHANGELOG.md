@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.1...v3.4.0) (2026-12-16)
+
+
+### Features
+
+* **updates:** ワンクリック更新で同じメジャーのマイナー更新も案内する ([#244](https://github.com/natsumeaurlia/Tasklog/issues/244)) ([940af3d](https://github.com/natsumeaurlia/Tasklog/commit/940af3de99bb4f3d058701488ed168efd80762b6))
+
 ## [3.3.1](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.0...v3.3.1) (2026-12-16)
 
 
