@@ -341,6 +341,22 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
 
   'POST /api/users': { category: 'user', action: 'ユーザーを追加', target: (s) => text(s.result?.user?.email) },
   'POST /api/ai/diagram': { category: 'ai', action: 'AIで図案を生成', target: () => '作図ボード' },
+  'POST /api/memories': {
+    category: 'ai',
+    action: (s) => (s.result?.memory?.status === 'approved' ? '共有メモリを承認して登録' : '共有メモリの候補を登録'),
+    target: (s) => numbered('共有メモリ', s.result?.memory?.id),
+  },
+  'PATCH /api/memories/:id': {
+    category: 'ai',
+    action: (s) =>
+      (({ approve: '共有メモリを承認', revoke: '共有メモリを失効', supersede: '共有メモリを置換' }) as Record<string, string>)[
+        text(s.body.action)
+      ] ?? '共有メモリを編集',
+    target: (s) => numbered('共有メモリ', s.params.id),
+    readsBody: true,
+  },
+  'DELETE /api/memories/:id': { category: 'ai', action: '共有メモリを削除', target: (s) => numbered('共有メモリ', s.params.id) },
+  'POST /api/memories/:id/sync': { category: 'ai', action: '共有メモリを再同期', target: (s) => numbered('共有メモリ', s.params.id) },
   'POST /api/ai/review': {
     category: 'ai',
     action: 'AI文章レビューを実行',

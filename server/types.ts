@@ -6,6 +6,7 @@ declare global {
     WORKERS_AI_MODEL?: string;
     TASKLOG_VERSION_METADATA?: WorkerVersionMetadata;
     AI_SEARCH?: AiSearchBinding;
+    AGENT_MEMORY?: AgentMemoryBinding;
     /** The Cloudflare Email binding `void deploy` adds once `email.from` is set. Read only to name the transport. */
     SEND_EMAIL?: SendEmail;
   }
@@ -23,6 +24,11 @@ export type Env = CloudBindings;
 export interface AiSearchBinding {
   // The AI Search response shape differs between API versions, so callers probe it at runtime.
   search(input: Record<string, unknown>): Promise<unknown>;
+}
+
+/** Cloudflare Agent Memory, one profile per memory scope. Only the candidate ids of a recall are used. */
+export interface AgentMemoryBinding {
+  getProfile(scope: string): { recall(query: string): Promise<unknown>; remember?(input: Record<string, unknown>): Promise<unknown> };
 }
 
 /** JSON request bodies are untyped external input; handlers validate each field they read. */
@@ -457,7 +463,86 @@ export interface OrgSettingsRow {
   sso_client_secret: string | null;
   sso_token_url: string | null;
   sso_userinfo_url: string | null;
+  memory_ai_search_enabled: number;
+  memory_r2_sync_enabled: number;
+  memory_match_threshold: number;
   updated_at: string;
+}
+
+export type MemoryScopeType = 'personal' | 'org' | 'project' | 'bot';
+export type MemoryKind = 'handoff' | 'decision' | 'rule' | 'exception' | 'observation' | 'denial';
+export type MemoryAuthority = 'user_confirmed' | 'candidate' | 'system_observed';
+export type MemoryStatus = 'proposed' | 'approved' | 'superseded' | 'revoked';
+export type MemorySyncState = 'local_only' | 'pending' | 'synced' | 'stale' | 'failed';
+export type MemoryLinkTarget = 'issue' | 'wiki' | 'document' | 'memory';
+export type MemoryLinkRelation = 'derived_from' | 'implements' | 'observes' | 'evidenced_by' | 'supersedes' | 'contradicts';
+
+/** A shared memory. Times are UTC 'YYYY-MM-DD HH:MM:SS'; `index_key` is set only while the approved text is in cloud storage. */
+export interface SharedMemoryRow {
+  id: number;
+  scope_type: MemoryScopeType;
+  scope_key: string;
+  scope_generation: number;
+  project_id: number | null;
+  owner_user_id: number | null;
+  connector_grant_id: number | null;
+  is_internal: number;
+  kind: MemoryKind;
+  authority: MemoryAuthority;
+  status: MemoryStatus;
+  title: string;
+  body: string;
+  applies_to: string;
+  source_issue_id: number | null;
+  source_wiki_id: number | null;
+  source_wiki_version: number | null;
+  source_document_id: number | null;
+  source_section: string;
+  source_fingerprint: string;
+  version: number;
+  effective_from: string | null;
+  expires_at: string | null;
+  superseded_by: number | null;
+  approved_by: number | null;
+  approved_at: string | null;
+  revoked_by: number | null;
+  revoked_at: string | null;
+  index_key: string | null;
+  external_memory_id: string | null;
+  sync_state: MemorySyncState;
+  sync_error: string;
+  synced_at: string | null;
+  created_by: number | null;
+  updated_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SharedMemoryRevisionRow {
+  id: number;
+  memory_id: number;
+  version: number;
+  status: MemoryStatus;
+  /** Whether the memory was internal when this version was saved; a reader who cannot see internal memories never gets it. */
+  is_internal: number;
+  title: string;
+  body: string;
+  applies_to: string;
+  source_section: string;
+  source_wiki_version: number | null;
+  effective_from: string | null;
+  expires_at: string | null;
+  updated_by: number | null;
+  created_at: string;
+}
+
+export interface SharedMemoryLinkRow {
+  id: number;
+  memory_id: number;
+  target_type: MemoryLinkTarget;
+  target_id: number;
+  relation: MemoryLinkRelation;
+  created_at: string;
 }
 
 export interface AuditLogRow {

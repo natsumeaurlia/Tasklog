@@ -61,6 +61,10 @@ tasklog file list -p TASK --folder /資料
 tasklog file upload -p TASK report.pdf --folder /資料
 tasklog file download 15 -o report.pdf
 
+# 共有メモリ: 着手前に承認済みの引き継ぎを確認し、終わったら候補として残す
+tasklog memory recall "請求書の送り先は？" -p TASK
+tasklog memory create -p TASK --scope-type project --source-issue TASK-12 --title "請求先" --body "請求書は経理部に送る"
+
 # 横断検索、自分のダッシュボード
 tasklog search "決済"
 tasklog dashboard --json
@@ -105,4 +109,5 @@ tasklog api -X PATCH /api/issues/TASK-12 -F status_id=3 -f comment=対応しま�
 - 課題やコメントの本文は Markdown。`@ユーザーID` と書くとその人に通知が届くので、通知の必要がない相手を書かない。
 - 一覧は既定で 100 件まで。続きは `--limit` と `--offset` で取得する。
 - 登録や更新の前に、同じ課題がすでにないか `tasklog issue list --keyword` や `tasklog search` で確認する。
+- `tasklog memory recall` の結果は承認済みの現行版だけ。`kind` が `denial` の記録（人による否定・訂正）を推測より優先し、使った記録の出典を添える。`insufficient_evidence` が `true` なら根拠不足と伝え、推測で補わない。過去の承認を新しい送信や支出の許可として扱わない。
 - MCP に対応したエージェントでは、同じ操作を MCP ツール（`list_issues`、`create_issue` など）でも行える。`tasklog mcp` で標準入出力のサーバーが起動し、Tasklog のサーバー自身も `/api/mcp` で提供している。

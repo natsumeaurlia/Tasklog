@@ -8,6 +8,13 @@ import { check, foreignKey, index, integer, primaryKey, real, sqliteTable, text,
 import type {
   AiProvider,
   CustomFieldRow,
+  MemoryAuthority,
+  MemoryKind,
+  MemoryLinkRelation,
+  MemoryLinkTarget,
+  MemoryScopeType,
+  MemoryStatus,
+  MemorySyncState,
   NotificationMode,
   RecentlyViewedRow,
   SessionRow,
@@ -160,6 +167,9 @@ export const orgSettings = sqliteTable('org_settings', {
   resend_from: text().notNull().default(''),
   sso_issuer: text().default(''),
   workers_ai_model: text().notNull().default(''),
+  memory_ai_search_enabled: integer().notNull().default(1),
+  memory_r2_sync_enabled: integer().notNull().default(1),
+  memory_match_threshold: real().notNull().default(0.4),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {
@@ -1061,6 +1071,72 @@ export const diagramCopyJobs = sqliteTable(
 export const diagramCleanup = sqliteTable('diagram_cleanup', {
   prefix: text().primaryKey(),
   queued_at: text().notNull().default(now),
+});
+
+export const sharedMemories = sqliteTable('shared_memories', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  scope_type: text().$type<MemoryScopeType>().notNull(),
+  scope_key: text().notNull(),
+  scope_generation: integer().notNull().default(1),
+  project_id: integer(),
+  owner_user_id: integer(),
+  connector_grant_id: integer(),
+  is_internal: integer().notNull().default(0),
+  kind: text().$type<MemoryKind>().notNull().default('handoff'),
+  authority: text().$type<MemoryAuthority>().notNull().default('user_confirmed'),
+  status: text().$type<MemoryStatus>().notNull().default('proposed'),
+  title: text().notNull(),
+  body: text().notNull(),
+  applies_to: text().notNull().default(''),
+  source_issue_id: integer(),
+  source_wiki_id: integer(),
+  source_wiki_version: integer(),
+  source_document_id: integer(),
+  source_section: text().notNull().default(''),
+  source_fingerprint: text().notNull().default(''),
+  version: integer().notNull().default(1),
+  effective_from: text(),
+  expires_at: text(),
+  superseded_by: integer(),
+  approved_by: integer(),
+  approved_at: text(),
+  revoked_by: integer(),
+  revoked_at: text(),
+  index_key: text(),
+  external_memory_id: text(),
+  sync_state: text().$type<MemorySyncState>().notNull().default('local_only'),
+  sync_error: text().notNull().default(''),
+  synced_at: text(),
+  created_by: integer(),
+  updated_by: integer(),
+  created_at: text().notNull().default(now),
+  updated_at: text().notNull().default(now),
+});
+
+export const sharedMemoryRevisions = sqliteTable('shared_memory_revisions', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  memory_id: integer().notNull(),
+  version: integer().notNull(),
+  status: text().$type<MemoryStatus>().notNull(),
+  is_internal: integer().notNull().default(0),
+  title: text().notNull(),
+  body: text().notNull(),
+  applies_to: text().notNull().default(''),
+  source_section: text().notNull().default(''),
+  source_wiki_version: integer(),
+  effective_from: text(),
+  expires_at: text(),
+  updated_by: integer(),
+  created_at: text().notNull().default(now),
+});
+
+export const sharedMemoryLinks = sqliteTable('shared_memory_links', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  memory_id: integer().notNull(),
+  target_type: text().$type<MemoryLinkTarget>().notNull(),
+  target_id: integer().notNull(),
+  relation: text().$type<MemoryLinkRelation>().notNull(),
+  created_at: text().notNull().default(now),
 });
 
 export { diagramPublicCrops, projectShareLinks } from './diagrams/public-crop-schema.ts';

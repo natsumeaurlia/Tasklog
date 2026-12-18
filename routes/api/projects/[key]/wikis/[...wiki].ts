@@ -7,6 +7,7 @@ import { recordActivity } from '#server/db.ts';
 import { claimInlineAttachments, deleteWithFiles } from '#server/files.ts';
 import { asText, conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
+import { protectWikiMemories } from '#server/memory.ts';
 import { orm } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
 import {
@@ -177,6 +178,8 @@ export const PATCH = defineHandler(async (c) => {
       : safeJsonParse(wiki.tags_json, []);
   const nextVersion = (wiki.version || 1) + 1;
   const now = nextUpdatedAt(wiki.updated_at);
+  // Before the page turns internal, so no shared memory citing it is readable outside while it is.
+  if (!wiki.is_internal && nextIsInternal === 1) await protectWikiMemories(env, project.id, wiki.id);
 
   const updated = (
     await db

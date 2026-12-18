@@ -36,6 +36,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     { id: 'audit', label: '監査ログ' },
     { id: 'email', label: 'メールセキュリティ設定' },
     { id: 'ai', label: 'AIアシスタント' },
+    { id: 'memory', label: '共有範囲・記憶の確認' },
     ...(state.canUpdate ? [{ id: 'updates', label: 'バージョンと更新' }] : []),
   ];
   let section = navItems.some((n) => n.id === initialSection) ? initialSection : 'access';
@@ -52,7 +53,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
   }
 
   async function load() {
-    const [orgRes, spaceRes, usersRes, pendingRes, invitedRes, suspendedRes, emailStatus] = await Promise.all([
+    const [orgRes, spaceRes, usersRes, pendingRes, invitedRes, suspendedRes, emailStatus, failedMemories] = await Promise.all([
       api('/api/org'),
       section === 'access' ? api('/api/space') : Promise.resolve({ space: state.space }),
       section === 'users' ? api('/api/users') : Promise.resolve({ users: [] }),
@@ -60,6 +61,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
       section === 'users' ? api('/api/users?status=invited') : Promise.resolve({ users: [] }),
       section === 'users' ? api('/api/users?status=suspended') : Promise.resolve({ users: [] }),
       section === 'email' ? api('/api/org/email-status') : Promise.resolve(null),
+      section === 'memory' ? api('/api/memories?status=all&sync_state=failed&limit=20') : Promise.resolve(null),
     ]);
     const org = orgRes.org;
     const space = spaceRes.space;
@@ -408,6 +410,52 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
           </div>
         </form>
       `;
+    } else if (section === 'memory') {
+      const bound = (on: unknown) => (on ? '接続済み' : '未接続');
+      const failed: ApiData[] = failedMemories.memories;
+      contentHtml = `
+        <h2 class="org-section-title">共有範囲・記憶の確認</h2>
+        <div class="card mb-3">
+          <div class="card-header"><span>だれが読めるか</span></div>
+          <div class="card-body text-sm">
+            <ul style="margin:0 0 8px;padding-left:18px;line-height:1.8;">
+              <li><strong>個人</strong> 登録した本人だけ。</li>
+              <li><strong>社内共通</strong> ゲストを除くスペースの全員。AI 連携からは読めません。</li>
+              <li><strong>プロジェクト</strong> そのプロジェクトのメンバー。AI 連携は「共有メモリの閲覧」を許可した接続だけが読めます。</li>
+              <li><strong>プロジェクトの社内限定</strong> ゲストを除くメンバー。社内限定の Wiki を出典にすると自動でここになり、AI 連携からは読めません。</li>
+              <li><strong>AI 連携専用</strong> 1つの接続だけ。接続を解除するか、プロジェクトの共有を外すと失効します。</li>
+            </ul>
+            <p class="text-xs text-muted">検索に使われるのは承認済みで期限内の現行版だけです。権限の確認は検索の前後に Tasklog のデータベースで行います。</p>
+          </div>
+        </div>
+        <form id="org-memory-form" class="card mb-3">
+          <div class="card-header"><span>Cloudflare の検索と保存</span></div>
+          <div class="card-body">
+            <p class="text-sm">AI Search: <strong>${bound(orgRes.memory_ai_search_bound)}</strong> ・ Agent Memory: <strong>${bound(orgRes.memory_agent_memory_bound)}</strong> ・ R2: <strong>${bound(orgRes.memory_r2_bound)}</strong></p>
+            ${toggleSwitch('memory_ai_search_enabled', org.memory_ai_search_enabled, 'AI Search で検索する', 'オフにすると、共有メモリと資料の検索は Tasklog 内の全文検索だけで行います')}
+            ${toggleSwitch('memory_r2_sync_enabled', org.memory_r2_sync_enabled, '承認済みのメモリを R2 に書き出す', 'AI Search の索引に載せるためのコピーです。オフにすると既存のコピーも次の更新時に消します')}
+            <div class="form-group mt-3" style="max-width:240px;">
+              <label class="form-label" for="memory-threshold">一致のしきい値（0.1〜0.95）</label>
+              <input class="form-control" type="number" id="memory-threshold" name="memory_match_threshold" min="0.1" max="0.95" step="0.05" value="${esc(org.memory_match_threshold)}" />
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">保存</button>
+          </div>
+        </form>
+        <div class="card">
+          <div class="card-header"><span>同期に失敗したメモリ (${failed.length})</span></div>
+          <div class="card-body">${
+            failed.length
+              ? failed
+                  .map(
+                    (m) =>
+                      `<div class="flex justify-between items-center gap-2 mb-2"><span class="text-sm">${esc(m.title)} <small class="text-muted">${esc(m.sync_error || '')}</small></span>
+                      <button type="button" class="btn btn-xs" data-memory-sync="${m.id}">再同期</button></div>`
+                  )
+                  .join('')
+              : '<p class="text-sm text-muted">ありません。</p>'
+          }</div>
+        </div>
+      `;
     }
 
     container.innerHTML = `
@@ -468,6 +516,32 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
           await load();
         }
       };
+    }
+
+    const memoryForm = container.querySelector<HTMLFormElement>('#org-memory-form');
+    if (memoryForm) {
+      memoryForm.onsubmit = async (e: SubmitEvent) => {
+        e.preventDefault();
+        const saved = await saveOrgPatch({
+          memory_ai_search_enabled: memoryForm.memory_ai_search_enabled.checked,
+          memory_r2_sync_enabled: memoryForm.memory_r2_sync_enabled.checked,
+          memory_match_threshold: Number(memoryForm.memory_match_threshold.value),
+        });
+        if (saved) await load();
+      };
+      container.querySelectorAll<HTMLButtonElement>('[data-memory-sync]').forEach((b) => {
+        b.onclick = async () => {
+          b.disabled = true;
+          try {
+            await api(`/api/memories/${b.dataset.memorySync}/sync`, { method: 'POST' });
+            toast('再同期しました');
+            await load();
+          } catch (err) {
+            toast((err as Error).message, 'error');
+            b.disabled = false;
+          }
+        };
+      });
     }
 
     const accessForm = container.querySelector<HTMLFormElement>('#org-access-form');

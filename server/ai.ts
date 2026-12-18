@@ -3,8 +3,12 @@ import { asText, error } from './http.ts';
 import { consumeRateLimit, isRateLimited, rateLimitError } from './rate-limit.ts';
 import type { Env, OrgSettingsRow } from './types.ts';
 
-interface AiSearchChunk {
-  metadata?: { project_key?: unknown; projectKey?: unknown };
+type ChunkMetadata = Record<string, unknown> & { project_key?: unknown; projectKey?: unknown; scope?: unknown };
+
+/** The Workers binding nests the source under `item`; the REST shape puts it on the chunk itself. Both are read. */
+export interface AiSearchChunk {
+  item?: { key?: unknown; filename?: unknown; metadata?: ChunkMetadata | null } | null;
+  metadata?: ChunkMetadata | null;
   filename?: unknown;
   file?: unknown;
   key?: unknown;
@@ -16,6 +20,35 @@ interface AiSearchChunk {
 interface AiSearchResponse {
   chunks?: (AiSearchChunk | null | undefined)[];
   data?: (AiSearchChunk | null | undefined)[];
+}
+
+export function aiSearchChunks(response: unknown): AiSearchChunk[] {
+  const res = response as AiSearchResponse | null | undefined;
+  return (res?.chunks || res?.data || []).filter((chunk): chunk is AiSearchChunk => !!chunk && typeof chunk === 'object');
+}
+
+export const chunkKey = (chunk: AiSearchChunk): string => (asText(chunk.item?.key) || asText(chunk.key)).trim();
+
+export const chunkMetadata = (chunk: AiSearchChunk): ChunkMetadata => ({ ...chunk.metadata, ...chunk.item?.metadata });
+
+/**
+ * One retrieval: hybrid search with reranking off, which ranked Japanese sources best, and no fallback answer when retrieval
+ * fails. `filters` narrows the search to one audience before any result is chosen.
+ */
+export function aiSearchRequest(query: string, threshold: number, filters?: Record<string, string>) {
+  return {
+    messages: [{ role: 'user', content: query.slice(0, 500) }],
+    ai_search_options: {
+      retrieval: {
+        retrieval_type: 'hybrid',
+        max_num_results: 10,
+        match_threshold: threshold,
+        return_on_failure: false,
+        ...(filters ? { filters } : {}),
+      },
+      reranking: { enabled: false },
+    },
+  };
 }
 
 interface AiTextResponse {
@@ -40,6 +73,7 @@ const OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions'
 type AiEnv = Pick<Env, 'WORKERS_AI_MODEL' | 'AI_SEARCH'> & { AI?: Env['AI'] };
 
 type AiSettings = Pick<OrgSettingsRow, 'ai_enabled' | 'ai_provider' | 'ai_api_key'>;
+type SearchSettings = Partial<Pick<OrgSettingsRow, 'memory_ai_search_enabled' | 'memory_match_threshold'>>;
 
 /** The backend that answers AI requests: off for the organization, the chosen provider, or null when that provider is not set up. */
 function aiBackend(env: AiEnv, org: AiSettings | null): 'disabled' | 'cloudflare' | 'openai' | null {
@@ -67,11 +101,20 @@ interface AiOptions {
 }
 
 function chunkPath(chunk: AiSearchChunk): string {
-  return (asText(chunk.filename) || asText(chunk.file) || asText(chunk.key) || asText(chunk.source)).trim();
+  const { item } = chunk;
+  return (
+    asText(item?.key) ||
+    asText(item?.filename) ||
+    asText(chunk.filename) ||
+    asText(chunk.file) ||
+    asText(chunk.key) ||
+    asText(chunk.source)
+  ).trim();
 }
 
 function chunkProjectKey(chunk: AiSearchChunk): string {
-  const metaKey = chunk.metadata?.project_key ?? chunk.metadata?.projectKey;
+  const metadata = chunkMetadata(chunk);
+  const metaKey = metadata.project_key ?? metadata.projectKey;
   if (typeof metaKey === 'string' && metaKey.trim()) return metaKey.trim().toUpperCase();
   const path = chunkPath(chunk);
   const slash = path.indexOf('/');
@@ -79,9 +122,13 @@ function chunkProjectKey(chunk: AiSearchChunk): string {
   return '';
 }
 
+// Shared memories have their own audiences and are recalled through server/memory.ts, never as project files.
+const isMemoryChunk = (chunk: AiSearchChunk) => chunkPath(chunk).startsWith('memories/') || chunkMetadata(chunk).scope !== undefined;
+
 async function callWorkersAi(
   ai: Env['AI'],
   env: AiEnv,
+  org: SearchSettings | null,
   model: string,
   systemPrompt: string,
   userPrompt: string,
@@ -92,13 +139,11 @@ async function callWorkersAi(
   const query = rag ? rag.query.trim() : '';
   const allowed = new Set((rag?.allowedProjectKeys || []).map((k) => k.toUpperCase()));
   const hidden = new Set(rag?.hiddenStorageKeys);
-  if (env.AI_SEARCH && query && allowed.size > 0) {
+  if (env.AI_SEARCH && org?.memory_ai_search_enabled !== 0 && query && allowed.size > 0) {
     try {
-      const searchRes = (await env.AI_SEARCH.search({
-        messages: [{ role: 'user', content: query.slice(0, 500) }],
-      })) as AiSearchResponse | null | undefined;
-      const chunks = (searchRes?.chunks || searchRes?.data || []).filter((chunk): chunk is AiSearchChunk =>
-        Boolean(chunk && typeof chunk === 'object' && allowed.has(chunkProjectKey(chunk)) && !hidden.has(chunkPath(chunk)))
+      const searchRes = await env.AI_SEARCH.search(aiSearchRequest(query, org?.memory_match_threshold ?? 0.4));
+      const chunks = aiSearchChunks(searchRes).filter(
+        (chunk) => !isMemoryChunk(chunk) && allowed.has(chunkProjectKey(chunk)) && !hidden.has(chunkPath(chunk))
       );
       if (chunks.length > 0) {
         ragSnippets =
@@ -181,6 +226,7 @@ export async function callCloudflareOrExternalLLM(
     return callWorkersAi(
       env.AI,
       env,
+      org,
       org?.workers_ai_model || env.WORKERS_AI_MODEL || defaultWorkersAiModel,
       systemPrompt,
       userPrompt,

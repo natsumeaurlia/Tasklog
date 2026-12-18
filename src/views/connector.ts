@@ -45,6 +45,11 @@ function grantCard(grant: Grant) {
   const permissions = ['課題の閲覧' + (grant.scope.includes('tasks:write') ? edits : '')];
   if (grant.scope.includes('diagrams:read')) permissions.push(grant.scope.includes('diagrams:write') ? '図の閲覧・作成・編集' : '図の閲覧');
   if (grant.scope.includes('content:read')) permissions.push('資料の閲覧' + (grant.scope.includes('content:write') ? edits : ''));
+  const memory = ['memory:read', 'memory:propose'].filter((s) => grant.scope.includes(s));
+  if (memory.length)
+    permissions.push(
+      memory.length === 2 ? '共有メモリの閲覧・候補提出' : memory[0] === 'memory:read' ? '共有メモリの閲覧' : '共有メモリの候補提出'
+    );
   const projects = grant.projects
     .map((project) => {
       const events = grant.watches.filter((s) => s.project_id === project.id).map((s) => eventLabels.get(s.name) ?? s.name);
@@ -111,7 +116,9 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
         ${scope.includes('diagrams:read') ? option('diagrams', '図とテンプレートの閲覧', '選択したプロジェクトの図と履歴を確認できます。自分が編集できる図では図形と文字も読めます。') : ''}
         ${scope.includes('diagrams:read') && scope.includes('diagrams:write') ? option('diagramsWrite', '図の作成と編集', 'テンプレートから作成し、単独編集中の図の名前や文字の変更、ページの追加ができます。') : ''}
         ${scope.includes('items:delete') && (scope.includes('tasks:write') || scope.includes('content:write')) ? option('delete', '削除を許可', '編集できる対象を1件ずつ削除できます。課題や Wiki を消すと、そのコメントや添付も消えます。') : ''}
-        ${scope.includes('events:subscribe') ? option('events', '通知の購読を許可', '接続後、Dots などに対象と通知条件を一度伝えると、以降は自動で届きます。') : ''}`
+        ${scope.includes('events:subscribe') ? option('events', '通知の購読を許可', '接続後、Dots などに対象と通知条件を一度伝えると、以降は自動で届きます。') : ''}
+        ${scope.includes('memory:read') ? option('memoryRead', '共有メモリの閲覧', '選択したプロジェクトで承認済みの引き継ぎを、出典と版つきで読めます。個人・社内共通・社内限定のメモリは含みません。') : ''}
+        ${scope.includes('memory:propose') ? option('memoryPropose', '共有メモリの候補提出', '次回への引き継ぎを候補として送れます。承認と失効は Tasklog で行います。') : ''}`
         }
         <div class="connector-actions flex justify-end gap-2 mt-3"><button class="btn" type="button" id="deny">${grant ? 'キャンセル' : '拒否'}</button>
         <button class="btn btn-primary" type="submit" disabled>${grant ? '変更を保存' : '選択したプロジェクトを許可'}</button></div>
@@ -174,6 +181,8 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
               diagramsWrite: selection.has('diagramsWrite'),
               delete: selection.has('delete'),
               events: selection.has('events'),
+              memoryRead: selection.has('memoryRead'),
+              memoryPropose: selection.has('memoryPropose'),
             },
           });
           if (current()) location.replace(result.redirect);

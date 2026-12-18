@@ -24,6 +24,7 @@ export const NOUNS: Readonly<Record<string, string>> = {
   user: 'ユーザー',
   team: 'チーム',
   space: 'スペース',
+  memory: '共有メモリ',
 };
 
 /** Commands the CLI implements itself, next to the ones derived from the catalogue. */

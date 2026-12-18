@@ -544,6 +544,9 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
         ...(proj.files_enabled !== 0
           ? [{ id: 'files', label: 'ファイル', icon: ICONS.files, href: `/projects/${proj.project_key}/files` }]
           : []),
+        ...(!state.user?.link
+          ? [{ id: 'memories', label: '共有メモリ', icon: ICONS.pin, href: `/projects/${proj.project_key}/memories` }]
+          : []),
         ...(!state.user?.link && state.user?.role !== 'guest' && proj.my_role !== 'guest'
           ? [{ id: 'releases', label: 'リリース', icon: ICONS.package, href: `/projects/${proj.project_key}/releases` }]
           : []),
@@ -1422,6 +1425,7 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
   docs: async (c, k) => (await import('./views/documents.ts')).renderDocuments(c, k),
   wiki: async (c, k) => (await import('./views/wiki.ts')).renderWiki(c, k),
   files: async (c, k) => (await import('./views/files.ts')).renderFiles(c, k),
+  memories: async (c, k) => (await import('./views/memories.ts')).renderMemories(c, k),
   releases: async (c, k) => (await import('./views/releases.ts')).renderReleases(c, k),
   git: async (c, k) => (await import('./views/git.ts')).renderGit(c, k),
 };
@@ -1689,6 +1693,7 @@ async function route() {
         diagrams: 'diagrams',
         wiki: 'wiki',
         files: 'files',
+        memories: 'memories',
         git: 'git',
         releases: 'releases',
         settings: 'settings',

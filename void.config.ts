@@ -49,7 +49,9 @@ export default defineConfig({
     // ],
     // r2_buckets: [{ binding: 'STORAGE', bucket_name: 'tasklog-storage' }],
     //
-    // Optional: native Cloudflare AI Search (RAG).
+    // Optional: native Cloudflare AI Search (RAG). Index the R2 bucket with the custom metadata `scope` filterable, so
+    // shared memories under `memories/` are searched per audience. Cloudflare Agent Memory, bound as AGENT_MEMORY, is
+    // optional as well. See docs/deployment.md.
     // ai_search: [{ binding: 'AI_SEARCH', instance_name: 'tasklog-search' }],
   },
   // Outgoing mail on your own Cloudflare account: a sender on a zone or mail subdomain you own. `void deploy`

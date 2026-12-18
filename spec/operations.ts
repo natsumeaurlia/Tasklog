@@ -99,6 +99,10 @@ const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
 const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
 const CLI_AUTH_CODE: Fields = { code: reqStr('確認コード（例: WDJB-MJHT）') };
 const TEAM_P: Fields = { team: id('チーム') };
+const MEMORY = '/api/memories/{memory}';
+const MEMORY_P: Fields = { memory: id('共有メモリ') };
+const MEMORY_SCOPES = ['personal', 'org', 'project', 'bot'] as const;
+const MEMORY_KINDS = ['handoff', 'decision', 'rule', 'exception', 'observation', 'denial'] as const;
 
 const AUTH = '/api/auth';
 const ME = '/api/users/me';
@@ -1652,9 +1656,105 @@ const SECTIONS = [
     del('ai.prompts.delete', '/api/ai/prompts/{prompt}', '保存済みのプロンプトを削除する', { params: { prompt: id('プロンプト') } }),
   ]),
 
+  section('memory', '共有メモリ', '次の担当へ引き継ぐ承認済みの要点。出典・版・公開範囲つきで検索する。', [
+    get('memory.recall', '/api/memories/recall', '共有メモリを根拠付きで検索する', {
+      description:
+        '閲覧できる承認済みの現行版だけを返す。人による否定（kind=denial）と確定済みの記録を先に並べる。insufficient_evidence が true のときは根拠が足りない。as_of を指定するとその時点の版を historical として返す。',
+      query: {
+        q: reqStr('質問や探す内容', { positional: true }),
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        scope_type: str('共有範囲', { enum: MEMORY_SCOPES }),
+        as_of: str('この時点の版を返す（YYYY-MM-DD または UTC の YYYY-MM-DDTHH:MM:SSZ）'),
+        include_history: bool('置換済み・過去の版も historical として含める'),
+        limit: int('最大件数（1〜20、既定 5）'),
+        match_threshold: num('AI Search の一致しきい値（0.1〜0.95、既定は組織設定の値）'),
+      },
+      cli: 'memory recall',
+      tool: 'recall_memories',
+    }),
+    get('memory.list', '/api/memories', '共有メモリの一覧を取得する', {
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        scope_type: str('共有範囲', { enum: MEMORY_SCOPES }),
+        status: str('状態。省略時はすべて', { enum: ['all', 'proposed', 'approved', 'superseded', 'revoked'] }),
+        source_issue_id: int('出典の課題ID'),
+        source_wiki_id: int('出典の Wiki ページID'),
+        sync_state: str('クラウド索引の同期状態', { enum: ['local_only', 'pending', 'synced', 'stale', 'failed'] }),
+        q: str('タイトル・本文・適用先に含まれる文字列'),
+        include_expired: bool('期限切れも含める'),
+        limit: int('最大件数（1〜100、既定 50）'),
+        offset: int('読み飛ばす件数'),
+      },
+      cli: 'memory list',
+      tool: 'list_memories',
+      list: ls('memories', 'id', 'scope_type', 'status', 'kind', 'title', 'version', 'updated_at'),
+    }),
+    get('memory.get', MEMORY, '共有メモリと版の履歴、関連、Wiki の改訂状況を取得する', {
+      params: MEMORY_P,
+      cli: 'memory get',
+      tool: 'get_memory',
+    }),
+    post('memory.create', '/api/memories', '共有メモリを登録する', {
+      description:
+        '共有範囲はログイン中の利用者と指定したプロジェクトからサーバーが決める。AI 連携からの登録は常に候補（proposed）になり、承認は Tasklog で行う。社内限定の Wiki を出典にすると社内限定になる。',
+      body: {
+        title: reqStr('タイトル'),
+        body: reqStr('本文（共有する要点）'),
+        scope_type: str('共有範囲。省略時は個人', { enum: MEMORY_SCOPES }),
+        project: str('プロジェクトキーまたはID（project と bot で必須）', { short: 'p' }),
+        is_internal: bool('社内限定にする（project のみ）'),
+        connector_grant_id: int('bot のとき、対象の AI 連携の接続ID'),
+        kind: str('種類', { enum: MEMORY_KINDS }),
+        authority: str('確度', { enum: ['user_confirmed', 'candidate', 'system_observed'] }),
+        status: str('proposed（候補）または approved（承認して登録）', { enum: ['proposed', 'approved'] }),
+        applies_to: str('適用先・適用条件'),
+        source_issue: str('出典の課題キーまたは課題ID'),
+        source_wiki_id: int('出典の Wiki ページID'),
+        source_wiki_version: int('参照した Wiki の版。省略時は現在の版'),
+        source_document_id: int('出典のドキュメントID'),
+        source_section: str('出典の該当節'),
+        effective_from: str('発効日時（YYYY-MM-DD または UTC の YYYY-MM-DDTHH:MM:SSZ）'),
+        expires_at: str('期限（同上）'),
+        links: f('object[]', '関連 [{target_type: issue|wiki|document|memory, target_id, relation}]'),
+        supersedes_id: int('承認時に置き換える同じ共有範囲のメモリのID'),
+      },
+      cli: 'memory create',
+      tool: 'create_memory',
+    }),
+    patch('memory.update', MEMORY, '共有メモリを編集・承認・失効・置換する', {
+      description:
+        'action を省略すると内容を編集し版を上げる。approve は候補を承認、revoke は失効、supersede は superseded_by のメモリで置き換える。いずれもクラウド索引の古い版を先に外す。',
+      params: MEMORY_P,
+      body: {
+        action: str('操作', { enum: ['approve', 'revoke', 'supersede'] }),
+        superseded_by: int('supersede のとき、置き換え先のメモリID'),
+        title: str('タイトル'),
+        body: str('本文'),
+        kind: str('種類', { enum: MEMORY_KINDS }),
+        applies_to: str('適用先・適用条件'),
+        source_section: str('出典の該当節'),
+        source_wiki_version: int('参照した Wiki の版'),
+        is_internal: bool('社内限定にする（project のみ）'),
+        effective_from: str('発効日時'),
+        expires_at: str('期限'),
+        expected_version: int('楽観ロック用。取得時の version', { apiOnly: true }),
+        expected_updated_at: str('楽観ロック用。取得時の updated_at', { apiOnly: true }),
+      },
+      cli: 'memory update',
+      tool: 'update_memory',
+    }),
+    del('memory.delete', MEMORY, '共有メモリを削除する', { params: MEMORY_P, cli: 'memory delete', tool: 'delete_memory' }),
+    post('memory.sync', `${MEMORY}/sync`, '共有メモリのクラウド索引を同期し直す（承認済みでなければ削除する）', {
+      params: MEMORY_P,
+      cli: 'memory sync',
+      tool: 'sync_memory',
+    }),
+  ]),
+
   section('org', '組織管理', '組織設定、監査ログ、SCIM。管理者向け。', [
     get('org.get', '/api/org', '組織設定を取得する', {
-      description: 'API キーやシークレットは返さず、設定済みかどうか（has_...）だけを返す。',
+      description:
+        'API キーやシークレットは返さず、設定済みかどうか（has_...）だけを返す。memory_..._bound は共有メモリが使う AI Search・Agent Memory・R2 の接続の有無。',
     }),
     patch('org.update', '/api/org', '組織設定を更新する', {
       description:
@@ -1666,6 +1766,9 @@ const SECTIONS = [
         allowed_ips: list('許可する IP アドレスまたは CIDR'),
         sso_enabled: bool('SSO を有効にする'),
         ai_enabled: bool('AI アシスタントを有効にする'),
+        memory_ai_search_enabled: bool('共有メモリの検索に AI Search を使う（無効にすると D1 の全文検索だけ）'),
+        memory_r2_sync_enabled: bool('承認した共有メモリを R2 の memories/ に同期する（無効にすると新しい同期を止める）'),
+        memory_match_threshold: num('AI Search の一致しきい値（0.1〜0.95、既定 0.4）'),
       },
     }),
     get('org.updates', '/api/org/updates', '更新候補と実行履歴を確認する（更新を許可された管理者のブラウザーのみ）', { access: 'session' }),

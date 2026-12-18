@@ -54,9 +54,19 @@ claude mcp add --transport http tasklog https://<your-tasklog-domain>/api/mcp \
 }
 ```
 
-- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
+- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `memory` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
 - 読み取り専用にするには、URL に `?readOnly=1`、または `tasklog mcp --read-only` を指定します。
 - ツールは API キーの持ち主として実行されます。
+
+### 共有メモリ
+
+`recall_memories`（CLI は `tasklog memory recall`）は、閲覧できる承認済みの現行版だけを返します。人による否定・訂正（`kind=denial`）と確定済みの記録が先に並び、各メモリに出典（課題キー、Wiki ページと節、版）が付きます。`insufficient_evidence` が `true` なら出典のある記録がないので、根拠不足として扱います。`as_of` を指定すると、その時点の版を `historical` として返します。
+
+ChatGPT や Claude などの AI 連携（`/api/connector/mcp`）では、同意画面で利用者が「共有メモリの閲覧」「共有メモリの候補提出」を選んだ接続だけが共有メモリを扱えます。既存の接続に権限は加わりません。
+
+- 閲覧（`memory:read`）: 選択したプロジェクトの共有メモリと、その接続専用のメモリだけ。個人・社内共通・社内限定のメモリと、社内限定の Wiki を出典にしたメモリは返しません。
+- 候補提出（`memory:propose`）: `propose_memory` で候補（`proposed`）を送れます。承認・編集・失効・削除は Tasklog で利用者が行います。
+- 接続を解除するか、プロジェクトの共有を外すと、その接続専用のメモリは失効し、R2 のコピーも消えます。
 
 ## Agent Skill
 

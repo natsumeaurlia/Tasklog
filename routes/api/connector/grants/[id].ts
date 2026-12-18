@@ -3,13 +3,21 @@ import { requireSession } from '#server/auth.ts';
 import { selectedProjects } from '#server/connector/oauth.ts';
 import { digitsParam } from '#server/context.ts';
 import { error, json, parseBody } from '#server/http.ts';
+import { flushKeys, grantMemoryChanges } from '#server/memory.ts';
 
 export const DELETE = defineHandler(async (c) => {
   const { denied, user } = requireSession(c.get('currentUser'), c.req.raw);
   if (denied) return denied;
   const id = digitsParam(c, 'id');
-  const removed = id && (await c.env.DB.prepare('DELETE FROM mcp_grants WHERE id=? AND user_id=? RETURNING id').bind(id, user.id).first());
-  return removed ? json({ ok: true }) : error('接続が見つかりません。', 404);
+  if (!id) return error('接続が見つかりません。', 404);
+  const db = c.env.DB;
+  // The memories of the connection are withdrawn from cloud storage in the same batch that removes it.
+  const results = await db.batch([
+    ...grantMemoryChanges(db, Number(id), user.id, null),
+    db.prepare('DELETE FROM mcp_grants WHERE id=? AND user_id=? RETURNING id').bind(id, user.id),
+  ]);
+  await flushKeys(c.env, results);
+  return results[2].results.length ? json({ ok: true }) : error('接続が見つかりません。', 404);
 });
 
 export const PATCH = defineHandler(async (c) => {
@@ -21,7 +29,8 @@ export const PATCH = defineHandler(async (c) => {
   const db = c.env.DB;
   const projects = await selectedProjects(db, user, ids);
   if (!projects) return error('プロジェクトを共有できません。', 403);
-  const [updated] = await db.batch([
+  const results = await db.batch([
+    ...grantMemoryChanges(db, Number(id), user.id, projects),
     db
       .prepare('UPDATE mcp_grants SET project_ids=? WHERE id=? AND user_id=? AND code_hash IS NULL AND expires_at>?')
       .bind(projects, id, user.id, Date.now()),
@@ -32,5 +41,6 @@ export const PATCH = defineHandler(async (c) => {
       )
       .bind(id, projects, id, user.id),
   ]);
-  return updated.meta.changes ? json({ ok: true }) : error('接続が見つかりません。', 404);
+  await flushKeys(c.env, results);
+  return results[2].meta.changes ? json({ ok: true }) : error('接続が見つかりません。', 404);
 });
