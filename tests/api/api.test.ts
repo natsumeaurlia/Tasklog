@@ -851,9 +851,109 @@ describe('Tasklog API', () => {
       await req('/api/auth/login', { method: 'POST', cookie: null, body: { email: 'sato@tasklog.example', password: PASSWORD } })
     );
     const kept = (await req(`/api/memories/${mine.id}`, { cookie: again })).data.memory;
-    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'local_only']);
+    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'pending']);
+    const synced = (await req(`/api/memories/${mine.id}/sync`, { method: 'POST', cookie: again })).data.memory;
+    assert.ok(synced.index_key && synced.sync_state === 'synced', JSON.stringify(synced));
     const { health } = (await req('/api/brain')).data;
     assert.ok(health.write_queue_lag_seconds >= 0 && 'conflict_rate' in health && 'usefulness_rate' in health, JSON.stringify(health));
+  });
+
+  it('drafts nightly digests on D1, hides one the moment a member changes or goes, and keeps an accepted contradiction', async () => {
+    /** SQL on the dev server's local D1, for what only time can do: memories approved over 30 days ago. */
+    const d1 = async (sql: string) => {
+      const res = await fetch(`${baseUrl}/cdn-cgi/local/explorer/api/d1/database/local/raw`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sql }),
+      });
+      const data = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(data));
+      const [{ results }] = data.result as { results: { columns: string[]; rows: unknown[][] } }[];
+      return results.rows.map((row) => Object.fromEntries(results.columns.map((c, i) => [c, row[i]])));
+    };
+    const nightly = async (day: string) => {
+      const token = fs.readFileSync(path.join(import.meta.dirname, '../../.void/dev-trigger-token'), 'utf8').trim();
+      const res = await fetch(`${baseUrl}/__void/scheduled`, {
+        method: 'POST',
+        headers: { 'x-void-dev-trigger': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cron: '0 * * * *', scheduledTime: Date.parse(`${day}T18:00:00Z`) }),
+      });
+      assert.equal(res.status, 200, await res.text());
+    };
+    const digests = () =>
+      d1("SELECT id, status, index_key, sync_state FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' ORDER BY id");
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'まとめ検証', project_key: 'DGT' } })).status, 201);
+    const issue = (await req('/api/projects/DGT/issues', { method: 'POST', body: { summary: '月次の作業' } })).data.issue;
+    const members: number[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const created = await req('/api/memories', {
+        method: 'POST',
+        body: {
+          scope_type: 'project',
+          project: 'DGT',
+          status: 'approved',
+          kind: 'observation',
+          title: `観測 ${i}`,
+          body: `${i} 回目の観測`,
+          source_issue: issue.issue_key,
+        },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.data));
+      members.push(created.data.memory.id);
+    }
+    await d1(
+      `UPDATE shared_memories SET approved_at = datetime('now', '-40 days'), created_at = datetime('now', '-40 days') WHERE id IN (${members.join(',')})`
+    );
+
+    await nightly('2026-01-01');
+    const [first] = await digests();
+    assert.equal(first.status, 'proposed', JSON.stringify(first));
+    assert.equal((await d1(`SELECT COUNT(*) AS n FROM brain_digest_members WHERE digest_id = ${first.id}`))[0].n, 5);
+    assert.equal((await req(`/api/memories/${first.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req(`/api/memories/${first.id}`)).status, 200);
+    assert.equal((await req(`/api/memories/${members[0]}`, { method: 'PATCH', body: { body: '1 回目の観測（訂正）' } })).status, 200);
+    assert.equal((await req(`/api/memories/${first.id}`)).status, 404);
+    assert.deepEqual(await digests(), [{ id: first.id, status: 'proposed', index_key: null, sync_state: 'local_only' }]);
+
+    await nightly('2026-01-02');
+    const [second] = await digests();
+    assert.ok(second.id !== first.id, 'the stale digest is gone and the current versions get a new one');
+    assert.equal((await req(`/api/memories/${second.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req(`/api/memories/${members[1]}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await req(`/api/memories/${second.id}`)).status, 404);
+    assert.equal((await digests())[0].status, 'proposed');
+    assert.equal((await req('/api/memories/recall?project=DGT&q=観測')).status, 200);
+
+    for (const [kind, title, body] of [
+      ['decision', '自動送信', '確認なしで自動送信してよい'],
+      ['denial', '自動送信の否定', '自動送信はしない。担当者が見てから送る'],
+    ])
+      await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'DGT', status: 'approved', kind, title, body },
+      });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    const edge = (
+      (await req('/api/brain')).data.pending_edges as { id: number; relation: string; memory_id: number; target_id: number }[]
+    ).find((e) => e.relation === 'contradicts');
+    assert.ok(edge);
+    assert.equal((await req(`/api/brain/edges/${edge.id}`, { method: 'PATCH', body: { action: 'accept' } })).status, 200);
+    await req(`/api/memories/${edge.target_id}`, { method: 'PATCH', body: { body: '確認なしで自動送信してよい。' } });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    assert.deepEqual(await d1(`SELECT state FROM brain_edges WHERE id = ${edge.id}`), [{ state: 'accepted' }]);
+    const disputed = (await req(`/api/memories/recall?project=DGT&q=${encodeURIComponent('確認なしでいい？')}`)).data.memories as {
+      id: number;
+      denied_by: number[];
+    }[];
+    assert.deepEqual(
+      disputed.map((m) => m.id),
+      [edge.memory_id, edge.target_id]
+    );
+    assert.deepEqual(disputed[1].denied_by, [edge.memory_id]);
+
+    await d1("INSERT INTO brain_external_deletes (target, scope_key, ref, attempts) VALUES ('vector', 'k', 'tired', 10)");
+    const { health } = (await req('/api/brain')).data;
+    assert.equal(health.exhausted_external_deletes, 1, JSON.stringify(health));
   });
 
   describe('API reference, MCP server and CLI', () => {
