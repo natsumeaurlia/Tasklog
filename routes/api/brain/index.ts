@@ -5,9 +5,9 @@ import { error, json, parseBodyStrict } from '#server/http.ts';
 import { answerMemory } from '#server/memory.ts';
 
 export const GET = defineHandler(async (c) => {
-  const { denied } = requireAdmin(c.get('currentUser'));
+  const { denied, user } = requireAdmin(c.get('currentUser'));
   if (denied) return denied;
-  return answerMemory(async () => json(await brainOverview(c.env)));
+  return answerMemory(async () => json(await brainOverview(c.env, user)));
 });
 
 export const PATCH = defineHandler(async (c) => {

@@ -2,6 +2,7 @@ import { eq, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
 import { redactFields } from '../spec/redact.ts';
+import { mentionStatements } from './brain/entities.ts';
 import { brainSettings, privacyTerms, type BrainSettings } from './brain/settings.ts';
 import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
@@ -824,6 +825,7 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
         .prepare('INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation) VALUES (?, ?, ?, ?)')
         .bind(row.id, l.target_type, l.target_id, l.relation)
     ),
+    ...(await mentionStatements(db, row)),
   ]);
   if (approved) await afterApproval(env, user, row);
   const report = { state: privacy.state, found: privacy.found, reasons: privacy.reasons };
@@ -1064,6 +1066,7 @@ async function editMemory(
       .bind(ended, row.id, row.version, ended),
     revisionOf(db, saved, user.id),
     ...ftsOf(db, saved),
+    ...(await mentionStatements(db, saved)),
   ]);
   if (saved.status === 'approved') await syncMemory(env, saved.id);
   if (rescoped && internal === 1) await withdrawPromoted(env, [saved.id]);

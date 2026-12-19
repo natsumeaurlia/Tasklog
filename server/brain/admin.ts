@@ -1,6 +1,7 @@
 import { flushKeys, idValue, MemoryError, projectIdOf, type MemoryEnv } from '../memory.ts';
 import { nowSql } from '../http.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
+import { pendingEdges } from './consolidation.ts';
 import { queueBackfill } from './ingest.ts';
 import { queueStatus, runBrainQueue } from './queue.ts';
 import { brainSettings, budgetToday, externalBlock, forgetPrivacyTerms, RERANK_MODES, type External, type RerankMode } from './settings.ts';
@@ -29,10 +30,10 @@ interface ProjectLevels {
 }
 
 /** Everything the settings screen shows: the switches, whether each service is bound and usable, today's budget, and the queue. */
-export async function brainOverview(env: MemoryEnv) {
+export async function brainOverview(env: MemoryEnv, user: AuthUser) {
   const db = env.DB;
   const s = await brainSettings(db);
-  const [budget, queue, projects, counts, consent] = await Promise.all([
+  const [budget, queue, projects, counts, consent, legs, edges] = await Promise.all([
     budgetToday(db),
     queueStatus(db),
     db
@@ -50,6 +51,12 @@ export async function brainOverview(env: MemoryEnv) {
     db
       .prepare('SELECT u.name FROM org_settings o LEFT JOIN users u ON u.id = o.brain_consent_by WHERE o.id = 1')
       .first<{ name: string | null }>(),
+    db
+      .prepare(
+        `SELECT leg, SUM(found) AS found, SUM(kept) AS kept FROM brain_leg_stats WHERE day >= date('now', '-6 days') GROUP BY leg ORDER BY leg`
+      )
+      .all<{ leg: string; found: number; kept: number }>(),
+    pendingEdges(db, user),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
   return {
@@ -78,6 +85,8 @@ export async function brainOverview(env: MemoryEnv) {
     queue,
     projects: projects.results,
     knowledge: counts.results,
+    leg_stats: legs.results,
+    pending_edges: edges,
   };
 }
 
@@ -203,7 +212,7 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
   ]);
   if (consent === false) await flushKeys(env, results);
   forgetPrivacyTerms();
-  return brainOverview(env);
+  return brainOverview(env, user);
 }
 
 /** Which originals of one project are taken in: 0 none, 1 as candidates a person approves, 2 approved at once. Unspecified fields keep their stored values. */
@@ -232,7 +241,7 @@ export async function updateProjectLevels(env: MemoryEnv, user: AuthUser, body: 
     )
     .bind(projectId, ...levels, user.id, nowSql())
     .run();
-  return brainOverview(env);
+  return brainOverview(env, user);
 }
 
 /** Queues what already exists in a project, by the kinds an administrator names, for the scheduled worker to take in. Supports cursor pagination via `after_id`. */

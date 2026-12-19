@@ -1780,6 +1780,17 @@ const SECTIONS = [
       query: { project: str('プロジェクトキーまたはID', { short: 'p' }), days: int('集計する日数（1〜365、既定 30）') },
       cli: 'brain stats',
     }),
+    get('brain.context', '/api/brain/context', '作業前に読むプロジェクトの文脈（否定・ルール・決定・引き継ぎ・Skills）を取得する', {
+      description:
+        '閲覧できる承認済みの現行版だけを、否定・訂正とルールを先にして max_tokens 以内にまとめる。D1 だけで作り、AI は呼ばない。Skills は skills:read のある利用者と接続にだけ含める。',
+      query: {
+        project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
+        topic: str('この話題を含む記録と Skill だけに絞る'),
+        max_tokens: int('おおよその上限（200〜8000、既定 1500）'),
+      },
+      cli: 'brain brief',
+      tool: 'get_context',
+    }),
     get('brain.skills.list', '/api/brain/skills', '使える Skill（承認済みの再利用手順）を一覧する', {
       query: {
         project: str('プロジェクトキーまたはID', { short: 'p' }),
@@ -1846,6 +1857,12 @@ const SECTIONS = [
       },
       cli: 'brain reflect',
     }),
+    patch('brain.edges.update', '/api/brain/edges/{edge}', '同じ共有範囲の記録どうしの関係の提案を承認・却下する', {
+      description: '両方の記録を管理できる人だけが決められる。どちらかの記録が新しい版になった提案は使えない。記録そのものは変えない。',
+      params: { edge: id('関係の提案') },
+      body: { action: reqStr('操作', { enum: ['accept', 'reject'] }) },
+      cli: 'brain edge',
+    }),
     get('brain.get', '/api/brain', 'Tasklog Brain の設定・接続・予算・処理状況を取得する', { access: 'admin', cli: 'brain status' }),
     patch('brain.update', '/api/brain', 'Tasklog Brain の設定を変更する', {
       description:
@@ -1857,8 +1874,14 @@ const SECTIONS = [
         ai_enabled: bool('Workers AI で要約・抽出する'),
         vector_enabled: bool('Vectorize で意味検索する'),
         agent_memory_enabled: bool('Agent Memory にも保存して検索する'),
-        daily_calls: int('1 日の外部呼び出しの上限'),
-        daily_tokens: int('1 日のトークンの上限'),
+        daily_calls: int('取り込みなど裏の処理の 1 日の外部呼び出しの上限'),
+        daily_tokens: int('取り込みなど裏の処理の 1 日のトークンの上限'),
+        search_daily_calls: int('検索の 1 日の回数の上限（1 回の検索で 1 回と数える）'),
+        search_daily_tokens: int('検索の 1 日のトークンの上限'),
+        rerank_mode: str('検索結果の並べ直し（off: しない、auto: 上位が拮抗したときだけ、on: 3 件以上で毎回）', {
+          enum: ['off', 'auto', 'on'],
+        }),
+        consolidation_enabled: bool('同じ共有範囲の記録の関係の提案と、古い観測のまとめの提案を作る'),
         paused: bool('外部サービスの利用を止める（false で再開）'),
         private_terms: str('外部へ出さない語（顧客名など。1 行に 1 つ）'),
       },

@@ -403,6 +403,12 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
     target: (s) => `${numbered('Skill', s.params.id)}${text(s.body.version) ? ` v${text(s.body.version)}` : ''}`,
     readsBody: true,
   },
+  'PATCH /api/brain/edges/:id': {
+    category: 'ai',
+    action: (s) => (s.body.action === 'accept' ? '記録の関係の提案を承認' : '記録の関係の提案を却下'),
+    target: (s) => numbered('関係の提案', s.params.id),
+    readsBody: true,
+  },
   'POST /api/brain/skills/:id/versions': {
     category: 'ai',
     action: 'Skill の新しい版を提案',

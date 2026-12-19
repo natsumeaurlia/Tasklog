@@ -3,6 +3,7 @@ import { flushStorageDeletes } from '../files.ts';
 import { outboundText, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { SharedMemoryRow } from '../types.ts';
+import { proposeRelations } from './consolidation.ts';
 import { forgetOriginal, ingestOriginal } from './ingest.ts';
 import { deleteVectors, embed, forgetAgentMemorySession, ProviderUnavailable, rememberInAgentMemory, upsertVector } from './providers.ts';
 import { brainSettings, externalBlock, type BrainSettings } from './settings.ts';
@@ -262,6 +263,7 @@ export interface QueueRun {
   processed: number;
   failed: number;
   deleted: number;
+  related: number;
 }
 
 /**
@@ -296,7 +298,7 @@ export async function runBrainQueue(env: MemoryEnv, { maxItems = 15, deadlineMs 
       .all<Job>()
   ).results;
 
-  const run: QueueRun = { processed: 0, failed: 0, deleted: 0 };
+  const run: QueueRun = { processed: 0, failed: 0, deleted: 0, related: 0 };
   for (const job of candidates) {
     if (remainingMs() <= 500) break;
     const leaseId = crypto.randomUUID();
@@ -370,6 +372,7 @@ export async function runBrainQueue(env: MemoryEnv, { maxItems = 15, deadlineMs 
     }
   }
   run.deleted = await runDeletes(env, 20, remainingMs);
+  run.related = await proposeRelations(env, s, remainingMs);
   return run;
 }
 
