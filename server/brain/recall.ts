@@ -13,6 +13,7 @@ import {
   current,
   denyLink,
   filterSql,
+  isDigest,
   MAX_SCOPES,
   MemoryError,
   memorySettings,
@@ -565,7 +566,8 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
     .slice(0, remaining)
     .map(({ past }) => past);
   if (!chosen.length && older.length) confidence = 'weak';
-  for (const row of [...chosen.map((c) => c.row), ...older]) fingerprints.set(row.id, row.source_fingerprint);
+  // A digest restates its members, so it is no evidence of its own.
+  for (const row of [...chosen.map((c) => c.row), ...older]) if (!isDigest(row)) fingerprints.set(row.id, row.source_fingerprint);
   const [views, pastViews] = await Promise.all([
     withLinks(
       env.DB,

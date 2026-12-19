@@ -6,6 +6,7 @@ import {
   closeRevisions,
   contentHash,
   flushKeys,
+  needsInstructionReview,
   nextAt,
   runRetire,
   scopeKeyOf,
@@ -277,8 +278,7 @@ interface Draft {
   entities?: EntityName[];
 }
 
-// Text that reads like an instruction to an AI is never vouched for by the system, even when quoted from a trusted original.
-const authorityOf = (d: Draft) => (d.origin === 'source' && !d.injected ? 'system_observed' : 'candidate');
+const authorityOf = (d: Draft) => (d.origin === 'source' ? 'system_observed' : 'candidate');
 
 const mentioned = (o: Original, d: Draft) => ({
   title: d.title,
@@ -560,7 +560,7 @@ async function aiDrafts(
   for (const item of parsed.output.items.slice(0, MAX_AI_ITEMS)) {
     if (!source.includes(squash(item.quote))) continue;
     const checked = redactFields({ title: item.title, body: item.body, applies_to: item.applies_to }, terms);
-    if (checked.state === 'held' || injectionWarning(item)) continue;
+    if (checked.state === 'held') continue;
     const hash = (
       await contentHash({ title: checked.fields.title, body: checked.fields.body, applies_to: checked.fields.applies_to })
     ).slice(0, 12);
@@ -574,7 +574,7 @@ async function aiDrafts(
       origin: 'ai',
       approve: false,
       privacy: checked.state,
-      injected: false,
+      injected: injectionWarning({ ...item, source_section: '' }),
       entities: item.entities,
     });
   }
@@ -628,9 +628,13 @@ export async function ingestOriginal(
   const drafts = o.sections.map((section) => draftOf(o, section, terms));
   const byFingerprint = new Map(taken.filter((t) => t.project_id === o.projectId).map((t) => [t.source_fingerprint, t]));
   for (const d of drafts) {
-    if (d.injected) result.flagged++;
     const known = byFingerprint.get(d.fingerprint);
     byFingerprint.delete(d.fingerprint);
+    if (d.injected && known && !(await needsInstructionReview(mentioned(o, d), known))) {
+      d.injected = false;
+      d.approve = o.level === 2 && d.privacy !== 'held';
+    }
+    if (d.injected) result.flagged++;
     const conflictId = await contradiction(db, o, d, known?.id);
     if (conflictId !== undefined) {
       d.approve = false;
@@ -662,6 +666,11 @@ export async function ingestOriginal(
       const earlier = await takenFrom(db, o, 'ai');
       const kept = new Set<string>();
       for (const d of ai) {
+        // An AI draft is a guess, so one that reads like an instruction is dropped rather than held.
+        if (d.injected) {
+          result.flagged++;
+          continue;
+        }
         kept.add(d.fingerprint);
         if (earlier.some((e) => e.source_fingerprint === d.fingerprint)) continue;
         d.contradicts = await contradiction(db, o, d);

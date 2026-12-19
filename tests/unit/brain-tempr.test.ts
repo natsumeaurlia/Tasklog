@@ -256,6 +256,21 @@ describe('TEMPR recall', () => {
       assert.equal(s.rows('SELECT COUNT(*) AS n FROM brain_entity_mentions WHERE memory_id = ?', id)[0].n, 0);
   });
 
+  it('forgets an entity no memory mentions any more, and one a new private word names', async () => {
+    const s = await memorySpace();
+    const names = () => s.rows('SELECT name FROM brain_entities ORDER BY name').map((r) => r.name);
+    const desk = await s.remember('sato', approved('TASK', { title: '窓口', body: '問い合わせは `support-desk` が受ける' }));
+    const tool = await s.remember('sato', approved('TASK', { title: '集計', body: '集計は `report-tool` で行う' }));
+    await s.remember('sato', approved('TASK', { title: '請求', body: '請求は `billing-core` が出す' }));
+    assert.deepEqual(names(), ['billing-core', 'report-tool', 'support-desk']);
+    await s.ok('sato', 'PATCH', `/api/memories/${desk.id}`, { body: '問い合わせは当番が受ける' });
+    await s.ok('sato', 'DELETE', `/api/memories/${tool.id}`);
+    assert.deepEqual(names(), ['billing-core']);
+    assert.equal(s.rows('SELECT COUNT(*) AS n FROM brain_entity_aliases')[0].n, 1);
+    await s.ok('admin', 'PATCH', '/api/brain', { private_terms: 'billing-core' });
+    assert.deepEqual(names(), []);
+  });
+
   it('ranks a memory of the period a question names first and reports the period', async () => {
     const s = await memorySpace();
     await s.remember('sato', approved('TASK', { kind: 'decision', title: '会議の決定', body: '会議は隔週にする' }));
@@ -470,7 +485,7 @@ describe('Relations and nightly digests', () => {
 
     const night = new Date('2026-12-20T18:00:00Z');
     assert.equal((await runNightlyConsolidation(s.env, new Date('2026-12-20T17:00:00Z'))).ran, false);
-    assert.deepEqual(await runNightlyConsolidation(s.env, night), { ran: true, groups: 1, digests: 1, calls: 0 });
+    assert.deepEqual(await runNightlyConsolidation(s.env, night), { ran: true, groups: 1, digests: 1, calls: 0, removed: 0 });
     assert.equal((await runNightlyConsolidation(s.env, night)).ran, false, 'once a day');
     const [digest] = s.rows("SELECT * FROM shared_memories WHERE source_fingerprint LIKE 'digest:%'");
     assert.deepEqual(
@@ -520,6 +535,7 @@ describe('Relations and nightly digests', () => {
       groups: 4,
       digests: 4,
       calls: 4,
+      removed: 0,
     });
     assert.equal(s.rows('SELECT topic_cursor FROM brain_consolidation_state')[0].topic_cursor, 'project-p2-shared');
     assert.deepEqual(await runNightlyConsolidation(s.env, new Date('2026-12-21T18:00:00Z')), {
@@ -527,6 +543,7 @@ describe('Relations and nightly digests', () => {
       groups: 1,
       digests: 1,
       calls: 1,
+      removed: 0,
     });
     assert.equal(s.rows('SELECT topic_cursor FROM brain_consolidation_state')[0].topic_cursor, '');
     assert.deepEqual(

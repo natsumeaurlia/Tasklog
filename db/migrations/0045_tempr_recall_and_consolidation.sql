@@ -118,3 +118,72 @@ BEGIN
     WHERE (scope_type = 'personal' AND owner_user_id = NEW.id)
       OR (scope_type = 'bot' AND connector_grant_id IN (SELECT id FROM mcp_grants WHERE user_id = NEW.id));
 END;
+--> statement-breakpoint
+-- The versions a nightly digest was written from. memory_id has no foreign key, so the row of a deleted member stays
+-- and the digest can no longer be read.
+CREATE TABLE IF NOT EXISTS brain_digest_members (
+  digest_id INTEGER NOT NULL REFERENCES shared_memories(id) ON DELETE CASCADE,
+  memory_id INTEGER NOT NULL,
+  memory_version INTEGER NOT NULL,
+  PRIMARY KEY (digest_id, memory_id)
+);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_brain_digest_members_memory ON brain_digest_members(memory_id);
+--> statement-breakpoint
+-- Digests a person deleted or revoked, by fingerprint, so the same members are not summed up again.
+CREATE TABLE IF NOT EXISTS brain_digest_dismissed (
+  fingerprint TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+--> statement-breakpoint
+-- The hash of the title, body, applies_to and source_section a person approved although they read like an instruction.
+ALTER TABLE shared_memories ADD COLUMN injection_approved_hash TEXT NOT NULL DEFAULT '';
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_brain_entity_aliases_entity ON brain_entity_aliases(entity_id);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_brain_entities_project ON brain_entities(project_id);
+--> statement-breakpoint
+-- A member of a digest got a new version, left approval, changed audience or was deleted: in the same statement the
+-- digest goes back to review and leaves every outside copy (R2 here, vectors and Agent Memory through
+-- brain_copies_replaced). Reads already stop through the member check in audience().
+CREATE TRIGGER IF NOT EXISTS brain_digest_member_changed AFTER UPDATE OF version, status, is_internal, scope_key ON shared_memories
+WHEN (OLD.version <> NEW.version OR OLD.status <> NEW.status OR OLD.is_internal <> NEW.is_internal OR OLD.scope_key <> NEW.scope_key)
+  AND EXISTS (SELECT 1 FROM brain_digest_members WHERE memory_id = NEW.id)
+BEGIN
+  INSERT OR IGNORE INTO pending_storage_deletes (r2_key)
+    SELECT index_key FROM shared_memories WHERE index_key IS NOT NULL
+      AND id IN (SELECT digest_id FROM brain_digest_members WHERE memory_id = NEW.id);
+  UPDATE shared_memories SET status = 'proposed', approved_by = NULL, approved_at = NULL, vector_id = NULL,
+    external_memory_id = NULL, index_key = NULL, sync_state = 'local_only'
+    WHERE id IN (SELECT digest_id FROM brain_digest_members WHERE memory_id = NEW.id) AND status IN ('approved', 'proposed');
+END;
+--> statement-breakpoint
+CREATE TRIGGER IF NOT EXISTS brain_digest_member_deleted AFTER DELETE ON shared_memories
+WHEN EXISTS (SELECT 1 FROM brain_digest_members WHERE memory_id = OLD.id)
+BEGIN
+  INSERT OR IGNORE INTO pending_storage_deletes (r2_key)
+    SELECT index_key FROM shared_memories WHERE index_key IS NOT NULL
+      AND id IN (SELECT digest_id FROM brain_digest_members WHERE memory_id = OLD.id);
+  UPDATE shared_memories SET status = 'proposed', approved_by = NULL, approved_at = NULL, vector_id = NULL,
+    external_memory_id = NULL, index_key = NULL, sync_state = 'local_only'
+    WHERE id IN (SELECT digest_id FROM brain_digest_members WHERE memory_id = OLD.id) AND status IN ('approved', 'proposed');
+END;
+--> statement-breakpoint
+CREATE TRIGGER IF NOT EXISTS brain_digest_deleted AFTER DELETE ON shared_memories
+WHEN OLD.source_fingerprint LIKE 'digest:%'
+BEGIN
+  INSERT OR IGNORE INTO brain_digest_dismissed (fingerprint) VALUES (OLD.source_fingerprint);
+END;
+--> statement-breakpoint
+CREATE TRIGGER IF NOT EXISTS brain_digest_revoked AFTER UPDATE OF status ON shared_memories
+WHEN NEW.status = 'revoked' AND OLD.status <> 'revoked' AND NEW.source_fingerprint LIKE 'digest:%'
+BEGIN
+  INSERT OR IGNORE INTO brain_digest_dismissed (fingerprint) VALUES (NEW.source_fingerprint);
+END;
+--> statement-breakpoint
+-- An entity no memory mentions any more is forgotten with its aliases, so a deleted or changed memory leaves no name.
+CREATE TRIGGER IF NOT EXISTS brain_entity_unmentioned AFTER DELETE ON brain_entity_mentions
+WHEN NOT EXISTS (SELECT 1 FROM brain_entity_mentions WHERE entity_id = OLD.entity_id)
+BEGIN
+  DELETE FROM brain_entities WHERE id = OLD.entity_id;
+END;

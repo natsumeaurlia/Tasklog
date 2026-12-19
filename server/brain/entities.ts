@@ -114,3 +114,17 @@ export async function mentionStatements(db: D1Database, m: MentionTarget, extra:
     .bind(...ids, m.version, project, entityNorm(`${m.title}\n${m.body}\n${m.applies_to}`));
   return [clear, ...named, aliases];
 }
+
+/**
+ * Forgets entities no memory mentions any more, and those whose name the privacy check now changes, for example after
+ * a term was added to the words that never leave D1. Their aliases and mentions go with them.
+ */
+export async function pruneEntities(db: D1Database, terms?: PrivacyTerms) {
+  const checked = terms ?? (await privacyTerms(db));
+  const { results } = await db.prepare('SELECT id, name FROM brain_entities').all<{ id: number; name: string }>();
+  const banned = results.filter((e) => redactText(e.name, checked).state !== 'clean').map((e) => e.id);
+  await db.batch([
+    db.prepare('DELETE FROM brain_entities WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(banned)),
+    db.prepare('DELETE FROM brain_entities WHERE NOT EXISTS (SELECT 1 FROM brain_entity_mentions m WHERE m.entity_id = brain_entities.id)'),
+  ]);
+}

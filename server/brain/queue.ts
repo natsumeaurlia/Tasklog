@@ -164,7 +164,8 @@ async function runJob(env: MemoryEnv, s: BrainSettings, job: Job, remainingMs: (
   if (job.task === 'sync') return syncCopies(env, job.target_id, remainingMs);
   if (job.task === 'forget') return forgetOriginal(env, job.target_type as 'issue', job.target_id);
   if (job.target_type === 'memory' || job.target_type === 'comment') return;
-  await ingestOriginal(env, s, job.target_type, job.target_id, remainingMs);
+  const { flagged } = await ingestOriginal(env, s, job.target_type, job.target_id, remainingMs);
+  if (flagged) console.warn(`Brain held ${flagged} section(s) that read like instructions to an AI`);
 }
 
 /** Deletes copies outside D1 that D1 no longer names. Only bound targets are fetched before LIMIT so unbound rows never starve bound ones. */

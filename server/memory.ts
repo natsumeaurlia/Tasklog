@@ -3,7 +3,7 @@ import type { SQL } from 'drizzle-orm';
 import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
 import { redactFields } from '../spec/redact.ts';
 import { mentionStatements } from './brain/entities.ts';
-import { injectionWarning } from './brain/poisoning.ts';
+import { detectInstructionInjection, injectionWarning } from './brain/poisoning.ts';
 import { brainSettings, privacyTerms, type BrainSettings } from './brain/settings.ts';
 import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
@@ -165,12 +165,16 @@ function sourcesVisible(user: AuthUser): SQL {
  * withdrawn while an external search was in flight applies to that search's results.
  * - `org` candidates (`status = 'proposed'`) are visible only to admins and the proposer until approved.
  * - Approved promotions (`promoted_from`) stay visible only while their source memory remains approved and non-internal.
+ * - A nightly digest stays visible only while every member is the approved version it was written from, in its audience.
  */
 export function audience(user: AuthUser, grantScope = 'memory:read'): SQL {
   if (user.link) return sql`0`;
   const projects = visibleProjectsWhere(user, col('sm.project_id'));
   const promotionLive = sql`(sm.promoted_from IS NULL OR sm.status <> 'approved' OR EXISTS (
-    SELECT 1 FROM shared_memories psrc WHERE psrc.id = sm.promoted_from AND psrc.status = 'approved' AND psrc.is_internal = 0))`;
+    SELECT 1 FROM shared_memories psrc WHERE psrc.id = sm.promoted_from AND psrc.status = 'approved' AND psrc.is_internal = 0))
+    AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories dms ON dms.id = dm.memory_id
+      AND dms.version = dm.memory_version AND dms.status = 'approved' AND dms.is_internal = sm.is_internal AND dms.scope_key = sm.scope_key
+      WHERE dm.digest_id = sm.id AND dms.id IS NULL)`;
   if (user.connector) {
     return sql`(sm.is_internal = 0 AND ${projects} AND ${liveGrant(user, grantScope, col('sm.project_id'))}
       AND (sm.scope_type = 'project' OR (sm.scope_type = 'bot' AND sm.connector_grant_id = ${user.connector.grantId}))
@@ -232,6 +236,7 @@ function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] =
   const {
     source_fingerprint: _fingerprint,
     content_hash: _hash,
+    injection_approved_hash: _approvedHash,
     can_manage,
     index_key,
     external_memory_id,
@@ -742,9 +747,28 @@ export async function guardPrivacy(db: D1Database, scoped: Pick<Scoped, 'scope_t
 }
 
 /** The same words give the same hash, so taking an unchanged original again changes nothing. */
-export async function contentHash(c: Pick<Content, 'title' | 'body' | 'applies_to'>): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${c.title}\n${c.body}\n${c.applies_to}`));
+async function sha256(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export const contentHash = (c: Pick<Content, 'title' | 'body' | 'applies_to'>) => sha256(`${c.title}\n${c.body}\n${c.applies_to}`);
+
+const CHECKED = ['title', 'body', 'applies_to', 'source_section'] as const;
+const injectionHash = (c: Checked) => sha256(CHECKED.map((k) => c[k]).join('\n'));
+
+/** Kept when a person approves text that reads like an instruction to an AI, so the same text is not held again. */
+export const approvedInjectionHash = async (c: Checked) => (injectionWarning(c) ? injectionHash(c) : '');
+
+/**
+ * Text that reads like an instruction to an AI goes to a person. A change to an approved memory goes back only when
+ * a field it changed reads that way and is not the text a person approved.
+ */
+export async function needsInstructionReview(c: Checked, before?: Checked & Pick<SharedMemoryRow, 'status' | 'injection_approved_hash'>) {
+  if (!injectionWarning(c)) return false;
+  if (before?.status !== 'approved') return true;
+  const changed = CHECKED.filter((k) => c[k] !== before[k]).map((k) => c[k]);
+  return detectInstructionInjection(changed.join('\n')) && (await injectionHash(c)) !== before.injection_approved_hash;
 }
 
 export async function createMemory(env: MemoryEnv, user: AuthUser, body: RequestBody, internalOpts: { promotedFrom?: number } = {}) {
@@ -804,7 +828,7 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
       ...scoped,
       ...content,
       scope_key: scopeKeyOf(scoped),
-      authority: user.connector || injected ? 'candidate' : (oneOf(body.authority, AUTHORITIES, 'authority') ?? 'user_confirmed'),
+      authority: user.connector ? 'candidate' : (oneOf(body.authority, AUTHORITIES, 'authority') ?? 'user_confirmed'),
       origin: user.connector ? 'connector' : 'manual',
       privacy_state: privacy.state,
       content_hash: await contentHash(content),
@@ -946,8 +970,8 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
     if (row.status !== 'proposed') throw new MemoryError('承認できるのは候補のメモリだけです', 409, 'CONFLICT');
     if (row.privacy_state === 'held' && row.scope_type !== 'personal' && body.confirm_privacy !== true) throw privacyHold();
     const [approved] = await orm(db).all<SharedMemoryRow>(
-      sql`UPDATE shared_memories AS sm SET status = 'approved', approved_by = ${user.id}, approved_at = ${now}, updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}
-        WHERE ${unchanged} RETURNING *`
+      sql`UPDATE shared_memories AS sm SET status = 'approved', approved_by = ${user.id}, approved_at = ${now}, updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)},
+        injection_approved_hash = ${await approvedInjectionHash(row)} WHERE ${unchanged} RETURNING *`
     );
     if (!(approved as SharedMemoryRow | undefined)) throw await stale();
     await closeRevisions(db, [id], 'approved');
@@ -1048,7 +1072,7 @@ async function editMemory(
   };
   checkWindow(content);
   const privacy = await guardPrivacy(db, row, content);
-  const injected = injectionWarning(content);
+  const injected = await needsInstructionReview(content, row);
   if (privacy.state === 'held' && row.status === 'approved' && row.scope_type !== 'personal' && body.confirm_privacy !== true)
     throw privacyHold();
   let internal = row.is_internal;
@@ -1070,11 +1094,19 @@ async function editMemory(
     expires_at = ${content.expires_at}, source_fingerprint = ${fingerprint(content, row.source_fingerprint.startsWith('memory:') ? Number(row.source_fingerprint.slice(7)) : undefined)},
     version = ${version}, is_internal = ${internal}, scope_key = ${scope_key}, scope_generation = sm.scope_generation + ${rescoped ? 1 : 0},
     privacy_state = ${privacy.state}, content_hash = ${await contentHash(content)},
-    updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}${injected ? sql`, status = 'proposed', authority = 'candidate', approved_by = NULL, approved_at = NULL` : sql``}`;
+    updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}${injected ? sql`, status = 'proposed', approved_by = NULL, approved_at = NULL` : sql``}`;
   // An index key or recalled id names one version and audience, so after this change none of them is read again.
-  const results = await db.batch(retire(db, unchanged, changes));
+  // A replacement sent back to review gives the memories it replaced their place again.
+  const demoted = injected && row.status === 'approved';
+  const restore = sql`UPDATE shared_memories AS sm SET status = 'approved', superseded_by = NULL, updated_at = ${now},
+    expires_at = CASE WHEN sm.expires_at >= ${row.effective_from ?? row.approved_at ?? now} THEN NULL ELSE sm.expires_at END
+    WHERE sm.superseded_by = ${row.id} AND sm.status = 'superseded'
+    AND EXISTS (SELECT 1 FROM shared_memories n WHERE n.id = ${row.id} AND n.version = ${version}) RETURNING id`;
+  const results = await db.batch([...retire(db, unchanged, changes), ...(demoted ? [statement(db, restore)] : [])]);
   await flushKeys(env, results);
   if (!results[1].results.length) throw await stale();
+  const restored = demoted ? (results[2].results as { id: number }[]).map((r) => r.id) : [];
+  if (restored.length) await closeRevisions(db, restored, 'approved');
   const saved = (await orm(db).select().from(sharedMemories).where(eq(sharedMemories.id, row.id)).get())!;
   const ended = content.effective_from && content.effective_from > now ? content.effective_from : now;
   await db.batch([
@@ -1087,8 +1119,8 @@ async function editMemory(
     ...ftsOf(db, saved),
     ...(await mentionStatements(db, saved)),
   ]);
-  if (saved.status === 'approved') await syncMemory(env, saved.id);
-  if ((rescoped && internal === 1) || (injected && row.status === 'approved')) await withdrawPromoted(env, [saved.id]);
+  for (const id of saved.status === 'approved' ? [saved.id] : restored) await syncMemory(env, id);
+  if ((rescoped && internal === 1) || demoted) await withdrawPromoted(env, [saved.id]);
 }
 
 export async function deleteMemory(env: MemoryEnv, user: AuthUser, id: number) {
@@ -1126,6 +1158,8 @@ function markdown(m: SharedMemoryRow, projectKey: string | null) {
   return ['---', ...front, '---', '', `# ${m.title}`, '', m.body, ...(m.applies_to ? ['', `適用: ${m.applies_to}`] : []), ''].join('\n');
 }
 
+export const isDigest = (m: Pick<SharedMemoryRow, 'source_fingerprint'>) => m.source_fingerprint.startsWith('digest:');
+
 /** Asks the scheduled worker to bring the Vectorize and Agent Memory copies of a memory in line with D1. */
 export function queueCopySync(db: D1Database, id: number) {
   return db
@@ -1138,11 +1172,12 @@ export function queueCopySync(db: D1Database, id: number) {
 }
 
 /**
- * Text that may leave D1 (including `source_section` redacted), or null when not approved, held, taken without consent,
- * or personal or of an AI connection whose member is no longer active.
+ * Text that may leave D1 (including `source_section` redacted), or null when not approved, held, a digest, taken
+ * without consent, or personal or of an AI connection whose member is no longer active.
  */
 export async function outboundText(db: D1Database, m: SharedMemoryRow, brain?: BrainSettings) {
-  if (m.status !== 'approved' || m.privacy_state === 'held') return null;
+  // A nightly digest copies its members' text, so it stays in D1 where a change to any member hides it at once.
+  if (m.status !== 'approved' || m.privacy_state === 'held' || isDigest(m)) return null;
   const settings = brain ?? (await brainSettings(db));
   if ((m.origin === 'source' || m.origin === 'ai') && !settings.consentAt) return null;
   if (
@@ -1189,7 +1224,12 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
       ]);
       await flushKeys(env, results);
     }
-    const note = m.status === 'approved' && !outbound ? '個人情報の確認待ち、または外部処理の同意前のため、D1 の外には出していません' : '';
+    const note =
+      m.status !== 'approved' || outbound
+        ? ''
+        : isDigest(m)
+          ? 'まとめは材料の変更にすぐ追従できるよう、D1 の外には出していません'
+          : '個人情報の確認待ち、または外部処理の同意前のため、D1 の外には出していません';
     await db.prepare("UPDATE shared_memories SET sync_state = 'local_only', sync_error = ? WHERE id = ?").bind(note, m.id).run();
     return;
   }

@@ -551,6 +551,7 @@ export interface SharedMemoryRow {
   privacy_state: MemoryPrivacy;
   vector_id: string | null;
   promoted_from: number | null;
+  injection_approved_hash: string;
 }
 
 export interface SharedMemoryRevisionRow {

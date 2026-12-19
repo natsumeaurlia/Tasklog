@@ -5,9 +5,11 @@ import * as v from 'valibot';
 import { asQuotedData, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
 import { nowSql } from '../http.ts';
 import { tokenizeJapaneseForFts } from '../jp-search.ts';
-import { audience, contentHash, manageable, MemoryError, statement, type MemoryEnv } from '../memory.ts';
+import { audience, contentHash, manageable, MemoryError, outboundText, statement, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
-import type { AuthUser, RequestBody } from '../types.ts';
+import type { AuthUser, RequestBody, SharedMemoryRow } from '../types.ts';
+import { pruneEntities } from './entities.ts';
+import { fenced } from './poisoning.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
 import { contentUnits, phraseQuery } from './ranking.ts';
 import { brainSettings, externalReady, privacyTerms, type BrainSettings } from './settings.ts';
@@ -21,6 +23,12 @@ export const NIGHT_HOUR_UTC = 18;
 const GROUPS_PER_NIGHT = 4;
 const MIN_GROUP = 5;
 const MAX_GROUP = 20;
+/** A model call starts only with this much of the tick left, and is cut off before the tick ends. */
+const CALL_MS = 5_000;
+const deadline = (ms: number) => {
+  const end = Date.now() + ms;
+  return () => end - Date.now();
+};
 
 interface Note {
   id: number;
@@ -71,15 +79,21 @@ const JUDGE = [
 ].join('\n');
 const squash = (text: string) => text.replace(/\s+/g, '');
 
-/** Gemma's reading of how `a` relates to `b`; null when it cannot answer, so word overlap decides instead. */
-async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: PrivacyTerms) {
-  const text = redactText(
-    `<a>\n${asQuotedData(`${a.title}\n${a.body}`)}\n</a>\n<b>\n${asQuotedData(`${b.title}\n${b.body}`)}\n</b>`,
-    terms
+/**
+ * Gemma's reading of how `a` relates to `b`; null when either may not leave D1 or the model cannot answer, so word
+ * overlap decides instead.
+ */
+async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: PrivacyTerms, remainingMs: () => number) {
+  const rows = await env.DB.prepare('SELECT * FROM shared_memories WHERE id IN (?, ?)').bind(a.id, b.id).all<SharedMemoryRow>();
+  const out = await Promise.all(
+    [a, b].map((n) => rows.results.find((r) => r.id === n.id && r.version === n.version)).map(async (r) => r && outboundText(env.DB, r, s))
   );
+  if (!out[0] || !out[1]) return null;
+  const quoted = (o: Record<string, string>) => fenced(asQuotedData(`${o.title}\n${o.body}`));
+  const text = redactText(`<a>\n${quoted(out[0])}\n</a>\n<b>\n${quoted(out[1])}\n</b>`, terms);
   if (text.state === 'held') return null;
   try {
-    const parsed = v.safeParse(Judged, await generateJson(env, s, JUDGE, text.text, 300));
+    const parsed = v.safeParse(Judged, await generateJson(env, s, JUDGE, text.text, 300, remainingMs() - 1_000));
     if (!parsed.success) return null;
     const quote = (q: string, n: Note) => (q && squash(`${n.title}${n.body}`).includes(squash(q)) ? q.slice(0, 300) : '');
     return { relation: parsed.output.relation, quote_a: quote(parsed.output.quote_a, a), quote_b: quote(parsed.output.quote_b, b) };
@@ -135,7 +149,9 @@ export async function proposeRelations(env: MemoryEnv, s: BrainSettings, remaini
       : [];
     for (const o of others) {
       const read =
-        calls < LLM_CALLS_PER_TICK && remainingMs() > 3_000 && externalReady(env, s, 'ai') ? await judge(env, s, m, o, terms) : null;
+        calls < LLM_CALLS_PER_TICK && remainingMs() > CALL_MS && externalReady(env, s, 'ai')
+          ? await judge(env, s, m, o, terms, remainingMs)
+          : null;
       if (read) calls++;
       const found = read
         ? read.relation === 'none'
@@ -155,13 +171,22 @@ export async function proposeRelations(env: MemoryEnv, s: BrainSettings, remaini
 
 /**
  * Observations and handoffs approved at least 30 days ago, of one project audience, shareable, never a digest or a
- * promotion, and not tied to an internal page a reader of the digest might not see.
+ * promotion, not tied to an internal page a reader of the digest might not see, and not already in a digest that
+ * stands, so later nights reach the ones after the first twenty.
  */
 const OLD_NOTE = sql`sm.status = 'approved' AND sm.scope_type = 'project' AND sm.privacy_state <> 'held'
   AND sm.kind IN ('observation', 'handoff') AND COALESCE(sm.approved_at, sm.created_at) <= datetime('now', '-30 days')
   AND sm.source_fingerprint NOT LIKE 'digest:%' AND sm.promoted_from IS NULL
   AND NOT EXISTS (SELECT 1 FROM shared_memory_links ml JOIN wikis lw ON lw.id = ml.target_id
-    WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki' AND lw.is_internal = 1)`;
+    WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki' AND lw.is_internal = 1)
+  AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm JOIN shared_memories d ON d.id = dm.digest_id
+    WHERE dm.memory_id = sm.id AND dm.memory_version = sm.version AND d.status IN ('proposed', 'approved'))`;
+/** A digest some member of which is no longer the approved version it was written from, in the digest's audience. */
+const STALE_DIGESTS = `DELETE FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' AND status IN ('proposed', 'approved')
+  AND EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories m ON m.id = dm.memory_id
+    AND m.version = dm.memory_version AND m.status = 'approved' AND m.is_internal = shared_memories.is_internal
+    AND m.scope_key = shared_memories.scope_key
+    WHERE dm.digest_id = shared_memories.id AND m.id IS NULL)`;
 
 interface Member {
   id: number;
@@ -182,16 +207,19 @@ const SUMMARIZE = [
   '書かれていないことを足さず、各要点の末尾に元の記録の番号（M123 の形）を付けてください。出力は JSON {"title":"","body":""} だけです。',
 ].join('\n');
 
-async function digestText(env: MemoryEnv, s: BrainSettings, members: Member[], terms: PrivacyTerms) {
+async function digestText(env: MemoryEnv, s: BrainSettings, members: Member[], terms: PrivacyTerms, remainingMs: () => number) {
   const plain = {
     title: `古い観測と引き継ぎのまとめ（${members.length} 件）`,
     body: members.map((m) => `- ${m.title}: ${m.body.replace(/\s+/g, ' ').slice(0, 160)}（M${m.id} v${m.version}）`).join('\n'),
   };
-  if (!externalReady(env, s, 'ai')) return { ...plain, called: false };
-  const source = redactText(asQuotedData(plain.body), terms);
+  if (!externalReady(env, s, 'ai') || remainingMs() <= CALL_MS) return { ...plain, called: false };
+  const source = redactText(fenced(asQuotedData(plain.body)), terms);
   if (source.state === 'held') return { ...plain, called: false };
   try {
-    const parsed = v.safeParse(Digest, await generateJson(env, s, SUMMARIZE, `<source>\n${source.text}\n</source>`, 800));
+    const parsed = v.safeParse(
+      Digest,
+      await generateJson(env, s, SUMMARIZE, `<source>\n${source.text}\n</source>`, 800, remainingMs() - 1_000)
+    );
     return { ...(parsed.success ? parsed.output : plain), called: true };
   } catch (err) {
     if (err instanceof ProviderUnavailable) return { ...plain, called: true };
@@ -202,12 +230,17 @@ async function digestText(env: MemoryEnv, s: BrainSettings, members: Member[], t
 /**
  * Once a UTC day at 18:00 (or when `force`d), drafts a digest of the old observations and handoffs of up to four
  * audiences, continuing after the last one done. A digest is a proposed AI candidate of the same audience that cites
- * every original of its members, so it is hidden as soon as any of them is; the members are never changed. An audience
- * with fewer than five such memories, with no original to cite, or whose digest of these exact versions already exists
- * costs no model call. Versions are checked again in the batch that inserts the digest.
+ * every original of its members and records the version of each, so it is hidden as soon as any original is hidden or
+ * any member changes; the members are never changed. Digests whose members changed are deleted here. An audience with
+ * fewer than five such memories, with no original to cite, or whose digest of these exact versions exists or was
+ * dismissed costs no model call. Versions are checked again in the batch that inserts the digest.
  */
-export async function runNightlyConsolidation(env: MemoryEnv, now = new Date(), { force = false } = {}) {
-  const result = { ran: false, groups: 0, digests: 0, calls: 0 };
+export async function runNightlyConsolidation(
+  env: MemoryEnv,
+  now = new Date(),
+  { force = false, remainingMs = deadline(25_000) }: { force?: boolean; remainingMs?: () => number } = {}
+) {
+  const result = { ran: false, groups: 0, digests: 0, calls: 0, removed: 0 };
   const s = await brainSettings(env.DB);
   if (!s.enabled || !s.consolidation || (!force && now.getUTCHours() !== NIGHT_HOUR_UTC)) return result;
   const claimed = await env.DB.prepare(
@@ -221,6 +254,8 @@ export async function runNightlyConsolidation(env: MemoryEnv, now = new Date(), 
   if (!claimed) return result;
   result.ran = true;
   await env.DB.prepare(STALE_EDGES).run();
+  result.removed = (await env.DB.prepare(STALE_DIGESTS).run()).meta.changes;
+  await pruneEntities(env.DB);
   const db = orm(env.DB);
   const groups = await db.all<{ scope_key: string }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${OLD_NOTE}
     AND sm.scope_key > ${claimed.topic_cursor} GROUP BY sm.scope_key HAVING COUNT(*) >= ${MIN_GROUP} ORDER BY sm.scope_key LIMIT ${GROUPS_PER_NIGHT}`);
@@ -233,9 +268,13 @@ export async function runNightlyConsolidation(env: MemoryEnv, now = new Date(), 
       FROM shared_memories sm WHERE ${OLD_NOTE} AND sm.scope_key = ${scope_key} ORDER BY sm.id LIMIT ${MAX_GROUP}`);
     const pinned = JSON.stringify(members.map((m) => ({ id: m.id, version: m.version })));
     const fingerprint = `digest:${(await contentHash({ title: scope_key, body: pinned, applies_to: '' })).slice(0, 24)}`;
-    const exists = await env.DB.prepare('SELECT 1 FROM shared_memories WHERE source_fingerprint = ?').bind(fingerprint).first();
+    const exists = await env.DB.prepare(
+      'SELECT 1 FROM shared_memories WHERE source_fingerprint = ?1 UNION ALL SELECT 1 FROM brain_digest_dismissed WHERE fingerprint = ?1'
+    )
+      .bind(fingerprint)
+      .first();
     if (members.length < MIN_GROUP || exists || !members.some((m) => m.sources > 0)) continue;
-    const text = await digestText(env, s, members, terms);
+    const text = await digestText(env, s, members, terms, remainingMs);
     if (text.called) result.calls++;
     const checked = redactFields({ title: text.title, body: text.body }, terms);
     if (checked.state === 'held') continue;
@@ -271,6 +310,9 @@ export async function runNightlyConsolidation(env: MemoryEnv, now = new Date(), 
               WHERE m.id IN (SELECT value FROM json_each(${ids}))) s WHERE ${digest} IS NOT NULL`,
         sql`INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation)
           SELECT ${digest}, 'memory', value, 'derived_from' FROM json_each(${ids}) WHERE ${digest} IS NOT NULL`,
+        sql`INSERT OR IGNORE INTO brain_digest_members (digest_id, memory_id, memory_version)
+          SELECT d.id, json_extract(j.value, '$.id'), json_extract(j.value, '$.version') FROM shared_memories d, json_each(${pinned}) j
+          WHERE d.source_fingerprint = ${fingerprint} AND d.created_at = ${at}`,
       ].map((q) => statement(env.DB, q))
     );
     if (inserted.results.length) result.digests++;

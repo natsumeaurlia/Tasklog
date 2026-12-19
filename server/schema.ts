@@ -1137,6 +1137,7 @@ export const sharedMemories = sqliteTable('shared_memories', {
   privacy_state: text().$type<MemoryPrivacy>().notNull().default('unchecked'),
   vector_id: text(),
   promoted_from: integer(),
+  injection_approved_hash: text().notNull().default(''),
 });
 
 export const sharedMemoryRevisions = sqliteTable('shared_memory_revisions', {
@@ -1228,6 +1229,17 @@ export const brainMemoryState = sqliteTable('brain_memory_state', {
   memory_id: integer().primaryKey(),
   relations_version: integer().notNull().default(0),
   lease_until: text(),
+});
+
+export const brainDigestMembers = sqliteTable(
+  'brain_digest_members',
+  { digest_id: integer().notNull(), memory_id: integer().notNull(), memory_version: integer().notNull() },
+  (t) => [primaryKey({ columns: [t.digest_id, t.memory_id] })]
+);
+
+export const brainDigestDismissed = sqliteTable('brain_digest_dismissed', {
+  fingerprint: text().primaryKey(),
+  created_at: text().notNull().default(now),
 });
 
 export const brainConsolidationState = sqliteTable('brain_consolidation_state', {

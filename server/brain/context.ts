@@ -91,7 +91,10 @@ export async function projectContext(
         .filter(Boolean)
         .join(' / ');
       const text = oneLine(`${m.title}: ${m.body.replace(/\s+/g, ' ').slice(0, BODY_CHARS)}${source ? `（出典: ${source}）` : ''}`);
-      return [m.id, `- [M${m.id} v${m.version} ${LABEL[m.kind]}${m.authority === 'candidate' ? '・候補由来' : ''}] ${text}`];
+      return [
+        m.id,
+        `- [M${m.id} v${m.version} ${LABEL[m.kind]}${m.authority === 'candidate' && m.origin !== 'manual' ? '・候補由来' : ''}] ${text}`,
+      ];
     });
   const memoryIds = [
     ...STABLE.flatMap(([title, kind, share]) => section(title, share, memoryRows(stable.filter((m) => m.kind === kind)))),

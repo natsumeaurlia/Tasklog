@@ -4,6 +4,7 @@ import { nowSql } from '../http.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { pendingEdges } from './consolidation.ts';
+import { pruneEntities } from './entities.ts';
 import { queueBackfill } from './ingest.ts';
 import { queueStatus, runBrainQueue } from './queue.ts';
 import { VALID_EDGE } from './recall.ts';
@@ -265,6 +266,7 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
   ]);
   if (consent === false) await flushKeys(env, results);
   forgetPrivacyTerms();
+  if (body.private_terms !== undefined) await pruneEntities(db);
   return brainOverview(env, user);
 }
 
