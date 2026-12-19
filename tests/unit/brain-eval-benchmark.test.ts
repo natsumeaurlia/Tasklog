@@ -3,7 +3,8 @@ import { describe, it } from 'bun:test';
 import { memorySpace } from '../helpers/memory.ts';
 
 // A fixed corpus and question set measured with D1 alone (no vectors, AI Search or Agent Memory). The questions were
-// written before the first run; when a threshold is missed, retrieval is what changes, not this table.
+// written before the first run; when a threshold is missed, retrieval is what changes, not this table. CASES is the set
+// retrieval was tuned against; HELD_OUT was written later and is never tuned against, so it shows how tuning carries.
 
 type Audience = 'TASK' | 'WEB' | 'MKT' | 'own';
 type Handle = 'admin' | 'sato' | 'tanaka' | 'suzuki';
@@ -27,6 +28,8 @@ interface Seed {
   implements?: string;
   fromIssue?: true;
   internal?: true;
+  /** A later edit and when it was made, so an earlier point reads the first version. */
+  revised?: { body: string; at: string };
 }
 
 const CORPUS: Seed[] = [
@@ -171,6 +174,14 @@ const CORPUS: Seed[] = [
   },
   { key: 'weekly', in: 'TASK', kind: 'rule', title: '週報', body: '週報は金曜の17時までに Wiki に書く' },
   {
+    key: 'oncall',
+    in: 'TASK',
+    kind: 'rule',
+    title: '当番の交代',
+    body: '当番は毎週月曜に交代する',
+    revised: { body: '当番は毎週水曜に交代する', at: '2026-10-01 00:00:00' },
+  },
+  {
     key: 'staging',
     in: 'TASK',
     kind: 'decision',
@@ -223,6 +234,8 @@ interface Case {
   want?: string[];
   as?: Handle;
   as_of?: string;
+  /** The version the wanted memory must come back as. */
+  version?: number;
   history?: true;
   /** Ask through a connection sharing TASK only. */
   connector?: true;
@@ -261,10 +274,10 @@ const CASES: Case[] = [
   { c: 'time', q: '2026年11月に決まった料金改定', want: ['price'] },
   { c: 'time', q: 'v3.2 時点のデプロイ手順', want: ['deploy0'] },
   { c: 'time', q: 'v3.2 より前のデプロイ手順', want: ['deploy0'] },
-  { c: 'time', q: 'デプロイ手順', as_of: '2026-09-01', want: ['deploy0'] },
-  { c: 'time', q: 'デプロイ手順', as_of: '2026-12-01', want: ['deploy1'] },
+  { c: 'time', q: 'デプロイ手順', as_of: '2026-09-01', want: ['deploy0'], version: 1 },
+  { c: 'time', q: 'デプロイ手順', as_of: '2026-12-01', want: ['deploy1'], version: 1 },
   { c: 'time', q: '2026年9月のバックアップの決定', want: ['backup'] },
-  { c: 'time', q: '検証環境の運用', as_of: '2026-08-01', want: ['staging'] },
+  { c: 'time', q: '検証環境の運用', as_of: '2026-08-01', want: ['staging'], version: 1 },
   { c: 'time', q: 'What was decided in November 2026?', want: ['price'] },
   { c: 'time', q: '検証環境', history: true, want: ['staging'] },
   { c: 'time', q: 'デプロイ手順の変更履歴', history: true, want: ['deploy0'] },
@@ -310,6 +323,30 @@ const CASES: Case[] = [
   { c: 'permission', q: '問い合わせ窓口の回答期限', connector: true },
 ];
 
+const HELD_OUT: Case[] = [
+  { c: 'paraphrase', q: 'invoice-apiが止まったら誰に連絡？', want: ['outage'] },
+  { c: 'paraphrase', q: 'support-deskで解決できない件は？', want: ['escalate'] },
+  { c: 'paraphrase', q: 'share-linkは何日で切れる？', want: ['share'] },
+  { c: 'paraphrase', q: 'wrangler-secretsのキーの交換周期', want: ['rotate'] },
+  { c: 'paraphrase', q: '列の削除はしていい？', want: ['migration', 'columnsNo'] },
+  { c: 'paraphrase', q: '定例はどの曜日？', want: ['meeting'] },
+  { c: 'paraphrase', q: '監査ログの保存期間', want: ['logs'] },
+  { c: 'paraphrase', q: 'PR のマージ前に必要なレビュー数', want: ['review'] },
+  { c: 'paraphrase', q: 'Do we use cookies for analytics?', want: ['analytics'] },
+  { c: 'paraphrase', q: 'How often should keys be rotated?', want: ['rotate'] },
+  { c: 'time', q: '当番の交代日', as_of: '2026-09-01', want: ['oncall'], version: 1 },
+  { c: 'time', q: '当番の交代日', as_of: '2026-12-01', want: ['oncall'], version: 2 },
+  { c: 'companion', q: 'hotfixはCIを待たずにマージできる？', want: ['hotfixNo'] },
+  { c: 'companion', q: 'share-linkを無期限にしたい', want: ['shareNo'] },
+  { c: 'none', q: '経費精算の締め日はいつ？' },
+  { c: 'none', q: 'Slack の通知設定の変え方' },
+  { c: 'none', q: 'How do I reset my password?' },
+  { c: 'none', q: 'オフィスの入館方法' },
+  { c: 'none', q: 'TASK-999 の担当者は？' },
+  { c: 'permission', q: 'support-deskへのフォーム転送', as: 'suzuki' },
+  { c: 'permission', q: 'Launch dateはいつ？', connector: true },
+];
+
 interface View {
   id: number;
   denied_by?: number[];
@@ -317,7 +354,7 @@ interface View {
   links?: { target_type: string; target_id: number }[];
 }
 interface Answer {
-  memories: View[];
+  memories: (View & { version: number })[];
   match_confidence: string;
 }
 
@@ -331,6 +368,45 @@ const namedIds = (answer: Answer) =>
   ]);
 
 const ratio = (n: number, d: number) => Math.round((n / d) * 1000) / 1000;
+
+/** Recall@20, nDCG@5 and MRR over the answerable questions, the share of unanswerable ones left unanswered, companions and leaks. */
+function score(results: { k: Case; answer: Answer; ranks: number[]; leaks: string[] }[]) {
+  const counts = { found: 0, answerable: 0, ndcg: 0, rr: 0, none: 0, noAnswer: 0, companion: 0, companions: 0, leaks: 0 };
+  const misses: string[] = [];
+  for (const { k, answer, ranks, leaks } of results) {
+    counts.leaks += leaks.length;
+    if (leaks.length) misses.push(`leak ${k.q}: ${leaks.join(',')}`);
+    if (k.c === 'none') {
+      counts.none++;
+      if (!answer.memories.length || answer.match_confidence === 'none') counts.noAnswer++;
+      else misses.push(`none ${k.q}: ${answer.match_confidence} ${answer.memories.length}`);
+    } else if (k.c === 'companion') {
+      counts.companions++;
+      if (ranks.length) counts.companion++;
+      else misses.push(`companion ${k.q}`);
+    } else if (k.want) {
+      counts.answerable++;
+      if (ranks.length) counts.found++;
+      else misses.push(`${k.c} ${k.q}`);
+      // Any wanted memory answers the question, so the ideal list holds one and only the best rank counts.
+      const best = Math.min(...ranks);
+      counts.ndcg += best <= 5 ? 1 / Math.log2(best + 1) : 0;
+      counts.rr += ranks.length ? 1 / best : 0;
+    }
+  }
+  return {
+    metrics: {
+      questions: results.length,
+      recall_at_20: ratio(counts.found, counts.answerable),
+      ndcg_at_5: ratio(counts.ndcg, counts.answerable),
+      mrr: ratio(counts.rr, counts.answerable),
+      no_answer_rate: ratio(counts.noAnswer, counts.none),
+      companion_rate: ratio(counts.companion, counts.companions),
+      leaks: counts.leaks,
+    },
+    misses,
+  };
+}
 
 describe('Recall benchmark (D1 only)', () => {
   it('finds answers, says none when there is none, keeps denials beside what they deny, and leaks nothing', async () => {
@@ -355,11 +431,20 @@ describe('Recall benchmark (D1 only)', () => {
         is_internal: m.internal,
         links: links.length ? links : undefined,
       });
+      if (m.revised) await s.ok('sato', 'PATCH', `/api/memories/${saved.id}`, { body: m.revised.body });
       ids.set(m.key, saved.id);
     }
     const written = '2026-06-01 00:00:00';
     s.sqlite.prepare('UPDATE shared_memories SET created_at = ?, approved_at = ?, updated_at = ?').run(written, written, written);
     s.sqlite.prepare('UPDATE shared_memory_revisions SET created_at = ?').run(written);
+    for (const m of CORPUS.filter((x) => x.revised)) {
+      s.sqlite
+        .prepare('UPDATE shared_memory_revisions SET expires_at = ? WHERE memory_id = ? AND version = 1')
+        .run(m.revised!.at, ids.get(m.key)!);
+      s.sqlite
+        .prepare('UPDATE shared_memory_revisions SET created_at = ? WHERE memory_id = ? AND version = 2')
+        .run(m.revised!.at, ids.get(m.key)!);
+    }
     s.sqlite
       .prepare(
         "INSERT INTO brain_edges (memory_id, target_id, memory_version, target_version, relation, state) VALUES (?, ?, 1, 1, 'contradicts', 'accepted')"
@@ -372,9 +457,7 @@ describe('Recall benchmark (D1 only)', () => {
       .run();
     const bot = await s.connector('sato', 'tasks:read memory:read', [1]);
 
-    const counts = { found: 0, answerable: 0, none: 0, noAnswer: 0, companion: 0, companions: 0, leaks: 0 };
-    const misses: string[] = [];
-    for (const k of CASES) {
+    const ask = async (k: Case) => {
       const params: Record<string, string> = { q: k.q };
       if (k.c !== 'companion' && k.c !== 'none') params.limit = '20';
       if (k.as_of) params.as_of = k.as_of;
@@ -382,40 +465,63 @@ describe('Recall benchmark (D1 only)', () => {
       const answer: Answer = k.connector ? (await bot.tool('recall_memories', params)).data : await s.recall(k.as ?? 'sato', params);
       const named = new Set(namedIds(answer));
       const text = JSON.stringify(answer);
-      const leaked = CORPUS.filter(
+      const leaks = CORPUS.filter(
         (m) =>
           (k.connector ? m.in !== 'TASK' || m.internal : !READERS[m.in].includes(k.as ?? 'sato')) &&
           (named.has(ids.get(m.key)!) || text.includes(m.body))
+      ).map((m) => m.key);
+      const wanted = new Set(k.want?.map((key) => ids.get(key)));
+      const ranks = answer.memories.flatMap((m, i) =>
+        wanted.has(m.id) && (k.version === undefined || m.version === k.version) ? [i + 1] : []
       );
-      counts.leaks += leaked.length;
-      if (leaked.length) misses.push(`leak ${k.q}: ${leaked.map((m) => m.key).join(',')}`);
-      const hit = k.want?.some((key) => answer.memories.some((m) => m.id === ids.get(key)));
-      if (k.c === 'none') {
-        counts.none++;
-        const empty = !answer.memories.length || answer.match_confidence === 'none';
-        if (empty) counts.noAnswer++;
-        else misses.push(`none ${k.q}: ${answer.match_confidence} ${answer.memories.length}`);
-      } else if (k.c === 'companion') {
-        counts.companions++;
-        if (hit) counts.companion++;
-        else misses.push(`companion ${k.q}`);
-      } else if (k.want) {
-        counts.answerable++;
-        if (hit) counts.found++;
-        else misses.push(`${k.c} ${k.q}`);
-      }
-    }
-    const metrics = {
-      questions: CASES.length,
-      recall_at_20: ratio(counts.found, counts.answerable),
-      no_answer_rate: ratio(counts.noAnswer, counts.none),
-      companion_rate: ratio(counts.companion, counts.companions),
-      leaks: counts.leaks,
+      return { k, answer, ranks, leaks };
     };
-    console.log(`brain benchmark ${JSON.stringify(metrics)}${misses.length ? `\n  ${misses.join('\n  ')}` : ''}`);
-    assert.ok(metrics.recall_at_20 >= 0.9, misses.join('\n'));
-    assert.ok(metrics.no_answer_rate >= 0.8, misses.join('\n'));
-    assert.equal(metrics.companion_rate, 1, misses.join('\n'));
-    assert.equal(metrics.leaks, 0, misses.join('\n'));
+    const run = async (cases: Case[]) => {
+      const results = [];
+      for (const k of cases) results.push(await ask(k));
+      return score(results);
+    };
+    const core = await run(CASES);
+    const heldOut = await run(HELD_OUT);
+    const misses = [...core.misses, ...heldOut.misses.map((m) => `held-out ${m}`)];
+    console.log(
+      `brain benchmark ${JSON.stringify({ core: core.metrics, held_out: heldOut.metrics })}${misses.length ? `\n  ${misses.join('\n  ')}` : ''}`
+    );
+    assert.ok(core.metrics.recall_at_20 >= 0.9, misses.join('\n'));
+    assert.ok(core.metrics.ndcg_at_5 >= 0.8, misses.join('\n'));
+    assert.ok(core.metrics.mrr >= 0.8, misses.join('\n'));
+    assert.ok(core.metrics.no_answer_rate >= 0.8, misses.join('\n'));
+    assert.equal(core.metrics.companion_rate, 1, misses.join('\n'));
+    assert.ok(heldOut.metrics.recall_at_20 >= 0.75, misses.join('\n'));
+    assert.ok(heldOut.metrics.ndcg_at_5 >= 0.6, misses.join('\n'));
+    assert.ok(heldOut.metrics.mrr >= 0.6, misses.join('\n'));
+    assert.ok(heldOut.metrics.no_answer_rate >= 0.6, misses.join('\n'));
+    assert.equal(core.metrics.leaks + heldOut.metrics.leaks, 0, misses.join('\n'));
+  });
+
+  it('answers a question nothing answers with no match whatever an outside service scores, short of a strong vector match', async () => {
+    const s = await memorySpace();
+    s.brainOn({ vector: true, agentMemory: true });
+    const m = await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      kind: 'rule',
+      title: '週報',
+      body: '週報は金曜に書く',
+    });
+    s.sqlite.prepare("UPDATE shared_memories SET vector_id = 'v-weekly', external_memory_id = 'am-weekly' WHERE id = ?").run(m.id);
+    const vectorize = (s.env as unknown as { VECTORIZE: { query: unknown } }).VECTORIZE;
+    const asked = async (vector: number, agent = false) => {
+      vectorize.query = async () => ({ count: 1, matches: [{ id: 'v-weekly', score: vector }] });
+      s.ai.candidates = () => ({ candidates: agent ? [{ id: 'x', sessionId: 'am-weekly' }] : [] });
+      const answer = await s.recall('sato', { q: '宇宙旅行の予約方法' });
+      return [answer.memories.length, answer.match_confidence];
+    };
+    assert.deepEqual(await asked(0.25), [0, 'none'], 'below the vector floor');
+    assert.deepEqual(await asked(0.45), [0, 'none'], 'off the question and under the keep line');
+    assert.deepEqual(await asked(0.55), [1, 'weak'], 'kept, never strong');
+    assert.deepEqual(await asked(0.65), [1, 'strong']);
+    assert.deepEqual(await asked(0.25, true), [1, 'weak'], 'one outside service alone is never strong');
   });
 });
