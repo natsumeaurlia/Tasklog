@@ -9,15 +9,32 @@ import {
   type BrainEnv,
   type BrainSettings,
   type External,
+  type SearchTicket,
 } from './settings.ts';
 
 /** Workers AI models of Tasklog Knowledge (checked against the Cloudflare model pages, 2026-12-19). */
 export const GENERATION_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 export const EMBEDDING_MODEL = '@cf/google/embeddinggemma-2';
 export const EMBEDDING_DIMENSIONS = 768;
+export const RERANK_MODEL = '@cf/baai/bge-reranker-base';
 
-const LIMITS = { generateChars: 12_000, embedChars: 2_000, embedBatch: 16, recallBytes: 1024, idBytes: 64 };
-const TIMEOUT_MS = { generate: 25_000, embed: 8_000, vector: 6_000, agentMemory: 8_000 };
+const LIMITS = { generateChars: 12_000, embedChars: 2_000, embedBatch: 16, recallBytes: 1024, idBytes: 64, vectorTopK: 20 };
+const TIMEOUT_MS = { generate: 25_000, embed: 8_000, vector: 6_000, agentMemory: 8_000, rerank: 800 };
+
+/**
+ * Conservative estimates for the daily budget only, in micro USD per token for models and per call for services that
+ * do not count tokens. They are set above the published prices so the estimate errs toward stopping early.
+ */
+const PRICE = {
+  [GENERATION_MODEL]: { perToken: 1, perCall: 0 },
+  [EMBEDDING_MODEL]: { perToken: 0.05, perCall: 0 },
+  [RERANK_MODEL]: { perToken: 0.01, perCall: 0 },
+  vectorize: { perToken: 0, perCall: 10 },
+  agent_memory: { perToken: 0, perCall: 50 },
+  ai_search: { perToken: 0, perCall: 50 },
+} as const;
+export type Priced = keyof typeof PRICE;
+export const estimateMicroUsd = (priced: Priced, tokens = 0) => PRICE[priced].perCall + PRICE[priced].perToken * Math.max(0, tokens);
 const utf8 = new TextEncoder();
 
 /** The service is unavailable for now: the caller keeps its D1 answer and tries again later. */
@@ -45,30 +62,36 @@ const quotaError = (err: unknown) => /\b(3036|5035)\b|daily free allocation|requ
 
 const boundTimeout = (baseMs: number, budgetMs?: number) => (budgetMs === undefined ? baseMs : Math.min(baseMs, budgetMs));
 
+interface CallOptions<T> {
+  priced: Priced;
+  reserveTokens?: number;
+  actualTokens?: (value: T) => number;
+  budgetMs?: number;
+  /** A search's own reservation: the call is counted there instead of re-reading settings and reserving again. */
+  ticket?: SearchTicket;
+}
+
 /**
- * Re-reads fresh settings from D1 right before every external call, reserves budget atomically (calls + estimated tokens),
- * and settles actual token usage on the same UTC day when the call returns.
+ * Background work re-reads fresh settings from D1 right before every call and reserves budget atomically, settling the
+ * actual tokens on the same UTC day. A search reserved once for all its calls and settles when it ends.
  */
-async function call<T>(
-  env: BrainEnv,
-  kind: External,
-  ms: number,
-  work: () => Promise<T>,
-  opts: { reserveTokens?: number; actualTokens?: (value: T) => number; budgetMs?: number } = {}
-): Promise<T> {
+async function call<T>(env: BrainEnv, kind: External, ms: number, work: () => Promise<T>, opts: CallOptions<T>): Promise<T> {
   const effectiveMs = boundTimeout(ms, opts.budgetMs);
   if (effectiveMs <= 0) throw new ProviderUnavailable(kind, 'failed');
-  const fresh = await brainSettings(env.DB);
+  const { ticket } = opts;
+  const fresh = ticket?.settings ?? (await brainSettings(env.DB));
   if (!externalReady(env, fresh, kind)) throw new ProviderUnavailable(kind, 'blocked');
-  const reservation = await takeCall(env.DB, fresh, opts.reserveTokens ?? 0);
-  if (!reservation.ok) throw new ProviderUnavailable(kind, 'budget');
+  const reservation = ticket ? null : await takeCall(env.DB, fresh, opts.reserveTokens ?? 0);
+  if (reservation && !reservation.ok) throw new ProviderUnavailable(kind, 'budget');
   try {
     const out = await withTimeout(work(), effectiveMs);
-    const actual = opts.actualTokens ? opts.actualTokens(out) : reservation.reserved;
-    await settleTokens(env.DB, reservation.day, reservation.reserved, actual);
+    const actual = opts.actualTokens ? opts.actualTokens(out) : (reservation?.reserved ?? 0);
+    const cost = estimateMicroUsd(opts.priced, actual);
+    if (ticket) [ticket.tokens, ticket.microUsd] = [ticket.tokens + actual, ticket.microUsd + cost];
+    else await settleTokens(env.DB, reservation!.day, reservation!.reserved, actual, cost);
     return out;
   } catch (err) {
-    await settleTokens(env.DB, reservation.day, reservation.reserved, 0).catch(() => {});
+    if (reservation) await settleTokens(env.DB, reservation.day, reservation.reserved, 0).catch(() => {});
     if (quotaError(err)) {
       await pauseForQuota(env.DB, kind === 'agent_memory' ? 'Agent Memory の利用上限' : 'Workers AI の無料枠または契約の上限');
       throw new ProviderUnavailable(kind, 'quota');
@@ -122,7 +145,7 @@ export async function generateJson(
         temperature: 0.1,
         max_tokens: maxTokens,
       })) as ChatCompletion | null,
-    { reserveTokens, actualTokens: (r) => tokensOf(r?.usage), budgetMs }
+    { priced: GENERATION_MODEL, reserveTokens, actualTokens: (r) => tokensOf(r?.usage), budgetMs }
   );
   const content = result?.choices?.[0]?.message?.content ?? result?.response;
   if (content && typeof content === 'object') return content;
@@ -143,18 +166,20 @@ interface EmbeddingResponse {
 }
 
 /**
- * EmbeddingGemma 2 vectors of 768 dimensions. Queries and documents take the task prefixes its model page asks for.
+ * EmbeddingGemma 2 vectors of 768 dimensions. Queries and documents take the task prefixes its model page asks for,
+ * a document with its title in the title slot.
  */
 export async function embed(
   env: BrainEnv,
   _s: BrainSettings,
   texts: string[],
   as: 'query' | 'document',
-  budgetMs?: number
+  budgetMs?: number,
+  { titles = [], ticket }: { titles?: string[]; ticket?: SearchTicket } = {}
 ): Promise<number[][]> {
-  const input = texts
-    .slice(0, LIMITS.embedBatch)
-    .map((t) => (as === 'query' ? `task: search result | query: ${t}` : `title: none | text: ${t}`).slice(0, LIMITS.embedChars));
+  const prefix = (i: number) =>
+    as === 'query' ? 'task: search result | query: ' : `title: ${titles[i]?.replace(/\s+/g, ' ').trim() || 'none'} | text: `;
+  const input = texts.slice(0, LIMITS.embedBatch).map((t, i) => `${prefix(i)}${t}`.slice(0, LIMITS.embedChars));
   const reserveTokens = input.reduce((sum, t) => sum + estimateTokens(t), 0);
   const result = await call(
     env,
@@ -162,9 +187,11 @@ export async function embed(
     TIMEOUT_MS.embed,
     async () => (await runModel(env, EMBEDDING_MODEL, { input, dimensions: EMBEDDING_DIMENSIONS })) as EmbeddingResponse | null,
     {
+      priced: EMBEDDING_MODEL,
       reserveTokens,
       actualTokens: (r) => Number(r?.usage?.total_tokens ?? r?.usage?.prompt_tokens) || 0,
       budgetMs,
+      ticket,
     }
   );
   const vectors: number[][] = [];
@@ -194,18 +221,28 @@ export async function upsertVector(
     'vector',
     TIMEOUT_MS.vector,
     () => env.VECTORIZE!.upsert([{ id, values, namespace, metadata: { memory_id: memoryId } }]),
-    {
-      budgetMs,
-    }
+    { priced: 'vectorize', budgetMs }
   );
 }
 
-/** Ids of the nearest vectors in one audience's namespace. The caller reads each one again from D1. */
-export async function queryVectors(env: BrainEnv, _s: BrainSettings, values: number[], namespace: string): Promise<string[]> {
-  const result = (await call(env, 'vector', TIMEOUT_MS.vector, () =>
-    env.VECTORIZE!.query(values, { topK: 10, namespace, returnMetadata: 'none' })
-  )) as { matches?: { id?: unknown }[] } | null;
-  return (result?.matches ?? []).flatMap((m) => (typeof m.id === 'string' && m.id ? [m.id] : []));
+/** The nearest vectors in one audience's namespace with their cosine similarity. The caller reads each one again from D1. */
+export async function queryVectors(
+  env: BrainEnv,
+  _s: BrainSettings,
+  values: number[],
+  namespace: string,
+  ticket?: SearchTicket
+): Promise<{ id: string; score: number }[]> {
+  const result = (await call(
+    env,
+    'vector',
+    TIMEOUT_MS.vector,
+    () => env.VECTORIZE!.query(values, { topK: LIMITS.vectorTopK, namespace, returnMetadata: 'none' }),
+    { priced: 'vectorize', ticket }
+  )) as { matches?: { id?: unknown; score?: unknown }[] } | null;
+  return (result?.matches ?? []).flatMap((m) =>
+    typeof m.id === 'string' && m.id && typeof m.score === 'number' && Number.isFinite(m.score) ? [{ id: m.id, score: m.score }] : []
+  );
 }
 
 /** Deletion does not need consent or budget: once a copy exists it is removed even after the service is switched off. */
@@ -235,18 +272,58 @@ export async function rememberInAgentMemory(
       const profile = await profileOf(env, scope, budgetMs);
       return profile.remember({ content: content.slice(0, 8000), sessionId });
     },
-    { budgetMs }
+    { priced: 'agent_memory', budgetMs }
   );
 }
 
 /** Session ids of the candidates Agent Memory found. Its synthesized answer is never used. */
-export async function recallFromAgentMemory(env: BrainEnv, _s: BrainSettings, scope: string, query: string): Promise<string[]> {
+export async function recallFromAgentMemory(
+  env: BrainEnv,
+  _s: BrainSettings,
+  scope: string,
+  query: string,
+  ticket?: SearchTicket
+): Promise<string[]> {
   if (utf8.encode(query).length > LIMITS.recallBytes) return [];
-  const result = (await call(env, 'agent_memory', TIMEOUT_MS.agentMemory, async () => (await profileOf(env, scope)).recall(query))) as {
+  const result = (await call(env, 'agent_memory', TIMEOUT_MS.agentMemory, async () => (await profileOf(env, scope)).recall(query), {
+    priced: 'agent_memory',
+    ticket,
+  })) as {
     candidates?: unknown;
   } | null;
   const candidates = Array.isArray(result?.candidates) ? (result.candidates as { sessionId?: unknown }[]) : [];
   return candidates.flatMap((c) => (typeof c.sessionId === 'string' && c.sessionId ? [c.sessionId] : []));
+}
+
+/**
+ * Scores by submitted index; throws on anything but a complete, finite, duplicate-free answer. The model may answer
+ * logits or probabilities, and only their order is read.
+ */
+export function validateRerankerResponse(raw: unknown, count: number): number[] {
+  const rows = (raw as { response?: unknown } | null)?.response;
+  if (!Array.isArray(rows) || rows.length !== count) throw new Error('Invalid reranker response');
+  const scores: number[] = Array.from({ length: count }, () => Number.NaN);
+  for (const row of rows as ({ id?: unknown; score?: unknown } | null)[]) {
+    const { id, score } = row ?? {};
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id >= count || typeof score !== 'number' || !Number.isFinite(score))
+      throw new Error('Invalid reranker score');
+    if (!Number.isNaN(scores[id])) throw new Error('Invalid reranker score');
+    scores[id] = score;
+  }
+  return scores;
+}
+
+/** bge-reranker-base relevance of each text to the question, cut off at 800 ms. */
+export async function rerankTexts(env: BrainEnv, ticket: SearchTicket, query: string, texts: string[]): Promise<number[]> {
+  const tokens = estimateTokens(query) * texts.length + texts.reduce((sum, t) => sum + estimateTokens(t), 0);
+  const raw = await call(
+    env,
+    'ai',
+    TIMEOUT_MS.rerank,
+    () => runModel(env, RERANK_MODEL, { query, contexts: texts.map((text) => ({ text })), top_k: texts.length }),
+    { priced: RERANK_MODEL, actualTokens: () => tokens, ticket }
+  );
+  return validateRerankerResponse(raw, texts.length);
 }
 
 export async function forgetAgentMemorySession(env: BrainEnv, scope: string, sessionId: string, budgetMs?: number) {

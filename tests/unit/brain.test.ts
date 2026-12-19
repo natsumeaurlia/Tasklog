@@ -206,8 +206,8 @@ describe('Tasklog Brain: external services', () => {
       await drain(s);
       const [memory] = taken(s, id);
       assert.equal(memory.status, 'approved');
-      assert.match(memory.vector_id, /^tl-m\d+-v1-g\d+$/);
-      assert.equal(memory.external_memory_id, memory.vector_id);
+      assert.match(memory.vector_id, /^tl-m\d+-v1-g\d+-e1$/);
+      assert.equal(`${memory.external_memory_id}-e1`, memory.vector_id);
       assert.ok(s.ai.calls.some((c) => c.model === '@cf/google/gemma-4-26b-a4b-it'));
       assert.equal(s.rows("SELECT COUNT(*) AS n FROM shared_memories WHERE origin = 'ai' AND status = 'proposed'")[0].n, 1);
       const found = await s.recall('sato', { q: `${CANARY[0]} の窓口はだれ？`, project: 'TASK' });
@@ -267,9 +267,15 @@ describe('Tasklog Brain: external services', () => {
     assert.deepEqual(s.titles(recall), ['障害 / 一次対応'], 'search keeps working on D1 alone');
   });
 
-  it('stops at the daily budget and pauses until the next day on the free allocation error, keeping search on D1', async () => {
+  it('keeps search and background budgets apart and pauses until the next day on the free allocation error, keeping search on D1', async () => {
     const s = await memorySpace();
-    await s.ok('admin', 'PATCH', '/api/brain', { enabled: true, consent: true, vector_enabled: true, daily_calls: 1 });
+    await s.ok('admin', 'PATCH', '/api/brain', {
+      enabled: true,
+      consent: true,
+      vector_enabled: true,
+      daily_calls: 1,
+      search_daily_calls: 1,
+    });
     await s.remember('sato', {
       scope_type: 'project',
       project: 'TASK',
@@ -278,12 +284,16 @@ describe('Tasklog Brain: external services', () => {
       body: '週報は金曜の17時までに出す',
     });
     await drain(s);
+    const budget = () => s.rows('SELECT calls, search_calls FROM brain_budget')[0];
+    assert.deepEqual(budget(), { calls: 1, search_calls: 0 });
+    const found = await s.recall('sato', { q: '週報の期限', project: 'TASK' });
+    assert.deepEqual([s.titles(found), found.degraded.vector], [['週報'], false], 'a spent background budget leaves search on');
     const spent = await s.recall('sato', { q: '週報の期限', project: 'TASK' });
-    assert.deepEqual(s.titles(spent), ['週報']);
-    assert.equal(spent.degraded.vector, true);
-    assert.equal(s.rows('SELECT calls FROM brain_budget')[0].calls, 1);
+    assert.deepEqual([s.titles(spent), spent.degraded.vector], [['週報'], true]);
+    assert.deepEqual(budget(), { calls: 1, search_calls: 1 });
+    assert.ok(s.rows('SELECT estimated_micro_usd FROM brain_budget')[0].estimated_micro_usd > 0);
 
-    await s.ok('admin', 'PATCH', '/api/brain', { daily_calls: 100 });
+    await s.ok('admin', 'PATCH', '/api/brain', { daily_calls: 100, search_daily_calls: 100 });
     s.ai.fail = (model) =>
       model.includes('embeddinggemma') ? new Error('AiError: 3036: You have used up your daily free allocation') : null;
     const paused = await s.recall('sato', { q: '週報の期限', project: 'TASK' });

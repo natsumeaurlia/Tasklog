@@ -28,9 +28,12 @@ class SyncDeferred extends Error {
   }
 }
 
-/** The id an approved version has outside D1: a Vectorize vector id or an Agent Memory session id, 64 bytes at most. */
+/** The Agent Memory session id of an approved version, 64 bytes at most. */
 export const copyId = (m: Pick<SharedMemoryRow, 'id' | 'version' | 'scope_generation'>) =>
   `tl-m${m.id}-v${m.version}-g${m.scope_generation}`;
+
+/** The Vectorize id of an approved version also names the embedding generation, so a new model re-embeds every copy. */
+export const vectorCopyId = (m: Pick<SharedMemoryRow, 'id' | 'version' | 'scope_generation'>) => `${copyId(m)}-e1`;
 
 const stageDeleteIntent = (db: D1Database, target: 'vector' | 'agent_memory', scope: string, ref: string) =>
   db
@@ -62,20 +65,22 @@ async function syncCopies(env: MemoryEnv, id: number, remainingMs: () => number)
   const [m] = await orm(db).all<SharedMemoryRow>(sql`SELECT * FROM shared_memories WHERE id = ${id}`);
   if (!(m as SharedMemoryRow | undefined)) return;
   const outbound = await outboundText(db, m, s);
-  const text = outbound && `${outbound.title}\n${outbound.body}${outbound.applies_to ? `\n適用: ${outbound.applies_to}` : ''}`;
+  const body = outbound && `${outbound.body}${outbound.applies_to ? `\n適用: ${outbound.applies_to}` : ''}`;
+  const text = outbound && `${outbound.title}\n${body}`;
   const wanted = copyId(m);
+  const wantedVector = vectorCopyId(m);
   let deferred = false;
   let deferUntil: string | null = null;
   let transientError = false;
 
   const vectorBlock = externalBlock(env, s, 'vector');
-  if (text && vectorBlock === null) {
-    if (m.vector_id !== wanted) {
+  if (outbound && body && vectorBlock === null) {
+    if (m.vector_id !== wantedVector) {
       try {
         // Record write-ahead delete intent BEFORE calling Vectorize so timeouts/crashes are cleaned up.
-        await stageDeleteIntent(db, 'vector', m.scope_key, wanted);
-        const [values] = await embed(env, s, [text], 'document', remainingMs());
-        await upsertVector(env, s, wanted, m.scope_key, values, m.id, remainingMs());
+        await stageDeleteIntent(db, 'vector', m.scope_key, wantedVector);
+        const [values] = await embed(env, s, [body], 'document', remainingMs(), { titles: [outbound.title] });
+        await upsertVector(env, s, wantedVector, m.scope_key, values, m.id, remainingMs());
         const saved = await db
           .prepare(
             `UPDATE shared_memories SET vector_id = ?
@@ -83,12 +88,12 @@ async function syncCopies(env: MemoryEnv, id: number, remainingMs: () => number)
                AND EXISTS (SELECT 1 FROM org_settings WHERE id = 1 AND brain_consent_at IS NOT NULL
                  AND brain_consent_generation = ? AND brain_vector_enabled = 1)`
           )
-          .bind(wanted, m.id, m.version, m.scope_generation, s.consentGeneration)
+          .bind(wantedVector, m.id, m.version, m.scope_generation, s.consentGeneration)
           .run();
         if (saved.meta.changes) {
-          await db.prepare("DELETE FROM brain_external_deletes WHERE target = 'vector' AND ref = ?").bind(wanted).run();
+          await db.prepare("DELETE FROM brain_external_deletes WHERE target = 'vector' AND ref = ?").bind(wantedVector).run();
         } else {
-          await promoteDeleteNow(db, 'vector', m.scope_key, wanted);
+          await promoteDeleteNow(db, 'vector', m.scope_key, wantedVector);
         }
       } catch (err) {
         if (!(err instanceof ProviderUnavailable)) throw err;
@@ -102,7 +107,7 @@ async function syncCopies(env: MemoryEnv, id: number, remainingMs: () => number)
       }
     }
   } else if (text && (vectorBlock === 'stopped' || vectorBlock === 'quota')) {
-    if (m.vector_id !== wanted) {
+    if (m.vector_id !== wantedVector) {
       deferred = true;
       deferUntil = s.pausedUntil;
     }

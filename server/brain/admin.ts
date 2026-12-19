@@ -3,7 +3,7 @@ import { nowSql } from '../http.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { queueBackfill } from './ingest.ts';
 import { queueStatus, runBrainQueue } from './queue.ts';
-import { brainSettings, budgetToday, externalBlock, forgetPrivacyTerms, type External } from './settings.ts';
+import { brainSettings, budgetToday, externalBlock, forgetPrivacyTerms, RERANK_MODES, type External, type RerankMode } from './settings.ts';
 
 const LEVELS = [0, 1, 2] as const;
 const SOURCE_KINDS = ['issues', 'wikis', 'documents'] as const;
@@ -11,6 +11,12 @@ const SWITCHES = {
   ai_enabled: 'brain_ai_enabled',
   vector_enabled: 'brain_vector_enabled',
   agent_memory_enabled: 'brain_agent_memory_enabled',
+} as const;
+const LIMITS = {
+  daily_calls: ['brain_daily_calls', 100_000],
+  daily_tokens: ['brain_daily_tokens', 50_000_000],
+  search_daily_calls: ['brain_search_daily_calls', 1_000_000],
+  search_daily_tokens: ['brain_search_daily_tokens', 500_000_000],
 } as const;
 
 interface ProjectLevels {
@@ -56,6 +62,11 @@ export async function brainOverview(env: MemoryEnv) {
       consent_by: s.consentAt ? (consent?.name ?? null) : null,
       daily_calls: s.dailyCalls,
       daily_tokens: s.dailyTokens,
+      search_daily_calls: s.searchDailyCalls,
+      search_daily_tokens: s.searchDailyTokens,
+      rerank_mode: s.rerankMode,
+      rerank_paused_until: s.rerankPausedUntil,
+      consolidation_enabled: s.consolidation,
       paused: s.paused,
       paused_until: s.pausedUntil,
       pause_reason: s.pauseReason,
@@ -124,10 +135,19 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
     set('brain_consent_by', null);
     sets.push('brain_consent_generation = brain_consent_generation + 1');
   }
-  const calls = count(body, 'daily_calls', 100_000);
-  if (calls !== undefined) set('brain_daily_calls', calls);
-  const tokens = count(body, 'daily_tokens', 50_000_000);
-  if (tokens !== undefined) set('brain_daily_tokens', tokens);
+  for (const [key, [column, max]] of Object.entries(LIMITS)) {
+    const value = count(body, key, max);
+    if (value !== undefined) set(column, value);
+  }
+  if (body.rerank_mode !== undefined) {
+    if (!RERANK_MODES.includes(body.rerank_mode as RerankMode))
+      throw new MemoryError(`rerank_mode は ${RERANK_MODES.join(' / ')} のいずれかで指定してください`);
+    set('brain_rerank_mode', body.rerank_mode);
+    set('brain_rerank_paused_until', null);
+    set('brain_rerank_failures', 0);
+  }
+  const consolidation = flag(body, 'consolidation_enabled');
+  if (consolidation !== undefined) set('brain_consolidation_enabled', consolidation ? 1 : 0);
   const paused = flag(body, 'paused');
   if (paused !== undefined) {
     set('brain_paused', paused ? 1 : 0);

@@ -44,7 +44,7 @@ describe('shared memory recall', () => {
     const result = await s.recall('sato', { q: '集計' });
     assert.deepEqual(s.titles(result), ['集計日']);
     assert.equal(result.memories[0].body, '月末集計');
-    assert.deepEqual(result.degraded, { ai_search: false, agent_memory: false, vector: false, privacy_hold: false });
+    assert.deepEqual(result.degraded, { ai_search: false, agent_memory: false, vector: false, privacy_hold: false, rerank: false });
   });
 
   it('filters AI Search by scope before retrieval and returns canonical D1 text in hit order', async () => {
@@ -159,7 +159,7 @@ describe('shared memory recall', () => {
     };
     const result = await s.recall('sato', { q: '今の集計日は？' });
     assert.deepEqual(s.titles(result), ['集計日']);
-    assert.deepEqual(result.degraded, { ai_search: true, agent_memory: true, vector: false, privacy_hold: false });
+    assert.deepEqual(result.degraded, { ai_search: true, agent_memory: true, vector: false, privacy_hold: false, rerank: false });
   });
 
   it('searches D1 by the content words of a question, leaving out grammar', () => {

@@ -16,7 +16,16 @@ export interface BrainSettings {
   pausedUntil: string | null;
   pauseReason: string;
   privateTerms: string[];
+  searchDailyCalls: number;
+  searchDailyTokens: number;
+  rerankMode: RerankMode;
+  rerankPausedUntil: string | null;
+  rerankFailures: number;
+  consolidation: boolean;
 }
+
+export const RERANK_MODES = ['off', 'auto', 'on'] as const;
+export type RerankMode = (typeof RERANK_MODES)[number];
 
 interface Row {
   brain_enabled: number;
@@ -31,6 +40,12 @@ interface Row {
   brain_paused_until: string | null;
   brain_pause_reason: string;
   brain_private_terms: string;
+  brain_search_daily_calls: number;
+  brain_search_daily_tokens: number;
+  brain_rerank_mode: string;
+  brain_rerank_paused_until: string | null;
+  brain_rerank_failures: number;
+  brain_consolidation_enabled: number;
 }
 
 const OFF: Row = {
@@ -46,6 +61,12 @@ const OFF: Row = {
   brain_paused_until: null,
   brain_pause_reason: '',
   brain_private_terms: '',
+  brain_search_daily_calls: 1000,
+  brain_search_daily_tokens: 2_000_000,
+  brain_rerank_mode: 'off',
+  brain_rerank_paused_until: null,
+  brain_rerank_failures: 0,
+  brain_consolidation_enabled: 1,
 };
 
 export async function brainSettings(db: D1Database): Promise<BrainSettings> {
@@ -54,7 +75,8 @@ export async function brainSettings(db: D1Database): Promise<BrainSettings> {
       .prepare(
         `SELECT brain_enabled, brain_ai_enabled, brain_vector_enabled, brain_agent_memory_enabled, brain_consent_at,
           brain_consent_generation, brain_daily_calls, brain_daily_tokens, brain_paused, brain_paused_until,
-          brain_pause_reason, brain_private_terms FROM org_settings WHERE id = 1`
+          brain_pause_reason, brain_private_terms, brain_search_daily_calls, brain_search_daily_tokens, brain_rerank_mode,
+          brain_rerank_paused_until, brain_rerank_failures, brain_consolidation_enabled FROM org_settings WHERE id = 1`
       )
       .first<Row>()) ?? OFF;
   return {
@@ -73,6 +95,12 @@ export async function brainSettings(db: D1Database): Promise<BrainSettings> {
       .split('\n')
       .map((t) => t.trim())
       .filter(Boolean),
+    searchDailyCalls: row.brain_search_daily_calls,
+    searchDailyTokens: row.brain_search_daily_tokens,
+    rerankMode: RERANK_MODES.find((m) => m === row.brain_rerank_mode) ?? 'off',
+    rerankPausedUntil: row.brain_rerank_paused_until,
+    rerankFailures: row.brain_rerank_failures,
+    consolidation: row.brain_consolidation_enabled === 1,
   };
 }
 
@@ -131,17 +159,65 @@ export async function takeCall(db: D1Database, s: BrainSettings, reserveTokens =
 }
 
 /** Adjusts the reserved token count on the exact UTC day the call was reserved on, once actual usage is known. */
-export async function settleTokens(db: D1Database, day: string, reserved: number, actual: number) {
+export async function settleTokens(db: D1Database, day: string, reserved: number, actual: number, microUsd = 0) {
   const delta = Math.max(0, Math.round(actual)) - Math.max(0, Math.round(reserved));
-  if (delta === 0) return;
-  await db.prepare('UPDATE brain_budget SET tokens = MAX(0, tokens + ?) WHERE day = ?').bind(delta, day).run();
+  if (delta === 0 && microUsd <= 0) return;
+  await db
+    .prepare('UPDATE brain_budget SET tokens = MAX(0, tokens + ?), estimated_micro_usd = estimated_micro_usd + ? WHERE day = ?')
+    .bind(delta, Math.max(0, Math.round(microUsd)), day)
+    .run();
+}
+
+/** One search's reservation, taken once before any external call of that search and settled after the last one. */
+export interface SearchTicket {
+  day: string;
+  reserved: number;
+  tokens: number;
+  microUsd: number;
+  settings: BrainSettings;
+}
+
+/**
+ * Reserves one search and its estimated tokens against the search budget, which background work never spends, so a busy
+ * day of questions cannot stop taking in knowledge and the other way round.
+ */
+export async function takeSearchBudget(db: D1Database, s: BrainSettings, reserveTokens: number): Promise<SearchTicket | null> {
+  const day = today();
+  const reserved = Math.max(0, Math.round(reserveTokens));
+  const [, taken] = await db.batch([
+    db.prepare('INSERT OR IGNORE INTO brain_budget (day) VALUES (?)').bind(day),
+    db
+      .prepare(
+        `UPDATE brain_budget SET search_calls = search_calls + 1, search_tokens = search_tokens + ?
+         WHERE day = ? AND search_calls < ? AND search_tokens + ? <= ? RETURNING search_calls`
+      )
+      .bind(reserved, day, s.searchDailyCalls, reserved, s.searchDailyTokens),
+  ]);
+  return taken.results.length ? { day, reserved, tokens: 0, microUsd: 0, settings: s } : null;
+}
+
+export async function settleSearchBudget(db: D1Database, ticket: SearchTicket) {
+  const delta = Math.round(ticket.tokens) - ticket.reserved;
+  if (delta === 0 && ticket.microUsd <= 0) return;
+  await db
+    .prepare(
+      'UPDATE brain_budget SET search_tokens = MAX(0, search_tokens + ?), estimated_micro_usd = estimated_micro_usd + ? WHERE day = ?'
+    )
+    .bind(delta, Math.max(0, Math.round(ticket.microUsd)), ticket.day)
+    .run();
 }
 
 export async function budgetToday(db: D1Database) {
   return (
-    (await db.prepare('SELECT calls, tokens FROM brain_budget WHERE day = ?').bind(today()).first<{ calls: number; tokens: number }>()) ?? {
+    (await db
+      .prepare('SELECT calls, tokens, search_calls, search_tokens, estimated_micro_usd FROM brain_budget WHERE day = ?')
+      .bind(today())
+      .first<{ calls: number; tokens: number; search_calls: number; search_tokens: number; estimated_micro_usd: number }>()) ?? {
       calls: 0,
       tokens: 0,
+      search_calls: 0,
+      search_tokens: 0,
+      estimated_micro_usd: 0,
     }
   );
 }

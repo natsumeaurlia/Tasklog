@@ -1,10 +1,8 @@
 import { eq, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
-import { redactFields, redactText } from '../spec/redact.ts';
-import { aiSearchChunks, aiSearchRequest, chunkKey, chunkMetadata } from './ai.ts';
-import { embed, ProviderUnavailable, queryVectors, recallFromAgentMemory } from './brain/providers.ts';
-import { brainSettings, externalReady, privacyTerms, takeCall, type BrainSettings } from './brain/settings.ts';
+import { redactFields } from '../spec/redact.ts';
+import { brainSettings, privacyTerms, type BrainSettings } from './brain/settings.ts';
 import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
 import { flushStorageDeletes } from './files.ts';
@@ -40,7 +38,7 @@ const RELATIONS = [
   'supersedes',
   'contradicts',
 ] as const satisfies readonly MemoryLinkRelation[];
-const MAX_SCOPES = 8;
+export const MAX_SCOPES = 8;
 const MAX_LINKS = 20;
 const dialect = new SQLiteAsyncDialect();
 
@@ -96,7 +94,7 @@ export function memoryIdOf(id: string | null): number {
   return Number(id);
 }
 const forbidden = (message: string) => new MemoryError(message, 403, 'FORBIDDEN');
-const statement = (db: D1Database, query: SQL) => {
+export const statement = (db: D1Database, query: SQL) => {
   const { sql: text, params } = dialect.sqlToQuery(query);
   return db.prepare(text).bind(...params);
 };
@@ -111,11 +109,11 @@ export function scopeKeyOf(m: Scoped): string {
   return `bot-p${m.project_id}-g${m.connector_grant_id}`;
 }
 
-const col = (name: string) => sql.raw(name);
+export const col = (name: string) => sql.raw(name);
 
 /** Connections never read internal rows, whatever the role of the person who approved them. */
 /** Versions saved while a memory was internal or before it was approved stay with the readers who could see them then. */
-function revisionVisible(user: AuthUser): SQL {
+export function revisionVisible(user: AuthUser): SQL {
   return user.connector
     ? sql`r.is_internal = 0 AND r.status IN ('approved', 'superseded')`
     : visibleInternalWhere(user, col('sm.project_id'), col('r.is_internal'));
@@ -205,14 +203,14 @@ function canManageSql(user: AuthUser): SQL {
     ELSE 0 END`;
 }
 
-const RECORD = (user: AuthUser) => sql`p.project_key AS project_key, si.issue_key AS source_issue_key, sw.name AS source_wiki_name,
+export const RECORD = (user: AuthUser) => sql`p.project_key AS project_key, si.issue_key AS source_issue_key, sw.name AS source_wiki_name,
   sw.version AS source_wiki_current_version, sd.title AS source_document_title, (${canManageSql(user)}) AS can_manage
   FROM shared_memories sm LEFT JOIN projects p ON p.id = sm.project_id
   LEFT JOIN issues si ON si.id = sm.source_issue_id AND ${visibleIn(user, 'si')}
   LEFT JOIN wikis sw ON sw.id = sm.source_wiki_id AND ${visibleIn(user, 'sw')} AND ${internalVisible(user, 'sw')}
   LEFT JOIN documents sd ON sd.id = sm.source_document_id AND ${visibleIn(user, 'sd')}`;
 
-type MemoryRecord = SharedMemoryRow & {
+export type MemoryRecord = SharedMemoryRow & {
   project_key: string | null;
   source_issue_key: string | null;
   source_wiki_name: string | null;
@@ -326,7 +324,7 @@ async function sourcesOf(db: D1Database, user: AuthUser, ids: number[]) {
   return sources;
 }
 
-async function withLinks(db: D1Database, user: AuthUser, rows: MemoryRecord[]): Promise<MemoryView[]> {
+export async function withLinks(db: D1Database, user: AuthUser, rows: MemoryRecord[]): Promise<MemoryView[]> {
   const ids = rows.map((r) => r.id);
   const [links, sources] = await Promise.all([linksOf(db, user, ids), sourcesOf(db, user, ids)]);
   return rows.map((row) => ({ ...memoryView(row, user, links.get(row.id)), sources: sources.get(row.id) ?? [] }));
@@ -398,12 +396,12 @@ export interface MemoryListFilter {
   offset: number;
 }
 
-function filterSql(f: Pick<MemoryListFilter, 'projectId' | 'scopeType'>): SQL {
+export function filterSql(f: Pick<MemoryListFilter, 'projectId' | 'scopeType'>): SQL {
   return sql`${f.projectId === undefined ? sql`` : sql`AND sm.project_id = ${f.projectId}`}
     ${f.scopeType ? sql`AND sm.scope_type = ${f.scopeType}` : sql``}`;
 }
 
-const current = (now: string) => sql`(sm.status = 'approved' OR (sm.status = 'superseded' AND sm.expires_at > ${now}))
+export const current = (now: string) => sql`(sm.status = 'approved' OR (sm.status = 'superseded' AND sm.expires_at > ${now}))
   AND (sm.effective_from IS NULL OR sm.effective_from <= ${now}) AND (sm.expires_at IS NULL OR sm.expires_at > ${now})`;
 
 export async function listMemories(db: D1Database, user: AuthUser, f: MemoryListFilter) {
@@ -427,38 +425,7 @@ export async function listMemories(db: D1Database, user: AuthUser, f: MemoryList
   return { memories: await withLinks(db, user, rows), total, limit: f.limit, offset: f.offset };
 }
 
-/** Particles and endings make bigrams that match almost any Japanese text. */
-const PARTICLE = /[のはがをにでとへもやかねよな]/;
-const HIRAGANA = /[\u3041-\u309f]+/g;
-
-/**
- * The words of a question for D1 full-text search: content bigrams, or a prefix of single characters. Hiragana is
- * mostly grammar, so it counts only when the question has nothing else.
- */
-export function recallTerms(query: string): string[] {
-  const words = (text: string) => [...new Set(tokenizeJapaneseForFts(text).split(' '))].filter(Boolean);
-  const stripped = words(query.replace(HIRAGANA, ' '));
-  const tokens = stripped.length ? stripped : words(query).filter((t) => !PARTICLE.test(t));
-  const content = tokens.filter((t) => (/^[a-z0-9]/.test(t) ? t.length > 1 : t.length === 2));
-  const picked = content.length ? content : tokens.filter((t) => t.length === 1).map((t) => `${t}*`);
-  return picked.slice(0, 12);
-}
-
-/** Full-text hits filtered to the caller's visible audience & scope BEFORE applying LIMIT 200, best bm25 first. */
-function ftsHits(user: AuthUser, options: Pick<RecallOptions, 'projectId' | 'scopeType'>, live: SQL, terms: string[]): SQL {
-  if (!terms.length) return sql`SELECT NULL AS id, NULL AS score WHERE 0`;
-  const match = terms.map((t) => (t.endsWith('*') ? `"${t.slice(0, -1)}"*` : `"${t}"`)).join(' OR ');
-  const words = terms.filter((t) => !t.endsWith('*'));
-  const held = words.map((t) => sql`(instr(' ' || f.title_tokens || ' ' || f.body_tokens || ' ', ${` ${t} `}) > 0)`);
-  const enough = words.length > 1 ? sql`AND (${sql.join(held, sql` + `)}) * 2 >= ${words.length}` : sql``;
-  return sql`SELECT f.rowid AS id, bm25(shared_memory_fts, 5.0, 1.0) AS score
-    FROM shared_memory_fts f
-    JOIN shared_memories sm ON sm.id = f.rowid
-    WHERE shared_memory_fts MATCH ${match} ${enough} AND ${audience(user)} AND ${live} ${filterSql(options)}
-    ORDER BY score LIMIT 200`;
-}
-
-interface Revision {
+export interface Revision {
   revision: number;
   r_status: SharedMemoryRow['status'];
   r_title: string;
@@ -471,7 +438,7 @@ interface Revision {
 }
 
 /** A past version read as the memory it was then. */
-function asRevision(past: MemoryRecord & Revision): MemoryRecord {
+export function asRevision(past: MemoryRecord & Revision): MemoryRecord {
   const {
     revision: _revision,
     r_status,
@@ -497,16 +464,6 @@ function asRevision(past: MemoryRecord & Revision): MemoryRecord {
   };
 }
 
-export interface RecallOptions {
-  query: string;
-  projectId?: number;
-  scopeType?: MemoryScopeType;
-  asOf?: string;
-  includeHistory?: boolean;
-  limit?: number;
-  threshold?: number;
-}
-
 type MemorySettings = { memory_ai_search_enabled: number; memory_r2_sync_enabled: number; memory_match_threshold: number };
 
 export async function memorySettings(db: D1Database): Promise<MemorySettings> {
@@ -521,160 +478,7 @@ export async function memorySettings(db: D1Database): Promise<MemorySettings> {
 
 export const clampThreshold = (value: number) => Math.min(0.95, Math.max(0.1, value));
 
-/** Index keys AI Search returned for exactly the scope it was asked about, respecting daily call budget and fresh settings. */
-async function searchKeys(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string, threshold: number) {
-  const search = env.AI_SEARCH!;
-  const results = await Promise.allSettled(
-    scopes.map(async (scope) => {
-      const budget = await takeCall(env.DB, brain);
-      if (!budget.ok) return { keys: [] as string[], degraded: true };
-      const hits = aiSearchChunks(await search.search(aiSearchRequest(query, threshold, { scope }))).flatMap((chunk) => {
-        const key = chunkKey(chunk);
-        return chunkMetadata(chunk).scope === scope && key ? [key] : [];
-      });
-      return { keys: hits, degraded: false };
-    })
-  );
-  const failed = results.find((r) => r.status === 'rejected');
-  if (failed) console.error('AI Search memory recall failed:', failed.reason instanceof Error ? failed.reason.name : 'error');
-  const lists = results.map((r) => (r.status === 'fulfilled' ? r.value.keys : []));
-  const budgetDegraded = results.some((r) => r.status === 'fulfilled' && r.value.degraded);
-  const keys = [
-    ...new Set(
-      lists
-        .flatMap((list) => list.map((key, rank) => ({ key, rank })))
-        .sort((a, b) => a.rank - b.rank)
-        .map((h) => h.key)
-    ),
-  ];
-  return { keys, degraded: budgetDegraded || !!failed };
-}
-
-/** Session ids Agent Memory found, one profile per audience. Its answer and summaries are never used. */
-async function agentMemoryIds(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string) {
-  const results = await Promise.allSettled(scopes.map((scope) => recallFromAgentMemory(env, brain, scope, query)));
-  return { ids: results.flatMap((r) => (r.status === 'fulfilled' ? r.value : [])), degraded: results.some((r) => r.status === 'rejected') };
-}
-
-/** Vector ids nearest to the question in each audience's namespace, best first across namespaces. */
-async function vectorIds(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string) {
-  try {
-    const [values] = await embed(env, brain, [query], 'query');
-    const results = await Promise.allSettled(scopes.map((scope) => queryVectors(env, brain, values, scope)));
-    const lists = results.map((r) => (r.status === 'fulfilled' ? r.value : []));
-    const ranked = lists.flatMap((list) => list.map((id, rank) => ({ id, rank }))).sort((a, b) => a.rank - b.rank);
-    return { ids: [...new Set(ranked.map((h) => h.id))], degraded: results.some((r) => r.status === 'rejected') };
-  } catch (err) {
-    if (!(err instanceof ProviderUnavailable)) throw err;
-    return { ids: [], degraded: true };
-  }
-}
-
-/**
- * Approved memories the caller may read that answer `query`. Allowed scopes come from D1 before any external call, and
- * the final read checks access, approval, validity and the current index key again, so a hit for a revoked, edited or
- * no longer shared memory is dropped even while the search index still holds it.
- */
-export async function recallMemories(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
-  denyLink(user);
-  const db = orm(env.DB);
-  const settings = await memorySettings(env.DB);
-  const threshold = clampThreshold(options.threshold ?? settings.memory_match_threshold);
-  const degraded = { ai_search: false, agent_memory: false, vector: false, privacy_hold: false };
-  const query = options.query.trim().slice(0, 2000);
-  const fingerprints = new Map<number, string>();
-  const result = (memories: MemoryView[]) => {
-    const evidence = new Set(memories.map((m) => fingerprints.get(m.id) ?? '').filter(Boolean)).size;
-    return {
-      memories,
-      grounded: memories.length > 0,
-      insufficient_evidence: evidence === 0,
-      independent_evidence_count: evidence,
-      degraded,
-      threshold,
-    };
-  };
-  const now = nowSql();
-  const history = !!options.asOf || !!options.includeHistory;
-  const live = history ? sql`sm.status IN ('approved', 'superseded')` : current(now);
-  const scopeRows = query
-    ? await db.all<{
-        scope_key: string;
-      }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${audience(user)} AND ${live} ${filterSql(options)}
-        GROUP BY sm.scope_key ORDER BY MAX(sm.updated_at) DESC LIMIT ${MAX_SCOPES}`)
-    : [];
-  if (!scopeRows.length) return result([]);
-  const scopes = scopeRows.map((r) => r.scope_key);
-
-  // Services outside D1 require administrator consent, active status, daily budget, and redacted non-held search terms.
-  const brain = await brainSettings(env.DB);
-  const wanted = {
-    aiSearch: externalReady(env, brain, 'ai_search', settings.memory_ai_search_enabled !== 0),
-    agentMemory: externalReady(env, brain, 'agent_memory'),
-    vector: externalReady(env, brain, 'vector'),
-  };
-  const outbound = redactText(query, await privacyTerms(env.DB, brain));
-  const sendable = outbound.state === 'held' ? '' : outbound.text.trim();
-  degraded.privacy_hold = !sendable && (wanted.aiSearch || wanted.agentMemory || wanted.vector);
-  let keys: string[] = [];
-  let ids: string[] = [];
-  let vectors: string[] = [];
-  const [aiSearch, agentMemory, vector] = await Promise.all([
-    sendable && wanted.aiSearch ? searchKeys(env, brain, scopes, sendable, threshold) : null,
-    sendable && wanted.agentMemory ? agentMemoryIds(env, brain, scopes, sendable) : null,
-    sendable && wanted.vector ? vectorIds(env, brain, scopes, sendable) : null,
-  ]);
-  if (aiSearch) [keys, degraded.ai_search] = [aiSearch.keys, aiSearch.degraded];
-  if (agentMemory) [ids, degraded.agent_memory] = [agentMemory.ids, agentMemory.degraded];
-  if (vector) [vectors, degraded.vector] = [vector.ids, vector.degraded];
-
-  const limit = Math.min(20, Math.max(1, options.limit ?? 5));
-  const keysJson = JSON.stringify(keys);
-  const vectorsJson = JSON.stringify(vectors);
-  const fts = ftsHits(user, options, live, recallTerms(query));
-  const found = sql`(sm.index_key IN (SELECT value FROM json_each(${keysJson}))
-    OR sm.external_memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
-    OR sm.vector_id IN (SELECT value FROM json_each(${vectorsJson})) OR fts.id IS NOT NULL
-    OR instr(sm.title || char(10) || sm.body || char(10) || sm.applies_to, ${query}) > 0)`;
-  const rank = (json: string, column: string) =>
-    sql`COALESCE((SELECT hit.key FROM json_each(${json}) AS hit WHERE hit.value = ${col(column)}), 10000)`;
-  const order = sql`ORDER BY sm.kind = 'denial' DESC, sm.authority = 'user_confirmed' DESC,
-    MIN(${rank(keysJson, 'sm.index_key')}, ${rank(vectorsJson, 'sm.vector_id')}), COALESCE(fts.score, 0), sm.updated_at DESC, sm.id DESC`;
-  const base = sql`WITH fts AS (${fts}) SELECT sm.*, ${RECORD(user)} LEFT JOIN fts ON fts.id = sm.id WHERE ${audience(user)} ${filterSql(options)}`;
-
-  const rows = options.asOf ? [] : await db.all<MemoryRecord>(sql`${base} AND ${current(now)} AND ${found} ${order} LIMIT ${limit}`);
-  const remaining = Math.max(0, limit - rows.length);
-  const past =
-    history && remaining > 0
-      ? await db.all<MemoryRecord & Revision>(sql`WITH fts AS (${fts})
-          SELECT sm.*, r.version AS revision, r.status AS r_status, r.title AS r_title, r.body AS r_body, r.applies_to AS r_applies_to,
-            r.source_section AS r_source_section, r.source_wiki_version AS r_source_wiki_version, r.effective_from AS r_effective_from,
-            r.expires_at AS r_expires_at, ${RECORD(user)}
-          JOIN shared_memory_revisions r ON r.memory_id = sm.id LEFT JOIN fts ON fts.id = sm.id
-          WHERE ${audience(user)} ${filterSql(options)} AND sm.status IN ('approved', 'superseded') AND r.status IN ('approved', 'superseded')
-          AND ${revisionVisible(user)}
-          AND ${
-            options.asOf
-              ? sql`r.created_at <= ${options.asOf} AND (r.effective_from IS NULL OR r.effective_from <= ${options.asOf}) AND (r.expires_at IS NULL OR r.expires_at > ${options.asOf})`
-              : sql`(r.version < sm.version OR sm.status = 'superseded' OR sm.expires_at <= ${now})`
-          }
-          AND (${found} OR instr(r.title || char(10) || r.body || char(10) || r.applies_to, ${query}) > 0)
-          ${order}, r.version DESC LIMIT ${remaining}`)
-      : [];
-  const combined = [...rows, ...past].slice(0, limit);
-  const currentRows = combined.slice(0, Math.min(rows.length, combined.length));
-  const pastRows = combined.slice(currentRows.length) as (MemoryRecord & Revision)[];
-  for (const row of combined) fingerprints.set(row.id, row.source_fingerprint);
-  const [views, pastViews] = await Promise.all([withLinks(env.DB, user, currentRows), withLinks(env.DB, user, pastRows.map(asRevision))]);
-  await countUsage(env.DB, [
-    { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },
-    ...currentRows.map((row) => ({ type: 'memory' as const, id: row.id, event: 'retrieved' as const })),
-  ]);
-  return result([
-    ...views,
-    ...pastViews.map((view, i) => ({ ...view, version: pastRows[i].revision, current_version: pastRows[i].version, historical: true })),
-  ]);
-}
+export { recallMemories, recallTerms, type RecallOptions } from './brain/recall.ts';
 
 const SECTION_TEXT = 200;
 const FIELD_LIMITS: Record<string, number> = { title: 200, body: 8000, applies_to: 500, source_section: SECTION_TEXT };
@@ -1099,7 +903,7 @@ export function closeRevisions(db: D1Database, ids: number[], status: string) {
     .run();
 }
 
-async function manageable(db: D1Database, user: AuthUser, id: number): Promise<MemoryRecord> {
+export async function manageable(db: D1Database, user: AuthUser, id: number): Promise<MemoryRecord> {
   if (user.connector) throw forbidden('AI 連携からはメモリの承認・編集・削除はできません。Tasklog で行ってください。');
   const row = await visibleRecord(db, user, id);
   if (!(await canManage(db, user, row))) throw forbidden('このメモリを変更する権限がありません');

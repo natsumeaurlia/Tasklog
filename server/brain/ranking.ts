@@ -1,0 +1,157 @@
+// Weighted reciprocal rank fusion, floor-bounded recency, query intent, lookup tokens and MMR follow
+// rahilp/second-brain-cloudflare (src/recall/rrf.ts, src/recall/math.ts, src/recall/query-profile.ts,
+// src/recall/model-reranker.ts). Copyright (c) 2026 Rahil Pirani, MIT License.
+import { cjkBigrams, normalizeJapanese, segmentNormalizedRuns } from '../jp-search.ts';
+import type { MemoryKind } from '../types.ts';
+
+export interface Arm {
+  name: string;
+  weight: number;
+  /** Best first. An item weight scales the arm weight for that item. */
+  ids: readonly (number | { id: number; weight: number })[];
+}
+
+export interface Fused {
+  id: number;
+  score: number;
+  legs: string[];
+}
+
+export function weightedRrfFuse(arms: readonly Arm[], k = 20): Fused[] {
+  const fused = new Map<number, Fused>();
+  for (const arm of arms) {
+    const seen = new Set<number>();
+    for (const item of arm.ids) {
+      const { id, weight } = typeof item === 'number' ? { id: item, weight: 1 } : item;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const entry = fused.get(id) ?? { id, score: 0, legs: [] };
+      entry.score += (arm.weight * weight) / (k + seen.size);
+      entry.legs.push(arm.name);
+      fused.set(id, entry);
+    }
+  }
+  return [...fused.values()].sort((a, b) => b.score - a.score || a.id - b.id);
+}
+
+/**
+ * A token naming one thing exactly, which full text already answers: `#` or `_`, a digit beside a letter (v1.2), a
+ * hyphen-joined id or date with a numeric part (TASKLOG-38, 2026-12-19), or a dotted file name or version (config.yaml).
+ */
+export function lookupShaped(token: string): boolean {
+  const t = token.replace(/[.,;:!?)\]"']+$/u, '');
+  if (/[#_]/.test(t) || /\p{L}\d|\d\p{L}/u.test(t)) return true;
+  const parts = t.split('-').filter(Boolean);
+  const numeric = parts.filter((x) => /^\d+(\.\d+)*$/.test(x)).length;
+  if (parts.length > 1 && (numeric === parts.length || (numeric > 0 && parts.some((x) => /\p{L}/u.test(x))))) return true;
+  const innerDots = (t.match(/[\p{L}\p{N}]\.(?=[\p{L}\p{N}])/gu) ?? []).length;
+  return innerDots >= 2 || (innerDots === 1 && /\p{L}{3,}\.[\p{L}\p{N}]|[\p{L}\p{N}]\.\p{L}{3,}/u.test(t));
+}
+
+/** The Latin, digit and symbol tokens of a question that look like identifiers. */
+export const lookupTokens = (query: string) =>
+  [...new Set((query.match(/[A-Za-z0-9#_][A-Za-z0-9#_.\-/:]*/g) ?? []).map((t) => t.replace(/[.,:/-]+$/, '')))].filter(lookupShaped);
+
+export type QueryIntent = 'current' | 'chronology' | 'causal' | 'direct';
+
+const INTENTS: [QueryIntent, RegExp][] = [
+  ['causal', /なぜ|どうして|理由|原因|決めた|決まった|\b(?:why|reasons?|because|decided?|chose|choice|switched)\b/i],
+  ['chronology', /経緯|変更前|以前は|いつから|履歴|推移|\b(?:history|before|after|evolution|became|changed?)\b/i],
+  ['current', /最新|最近|現行|現在|今の|今も|\b(?:current|now|still|latest)\b/i],
+];
+
+export const classifyQueryIntent = (query: string): QueryIntent => INTENTS.find(([, pattern]) => pattern.test(query))?.[0] ?? 'direct';
+
+const DAY_MS = 86_400_000;
+const DECAY: Record<MemoryKind, [floor: number, halfLifeDays: number]> = {
+  rule: [1, Infinity],
+  denial: [1, Infinity],
+  decision: [0.9, 365],
+  exception: [0.9, 365],
+  observation: [0.8, 90],
+  handoff: [0.7, 30],
+};
+
+/** Age lowers a score toward the floor of its kind, never below it, so a strong old match still outranks a weak new one. */
+export function floorBoundedTimeDecay(kind: MemoryKind, updatedAt: string, nowMs: number, isStale: boolean, intent: QueryIntent): number {
+  const [floor, halfLife] = DECAY[kind];
+  const ageDays = (nowMs - Date.parse(updatedAt.replace(' ', 'T') + 'Z')) / DAY_MS;
+  const recency = Number.isFinite(ageDays) && halfLife !== Infinity ? floor + (1 - floor) * 0.5 ** (Math.max(0, ageDays) / halfLife) : 1;
+  return recency * (isStale ? (intent === 'current' ? 0.85 : 0.9) : 1);
+}
+
+const HIRAGANA = /[\u3041-\u309f]+/g;
+const STOP_WORDS = new Set(
+  'a an and are as at be been by can could did do does for from had has have how i if in into is it its me my no not of on or our should so than that the their them then there these they this to was we were what when where which who whom why will with would you your'.split(
+    ' '
+  )
+);
+const stem = (word: string) => (word.length > 4 ? word.replace(/(?:ies|es|ed|ing|s)$/, '') : word);
+
+/** Kanji and katakana bigrams and Latin word stems of a text, leaving out hiragana grammar and English stop words. */
+export function contentUnits(text: string): string[] {
+  const units = new Set<string>();
+  for (const run of segmentNormalizedRuns(normalizeJapanese(text.replace(HIRAGANA, ' ')))) {
+    if (run.text.length < 2) continue;
+    if (run.kind === 'cjk') for (const bigram of cjkBigrams(run.text)) units.add(bigram);
+    else if (!STOP_WORDS.has(run.text)) units.add(stem(run.text));
+  }
+  return [...units];
+}
+
+/** The share of `units` a text contains after normalization. */
+export function coverage(units: readonly string[], text: string): number {
+  if (!units.length) return 0;
+  const target = normalizeJapanese(text);
+  return units.filter((u) => target.includes(u)).length / units.length;
+}
+
+/** FTS5 phrases of the kanji, katakana and Latin runs of a question, any of which may match. */
+export function phraseQuery(text: string): string | null {
+  const phrases = new Set<string>();
+  for (const run of segmentNormalizedRuns(normalizeJapanese(text.replace(HIRAGANA, ' ')))) {
+    if (run.text.length < 2 || STOP_WORDS.has(run.text)) continue;
+    phrases.add(
+      run.kind === 'cjk' ? `"${cjkBigrams(run.text).join(' ')}"` : run.text.length > 3 ? `"${stem(run.text)}"*` : `"${run.text}"`
+    );
+  }
+  return phrases.size ? [...phrases].slice(0, 8).join(' OR ') : null;
+}
+
+export interface MmrCandidate {
+  id: number;
+  score: number;
+  units: ReadonlySet<string>;
+  fingerprint: string;
+}
+
+function similarity(a: MmrCandidate, b: MmrCandidate) {
+  let both = 0;
+  for (const unit of a.units) if (b.units.has(unit)) both++;
+  const any = a.units.size + b.units.size - both;
+  return Math.max(any ? both / any : 0, a.fingerprint && a.fingerprint === b.fingerprint ? 0.5 : 0);
+}
+
+/** Picks up to `limit` diverse candidates by relevance, then appends every pinned one, which is never dropped. */
+export function mmrSelect<T extends MmrCandidate>(
+  candidates: readonly T[],
+  lambda = 0.7,
+  limit = 5,
+  pinnedIds: ReadonlySet<number> = new Set()
+): T[] {
+  const pinned = candidates.filter((c) => pinnedIds.has(c.id));
+  const pool = candidates.filter((c) => !pinnedIds.has(c.id)).sort((a, b) => b.score - a.score);
+  const top = pool[0]?.score || 1;
+  const chosen: T[] = [];
+  while (chosen.length < limit && pool.length) {
+    let best = 0;
+    let bestValue = -Infinity;
+    pool.forEach((c, i) => {
+      const redundancy = Math.max(0, ...[...chosen, ...pinned].map((s) => similarity(c, s)));
+      const value = lambda * (c.score / top) - (1 - lambda) * redundancy;
+      if (value > bestValue) [best, bestValue] = [i, value];
+    });
+    chosen.push(pool.splice(best, 1)[0]);
+  }
+  return [...chosen, ...pinned];
+}

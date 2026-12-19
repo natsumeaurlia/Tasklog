@@ -18,7 +18,9 @@ export interface SearchChunk {
 /** A deterministic stand-in for a 768-dimension embedding: texts sharing characters point the same way. */
 export function fakeEmbedding(text: string): number[] {
   const values = Array.from({ length: 768 }, () => 0);
-  for (const ch of text.replace(/^(?:task: search result \| query: |title: none \| text: )/, ''))
+  for (const ch of text
+    .replace(/^task: search result \| query: /, '')
+    .replace(/^title: (.*?) \| text: /, (_, title: string) => (title === 'none' ? '' : `${title}\n`)))
     values[(ch.codePointAt(0) ?? 0) % 768] += 1;
   const norm = Math.hypot(...values) || 1;
   return values.map((v) => v / norm);
