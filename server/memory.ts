@@ -1160,6 +1160,31 @@ function markdown(m: SharedMemoryRow, projectKey: string | null) {
 
 export const isDigest = (m: Pick<SharedMemoryRow, 'source_fingerprint'>) => m.source_fingerprint.startsWith('digest:');
 
+/**
+ * A member back from suspension gets back the copies outside D1 that suspension removed: the scheduled worker rebuilds
+ * the Vectorize and Agent Memory copies, and with R2 sync on their memories wait as `pending` for the next sync.
+ */
+export async function resumeCopies(env: MemoryEnv, userId: number) {
+  const [brain, settings] = await Promise.all([brainSettings(env.DB), memorySettings(env.DB)]);
+  const own = `status = 'approved' AND privacy_state <> 'held' AND ((scope_type = 'personal' AND owner_user_id = ?1)
+    OR (scope_type = 'bot' AND connector_grant_id IN (SELECT id FROM mcp_grants WHERE user_id = ?1)))`;
+  const work: D1PreparedStatement[] = [];
+  if (brain.consentAt && (brain.vector || brain.agentMemory))
+    work.push(
+      env.DB.prepare(
+        `INSERT INTO brain_queue (task, target_type, target_id) SELECT 'sync', 'memory', id FROM shared_memories WHERE ${own}
+         ON CONFLICT (task, target_type, target_id) DO UPDATE SET run_after = datetime('now'), generation = generation + 1, state = 'pending', attempts = 0`
+      ).bind(userId)
+    );
+  if (env.STORAGE && settings.memory_r2_sync_enabled)
+    work.push(
+      env.DB.prepare(`UPDATE shared_memories SET sync_state = 'pending', sync_error = '' WHERE ${own} AND sync_state = 'local_only'`).bind(
+        userId
+      )
+    );
+  if (work.length) await env.DB.batch(work);
+}
+
 /** Asks the scheduled worker to bring the Vectorize and Agent Memory copies of a memory in line with D1. */
 export function queueCopySync(db: D1Database, id: number) {
   return db

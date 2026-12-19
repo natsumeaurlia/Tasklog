@@ -52,6 +52,15 @@ export function lookupShaped(token: string): boolean {
 export const lookupTokens = (query: string) =>
   [...new Set((query.match(/[A-Za-z0-9#_][A-Za-z0-9#_.\-/:]*/g) ?? []).map((t) => t.replace(/[.,:/-]+$/, '')))].filter(lookupShaped);
 
+const PARTICLES = /について|とは|って|では|には|から|まで|です|か|の|は|が|を|に|で|と|へ|も|や/gu;
+
+/** Whether a question names only identifiers: "TASKLOG-38 は？" does, while "TASKLOG-38の対応方針は？" also asks about something. */
+export function onlyIdentifiers(query: string) {
+  const ids = lookupTokens(query);
+  const rest = ids.reduce((text, id) => text.split(id).join(' '), query);
+  return ids.length > 0 && !rest.replace(/[\p{P}\p{S}\s]/gu, '').replace(PARTICLES, '');
+}
+
 export type QueryIntent = 'current' | 'chronology' | 'causal' | 'direct';
 
 const INTENTS: [QueryIntent, RegExp][] = [

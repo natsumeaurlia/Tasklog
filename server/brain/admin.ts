@@ -6,7 +6,7 @@ import type { AuthUser, RequestBody } from '../types.ts';
 import { pendingEdges } from './consolidation.ts';
 import { pruneEntities } from './entities.ts';
 import { queueBackfill } from './ingest.ts';
-import { queueStatus, runBrainQueue } from './queue.ts';
+import { deleteTargets, MAX_DELETE_ATTEMPTS, queueStatus, runBrainQueue } from './queue.ts';
 import { VALID_EDGE } from './recall.ts';
 import { brainSettings, budgetToday, externalBlock, forgetPrivacyTerms, RERANK_MODES, type External, type RerankMode } from './settings.ts';
 
@@ -39,10 +39,11 @@ const rate = (n: number, of: number) => (of ? Math.round((n / of) * 1000) / 1000
 /**
  * How retrieval has gone over the last 7 days, from counters alone: searches answered from D1 because an outside
  * service failed or was held back, with no answer, or failed; memories used per memory shown; approved memories with an
- * outdated original or a contradiction; and how long the oldest background job has waited. A rate is null with nothing
- * to divide by.
+ * outdated original or a contradiction; how long the oldest job that could run now has waited; and deletes that used up
+ * their attempts. A rate is null with nothing to divide by.
  */
-async function health(db: D1Database) {
+async function health(env: MemoryEnv) {
+  const db = env.DB;
   const [[searches], [usage], [memories], [queue]] = await Promise.all([
     orm(db).all<{ total: number; fallback: number; empty: number; error: number }>(sql`SELECT COALESCE(SUM(search_total), 0) AS total,
       COALESCE(SUM(search_fallback), 0) AS fallback, COALESCE(SUM(search_empty), 0) AS empty, COALESCE(SUM(search_error), 0) AS error
@@ -67,8 +68,12 @@ async function health(db: D1Database) {
             LEFT JOIN documents d ON bs.source_type = 'document' AND d.id = bs.source_id
             WHERE bs.memory_id = sm.id
               AND bs.source_version <> COALESCE(i.updated_at, c.updated_at, CAST(w.version AS TEXT), d.updated_at, bs.source_version)))) AS stale`),
-    orm(db).all<{ lag: number }>(sql`SELECT COALESCE(CAST((julianday('now') - julianday(MIN(created_at))) * 86400 AS INTEGER), 0) AS lag
-      FROM (SELECT created_at FROM brain_queue WHERE state <> 'failed' UNION ALL SELECT created_at FROM brain_external_deletes)`),
+    orm(db).all<{ lag: number; exhausted: number }>(sql`SELECT
+      COALESCE(CAST((julianday('now') - julianday(MIN(created_at))) * 86400 AS INTEGER), 0) AS lag,
+      (SELECT COUNT(*) FROM brain_external_deletes WHERE attempts >= ${MAX_DELETE_ATTEMPTS}) AS exhausted
+      FROM (SELECT created_at FROM brain_queue WHERE (state = 'pending' AND run_after <= datetime('now')) OR state = 'running'
+        UNION ALL SELECT created_at FROM brain_external_deletes WHERE attempts < ${MAX_DELETE_ATTEMPTS} AND run_after <= datetime('now')
+          AND target IN (SELECT value FROM json_each(${JSON.stringify(deleteTargets(env))})))`),
   ]);
   return {
     fallback_rate: rate(searches.fallback, searches.total),
@@ -78,6 +83,7 @@ async function health(db: D1Database) {
     staleness_rate: rate(memories.stale, memories.approved),
     conflict_rate: rate(memories.conflicted, memories.approved),
     write_queue_lag_seconds: Math.max(0, queue.lag),
+    exhausted_external_deletes: queue.exhausted,
   };
 }
 
@@ -109,7 +115,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
       )
       .all<{ leg: string; found: number; kept: number }>(),
     pendingEdges(db, user),
-    health(db),
+    health(env),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
   return {

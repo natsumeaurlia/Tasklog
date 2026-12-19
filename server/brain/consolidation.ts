@@ -113,7 +113,8 @@ const proposeEdge = (db: D1Database, from: Note, to: Note, relation: Relation, q
        ON CONFLICT (memory_id, target_id, relation) DO UPDATE SET memory_version = excluded.memory_version,
          target_version = excluded.target_version, quote_a = excluded.quote_a, quote_b = excluded.quote_b, state = 'proposed',
          decided_by = NULL, created_at = datetime('now')
-       WHERE brain_edges.memory_version <> excluded.memory_version OR brain_edges.target_version <> excluded.target_version`
+       WHERE brain_edges.state = 'proposed'
+         AND (brain_edges.memory_version <> excluded.memory_version OR brain_edges.target_version <> excluded.target_version)`
     )
     .bind(relation, quotes[0], quotes[1], to.id, to.version, from.id, from.version)
     .run();
@@ -351,14 +352,20 @@ export async function decideEdge(env: MemoryEnv, user: AuthUser, id: number, bod
   if (!edge) throw new MemoryError('関係の提案が見つかりません', 404, 'NOT_FOUND');
   await manageable(env.DB, user, edge.memory_id);
   await manageable(env.DB, user, edge.target_id);
-  const decided = await env.DB.prepare(
-    `UPDATE brain_edges SET state = ?, decided_by = ? WHERE id = ? AND state = 'proposed'
-       AND memory_version = (SELECT version FROM shared_memories WHERE id = memory_id AND status = 'approved')
-       AND target_version = (SELECT version FROM shared_memories WHERE id = target_id AND status = 'approved')
-     RETURNING id, relation, state, memory_id, target_id, memory_version, target_version`
-  )
-    .bind(action === 'accept' ? 'accepted' : 'rejected', user.id, id)
-    .first();
+  // An accepted contradiction becomes a memory link, which later versions of either memory keep.
+  const [result] = await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE brain_edges SET state = ?, decided_by = ? WHERE id = ? AND state = 'proposed'
+         AND memory_version = (SELECT version FROM shared_memories WHERE id = memory_id AND status = 'approved')
+         AND target_version = (SELECT version FROM shared_memories WHERE id = target_id AND status = 'approved')
+       RETURNING id, relation, state, memory_id, target_id, memory_version, target_version`
+    ).bind(action === 'accept' ? 'accepted' : 'rejected', user.id, id),
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation)
+       SELECT memory_id, 'memory', target_id, 'contradicts' FROM brain_edges WHERE id = ? AND state = 'accepted' AND relation = 'contradicts'`
+    ).bind(id),
+  ]);
+  const decided = result.results[0];
   if (!decided) throw new MemoryError('この提案はすでに決まったか、記録が更新されて使えなくなりました', 409, 'CONFLICT');
   return { edge: decided };
 }

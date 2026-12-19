@@ -41,6 +41,9 @@ const KIND_LABELS: Record<string, string> = {
   denial: '否定・訂正',
 };
 
+/** Text outside the memory fences, from issues, Wiki pages or the conversation, can neither open nor close one. */
+const unfenced = (text: string) => text.replace(/<(?=\s*\/?\s*memor)/gi, '&lt;');
+
 /** One memory as untrusted reference data: no text inside can close the fence or open another. */
 function memoryBlock(m: MemoryView) {
   const source = [
@@ -211,14 +214,14 @@ export const POST = defineHandler(async (c) => {
         : ''),
     [
       `今日の日付: ${today}`,
-      `対象: ${project ? project.name : '全プロジェクト'}`,
-      `課題データ（未完了を優先して最大${MAX_ISSUES}件）:\n${issueLines || '（なし）'}`,
-      `Wiki（更新の新しい順に最大${MAX_WIKIS}ページ、各ページの冒頭のみ）:\n${wikiLines || '（なし）'}`,
+      unfenced(`対象: ${project ? project.name : '全プロジェクト'}`),
+      unfenced(`課題データ（未完了を優先して最大${MAX_ISSUES}件）:\n${issueLines || '（なし）'}`),
+      unfenced(`Wiki（更新の新しい順に最大${MAX_WIKIS}ページ、各ページの冒頭のみ）:\n${wikiLines || '（なし）'}`),
       memories.length
         ? `[共有メモリ（承認済み・現行版）]${recalled?.insufficient_evidence ? '（出典のある記録はありません。根拠不足として扱ってください）' : ''}\n${memories.map(memoryBlock).join('\n')}`
         : '',
-      history.length > 0 ? `これまでの会話:\n${history.join('\n')}` : '',
-      `ユーザーからの質問:\n${message}`,
+      history.length > 0 ? unfenced(`これまでの会話:\n${history.join('\n')}`) : '',
+      unfenced(`ユーザーからの質問:\n${message}`),
     ]
       .filter(Boolean)
       .join('\n\n'),

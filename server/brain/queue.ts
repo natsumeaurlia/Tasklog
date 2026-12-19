@@ -9,7 +9,7 @@ import { deleteVectors, embed, forgetAgentMemorySession, ProviderUnavailable, re
 import { brainSettings, externalBlock, type BrainSettings } from './settings.ts';
 
 const MAX_ATTEMPTS = 3;
-const MAX_DELETE_ATTEMPTS = 10;
+export const MAX_DELETE_ATTEMPTS = 10;
 
 interface Job {
   id: number;
@@ -168,6 +168,14 @@ async function runJob(env: MemoryEnv, s: BrainSettings, job: Job, remainingMs: (
   if (flagged) console.warn(`Brain held ${flagged} section(s) that read like instructions to an AI`);
 }
 
+/** The services outside D1 this deployment can delete copies from. */
+export function deleteTargets(env: MemoryEnv) {
+  const targets: ('vector' | 'agent_memory')[] = [];
+  if (env.VECTORIZE) targets.push('vector');
+  if (env.AGENT_MEMORY) targets.push('agent_memory');
+  return targets;
+}
+
 /** Deletes copies outside D1 that D1 no longer names. Only bound targets are fetched before LIMIT so unbound rows never starve bound ones. */
 async function runDeletes(env: MemoryEnv, limit: number, remainingMs: () => number) {
   if (remainingMs() <= 500) return 0;
@@ -205,9 +213,7 @@ async function runDeletes(env: MemoryEnv, limit: number, remainingMs: () => numb
     }
   }
 
-  const targets: ('vector' | 'agent_memory')[] = [];
-  if (env.VECTORIZE) targets.push('vector');
-  if (env.AGENT_MEMORY) targets.push('agent_memory');
+  const targets = deleteTargets(env);
   if (!targets.length || remainingMs() <= 500) return deleted;
 
   const due = (

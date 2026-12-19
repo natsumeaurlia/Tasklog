@@ -139,10 +139,11 @@ describe('TEMPR ranking parts', () => {
       picked.map((p) => p.id),
       [1, 3, 4]
     );
-    const sameSource = mmrSelect([c(1, 1, ['a']), c(2, 0.9, ['b'], 'wiki:1:x'), c(3, 0.8, ['c'], 'wiki:1:x')], 0.5, 3);
+    // The second memory of the same section scores higher, yet the one from elsewhere takes the last slot.
+    const sameSource = mmrSelect([c(1, 1, ['a'], 'wiki:1:x'), c(2, 0.95, ['b'], 'wiki:1:x'), c(3, 0.8, ['c'])], 0.5, 2);
     assert.deepEqual(
       sameSource.map((p) => p.id),
-      [1, 2, 3]
+      [1, 3]
     );
   });
 
@@ -357,6 +358,59 @@ describe('TEMPR recall', () => {
   });
 });
 
+describe('TEMPR companions and order', () => {
+  it('still brings the denial of an original that more than 80 memories cite', async () => {
+    const s = await memorySpace();
+    const issue = { source_issue: 'TASK-1' };
+    // The oldest of the original's memories, which an unordered read of the newest 80 would leave out.
+    const denial = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'denial', title: '運用の訂正', body: 'その手順は廃止した', ...issue })
+    );
+    const rule = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'rule', title: '請求書の締め', body: '請求書は月末に締める', ...issue })
+    );
+    for (let i = 1; i <= 85; i++)
+      await s.remember('sato', approved('TASK', { kind: 'handoff', title: `作業メモ ${i}`, body: `${i} 件目の作業を渡した`, ...issue }));
+    const result = await s.recall('sato', { q: '請求書の締め' });
+    assert.deepEqual(ids(result).slice(0, 2), [denial.id, rule.id]);
+    assert.deepEqual(result.memories[1].denied_by, [denial.id]);
+  });
+
+  it('ranks by relevance, leading only with confirmed or disputing denials, and puts an exception after its rule', async () => {
+    const s = await memorySpace();
+    const shelf = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'observation', title: '棚の整理', body: '棚の上の請求書の控えは箱に移した' })
+    );
+    const close = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'observation', title: '締め日', body: '請求書の締め日は毎月25日', authority: 'system_observed' })
+    );
+    const guess = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'denial', title: '控えの訂正候補', body: '請求書の控えは捨てないかもしれない', authority: 'candidate' })
+    );
+    const order = ids(await s.recall('sato', { q: '請求書の締め日はいつ？' }));
+    assert.deepEqual([order[0], new Set(order.slice(1))], [close.id, new Set([shelf.id, guess.id])]);
+
+    const source = { source_issue: 'TASK-2' };
+    const rule = await s.remember('sato', approved('TASK', { kind: 'rule', title: '週報の提出', body: '週報は金曜に提出する', ...source }));
+    const where = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'observation', title: '週報の提出先', body: '週報の提出先は共有チャンネル' })
+    );
+    const holiday = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'exception', title: '祝日の扱い', body: '祝日がある週は翌営業日でよい', ...source })
+    );
+    const weekly = ids(await s.recall('sato', { q: '週報の提出' }));
+    assert.equal(weekly.indexOf(holiday.id), weekly.indexOf(rule.id) + 1);
+    assert.ok(weekly.includes(where.id));
+  });
+});
+
 describe('Project context', () => {
   it('gives a connection the context of its shared project without Skills or internal rows, and a person both', async () => {
     const s = await memorySpace();
@@ -400,6 +454,53 @@ describe('Project context', () => {
     assert.ok(short.used_tokens <= 200);
     assert.equal((await s.call('suzuki', 'GET', '/api/brain/context?project=WEB')).status, 404);
     assert.equal(s.ai.calls.length, 0);
+  });
+
+  it('fills the opening with rules the other kinds leave room for, lists the rest by title, and keeps room for Skills', async () => {
+    const s = await memorySpace();
+    const rules = [];
+    for (let i = 1; i <= 12; i++)
+      rules.push(
+        await s.remember(
+          'sato',
+          approved('TASK', {
+            kind: 'rule',
+            title: `ルール${i}`,
+            body: `${i} 番目の作業ルールとして、担当者は作業前に手順書を読み、終わったら記録を残す`,
+          })
+        )
+      );
+    const draft = await s.ok('sato', 'POST', '/api/brain/reflect', { project: 'TASK' }, 201);
+    await s.ok('tanaka', 'PATCH', `/api/brain/skills/${draft.skill.id}`, { action: 'approve', version: 1 });
+    const all = await s.ok('sato', 'GET', '/api/brain/context?project=TASK');
+    assert.deepEqual(
+      all.memory_ids,
+      rules.map((r) => r.id)
+    );
+    assert.deepEqual([all.truncated, all.skill_ids], [false, [draft.skill.id]]);
+    assert.deepEqual(
+      s.rows("SELECT target_id, count FROM brain_usage WHERE event = 'retrieved' ORDER BY target_id"),
+      rules.map((r) => ({ target_id: r.id, count: 1 }))
+    );
+
+    const long = 'とても長い手順の説明。'.repeat(40);
+    for (let i = 1; i <= 10; i++) await s.remember('sato', approved('TASK', { kind: 'decision', title: `長い決定${i}`, body: long }));
+    for (let i = 1; i <= 20; i++)
+      await s.remember(
+        'sato',
+        approved('TASK', { kind: 'handoff', title: `作業ルールの引き継ぎ${i}`, body: `作業ルールの手順書を ${i} 回目に渡した` })
+      );
+    const crowded = await s.ok('sato', 'GET', '/api/brain/context?project=TASK&topic=作業ルール');
+    assert.ok(crowded.used_tokens <= 1500);
+    assert.match(crowded.text, /\] 長い決定1: [^\n]{300}\.\.\.\n/);
+    assert.match(
+      crowded.text,
+      /## 入りきらなかったルール・否定・決定（ID と題名のみ）\n- \[M\d+ ルール\] ルール\d+\n(?:- [^\n]+\n)*- \[M\d+ 判断\] 長い決定10\n/
+    );
+    assert.deepEqual(crowded.skill_ids, [draft.skill.id]);
+    const plain = await s.ok('sato', 'GET', '/api/brain/context?project=TASK');
+    const opening = (text: string) => text.slice(0, text.indexOf('\n## 入りきらなかった'));
+    assert.equal(opening(crowded.text), opening(plain.text));
   });
 });
 
@@ -464,6 +565,19 @@ describe('Relations and nightly digests', () => {
     const result = await s.recall('sato', { q: '確認なしでいい？' });
     assert.deepEqual(ids(result), [denial.id, decision.id]);
     assert.deepEqual(result.memories[1].denied_by, [denial.id]);
+    assert.deepEqual(s.rows("SELECT memory_id, target_id FROM shared_memory_links WHERE relation = 'contradicts'"), [
+      { memory_id: denial.id, target_id: decision.id },
+    ]);
+
+    await s.ok('sato', 'PATCH', `/api/memories/${decision.id}`, { body: '確認なしで自動送信してよい。' });
+    await drain(s);
+    const edited = await s.recall('sato', { q: '確認なしでいい？' });
+    assert.deepEqual(ids(edited), [denial.id, decision.id]);
+    assert.deepEqual(edited.memories[1].denied_by, [denial.id]);
+    assert.deepEqual(
+      s.rows('SELECT state, decided_by FROM brain_edges').map((e) => [e.state, e.decided_by]),
+      [['accepted', s.userId('sato')]]
+    );
   });
 
   it('drafts a digest of old observations once a night, keeps the originals, and hides it with any of its sources', async () => {

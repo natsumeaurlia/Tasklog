@@ -37,9 +37,9 @@ import {
   coverage,
   floorBoundedTimeDecay,
   kindsNamed,
-  lookupShaped,
   lookupTokens,
   mmrSelect,
+  onlyIdentifiers,
   phraseQuery,
   weightedRrfFuse,
   withoutKindWords,
@@ -244,25 +244,28 @@ interface Neighbor {
   dir: 'in' | 'out' | 'source' | 'entity';
 }
 
-/** Entities so common that sharing one says nothing: mentioned by more than a fifth of approved memories. */
-const COMMON = sql`common AS (SELECT entity_id FROM brain_entity_mentions GROUP BY entity_id
-  HAVING COUNT(*) > MAX(3, (SELECT COUNT(*) FROM shared_memories WHERE status = 'approved') / 5))`;
+/** Entities so common that sharing one says nothing: mentioned by more than a fifth of the memories the caller may read. */
+const common = (
+  scoped: SQL
+) => sql`common AS (SELECT m.entity_id FROM brain_entity_mentions m JOIN shared_memories sm ON sm.id = m.memory_id
+  WHERE ${scoped} GROUP BY m.entity_id HAVING COUNT(*) > MAX(3, (SELECT COUNT(*) FROM shared_memories sm WHERE ${scoped}) / 5))`;
 export const VALID_EDGE = sql`e.state = 'accepted' AND e.memory_version = (SELECT version FROM shared_memories WHERE id = e.memory_id)
   AND e.target_version = (SELECT version FROM shared_memories WHERE id = e.target_id)`;
 
 /**
  * One hop from the seeds in one D1 batch: memory links both ways, accepted relations of the current versions, shared
  * originals and shared entities, plus memories of entities the question names (seed 0). Each neighbor is read
- * through the caller's audience so a hidden one takes no slot.
+ * through the caller's audience so a hidden one takes no slot, and denials, exceptions and contradictions come first
+ * so a crowded original never pushes them out.
  */
-async function neighbors(env: MemoryEnv, scoped: SQL, seeds: number[], question: string): Promise<Neighbor[]> {
+async function neighbors(env: MemoryEnv, user: AuthUser, scoped: SQL, seeds: number[], question: string): Promise<Neighbor[]> {
   const s = JSON.stringify(seeds);
   const inSeeds = (column: string) => sql`${col(column)} IN (SELECT value FROM json_each(${s}))`;
   const read = (inner: SQL, prefix = sql``) =>
     statement(
       env.DB,
       sql`${prefix} SELECT sm.id, x.seed, sm.kind, x.relation, x.dir FROM (${inner}) x JOIN shared_memories sm ON sm.id = x.id
-        WHERE ${scoped} LIMIT 80`
+        WHERE ${scoped} ORDER BY (sm.kind IN ('denial', 'exception') OR x.relation = 'contradicts') DESC, x.seed, sm.id LIMIT 80`
     );
   const batch = await env.DB.batch([
     read(sql`SELECT l.target_id AS id, l.memory_id AS seed, l.relation, 'out' AS dir FROM shared_memory_links l
@@ -271,7 +274,8 @@ async function neighbors(env: MemoryEnv, scoped: SQL, seeds: number[], question:
     read(sql`SELECT e.target_id AS id, e.memory_id AS seed, e.relation, 'out' AS dir FROM brain_edges e WHERE ${VALID_EDGE} AND ${inSeeds('e.memory_id')}
       UNION ALL SELECT e.memory_id, e.target_id, e.relation, 'in' FROM brain_edges e WHERE ${VALID_EDGE} AND ${inSeeds('e.target_id')}`),
     read(sql`SELECT o.id, s.id AS seed, '' AS relation, 'source' AS dir FROM shared_memories s JOIN shared_memories o ON o.id <> s.id
-        AND (o.source_wiki_id = s.source_wiki_id OR o.source_issue_id = s.source_issue_id) WHERE ${inSeeds('s.id')}
+        AND (o.source_wiki_id = s.source_wiki_id OR o.source_issue_id = s.source_issue_id OR o.source_document_id = s.source_document_id)
+        WHERE ${inSeeds('s.id')}
       UNION ALL SELECT b2.memory_id, b1.memory_id, '', 'source' FROM brain_sources b1 JOIN brain_sources b2
         ON b2.source_type = b1.source_type AND b2.source_id = b1.source_id AND b2.memory_id <> b1.memory_id WHERE ${inSeeds('b1.memory_id')}`),
     read(
@@ -279,8 +283,9 @@ async function neighbors(env: MemoryEnv, scoped: SQL, seeds: number[], question:
         JOIN brain_entity_mentions m2 ON m2.entity_id = m1.entity_id AND m2.memory_id <> m1.memory_id
         WHERE ${inSeeds('m1.memory_id')} AND m1.entity_id NOT IN (SELECT entity_id FROM common)
       UNION ALL SELECT m.memory_id, 0, '', 'entity' FROM brain_entity_aliases a JOIN brain_entity_mentions m ON m.entity_id = a.entity_id
+        JOIN brain_entities e ON e.id = a.entity_id AND (e.project_id IS NULL OR ${visibleProjectsWhere(user, col('e.project_id'))})
         WHERE length(a.norm) >= 2 AND instr(${normalizeJapanese(question)}, a.norm) > 0 AND a.entity_id NOT IN (SELECT entity_id FROM common)`,
-      sql`WITH ${COMMON}`
+      sql`WITH ${common(scoped)}`
     ),
   ]);
   return batch.flatMap((r) => r.results as Neighbor[]);
@@ -311,11 +316,23 @@ const strongly = (c: Candidate, units: string[], vector: number) =>
  * external call, and one final read checks access, approval, validity and the current index key again, so a hit for a
  * revoked, edited or no longer shared memory is dropped even while a search index still holds it.
  */
+/** Bookkeeping once an answer is settled: a failure is logged by name and never fails the search. */
+const quietly = (what: string, work: Promise<unknown> | undefined) =>
+  work?.catch((err: unknown) => console.error(`Tasklog Brain ${what} failed:`, err instanceof Error ? err.name : 'error'));
+
 export async function recallMemories(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   denyLink(user);
   try {
     const answer = await recall(env, user, options);
-    await countSearch(env.DB, { empty: !answer.memories.length, fallback: Object.values(answer.degraded).some(Boolean) });
+    await Promise.all([
+      countSearch(env.DB, { empty: !answer.memories.length, fallback: Object.values(answer.degraded).some(Boolean) }),
+      countUsage(env.DB, [
+        { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },
+        ...answer.memories
+          .filter((m) => !('historical' in m))
+          .map((m) => ({ type: 'memory' as const, id: m.id, event: 'retrieved' as const })),
+      ]),
+    ]);
     return answer;
   } catch (err) {
     if (!(err instanceof MemoryError)) await countSearch(env.DB, { error: true });
@@ -401,7 +418,6 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   const units = contentUnits(plain);
   const words = contentWords(plain);
   const kinds = kindsNamed(time.cleanedQuery);
-  const identifiers = time.cleanedQuery.split(/\s+/).filter(Boolean);
   const phrase = phraseQuery(query);
   const lookups = [...new Set([...(query.length > 1 ? [query] : []), ...lookupTokens(query)].map((t) => t.toLowerCase()))];
   const lanes: [Leg, SQL | null][] = [
@@ -436,7 +452,7 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
     strategy = 'time';
     lexical = await lexicalHits();
     [aiSearch, agentMemory, vector] = skipped;
-  } else if (identifiers.length && identifiers.every(lookupShaped)) {
+  } else if (onlyIdentifiers(time.cleanedQuery)) {
     lexical = await lexicalHits();
     if (lexical[used.findIndex(([leg]) => leg === 'lookup')].results.length) strategy = 'identifier';
     [aiSearch, agentMemory, vector] = strategy === 'identifier' ? skipped : await externals();
@@ -473,7 +489,7 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
     dense,
     first.filter((f) => f.legs.some((l) => FAMILY[l as Leg] === 'lexical')).map((f) => f.id)
   );
-  const hops = await neighbors(env, scoped, seeds, query);
+  const hops = await neighbors(env, user, scoped, seeds, query);
   const seedRank = new Map(seeds.map((id, i) => [id, i + 1]));
   arms.push({
     name: 'graph',
@@ -548,13 +564,23 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
       .slice(0, limit - 1)
   );
   for (const c of kept) if (pinned.has(c.id)) c.legs = [...c.legs, 'companion'];
-  const chosen = mmrSelect(kept, 0.7, limit - pinned.size, pinned).sort(
+  // A denial a person confirmed, or one brought in to dispute an answer, leads; the rest follow the score, and an
+  // exception follows the memory it qualifies.
+  const leads = (c: Candidate) => c.row.kind === 'denial' && (c.row.authority === 'user_confirmed' || pinned.has(c.id));
+  const ranked = mmrSelect(kept, 0.7, limit - pinned.size, pinned).sort(
     (a, b) =>
-      Number(b.row.kind === 'denial') - Number(a.row.kind === 'denial') ||
-      Number(b.row.authority === 'user_confirmed') - Number(a.row.authority === 'user_confirmed') ||
+      Number(leads(b)) - Number(leads(a)) ||
       b.score - a.score ||
+      Number(b.row.authority === 'user_confirmed') - Number(a.row.authority === 'user_confirmed') ||
       a.id - b.id
   );
+  const kindOf = new Map(ranked.map((c) => [c.id, c.row.kind]));
+  const qualified = new Map<number, number>();
+  for (const [seed, ids] of perSeed)
+    for (const id of ids)
+      if (kindOf.get(id) === 'exception' && kindOf.has(seed) && kindOf.get(seed) !== 'exception' && !qualified.has(id))
+        qualified.set(id, seed);
+  const chosen = ranked.filter((c) => !qualified.has(c.id)).flatMap((c) => [c, ...ranked.filter((e) => qualified.get(e.id) === c.id)]);
   if (chosen.length) confidence = chosen.some((c) => strongly(c, units, vectorScore.get(c.id) ?? 0)) ? 'strong' : 'weak';
 
   const remaining = Math.max(0, limit - chosen.length);
@@ -583,12 +609,11 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   for (const legs of legsOf.values()) for (const leg of legs) if (stats.has(leg)) stats.get(leg)!.kept++;
   if (strategy !== 'hybrid') stats.set(`route_${strategy}`, { found: 1, kept: Number(chosen.length > 0) });
   await Promise.all([
-    countUsage(env.DB, [
-      { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },
-      ...chosen.map((c) => ({ type: 'memory' as const, id: c.id, event: 'retrieved' as const })),
-    ]),
-    recordLegStats(env.DB, stats),
-    taken?.then((t) => t && settleSearchBudget(env.DB, t)),
+    quietly('leg stats', recordLegStats(env.DB, stats)),
+    quietly(
+      'search budget',
+      taken?.then((t) => t && settleSearchBudget(env.DB, t))
+    ),
   ]);
   return result([
     ...annotated,
