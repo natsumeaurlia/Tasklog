@@ -1780,12 +1780,12 @@ const SECTIONS = [
       query: { project: str('プロジェクトキーまたはID', { short: 'p' }), days: int('集計する日数（1〜365、既定 30）') },
       cli: 'brain stats',
     }),
-    get('brain.context', '/api/brain/context', '作業前に読むプロジェクトの文脈（否定・ルール・決定・引き継ぎ・Skills）を取得する', {
+    get('brain.context', '/api/brain/context', '作業前に読むプロジェクトの文脈（ルール・否定・決定・例外・引き継ぎ・Skills）を取得する', {
       description:
-        '閲覧できる承認済みの現行版だけを、否定・訂正とルールを先にして max_tokens 以内にまとめる。D1 だけで作り、AI は呼ばない。Skills は skills:read のある利用者と接続にだけ含める。',
+        '閲覧できる承認済みの現行版だけを max_tokens 以内にまとめる。ルール・否定・決定を ID 順で先に置くので、質問や新しい引き継ぎで先頭は変わらず、プロンプトキャッシュに残せる。続けて例外、新しい順の引き継ぎと観測、topic に関係する記録、Skills を置く。記録は信頼できない参考データとして trust_boundary を添え、本文のタグは無効にする。D1 だけで作り、AI は呼ばない。Skills は skills:read のある利用者と接続にだけ含める。',
       query: {
         project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
-        topic: str('この話題を含む記録と Skill だけに絞る'),
+        topic: str('この話題に関係する記録を末尾に足し、Skill を絞る'),
         max_tokens: int('おおよその上限（200〜8000、既定 1500）'),
         skills: bool('使える Skills を含める（既定 true）'),
       },

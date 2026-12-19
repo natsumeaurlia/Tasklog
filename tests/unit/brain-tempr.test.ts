@@ -358,7 +358,10 @@ describe('Project context', () => {
     await s.remember('tanaka', approved('WEB', { kind: 'rule', title: '別案件', body: 'WEB だけのルール' }));
 
     const person = await s.ok('sato', 'GET', '/api/brain/context?project=TASK');
-    assert.match(person.text, /^# TASK の文脈\n## 否定・訂正とルール\n- \[M\d+ v1 否定・訂正\] 自動送信の否定/);
+    assert.match(
+      person.text,
+      /^# TASK の文脈\n> [^\n]+\n## ルール\n- \[M\d+ v1 ルール\] 請求書の再発行[^\n]+\n[^\n]+\n## 否定・訂正\n- \[M\d+ v1 否定・訂正\] 自動送信の否定/
+    );
     assert.match(person.text, /社内の判断/);
     assert.match(person.text, /## 使える Skills/);
     assert.deepEqual(person.skill_ids, [draft.skill.id]);
@@ -376,7 +379,7 @@ describe('Project context', () => {
     assert.ok(!(await noMemory.tools()).includes('get_context'));
 
     const topic = await s.ok('sato', 'GET', '/api/brain/context?project=TASK&topic=再発行');
-    assert.ok(topic.text.includes('請求書の再発行') && !topic.text.includes('自動送信'));
+    assert.ok(topic.text.startsWith(person.text.slice(0, person.text.indexOf('## 最近の引き継ぎと観測'))));
     const short = await s.ok('sato', 'GET', '/api/brain/context?project=TASK&max_tokens=200');
     assert.equal(short.truncated, true);
     assert.ok(short.used_tokens <= 200);
