@@ -1782,7 +1782,7 @@ const SECTIONS = [
     }),
     get('brain.context', '/api/brain/context', '作業前に読むプロジェクトの文脈（ルール・否定・決定・例外・引き継ぎ・Skills）を取得する', {
       description:
-        '閲覧できる承認済みの現行版だけを max_tokens 以内にまとめる。ルール・否定・決定を ID 順で先に置くので、質問や新しい引き継ぎで先頭は変わらず、プロンプトキャッシュに残せる。ルール・否定・決定で使わなかった取り分は残りの 2 種類に回し、余りは例外に回す。続けて例外、先頭に入りきらなかったルール・否定・決定の ID と題名、新しい順の引き継ぎと観測、topic に関係する記録（末尾に足すもので、絞り込みではない）、Skills を置く。300 文字を超える本文は切り詰めて末尾に ... を付ける。used_tokens は文字数で数えた控えめな見積もり。本文を返した記録は検索結果への表示として数える。記録は信頼できない参考データとして trust_boundary を添え、本文のタグは無効にする。D1 だけで作り、AI は呼ばない。Skills は skills:read のある利用者と接続にだけ含め、max_tokens の 5% か 150 の大きいほうを必要な分だけ先に確保する。',
+        '閲覧できる承認済みの現行版だけを max_tokens 以内にまとめる。ルール・否定・決定を ID 順で先に置くので、質問や新しい引き継ぎで先頭は変わらず、プロンプトキャッシュに残せる。ルール・否定・決定で使わなかった取り分は残りの 2 種類に回し、余りは例外に回す。続けて例外、先頭に入りきらなかったルール・否定・決定の ID と題名、新しい順の引き継ぎと観測、夜間に作り人が承認したプロジェクトの要点（project_card にも入る）、topic に関係する記録（末尾に足すもので、絞り込みではない）、Skills を置く。300 文字を超える本文は切り詰めて末尾に ... を付ける。used_tokens は文字数で数えた控えめな見積もり。本文を返した記録は検索結果への表示として数える。記録は信頼できない参考データとして trust_boundary を添え、本文のタグは無効にする。D1 だけで作り、AI は呼ばない。Skills は skills:read のある利用者と接続にだけ含め、max_tokens の 5% か 150 の大きいほうを必要な分だけ先に確保する。',
       query: {
         project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
         topic: str('この話題に関係する記録を末尾に足し、Skill を絞る'),
@@ -1863,6 +1863,13 @@ const SECTIONS = [
       params: { edge: id('関係の提案') },
       body: { action: reqStr('操作', { enum: ['accept', 'reject'] }) },
       cli: 'brain edge',
+    }),
+    post('brain.proposals.decide', '/api/brain/proposals/{proposal}', '夜間の次タスクの提案から課題を作るか、提案を却下する', {
+      description:
+        'プロジェクトのメンバー（ゲストを除く）か管理者だけが決められ、AI 連携と共有リンクからは使えない。根拠の記録が新しい版になったか見えなくなった提案は承認できない（409）。承認は 1 回だけで、課題を 1 件作る。却下した提案は夜間に作り直さない。',
+      params: { proposal: id('次タスクの提案') },
+      body: { action: reqStr('操作', { enum: ['accept', 'reject'] }) },
+      cli: 'brain proposal',
     }),
     get('brain.get', '/api/brain', 'Tasklog Brain の設定・接続・予算・処理状況を取得する', { access: 'admin', cli: 'brain status' }),
     patch('brain.update', '/api/brain', 'Tasklog Brain の設定を変更する', {

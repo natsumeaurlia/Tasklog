@@ -599,7 +599,14 @@ describe('Relations and nightly digests', () => {
 
     const night = new Date('2026-12-20T18:00:00Z');
     assert.equal((await runNightlyConsolidation(s.env, new Date('2026-12-20T17:00:00Z'))).ran, false);
-    assert.deepEqual(await runNightlyConsolidation(s.env, night), { ran: true, groups: 1, digests: 1, calls: 0, removed: 0 });
+    assert.deepEqual(await runNightlyConsolidation(s.env, night), {
+      ran: true,
+      groups: 1,
+      digests: 1,
+      calls: 0,
+      removed: 0,
+      dream: { scopes: 1, cards: 1, edges: 0, tasks: 0, calls: 0 },
+    });
     assert.equal((await runNightlyConsolidation(s.env, night)).ran, false, 'once a day');
     const [digest] = s.rows("SELECT * FROM shared_memories WHERE source_fingerprint LIKE 'digest:%'");
     assert.deepEqual(
@@ -615,10 +622,7 @@ describe('Relations and nightly digests', () => {
         .map((r) => r.target_id),
       members.map((m) => m.id)
     );
-    assert.deepEqual(
-      s.rows('SELECT id, version, status, body, updated_at FROM shared_memories WHERE id <> ? ORDER BY id', digest.id),
-      before
-    );
+    assert.deepEqual(s.rows("SELECT id, version, status, body, updated_at FROM shared_memories WHERE origin <> 'ai' ORDER BY id"), before);
 
     s.sqlite.prepare("UPDATE brain_consolidation_state SET last_nightly_day = '2026-12-19'").run();
     assert.equal((await runNightlyConsolidation(s.env, night)).digests, 0, 'the same versions are not digested twice');
@@ -650,6 +654,7 @@ describe('Relations and nightly digests', () => {
       digests: 4,
       calls: 4,
       removed: 0,
+      dream: { scopes: 4, cards: 4, edges: 0, tasks: 0, calls: 4 },
     });
     assert.equal(s.rows('SELECT topic_cursor FROM brain_consolidation_state')[0].topic_cursor, 'project-p2-shared');
     assert.deepEqual(await runNightlyConsolidation(s.env, new Date('2026-12-21T18:00:00Z')), {
@@ -658,6 +663,7 @@ describe('Relations and nightly digests', () => {
       digests: 1,
       calls: 1,
       removed: 0,
+      dream: { scopes: 2, cards: 1, edges: 0, tasks: 0, calls: 1 },
     });
     assert.equal(s.rows('SELECT topic_cursor FROM brain_consolidation_state')[0].topic_cursor, '');
     assert.deepEqual(

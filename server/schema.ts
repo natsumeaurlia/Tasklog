@@ -1229,6 +1229,7 @@ export const brainMemoryState = sqliteTable('brain_memory_state', {
   memory_id: integer().primaryKey(),
   relations_version: integer().notNull().default(0),
   lease_until: text(),
+  dream_version: integer().notNull().default(0),
 });
 
 export const brainDigestMembers = sqliteTable(
@@ -1247,6 +1248,34 @@ export const brainConsolidationState = sqliteTable('brain_consolidation_state', 
   last_nightly_day: text(),
   topic_cursor: text().notNull().default(''),
   updated_at: text().notNull().default(now),
+  last_dream_day: text(),
+  dream_cursor: text().notNull().default(''),
 });
+
+export const brainTaskProposals = sqliteTable(
+  'brain_task_proposals',
+  {
+    id: integer().primaryKey({ autoIncrement: true }),
+    project_id: integer().notNull(),
+    scope_key: text().notNull(),
+    is_internal: integer().notNull().default(0),
+    title: text().notNull(),
+    description: text().notNull(),
+    rationale: text().notNull().default(''),
+    fingerprint: text().notNull().unique(),
+    state: text().notNull().default('proposed'),
+    created_issue_id: integer(),
+    decided_by: integer(),
+    decided_at: text(),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [index('idx_brain_task_proposals_project_state').on(t.project_id, t.state, t.created_at)]
+);
+
+export const brainTaskProposalSources = sqliteTable(
+  'brain_task_proposal_sources',
+  { proposal_id: integer().notNull(), memory_id: integer().notNull(), memory_version: integer().notNull() },
+  (t) => [primaryKey({ columns: [t.proposal_id, t.memory_id] }), index('idx_brain_task_proposal_sources_memory').on(t.memory_id)]
+);
 
 export { diagramPublicCrops, projectShareLinks } from './diagrams/public-crop-schema.ts';

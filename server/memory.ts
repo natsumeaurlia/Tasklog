@@ -1158,7 +1158,9 @@ function markdown(m: SharedMemoryRow, projectKey: string | null) {
   return ['---', ...front, '---', '', `# ${m.title}`, '', m.body, ...(m.applies_to ? ['', `適用: ${m.applies_to}`] : []), ''].join('\n');
 }
 
-export const isDigest = (m: Pick<SharedMemoryRow, 'source_fingerprint'>) => m.source_fingerprint.startsWith('digest:');
+/** A nightly digest or project card, written from other memories and recorded with their versions. */
+export const isDigest = (m: Pick<SharedMemoryRow, 'source_fingerprint'>) => /^(digest|dream):/.test(m.source_fingerprint);
+export const NOT_DIGEST = sql`sm.source_fingerprint NOT LIKE 'digest:%' AND sm.source_fingerprint NOT LIKE 'dream:%'`;
 
 /**
  * A member back from suspension gets back the copies outside D1 that suspension removed: the scheduled worker rebuilds

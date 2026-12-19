@@ -728,6 +728,7 @@ const reviewView: View = async (panel, ctx) => {
   let loadedMemories: ApiData[] = [];
   let totalMemories = 0;
   let pendingSkills: ApiData[] = [];
+  let proposals: ApiData[] = [];
   let loadSeq = 0;
 
   const render = () => {
@@ -736,7 +737,8 @@ const reviewView: View = async (panel, ctx) => {
       <div class="memory-list" id="brain-review">${loadedMemories.length ? loadedMemories.map((m) => memoryCard(m)).join('') : '<p class="text-sm text-muted">承認待ちの候補はありません。</p>'}</div>
       ${loadedMemories.length < totalMemories ? `<div class="memory-pager"><button type="button" class="btn btn-sm" data-review-more>さらに読み込む（${loadedMemories.length} / ${totalMemories} 件）</button></div>` : ''}
       <h2 class="brain-sub">Skills の候補（${pendingSkills.length}）</h2>
-      <div class="brain-cards">${pendingSkills.length ? pendingSkills.map(skillCard).join('') : '<p class="text-sm text-muted">承認待ちの版はありません。</p>'}</div>`;
+      <div class="brain-cards">${pendingSkills.length ? pendingSkills.map(skillCard).join('') : '<p class="text-sm text-muted">承認待ちの版はありません。</p>'}</div>
+      ${proposals.length ? `<h2 class="brain-sub">夜間の次タスク提案（${proposals.length}）</h2><div class="memory-list">${proposals.map(proposalCard).join('')}</div>` : ''}`;
 
     bindMemoryActions(panel.querySelector<HTMLElement>('#brain-review')!, async () => {
       ctx.refreshSummary();
@@ -745,6 +747,22 @@ const reviewView: View = async (panel, ctx) => {
     bindSkillCards(panel, ctx, async () => {
       ctx.refreshSummary();
       await load(false);
+    });
+    panel.querySelectorAll<HTMLButtonElement>('[data-proposal-action]').forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        const action = b.dataset.proposalAction;
+        try {
+          const res = await api(`/api/brain/proposals/${b.closest<HTMLElement>('[data-proposal]')?.dataset.proposal}`, {
+            method: 'POST',
+            body: { action },
+          });
+          toast(action === 'accept' ? `課題 ${res.issue.issue_key} を作成しました` : '提案を却下しました');
+        } catch (err) {
+          toast((err as Error).message, 'error');
+        }
+        await load(false);
+      };
     });
     const more = panel.querySelector<HTMLButtonElement>('[data-review-more]');
     if (more) {
@@ -758,22 +776,33 @@ const reviewView: View = async (panel, ctx) => {
   const load = async (append = false) => {
     const seq = ++loadSeq;
     const offset = append ? loadedMemories.length : 0;
-    const [memRes, skillRes] = await Promise.all([
+    const [memRes, skillRes, brainRes] = await Promise.all([
       api(
         '/api/memories?' +
           query(ctx, { status: 'proposed', include_expired: 'true', limit: String(CANDIDATE_PAGE), offset: String(offset) })
       ),
       append ? Promise.resolve(null) : api('/api/brain/skills?' + query(ctx, { include_drafts: 'true' })),
+      append || !ctx.admin ? Promise.resolve(null) : api('/api/brain'),
     ]);
     if (seq !== loadSeq || panel.isConnected === false) return;
     loadedMemories = append ? [...loadedMemories, ...memRes.memories] : memRes.memories;
     totalMemories = Number(memRes.total ?? loadedMemories.length);
     if (skillRes) pendingSkills = skillRes.skills.filter((s: ApiData) => s.proposed > 0);
+    if (brainRes) proposals = (brainRes.task_proposals as ApiData[]).filter((p) => !ctx.projectKey || p.project_key === ctx.projectKey);
     render();
   };
 
   await load(false);
 };
+
+function proposalCard(p: ApiData) {
+  const cited = (p.memory_ids as number[]).map((id) => `M${Number(id)}`).join(', ');
+  return `<div class="memory-card" data-proposal="${Number(p.id)}">
+    <strong>${esc(p.title)}</strong> <small class="text-muted">${esc(p.project_key)} ・ 根拠 ${esc(cited)}</small>
+    <p class="text-sm">${esc(p.description)}</p>
+    <div class="memory-actions"><button type="button" class="btn btn-xs" data-proposal-action="accept">課題として作成</button><button type="button" class="btn btn-xs" data-proposal-action="reject">却下</button></div>
+  </div>`;
+}
 
 function skillCard(s: ApiData) {
   const status = s.usable ? '使用中' : s.status === 'retired' ? '停止中' : '承認待ち';

@@ -9,7 +9,7 @@ import { contentUnits, coverage } from './ranking.ts';
 import { listSkills } from './skills.ts';
 import { countUsage } from './usage.ts';
 
-const LABEL: Record<MemoryKind, string> = {
+export const LABEL: Record<MemoryKind, string> = {
   denial: '否定・訂正',
   rule: 'ルール',
   exception: '例外',
@@ -29,7 +29,7 @@ const STABLE: [title: string, kind: MemoryKind, share: number][] = [
   ['否定・訂正', 'denial', 0.15],
   ['決定事項', 'decision', 0.2],
 ];
-const TAIL = { exception: 0.1, index: 0.05, recent: 0.1, topic: 0.1, skills: 0.05 };
+const TAIL = { exception: 0.1, index: 0.05, recent: 0.1, card: 0.05, topic: 0.1, skills: 0.05 };
 const SKILLS_MIN = 150;
 
 export const TRUST_BOUNDARY =
@@ -45,7 +45,8 @@ export const clampContextTokens = (value: number | undefined) => Math.min(8000, 
 /**
  * What an AI should know before working in a project, read from D1 alone. Rules, denials and decisions in id order
  * come first, then exceptions, the id and title of opening memories that did not fit, the latest handoffs and
- * observations, newest first, then the memories that name the topic, then the Skills the caller may use. Every memory
+ * observations, newest first, the latest project card a person approved, then the memories that name the topic, then
+ * the Skills the caller may use. Every memory
  * is the current approved version the caller may read. Lines are added while they fit their section's share of
  * `maxTokens`, counted as characters: a conservative estimate, since Japanese runs close to one token a character. No
  * model is called, so nothing needs consent or budget.
@@ -60,18 +61,24 @@ export async function projectContext(
   const now = nowSql();
   const db = orm(env.DB);
   const visible = sql`sm.project_id = ${o.projectId} AND ${audience(user)} AND ${current(now)}`;
-  const [stable, recent, [project]] = await Promise.all([
+  const [stable, recent, cards, [project]] = await Promise.all([
     db.all<MemoryRecord>(
       sql`SELECT sm.*, ${RECORD(user)} WHERE ${visible} AND sm.kind IN ('rule', 'denial', 'decision') ORDER BY sm.id LIMIT 300`
     ),
     db.all<MemoryRecord>(
-      sql`SELECT sm.*, ${RECORD(user)} WHERE ${visible} AND sm.kind IN ('exception', 'handoff', 'observation') ORDER BY sm.updated_at DESC, sm.id DESC LIMIT 200`
+      sql`SELECT sm.*, ${RECORD(user)} WHERE ${visible} AND sm.kind IN ('exception', 'handoff', 'observation')
+        AND sm.source_fingerprint NOT LIKE 'dream:%' ORDER BY sm.updated_at DESC, sm.id DESC LIMIT 200`
+    ),
+    db.all<MemoryRecord>(
+      sql`SELECT sm.*, ${RECORD(user)} WHERE ${visible} AND sm.source_fingerprint LIKE 'dream:card:%'
+        ORDER BY sm.approved_at DESC, sm.id DESC LIMIT 1`
     ),
     db.all<{ project_key: string }>(
       sql`SELECT p.project_key FROM projects p WHERE p.id = ${o.projectId} AND ${visibleProjectsWhere(user, sql`p.id`)}`
     ),
   ]);
   if (!(project as { project_key: string } | undefined)) throw new MemoryError('プロジェクトが見つかりません', 404, 'NOT_FOUND');
+  const card = cards.at(0);
   const units = contentUnits(o.topic ?? '');
   const { skills } = o.skills === false ? { skills: [] } : await listSkills(env, user, { projectId: o.projectId, q: undefined });
   const oneLine = (text: string) => fenced(text.replace(/\s+/g, ' '));
@@ -134,6 +141,8 @@ export async function projectContext(
     stable.filter((m) => !memoryIds.includes(m.id)).map((m) => [m.id, `- [M${m.id} ${LABEL[m.kind]}] ${oneLine(m.title)}`])
   );
   memoryIds.push(...section('最近の引き継ぎと観測', TAIL.recent * maxTokens, memoryRows(recent.filter((m) => m.kind !== 'exception'))));
+  const cardShown = section('プロジェクトの要点（夜間に作成し人が承認したもの）', TAIL.card * maxTokens, card ? memoryRows([card]) : []);
+  memoryIds.push(...cardShown);
   const relevance = (m: MemoryRecord) => coverage(units, `${m.title}\n${m.body}\n${m.applies_to}`);
   const related = units.length
     ? [...stable, ...recent]
@@ -154,6 +163,7 @@ export async function projectContext(
     truncated,
     trust_boundary: TRUST_BOUNDARY,
     memory_ids: memoryIds,
+    project_card: card ? { id: card.id, version: card.version, title: fenced(card.title), body: fenced(card.body) } : null,
     skill_ids: skillIds,
     text: lines.join('\n'),
   };

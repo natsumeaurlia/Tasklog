@@ -8,6 +8,7 @@ import {
   flushKeys,
   needsInstructionReview,
   nextAt,
+  NOT_DIGEST,
   runRetire,
   scopeKeyOf,
   syncMemory,
@@ -245,7 +246,7 @@ const sourceColumns = (o: Pick<Original, 'type' | 'id'>) => ({
 /** The memories taken from an original, by origin. */
 async function takenFrom(db: D1Database, o: Pick<Original, 'type' | 'id'>, origin: 'source' | 'ai') {
   return orm(db).all<SharedMemoryRow>(sql`SELECT sm.* FROM shared_memories sm WHERE sm.origin = ${origin}
-    AND sm.status IN ('proposed', 'approved') AND sm.source_fingerprint NOT LIKE 'digest:%' AND EXISTS (SELECT 1 FROM brain_sources bs WHERE bs.memory_id = sm.id
+    AND sm.status IN ('proposed', 'approved') AND ${NOT_DIGEST} AND EXISTS (SELECT 1 FROM brain_sources bs WHERE bs.memory_id = sm.id
       AND bs.source_type = ${o.type} AND bs.source_id = ${o.id})`);
 }
 

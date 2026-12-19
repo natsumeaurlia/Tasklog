@@ -4,6 +4,7 @@ import { nowSql } from '../http.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { pendingEdges } from './consolidation.ts';
+import { pendingTaskProposals } from './dreaming.ts';
 import { pruneEntities } from './entities.ts';
 import { queueBackfill } from './ingest.ts';
 import { deleteTargets, MAX_DELETE_ATTEMPTS, queueStatus, runBrainQueue } from './queue.ts';
@@ -91,7 +92,7 @@ async function health(env: MemoryEnv) {
 export async function brainOverview(env: MemoryEnv, user: AuthUser) {
   const db = env.DB;
   const s = await brainSettings(db);
-  const [budget, queue, projects, counts, consent, legs, edges, retrieval] = await Promise.all([
+  const [budget, queue, projects, counts, consent, legs, edges, retrieval, tasks] = await Promise.all([
     budgetToday(db),
     queueStatus(db),
     db
@@ -116,6 +117,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
       .all<{ leg: string; found: number; kept: number }>(),
     pendingEdges(db, user),
     health(env),
+    pendingTaskProposals(db, user),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
   return {
@@ -146,6 +148,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
     knowledge: counts.results,
     leg_stats: legs.results,
     pending_edges: edges,
+    task_proposals: tasks,
     health: retrieval,
   };
 }

@@ -5,9 +5,10 @@ import * as v from 'valibot';
 import { asQuotedData, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
 import { nowSql } from '../http.ts';
 import { tokenizeJapaneseForFts } from '../jp-search.ts';
-import { audience, contentHash, manageable, MemoryError, outboundText, statement, type MemoryEnv } from '../memory.ts';
+import { audience, contentHash, manageable, MemoryError, NOT_DIGEST, outboundText, statement, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, RequestBody, SharedMemoryRow } from '../types.ts';
+import { runDreaming, type Dream } from './dreaming.ts';
 import { pruneEntities } from './entities.ts';
 import { fenced } from './poisoning.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
@@ -24,13 +25,13 @@ const GROUPS_PER_NIGHT = 4;
 const MIN_GROUP = 5;
 const MAX_GROUP = 20;
 /** A model call starts only with this much of the tick left, and is cut off before the tick ends. */
-const CALL_MS = 5_000;
+export const CALL_MS = 5_000;
 const deadline = (ms: number) => {
   const end = Date.now() + ms;
   return () => end - Date.now();
 };
 
-interface Note {
+export interface Note {
   id: number;
   version: number;
   scope_key: string;
@@ -41,7 +42,7 @@ interface Note {
   updated_at: string;
 }
 
-const NOTE = sql`sm.id, sm.version, sm.scope_key, sm.kind, sm.title, sm.body, sm.content_hash, sm.updated_at`;
+export const NOTE = sql`sm.id, sm.version, sm.scope_key, sm.kind, sm.title, sm.body, sm.content_hash, sm.updated_at`;
 /** Only approved, shareable memories are related, and only to others of the very same audience. */
 const RELATABLE = sql`sm.status = 'approved' AND sm.privacy_state <> 'held' AND sm.scope_type <> 'personal'`;
 /** A proposal no longer applies once either side has a new version or is no longer approved. */
@@ -83,7 +84,7 @@ const squash = (text: string) => text.replace(/\s+/g, '');
  * Gemma's reading of how `a` relates to `b`; null when either may not leave D1 or the model cannot answer, so word
  * overlap decides instead.
  */
-async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: PrivacyTerms, remainingMs: () => number) {
+export async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: PrivacyTerms, remainingMs: () => number) {
   const rows = await env.DB.prepare('SELECT * FROM shared_memories WHERE id IN (?, ?)').bind(a.id, b.id).all<SharedMemoryRow>();
   const out = await Promise.all(
     [a, b].map((n) => rows.results.find((r) => r.id === n.id && r.version === n.version)).map(async (r) => r && outboundText(env.DB, r, s))
@@ -103,7 +104,7 @@ async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: 
   }
 }
 
-const proposeEdge = (db: D1Database, from: Note, to: Note, relation: Relation, quotes: [string, string]) =>
+export const proposeEdge = (db: D1Database, from: Note, to: Note, relation: Relation, quotes: [string, string]) =>
   db
     .prepare(
       `INSERT INTO brain_edges (memory_id, target_id, memory_version, target_version, relation, quote_a, quote_b)
@@ -177,13 +178,15 @@ export async function proposeRelations(env: MemoryEnv, s: BrainSettings, remaini
  */
 const OLD_NOTE = sql`sm.status = 'approved' AND sm.scope_type = 'project' AND sm.privacy_state <> 'held'
   AND sm.kind IN ('observation', 'handoff') AND COALESCE(sm.approved_at, sm.created_at) <= datetime('now', '-30 days')
-  AND sm.source_fingerprint NOT LIKE 'digest:%' AND sm.promoted_from IS NULL
+  AND ${NOT_DIGEST} AND sm.promoted_from IS NULL
   AND NOT EXISTS (SELECT 1 FROM shared_memory_links ml JOIN wikis lw ON lw.id = ml.target_id
     WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki' AND lw.is_internal = 1)
   AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm JOIN shared_memories d ON d.id = dm.digest_id
-    WHERE dm.memory_id = sm.id AND dm.memory_version = sm.version AND d.status IN ('proposed', 'approved'))`;
+    WHERE dm.memory_id = sm.id AND dm.memory_version = sm.version AND d.status IN ('proposed', 'approved')
+      AND d.source_fingerprint LIKE 'digest:%')`;
 /** A digest some member of which is no longer the approved version it was written from, in the digest's audience. */
-const STALE_DIGESTS = `DELETE FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' AND status IN ('proposed', 'approved')
+const STALE_DIGESTS = `DELETE FROM shared_memories WHERE (source_fingerprint LIKE 'digest:%' OR source_fingerprint LIKE 'dream:%')
+  AND status IN ('proposed', 'approved')
   AND EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories m ON m.id = dm.memory_id
     AND m.version = dm.memory_version AND m.status = 'approved' AND m.is_internal = shared_memories.is_internal
     AND m.scope_key = shared_memories.scope_key
@@ -228,20 +231,88 @@ async function digestText(env: MemoryEnv, s: BrainSettings, members: Member[], t
   }
 }
 
+/** What a digest or project card is written from: the pinned versions of its members, and their audience. */
+export interface Summary {
+  scope_key: string;
+  project_id: number;
+  is_internal: number;
+  title: string;
+  body: string;
+  privacy_state: string;
+  fingerprint: string;
+  members: { id: number; version: number }[];
+}
+
+/**
+ * Inserts a proposed AI candidate of the members' audience that cites every original of its members and records the
+ * version of each, so it is hidden as soon as any original is hidden or any member changes; the members never change.
+ * Nothing is inserted unless every member is still the approved version given. True when it was inserted.
+ */
+export async function insertSummary(env: MemoryEnv, m: Summary) {
+  const at = nowSql();
+  const ids = JSON.stringify(m.members.map((x) => x.id));
+  const pinned = JSON.stringify(m.members);
+  const row = sql`(SELECT id FROM shared_memories WHERE source_fingerprint = ${m.fingerprint})`;
+  const current = sql`(SELECT COUNT(*) FROM json_each(${pinned}) j JOIN shared_memories x ON x.id = json_extract(j.value, '$.id')
+    AND x.version = json_extract(j.value, '$.version') AND x.status = 'approved') = ${m.members.length}`;
+  const [inserted] = await env.DB.batch(
+    [
+      sql`INSERT INTO shared_memories (scope_type, scope_key, project_id, is_internal, kind, authority, origin, status, title, body,
+          applies_to, privacy_state, content_hash, source_fingerprint, created_at, updated_at)
+        SELECT 'project', ${m.scope_key}, ${m.project_id}, ${m.is_internal}, 'observation', 'candidate', 'ai', 'proposed',
+          ${m.title}, ${m.body}, '', ${m.privacy_state}, ${await contentHash({ title: m.title, body: m.body, applies_to: '' })},
+          ${m.fingerprint}, ${at}, ${at}
+        WHERE ${current} AND NOT EXISTS (SELECT 1 FROM shared_memories WHERE source_fingerprint = ${m.fingerprint}) RETURNING id`,
+      sql`INSERT INTO shared_memory_revisions (memory_id, version, status, is_internal, title, body, applies_to, source_section,
+          source_wiki_version, effective_from, expires_at, updated_by)
+        SELECT id, version, status, is_internal, title, body, applies_to, source_section, source_wiki_version, effective_from, expires_at, NULL
+        FROM shared_memories WHERE id = ${row} AND created_at = ${at}`,
+      sql`INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens)
+        SELECT id, ${tokenizeJapaneseForFts(m.title)}, ${tokenizeJapaneseForFts(m.body)} FROM shared_memories WHERE id = ${row} AND created_at = ${at}`,
+      sql`INSERT OR IGNORE INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
+        SELECT ${row}, bs.source_type, bs.source_id, bs.project_id, bs.source_version FROM brain_sources bs
+        WHERE bs.memory_id IN (SELECT value FROM json_each(${ids})) AND ${row} IS NOT NULL`,
+      sql`INSERT OR IGNORE INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
+        SELECT ${row}, s.type, s.id, s.project_id, COALESCE(s.version, '') FROM (
+          SELECT 'issue' AS type, i.id, i.project_id, i.updated_at AS version FROM shared_memories x JOIN issues i ON i.id = x.source_issue_id
+            WHERE x.id IN (SELECT value FROM json_each(${ids}))
+          UNION ALL SELECT 'wiki', w.id, w.project_id, CAST(w.version AS TEXT) FROM shared_memories x JOIN wikis w ON w.id = x.source_wiki_id
+            WHERE x.id IN (SELECT value FROM json_each(${ids}))
+          UNION ALL SELECT 'document', d.id, d.project_id, d.updated_at FROM shared_memories x JOIN documents d ON d.id = x.source_document_id
+            WHERE x.id IN (SELECT value FROM json_each(${ids}))) s WHERE ${row} IS NOT NULL`,
+      sql`INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation)
+        SELECT ${row}, 'memory', value, 'derived_from' FROM json_each(${ids}) WHERE ${row} IS NOT NULL`,
+      sql`INSERT OR IGNORE INTO brain_digest_members (digest_id, memory_id, memory_version)
+        SELECT d.id, json_extract(j.value, '$.id'), json_extract(j.value, '$.version') FROM shared_memories d, json_each(${pinned}) j
+        WHERE d.source_fingerprint = ${m.fingerprint} AND d.created_at = ${at}`,
+    ].map((q) => statement(env.DB, q))
+  );
+  return inserted.results.length > 0;
+}
+
+/** True when a summary of this fingerprint exists or a person dismissed one. */
+export async function summarized(db: D1Database, fingerprint: string) {
+  const row = await db
+    .prepare(
+      'SELECT 1 FROM shared_memories WHERE source_fingerprint = ?1 UNION ALL SELECT 1 FROM brain_digest_dismissed WHERE fingerprint = ?1'
+    )
+    .bind(fingerprint)
+    .first();
+  return row !== null;
+}
+
 /**
  * Once a UTC day at 18:00 (or when `force`d), drafts a digest of the old observations and handoffs of up to four
- * audiences, continuing after the last one done. A digest is a proposed AI candidate of the same audience that cites
- * every original of its members and records the version of each, so it is hidden as soon as any original is hidden or
- * any member changes; the members are never changed. Digests whose members changed are deleted here. An audience with
- * fewer than five such memories, with no original to cite, or whose digest of these exact versions exists or was
- * dismissed costs no model call. Versions are checked again in the batch that inserts the digest.
+ * audiences, continuing after the last one done, then dreams over the projects (see `dreaming.ts`). Digests and cards
+ * whose members changed are deleted here. An audience with fewer than five such memories, with no original to cite, or
+ * whose digest of these exact versions exists or was dismissed costs no model call.
  */
 export async function runNightlyConsolidation(
   env: MemoryEnv,
   now = new Date(),
   { force = false, remainingMs = deadline(25_000) }: { force?: boolean; remainingMs?: () => number } = {}
 ) {
-  const result = { ran: false, groups: 0, digests: 0, calls: 0, removed: 0 };
+  const result = { ran: false, groups: 0, digests: 0, calls: 0, removed: 0, dream: null as Dream | null };
   const s = await brainSettings(env.DB);
   if (!s.enabled || !s.consolidation || (!force && now.getUTCHours() !== NIGHT_HOUR_UTC)) return result;
   const claimed = await env.DB.prepare(
@@ -252,7 +323,18 @@ export async function runNightlyConsolidation(
   )
     .bind(now.toISOString().slice(0, 10))
     .first<{ topic_cursor: string }>();
-  if (!claimed) return result;
+  if (claimed) await draftDigests(env, s, claimed.topic_cursor, remainingMs, result);
+  result.dream = await runDreaming(env, s, now, remainingMs);
+  return result;
+}
+
+async function draftDigests(
+  env: MemoryEnv,
+  s: BrainSettings,
+  cursor: string,
+  remainingMs: () => number,
+  result: { ran: boolean; groups: number; digests: number; calls: number; removed: number }
+) {
   result.ran = true;
   await env.DB.prepare(STALE_EDGES).run();
   const stale = await env.DB.prepare(`${STALE_DIGESTS} RETURNING source_fingerprint`).all<{ source_fingerprint: string }>();
@@ -264,7 +346,7 @@ export async function runNightlyConsolidation(
   await pruneEntities(env.DB);
   const db = orm(env.DB);
   const groups = await db.all<{ scope_key: string }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${OLD_NOTE}
-    AND sm.scope_key > ${claimed.topic_cursor} GROUP BY sm.scope_key HAVING COUNT(*) >= ${MIN_GROUP} ORDER BY sm.scope_key LIMIT ${GROUPS_PER_NIGHT}`);
+    AND sm.scope_key > ${cursor} GROUP BY sm.scope_key HAVING COUNT(*) >= ${MIN_GROUP} ORDER BY sm.scope_key LIMIT ${GROUPS_PER_NIGHT}`);
   const terms = groups.length ? await privacyTerms(env.DB, s) : {};
   for (const { scope_key } of groups) {
     result.groups++;
@@ -272,61 +354,21 @@ export async function runNightlyConsolidation(
         (SELECT COUNT(*) FROM brain_sources bs WHERE bs.memory_id = sm.id)
           + (sm.source_issue_id IS NOT NULL) + (sm.source_wiki_id IS NOT NULL) + (sm.source_document_id IS NOT NULL) AS sources
       FROM shared_memories sm WHERE ${OLD_NOTE} AND sm.scope_key = ${scope_key} ORDER BY sm.id LIMIT ${MAX_GROUP}`);
-    const pinned = JSON.stringify(members.map((m) => ({ id: m.id, version: m.version })));
-    const fingerprint = `digest:${(await contentHash({ title: scope_key, body: pinned, applies_to: '' })).slice(0, 24)}`;
-    const exists = await env.DB.prepare(
-      'SELECT 1 FROM shared_memories WHERE source_fingerprint = ?1 UNION ALL SELECT 1 FROM brain_digest_dismissed WHERE fingerprint = ?1'
-    )
-      .bind(fingerprint)
-      .first();
-    if (members.length < MIN_GROUP || exists || !members.some((m) => m.sources > 0)) continue;
+    const pinned = members.map((m) => ({ id: m.id, version: m.version }));
+    const fingerprint = `digest:${(await contentHash({ title: scope_key, body: JSON.stringify(pinned), applies_to: '' })).slice(0, 24)}`;
+    if (members.length < MIN_GROUP || !members.some((m) => m.sources > 0) || (await summarized(env.DB, fingerprint))) continue;
     const text = await digestText(env, s, members, terms, remainingMs);
     if (text.called) result.calls++;
     const checked = redactFields({ title: text.title, body: text.body }, terms);
     if (checked.state === 'held') continue;
+    const { project_id, is_internal } = members[0];
     const { title, body } = checked.fields;
-    const at = nowSql();
-    const ids = JSON.stringify(members.map((m) => m.id));
-    const digest = sql`(SELECT id FROM shared_memories WHERE source_fingerprint = ${fingerprint})`;
-    const current = sql`(SELECT COUNT(*) FROM json_each(${pinned}) j JOIN shared_memories m ON m.id = json_extract(j.value, '$.id')
-      AND m.version = json_extract(j.value, '$.version') AND m.status = 'approved') = ${members.length}`;
-    const [inserted] = await env.DB.batch(
-      [
-        sql`INSERT INTO shared_memories (scope_type, scope_key, project_id, is_internal, kind, authority, origin, status, title, body,
-            applies_to, privacy_state, content_hash, source_fingerprint, created_at, updated_at)
-          SELECT 'project', ${scope_key}, ${members[0].project_id}, ${members[0].is_internal}, 'observation', 'candidate', 'ai', 'proposed',
-            ${title}, ${body}, '', ${checked.state}, ${await contentHash({ title, body, applies_to: '' })}, ${fingerprint}, ${at}, ${at}
-          WHERE ${current} AND NOT EXISTS (SELECT 1 FROM shared_memories WHERE source_fingerprint = ${fingerprint}) RETURNING id`,
-        sql`INSERT INTO shared_memory_revisions (memory_id, version, status, is_internal, title, body, applies_to, source_section,
-            source_wiki_version, effective_from, expires_at, updated_by)
-          SELECT id, version, status, is_internal, title, body, applies_to, source_section, source_wiki_version, effective_from, expires_at, NULL
-          FROM shared_memories WHERE id = ${digest} AND created_at = ${at}`,
-        sql`INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens)
-          SELECT id, ${tokenizeJapaneseForFts(title)}, ${tokenizeJapaneseForFts(body)} FROM shared_memories WHERE id = ${digest} AND created_at = ${at}`,
-        sql`INSERT OR IGNORE INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
-          SELECT ${digest}, bs.source_type, bs.source_id, bs.project_id, bs.source_version FROM brain_sources bs
-          WHERE bs.memory_id IN (SELECT value FROM json_each(${ids})) AND ${digest} IS NOT NULL`,
-        sql`INSERT OR IGNORE INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
-          SELECT ${digest}, s.type, s.id, s.project_id, COALESCE(s.version, '') FROM (
-            SELECT 'issue' AS type, i.id, i.project_id, i.updated_at AS version FROM shared_memories m JOIN issues i ON i.id = m.source_issue_id
-              WHERE m.id IN (SELECT value FROM json_each(${ids}))
-            UNION ALL SELECT 'wiki', w.id, w.project_id, CAST(w.version AS TEXT) FROM shared_memories m JOIN wikis w ON w.id = m.source_wiki_id
-              WHERE m.id IN (SELECT value FROM json_each(${ids}))
-            UNION ALL SELECT 'document', d.id, d.project_id, d.updated_at FROM shared_memories m JOIN documents d ON d.id = m.source_document_id
-              WHERE m.id IN (SELECT value FROM json_each(${ids}))) s WHERE ${digest} IS NOT NULL`,
-        sql`INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation)
-          SELECT ${digest}, 'memory', value, 'derived_from' FROM json_each(${ids}) WHERE ${digest} IS NOT NULL`,
-        sql`INSERT OR IGNORE INTO brain_digest_members (digest_id, memory_id, memory_version)
-          SELECT d.id, json_extract(j.value, '$.id'), json_extract(j.value, '$.version') FROM shared_memories d, json_each(${pinned}) j
-          WHERE d.source_fingerprint = ${fingerprint} AND d.created_at = ${at}`,
-      ].map((q) => statement(env.DB, q))
-    );
-    if (inserted.results.length) result.digests++;
+    const summary = { scope_key, project_id, is_internal, title, body, privacy_state: checked.state, fingerprint, members: pinned };
+    if (await insertSummary(env, summary)) result.digests++;
   }
   await env.DB.prepare('UPDATE brain_consolidation_state SET topic_cursor = ? WHERE id = 1')
     .bind(groups.length < GROUPS_PER_NIGHT ? '' : groups[groups.length - 1].scope_key)
     .run();
-  return result;
 }
 
 /** Proposed relations between memories the administrator can read, newest first, with both titles. */

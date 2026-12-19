@@ -187,3 +187,53 @@ WHEN NOT EXISTS (SELECT 1 FROM brain_entity_mentions WHERE entity_id = OLD.entit
 BEGIN
   DELETE FROM brain_entities WHERE id = OLD.entity_id;
 END;
+--> statement-breakpoint
+-- A nightly project card ("dream:card:") a person deleted or revoked is not drafted again from the same versions.
+CREATE TRIGGER IF NOT EXISTS brain_dream_deleted AFTER DELETE ON shared_memories
+WHEN OLD.source_fingerprint LIKE 'dream:%'
+BEGIN
+  INSERT OR IGNORE INTO brain_digest_dismissed (fingerprint) VALUES (OLD.source_fingerprint);
+END;
+--> statement-breakpoint
+CREATE TRIGGER IF NOT EXISTS brain_dream_revoked AFTER UPDATE OF status ON shared_memories
+WHEN NEW.status = 'revoked' AND OLD.status <> 'revoked' AND NEW.source_fingerprint LIKE 'dream:%'
+BEGIN
+  INSERT OR IGNORE INTO brain_digest_dismissed (fingerprint) VALUES (NEW.source_fingerprint);
+END;
+--> statement-breakpoint
+ALTER TABLE brain_consolidation_state ADD COLUMN last_dream_day TEXT;
+--> statement-breakpoint
+ALTER TABLE brain_consolidation_state ADD COLUMN dream_cursor TEXT NOT NULL DEFAULT '';
+--> statement-breakpoint
+-- The version of a memory whose pairs the nightly pass has read for contradictions, so an unchanged pair is read once.
+ALTER TABLE brain_memory_state ADD COLUMN dream_version INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+-- Next tasks the nightly pass proposes from a project's shared memories, for a project member to turn into an issue.
+CREATE TABLE IF NOT EXISTS brain_task_proposals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  scope_key TEXT NOT NULL,
+  is_internal INTEGER NOT NULL DEFAULT 0,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  rationale TEXT NOT NULL DEFAULT '',
+  fingerprint TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL DEFAULT 'proposed',
+  created_issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL,
+  decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  decided_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_brain_task_proposals_project_state ON brain_task_proposals(project_id, state, created_at);
+--> statement-breakpoint
+-- The memory versions a proposal stands on. memory_id has no foreign key, so a deleted memory leaves its row and the
+-- proposal can no longer be shown or accepted.
+CREATE TABLE IF NOT EXISTS brain_task_proposal_sources (
+  proposal_id INTEGER NOT NULL REFERENCES brain_task_proposals(id) ON DELETE CASCADE,
+  memory_id INTEGER NOT NULL,
+  memory_version INTEGER NOT NULL,
+  PRIMARY KEY (proposal_id, memory_id)
+);
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS idx_brain_task_proposal_sources_memory ON brain_task_proposal_sources(memory_id);
