@@ -7,7 +7,7 @@ import { recordActivity } from '#server/db.ts';
 import { claimInlineAttachments, deleteWithFiles } from '#server/files.ts';
 import { asText, conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
-import { finishProtectWikiMemories, protectWikiMemoryStatements } from '#server/memory.ts';
+import { finishProtectMemories, protectWikiMemoryStatements } from '#server/memory.ts';
 import { orm } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
 import {
@@ -213,7 +213,7 @@ export const PATCH = defineHandler(async (c) => {
     const batchResults = await env.DB.batch([env.DB.prepare(updateSql).bind(...updateParams), ...protectStmts]);
     updated = (batchResults[0].results as (typeof wiki)[]).at(0);
     if (!updated) return conflict(await loadWikiConflictSnapshot(env.DB, wiki.id, wiki));
-    await finishProtectWikiMemories(env, batchResults.slice(1));
+    await finishProtectMemories(env, batchResults.slice(1));
   } else {
     updated = (await updateStmt).at(0);
     if (!updated) {

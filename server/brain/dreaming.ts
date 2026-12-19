@@ -1,10 +1,10 @@
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import * as v from 'valibot';
 import { asQuotedData, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
 import type { BackgroundContext } from '../db.ts';
 import { nowSql } from '../http.ts';
 import { checkIssueInput, createIssue, IssueValidationError, mergeCustomFields } from '../issues.ts';
-import { audience, contentHash, current, MemoryError, NOT_DIGEST, outboundText, type MemoryEnv } from '../memory.ts';
+import { contentHash, current, MemoryError, NOT_DIGEST, outboundText, statement, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, Env, RequestBody, SharedMemoryRow } from '../types.ts';
 import { CALL_MS, insertSummary, judge, lexicalRelation, proposeEdge, summarized, type Note } from './consolidation.ts';
@@ -35,25 +35,59 @@ interface Scope {
   project_id: number;
   is_internal: number;
 }
+interface Pin {
+  id: number;
+  version: number;
+}
 interface Task {
   title: string;
   description: string;
   rationale: string;
   fingerprint: string;
-  sources: { id: number; version: number }[];
+  /** Every memory the proposal stands on: a change to any of them withdraws it. */
+  sources: Pin[];
+  /** The ones shown as its ground; all of `sources` when absent. */
+  cited?: number[];
 }
 
-/** A memory tied to an internal Wiki page in any of the three ways a memory names a page. */
-const INTERNAL_WIKI = sql`EXISTS (SELECT 1 FROM wikis w WHERE w.is_internal = 1 AND (w.id = sm.source_wiki_id
-  OR w.id IN (SELECT ml.target_id FROM shared_memory_links ml WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki')
-  OR w.id IN (SELECT bs.source_id FROM brain_sources bs WHERE bs.memory_id = sm.id AND bs.source_type = 'wiki')))`;
+/**
+ * `sm` as a guest of its project would read it, with nothing internal behind it: approved, shared, of the audience
+ * `scopeKey`, in effect, and every original it cites still in the project and public. Kept flat so the statements that
+ * embed it stay far inside D1's expression depth; who may see the proposal is checked by the caller.
+ */
+const PUBLIC_SOURCES_LIVE = (scopeKey: SQL | string, now: string) => sql`(sm.status = 'approved' AND sm.is_internal = 0
+  AND sm.scope_key = ${scopeKey} AND (sm.effective_from IS NULL OR sm.effective_from <= ${now})
+  AND (sm.expires_at IS NULL OR sm.expires_at > ${now}))
+  AND (sm.origin NOT IN ('source', 'ai') OR EXISTS (SELECT 1 FROM brain_sources b0 WHERE b0.memory_id = sm.id))
+  AND NOT EXISTS (SELECT 1 FROM brain_sources bs
+    LEFT JOIN issues bi ON bs.source_type = 'issue' AND bi.id = bs.source_id AND bi.project_id = sm.project_id
+    LEFT JOIN issue_comments bc ON bs.source_type = 'comment' AND bc.id = bs.source_id AND bc.is_internal = 0
+    LEFT JOIN issues bci ON bci.id = bc.issue_id AND bci.project_id = sm.project_id
+    LEFT JOIN wikis bw ON bs.source_type = 'wiki' AND bw.id = bs.source_id AND bw.project_id = sm.project_id AND bw.is_internal = 0
+    LEFT JOIN documents bd ON bs.source_type = 'document' AND bd.id = bs.source_id AND bd.project_id = sm.project_id
+    WHERE bs.memory_id = sm.id AND COALESCE(bi.id, bci.id, bw.id, bd.id) IS NULL)
+  AND (sm.source_wiki_id IS NULL
+    OR EXISTS (SELECT 1 FROM wikis mw WHERE mw.id = sm.source_wiki_id AND mw.project_id = sm.project_id AND mw.is_internal = 0))
+  AND NOT EXISTS (SELECT 1 FROM shared_memory_links ml JOIN wikis lw ON lw.id = ml.target_id AND lw.is_internal = 1
+    WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki')
+  AND (sm.promoted_from IS NULL
+    OR EXISTS (SELECT 1 FROM shared_memories ps WHERE ps.id = sm.promoted_from AND ps.status = 'approved' AND ps.is_internal = 0))`;
+
 /**
  * Approved memories of one project audience a night may read: never personal, connection or organization memories,
- * never held for privacy, digests, cards or promotions, and in the shared audience never one tied to an internal page.
+ * never held for privacy, digests, cards or promotions, and in the shared audience only what `PUBLIC_SOURCES_LIVE` allows.
  */
-const eligible = (scope: Scope, now: string) => sql`sm.scope_key = ${scope.scope_key} AND sm.scope_type = 'project'
-  AND sm.status = 'approved' AND ${current(now)} AND sm.privacy_state <> 'held' AND ${NOT_DIGEST} AND sm.promoted_from IS NULL
-  AND (sm.is_internal = 1 OR NOT ${INTERNAL_WIKI})`;
+const eligible = (scope: Scope, now: string) => sql`sm.scope_type = 'project' AND sm.privacy_state <> 'held' AND ${NOT_DIGEST}
+  AND sm.promoted_from IS NULL AND ${
+    scope.is_internal
+      ? sql`sm.scope_key = ${scope.scope_key} AND sm.status = 'approved' AND ${current(now)}`
+      : PUBLIC_SOURCES_LIVE(scope.scope_key, now)
+  }`;
+
+/** Every memory the proposal `p` stands on is still the version it was written from, as `PUBLIC_SOURCES_LIVE` reads it. */
+const standsFor = (now: string) => sql`NOT EXISTS (SELECT 1 FROM brain_task_proposal_sources ps WHERE ps.proposal_id = p.id
+  AND NOT EXISTS (SELECT 1 FROM shared_memories sm WHERE sm.id = ps.memory_id AND sm.version = ps.memory_version
+    AND ${PUBLIC_SOURCES_LIVE(sql`p.scope_key`, now)}))`;
 
 const Dreamed = v.object({
   card: v.object({
@@ -123,6 +157,10 @@ async function dreamScope(
 ) {
   const db = orm(env.DB);
   const now = nowSql();
+  // A proposal that no longer stands is never shown again; dropping it lets the same ground be proposed afresh.
+  if (!scope.is_internal)
+    await db.run(sql`DELETE FROM brain_task_proposals AS p WHERE p.scope_key = ${scope.scope_key} AND p.state = 'proposed'
+      AND NOT ${standsFor(now)}`);
   const materials = await db.all<Material>(sql`SELECT sm.*, (SELECT COUNT(*) FROM brain_sources bs WHERE bs.memory_id = sm.id)
       + (sm.source_issue_id IS NOT NULL) + (sm.source_wiki_id IS NOT NULL) + (sm.source_document_id IS NOT NULL) AS sources
     FROM shared_memories sm WHERE ${eligible(scope, now)} AND sm.kind IN ('rule', 'decision', 'denial', 'exception', 'handoff', 'observation')
@@ -151,7 +189,11 @@ async function dreamScope(
   for (const task of tasks) if (await saveTask(env, scope, task, terms)) dream.tasks++;
 }
 
-/** The card text, from the model when it may read every member, else listed as written; and the model's next tasks. */
+/**
+ * The card text, from the model when it may read every member, else listed as written; and the model's next tasks.
+ * A task stands on every memory the model read, since its text may draw on any of them, and is told apart by the ones
+ * it cites, so the same ground worded anew is not proposed twice.
+ */
 async function draftCard(
   env: MemoryEnv,
   s: BrainSettings,
@@ -186,6 +228,7 @@ async function draftCard(
     const { card, next_tasks } = parsed.output;
     const safe = !detectInstructionInjection(`${card.title}\n${card.body}`);
     const byId = new Map(materials.map((m) => [m.id, m]));
+    const read = materials.map((m) => ({ id: m.id, version: m.version }));
     const tasks = scope.is_internal
       ? []
       : await Promise.all(
@@ -194,9 +237,10 @@ async function draftCard(
             .slice(0, AI_TASKS)
             .map(async (t) => {
               const cited = [...new Set(t.memory_ids.filter((id) => byId.has(id)))].sort((a, b) => a - b);
-              const sources = cited.map((id) => ({ id, version: byId.get(id)!.version }));
-              const key = await contentHash({ title: scope.scope_key, body: JSON.stringify([t.title, sources]), applies_to: '' });
-              return { title: t.title, description: t.description, rationale: t.rationale, sources, fingerprint: `ai:${key.slice(0, 24)}` };
+              const ground = JSON.stringify(cited.map((id) => [id, byId.get(id)!.version]));
+              const key = await contentHash({ title: scope.scope_key, body: ground, applies_to: '' });
+              const { title, description, rationale } = t;
+              return { title, description, rationale, sources: read, cited, fingerprint: `ai:${key.slice(0, 24)}` };
             })
         );
     return { card: safe ? card : plain.card, tasks, called: true };
@@ -208,9 +252,10 @@ async function draftCard(
 
 /**
  * Pairs of rules, decisions, denials and exceptions that share an entity, an original or most of their words, that no
- * relation or contradiction link joins yet, and that were not read at these versions. Up to four a night are judged,
- * by the model when it may read both, else by word overlap; what is found is proposed for a person to accept. Each pair
- * judged is recorded at both versions whatever was found, so later nights move on to the rest.
+ * relation or contradiction link joins yet, and that the model has not read at these versions. With the model, up to
+ * four a night are put to it and the rest wait; each pair it answers is recorded at both versions whatever it found, so
+ * later nights move on. Without it, word overlap judges every pair, records nothing and the model reads them later.
+ * What is found is proposed for a person to accept.
  */
 async function readPairs(
   env: MemoryEnv,
@@ -265,13 +310,17 @@ async function readPairs(
       if (seen.has(pairKey(a, b))) continue;
       if ([...keys.get(a.id)!].some((k) => keys.get(b.id)!.has(k)) || share(a, b) >= 0.3) due.push([a, b]);
     }
-  const done = due.slice(0, pairs.left);
-  pairs.left -= done.length;
+  const model = externalReady(env, s, 'ai');
+  const judged: [Material, Material][] = [];
   const note = (m: Material): Note => m;
-  for (const [a, b] of done) {
-    const verdict =
-      externalReady(env, s, 'ai') && remainingMs() > CALL_MS ? await judge(env, s, note(a), note(b), terms, remainingMs) : null;
-    if (verdict) dream.calls++;
+  for (const [a, b] of due) {
+    if (model && (pairs.left <= 0 || remainingMs() <= CALL_MS)) break;
+    if (model) pairs.left--;
+    const verdict = model ? await judge(env, s, note(a), note(b), terms, remainingMs) : null;
+    if (verdict) {
+      dream.calls++;
+      judged.push([a, b]);
+    }
     const found = verdict
       ? verdict.relation === 'none'
         ? null
@@ -281,9 +330,9 @@ async function readPairs(
     await proposeEdge(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']);
     dream.edges++;
   }
-  if (done.length)
+  if (judged.length)
     await env.DB.batch(
-      done.map(([a, b]) => {
+      judged.map(([a, b]) => {
         const [lo, hi] = a.id < b.id ? [a, b] : [b, a];
         return env.DB.prepare(
           `INSERT INTO brain_pair_reads (memory_id, target_id, memory_version, target_version) VALUES (?, ?, ?, ?)
@@ -293,30 +342,44 @@ async function readPairs(
     );
 }
 
-/** Tasks that follow from the shared audience as it stands: a Wiki page revised under a memory, and a contradiction. */
+/**
+ * Tasks that follow from the shared audience as it stands: one per revision of a Wiki page some memories were written
+ * from, and one per contradiction between two memories neither of which is a denial or an exception (a denial that
+ * corrects a decision is meant to stand against it). Five of each a night, among those never proposed.
+ */
 async function standingTasks(env: MemoryEnv, scope: Scope, now: string): Promise<Task[]> {
   const db = orm(env.DB);
+  const unproposed = (fingerprint: SQL) => sql`NOT EXISTS (SELECT 1 FROM brain_task_proposals p WHERE p.fingerprint = ${fingerprint})`;
   const [revised, disputed] = await Promise.all([
-    db.all<{ id: number; version: number; title: string; name: string; from: number; to: number }>(sql`
-      SELECT sm.id, sm.version, sm.title, w.name, sm.source_wiki_version AS "from", w.version AS "to"
-      FROM shared_memories sm JOIN wikis w ON w.id = sm.source_wiki_id AND w.is_internal = 0
-      WHERE ${eligible(scope, now)} AND sm.is_internal = 0 AND sm.source_wiki_version < w.version ORDER BY sm.id LIMIT 5`),
+    db.all<{ wiki: number; name: string; to: number; memories: string }>(sql`
+      SELECT w.id AS wiki, w.name, w.version AS "to",
+        json_group_array(json_object('id', sm.id, 'version', sm.version, 'title', sm.title, 'from', sm.source_wiki_version)) AS memories
+      FROM shared_memories sm JOIN wikis w ON w.id = sm.source_wiki_id
+      WHERE ${eligible(scope, now)} AND sm.source_wiki_version < w.version AND ${unproposed(sql`'wiki:' || w.id || ':' || w.version`)}
+      GROUP BY w.id ORDER BY w.id LIMIT 5`),
     db.all<{ a: number; av: number; at: string; b: number; bv: number; bt: string }>(sql`
       SELECT x.id AS a, x.version AS av, x.title AS at, o.id AS b, o.version AS bv, o.title AS bt
       FROM shared_memory_links l JOIN shared_memories x ON x.id = l.memory_id JOIN shared_memories o ON o.id = l.target_id
-      WHERE l.relation = 'contradicts' AND l.target_type = 'memory' AND x.is_internal = 0 AND o.is_internal = 0
+      WHERE l.relation = 'contradicts' AND l.target_type = 'memory'
+        AND x.kind NOT IN ('denial', 'exception') AND o.kind NOT IN ('denial', 'exception')
         AND x.id IN (SELECT sm.id FROM shared_memories sm WHERE ${eligible(scope, now)})
         AND o.id IN (SELECT sm.id FROM shared_memories sm WHERE ${eligible(scope, now)})
+        AND ${unproposed(sql`'contradicts:' || x.id || ':' || x.version || ':' || o.id || ':' || o.version`)}
       ORDER BY x.id, o.id LIMIT 5`),
   ]);
   return [
-    ...revised.map((r) => ({
-      title: `Wiki『${r.name}』改訂に伴うナレッジ確認・更新`,
-      description: `Wiki『${r.name}』が v${r.from} から v${r.to} に改訂されました。この版を出典にした記録「${r.title}」（M${r.id}）が今も正しいか確かめ、必要なら更新してください。`,
-      rationale: '',
-      fingerprint: `wiki:${r.id}:${r.version}:${r.to}`,
-      sources: [{ id: r.id, version: r.version }],
-    })),
+    ...revised.map((r) => {
+      const memories = (JSON.parse(r.memories) as (Pin & { title: string; from: number })[]).sort((x, y) => x.id - y.id);
+      const named = memories.slice(0, 20).map((m) => `「${m.title}」（M${m.id}、Wiki v${m.from} 時点）`);
+      const more = memories.length > named.length ? `ほか ${memories.length - named.length} 件` : '';
+      return {
+        title: `Wiki『${r.name}』改訂に伴うナレッジ確認・更新`,
+        description: `Wiki『${r.name}』が v${r.to} に改訂されました。古い版を出典にした記録 ${named.join('、')}${more} が今も正しいか確かめ、必要なら更新してください。`,
+        rationale: '',
+        fingerprint: `wiki:${r.wiki}:${r.to}`,
+        sources: memories.map(({ id, version }) => ({ id, version })),
+      };
+    }),
     ...disputed.map((d) => ({
       title: '矛盾するナレッジの確認・解消',
       description: `記録「${d.at}」（M${d.a}）と「${d.bt}」（M${d.b}）が食い違っています。どちらが正しいか確かめ、記録を直すか失効させてください。`,
@@ -330,35 +393,30 @@ async function standingTasks(env: MemoryEnv, scope: Scope, now: string): Promise
   ];
 }
 
-/** Saves a proposal of the shared audience once per fingerprint, while every memory it cites is the version given. */
+/** Saves a proposal of the shared audience once per fingerprint, while every memory it stands on is the version given. */
 async function saveTask(env: MemoryEnv, scope: Scope, task: Task, terms: PrivacyTerms) {
   const checked = redactFields({ title: task.title, description: task.description, rationale: task.rationale }, terms);
   const { title, description, rationale } = checked.fields;
   if (scope.is_internal || checked.state === 'held' || detectInstructionInjection(`${title}\n${description}\n${rationale}`)) return false;
   const at = nowSql();
-  const pinned = JSON.stringify(task.sources);
+  const pinned = JSON.stringify(task.sources.map((x) => ({ ...x, cited: !task.cited || task.cited.includes(x.id) ? 1 : 0 })));
   const [inserted] = await env.DB.batch([
+    statement(
+      env.DB,
+      sql`INSERT INTO brain_task_proposals (project_id, scope_key, is_internal, title, description, rationale, fingerprint, created_at)
+        SELECT ${scope.project_id}, ${scope.scope_key}, 0, ${title}, ${description}, ${rationale}, ${task.fingerprint}, ${at}
+        WHERE (SELECT COUNT(*) FROM json_each(${pinned}) j JOIN shared_memories sm ON sm.id = json_extract(j.value, '$.id')
+          AND sm.version = json_extract(j.value, '$.version') AND ${PUBLIC_SOURCES_LIVE(scope.scope_key, at)}) = json_array_length(${pinned})
+        ON CONFLICT (fingerprint) DO NOTHING RETURNING id`
+    ),
     env.DB.prepare(
-      `INSERT INTO brain_task_proposals (project_id, scope_key, is_internal, title, description, rationale, fingerprint, created_at)
-       SELECT ?1, ?2, 0, ?3, ?4, ?5, ?6, ?7 WHERE (SELECT COUNT(*) FROM json_each(?8) j JOIN shared_memories m
-         ON m.id = json_extract(j.value, '$.id') AND m.version = json_extract(j.value, '$.version') AND m.status = 'approved'
-         AND m.is_internal = 0 AND m.scope_key = ?2) = json_array_length(?8)
-       ON CONFLICT (fingerprint) DO NOTHING RETURNING id`
-    ).bind(scope.project_id, scope.scope_key, title, description, rationale, task.fingerprint, at, pinned),
-    env.DB.prepare(
-      `INSERT OR IGNORE INTO brain_task_proposal_sources (proposal_id, memory_id, memory_version)
-       SELECT p.id, json_extract(j.value, '$.id'), json_extract(j.value, '$.version') FROM brain_task_proposals p, json_each(?) j
-       WHERE p.fingerprint = ? AND p.created_at = ?`
+      `INSERT OR IGNORE INTO brain_task_proposal_sources (proposal_id, memory_id, memory_version, cited)
+       SELECT p.id, json_extract(j.value, '$.id'), json_extract(j.value, '$.version'), json_extract(j.value, '$.cited')
+       FROM brain_task_proposals p, json_each(?) j WHERE p.fingerprint = ? AND p.created_at = ?`
     ).bind(pinned, task.fingerprint, at),
   ]);
   return inserted.results.length > 0;
 }
-
-/** Every memory the proposal `p` cites is still the version it was written from, shared, and readable by `user`. */
-const standsFor = (user: AuthUser, now: string) => sql`NOT EXISTS (SELECT 1 FROM brain_task_proposal_sources ps
-  WHERE ps.proposal_id = p.id AND NOT EXISTS (SELECT 1 FROM shared_memories sm WHERE sm.id = ps.memory_id
-    AND sm.version = ps.memory_version AND sm.status = 'approved' AND sm.is_internal = 0 AND sm.scope_key = p.scope_key
-    AND ${current(now)} AND ${audience(user)}))`;
 
 /** A person, not a connection or link, who is an administrator or a member of the project other than a guest. */
 function decider(user: AuthUser) {
@@ -368,7 +426,7 @@ function decider(user: AuthUser) {
     : sql`EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.project_id AND pm.user_id = ${user.id} AND pm.role <> 'guest')`;
 }
 
-/** Proposed next tasks the caller may turn into issues, newest first, with the memories each stands on. */
+/** Proposed next tasks the caller may turn into issues, newest first, with the memories each cites. */
 export async function pendingTaskProposals(db: D1Database, user: AuthUser, limit = 20) {
   const member = decider(user);
   if (!member) return [];
@@ -382,10 +440,10 @@ export async function pendingTaskProposals(db: D1Database, user: AuthUser, limit
   }>(sql`
     SELECT p.id, p.project_id, pr.project_key, p.title, p.description, p.rationale, p.created_at
     FROM brain_task_proposals p JOIN projects pr ON pr.id = p.project_id
-    WHERE p.state = 'proposed' AND p.is_internal = 0 AND ${member} AND ${standsFor(user, nowSql())}
+    WHERE p.state = 'proposed' AND p.is_internal = 0 AND ${member} AND ${standsFor(nowSql())}
     ORDER BY p.created_at DESC, p.id DESC LIMIT ${limit}`);
   const sources = await orm(db).all<{ proposal_id: number; memory_id: number }>(sql`SELECT proposal_id, memory_id
-    FROM brain_task_proposal_sources WHERE proposal_id IN (SELECT value FROM json_each(${JSON.stringify(rows.map((r) => r.id))}))
+    FROM brain_task_proposal_sources WHERE cited = 1 AND proposal_id IN (SELECT value FROM json_each(${JSON.stringify(rows.map((r) => r.id))}))
     ORDER BY memory_id`);
   return rows.map((r) => ({ ...r, memory_ids: sources.filter((x) => x.proposal_id === r.id).map((x) => x.memory_id) }));
 }
@@ -428,7 +486,7 @@ export async function decideTaskProposal(env: Env, ctx: BackgroundContext, user:
   const fields = await mergeCustomFields(env.DB, proposal.project_id, {}, {});
   if (fields.error !== null) throw new MemoryError(`${fields.error}。課題の追加画面から登録してください`);
   const sources = await db.all<{ memory_id: number }>(
-    sql`SELECT memory_id FROM brain_task_proposal_sources WHERE proposal_id = ${id} ORDER BY memory_id`
+    sql`SELECT memory_id FROM brain_task_proposal_sources WHERE proposal_id = ${id} AND cited = 1 ORDER BY memory_id`
   );
   const description = [
     proposal.description,
@@ -440,7 +498,7 @@ export async function decideTaskProposal(env: Env, ctx: BackgroundContext, user:
   const checked = await checkIssueInput(env.DB, proposal.project_id, { summary: proposal.title, description });
   if (checked.error !== null) throw new MemoryError(checked.error);
   const claimed = await db.all(sql`UPDATE brain_task_proposals AS p SET state = 'accepting', decided_by = ${user.id}, decided_at = ${at}
-    WHERE p.id = ${id} AND p.state = 'proposed' AND ${standsFor(user, at)} RETURNING id`);
+    WHERE p.id = ${id} AND p.state = 'proposed' AND ${member} AND ${standsFor(at)} RETURNING id`);
   if (!claimed.length) throw taken();
   let issue;
   try {
@@ -465,3 +523,26 @@ export async function decideTaskProposal(env: Env, ctx: BackgroundContext, user:
     WHERE id = ${id} RETURNING id, state, created_issue_id`);
   return { proposal: accepted, issue };
 }
+
+/**
+ * A claim left `accepting` for ten minutes, when the issue was written but the request failed before linking it: the
+ * proposal is linked to the issue its decider made from it, or else marked `failed_accept` for an administrator.
+ */
+export async function settleAccepting(db: D1Database) {
+  const stuck = "state = 'accepting' AND decided_at <= datetime('now', '-10 minutes')";
+  const issue = `SELECT i.id FROM issues i WHERE i.project_id = p.project_id AND i.created_by = p.decided_by AND i.summary = p.title
+    AND i.created_at >= p.decided_at AND i.id NOT IN (SELECT created_issue_id FROM brain_task_proposals WHERE created_issue_id IS NOT NULL)
+    ORDER BY i.id LIMIT 1`;
+  await db.batch([
+    db.prepare(
+      `UPDATE brain_task_proposals AS p SET state = 'accepted', created_issue_id = (${issue}) WHERE ${stuck} AND EXISTS (${issue})`
+    ),
+    db.prepare(`UPDATE brain_task_proposals SET state = 'failed_accept' WHERE ${stuck}`),
+  ]);
+}
+
+/** Proposals whose issue could not be confirmed, for an administrator to check by hand. */
+export const failedTaskProposals = (db: D1Database) =>
+  orm(db).all<{ id: number; project_key: string; title: string; decided_at: string }>(sql`
+    SELECT p.id, pr.project_key, p.title, p.decided_at FROM brain_task_proposals p JOIN projects pr ON pr.id = p.project_id
+    WHERE p.state = 'failed_accept' ORDER BY p.decided_at DESC, p.id DESC LIMIT 20`);

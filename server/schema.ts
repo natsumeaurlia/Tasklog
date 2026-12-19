@@ -1284,7 +1284,12 @@ export const brainTaskProposals = sqliteTable(
 
 export const brainTaskProposalSources = sqliteTable(
   'brain_task_proposal_sources',
-  { proposal_id: integer().notNull(), memory_id: integer().notNull(), memory_version: integer().notNull() },
+  {
+    proposal_id: integer().notNull(),
+    memory_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    cited: integer().notNull().default(1),
+  },
   (t) => [primaryKey({ columns: [t.proposal_id, t.memory_id] }), index('idx_brain_task_proposal_sources_memory').on(t.memory_id)]
 );
 

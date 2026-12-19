@@ -3,7 +3,8 @@ import { flushStorageDeletes } from '../files.ts';
 import { outboundText, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { SharedMemoryRow } from '../types.ts';
-import { proposeRelations } from './consolidation.ts';
+import { dropStaleDigests, proposeRelations } from './consolidation.ts';
+import { settleAccepting } from './dreaming.ts';
 import { forgetOriginal, ingestOriginal } from './ingest.ts';
 import { deleteVectors, embed, forgetAgentMemorySession, ProviderUnavailable, rememberInAgentMemory, upsertVector } from './providers.ts';
 import { brainSettings, externalBlock, type BrainSettings } from './settings.ts';
@@ -305,6 +306,9 @@ export async function runBrainQueue(env: MemoryEnv, { maxItems = 15, deadlineMs 
       .all<Job>()
   ).results;
 
+  // Neither waits for a switch: a stale digest's text leaves D1, and a proposal left half accepted is settled.
+  await dropStaleDigests(db);
+  await settleAccepting(db);
   const run: QueueRun = { processed: 0, failed: 0, deleted: 0, related: 0 };
   for (const job of candidates) {
     if (remainingMs() <= 500) break;

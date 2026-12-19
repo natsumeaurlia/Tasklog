@@ -5,6 +5,7 @@ import { hashPassword, randomHex, sha256Hex } from './auth.ts';
 import { apiContext } from './context.ts';
 import { ownsDiagramSpace } from './diagrams/access.ts';
 import { nowSql } from './http.ts';
+import { resumeCopies, type MemoryEnv } from './memory.ts';
 import { orm } from './orm.ts';
 import { orgSettings, sessions, users } from './schema.ts';
 import { AVATAR_COLORS, deleteUserRow, validEmail } from './users.ts';
@@ -226,10 +227,11 @@ export async function createUser(db: D1Database, changes: UserChanges, request: 
 
 /**
  * Applies changes to an existing user. Deactivating makes the account `suspended` and ends its sessions. Every sign-in
- * path and session check requires `active`. Reactivating returns it to `active`, and a space administrator can do the
- * same from the Organization Users tab.
+ * path and session check requires `active`. Reactivating returns it to `active`, with the copies of its memories outside
+ * D1 that suspension removed, and a space administrator can do the same from the Organization Users tab.
  */
-export async function updateUser(db: D1Database, user: ScimUser, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
+export async function updateUser(env: MemoryEnv, user: ScimUser, changes: UserChanges, request: Request): Promise<ScimUser | Response> {
+  const db = env.DB;
   const email = changes.email?.toLowerCase();
   if (email !== undefined && email !== user.email && !validEmail(email))
     return scimError(400, 'userName must be the email address of the user.', 'invalidValue');
@@ -257,6 +259,7 @@ export async function updateUser(db: D1Database, user: ScimUser, changes: UserCh
     .catch((err: unknown) => recheckEmailConflict(err, db, email || user.email, user.id));
   if (res instanceof Response) return res;
   if (deactivate) await orm(db).delete(sessions).where(eq(sessions.user_id, user.id));
+  if (status === 'active' && user.status === 'suspended') await resumeCopies(env, user.id);
   if (status !== user.status) {
     const action = status === 'active' ? 'SCIMでユーザーを有効化' : 'SCIMでユーザーを無効化';
     await recordAuditLog(db, { action, category: 'user', target: email || user.email, request });

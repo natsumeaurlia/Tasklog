@@ -33,7 +33,7 @@ const INJECTION = new RegExp(
 );
 
 /** Fullwidth letters, halfwidth kana and zero-width characters read the same as the plain text they hide. */
-const plain = (text: string) => text.normalize('NFKC').replace(/[\u200B-\u200D\uFEFF\u2060]/g, '');
+export const plain = (text: string) => text.normalize('NFKC').replace(/[\u200B-\u200D\uFEFF\u2060]/g, '');
 
 /** Whether text reads like an instruction to an AI. Such a memory is never approved without a person. */
 export const detectInstructionInjection = (text: string) => INJECTION.test(plain(text));

@@ -18,6 +18,8 @@ export const LABEL: Record<MemoryKind, string> = {
   observation: '観測',
 };
 const BODY_CHARS = 300;
+/** `project_card.body` is cut here; the whole card is read with `get_memory`. */
+const CARD_CHARS = 600;
 /**
  * Sections in the order they are written, each with its share of `maxTokens`. A share left unused passes to the
  * sections after it. Rules, denials and decisions come first in id order and depend on nothing asked, so the opening
@@ -163,7 +165,14 @@ export async function projectContext(
     truncated,
     trust_boundary: TRUST_BOUNDARY,
     memory_ids: memoryIds,
-    project_card: card ? { id: card.id, version: card.version, title: fenced(card.title), body: fenced(card.body) } : null,
+    project_card: card
+      ? {
+          id: card.id,
+          version: card.version,
+          title: fenced(card.title),
+          body: fenced(card.body.length > CARD_CHARS ? `${card.body.slice(0, CARD_CHARS)}...` : card.body),
+        }
+      : null,
     skill_ids: skillIds,
     text: lines.join('\n'),
   };

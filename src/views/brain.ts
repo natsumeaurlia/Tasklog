@@ -729,6 +729,7 @@ const reviewView: View = async (panel, ctx) => {
   let totalMemories = 0;
   let pendingSkills: ApiData[] = [];
   let proposals: ApiData[] = [];
+  let failed: ApiData[] = [];
   let loadSeq = 0;
 
   const render = () => {
@@ -738,7 +739,8 @@ const reviewView: View = async (panel, ctx) => {
       ${loadedMemories.length < totalMemories ? `<div class="memory-pager"><button type="button" class="btn btn-sm" data-review-more>さらに読み込む（${loadedMemories.length} / ${totalMemories} 件）</button></div>` : ''}
       <h2 class="brain-sub">Skills の候補（${pendingSkills.length}）</h2>
       <div class="brain-cards">${pendingSkills.length ? pendingSkills.map(skillCard).join('') : '<p class="text-sm text-muted">承認待ちの版はありません。</p>'}</div>
-      ${proposals.length ? `<h2 class="brain-sub">夜間の次タスク提案（${proposals.length}）</h2><div class="memory-list">${proposals.map(proposalCard).join('')}</div>` : ''}`;
+      ${proposals.length ? `<h2 class="brain-sub">夜間の次タスク提案（${proposals.length}）</h2><div class="memory-list">${proposals.map(proposalCard).join('')}</div>` : ''}
+      ${failed.length ? `<h2 class="brain-sub">課題にできたか確認できなかった提案（${failed.length}）</h2><p class="text-sm text-muted">課題の作成中に処理が止まりました。同じ題名の課題があるか確かめ、なければ課題の追加画面から登録してください。</p><ul class="text-sm">${failed.map((p) => `<li>${esc(p.project_key)} ・ ${esc(p.title)}</li>`).join('')}</ul>` : ''}`;
 
     bindMemoryActions(panel.querySelector<HTMLElement>('#brain-review')!, async () => {
       ctx.refreshSummary();
@@ -788,7 +790,11 @@ const reviewView: View = async (panel, ctx) => {
     loadedMemories = append ? [...loadedMemories, ...memRes.memories] : memRes.memories;
     totalMemories = Number(memRes.total ?? loadedMemories.length);
     if (skillRes) pendingSkills = skillRes.skills.filter((s: ApiData) => s.proposed > 0);
-    if (brainRes) proposals = (brainRes.task_proposals as ApiData[]).filter((p) => !ctx.projectKey || p.project_key === ctx.projectKey);
+    if (brainRes) {
+      const inProject = (p: ApiData) => !ctx.projectKey || p.project_key === ctx.projectKey;
+      proposals = (brainRes.task_proposals as ApiData[]).filter(inProject);
+      failed = (brainRes.failed_task_proposals as ApiData[]).filter(inProject);
+    }
     render();
   };
 

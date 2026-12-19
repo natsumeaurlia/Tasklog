@@ -165,7 +165,8 @@ function sourcesVisible(user: AuthUser): SQL {
  * withdrawn while an external search was in flight applies to that search's results.
  * - `org` candidates (`status = 'proposed'`) are visible only to admins and the proposer until approved.
  * - Approved promotions (`promoted_from`) stay visible only while their source memory remains approved and non-internal.
- * - A nightly digest stays visible only while every member is the approved version it was written from, in its audience.
+ * - A nightly digest stays visible only while every member is the approved version it was written from, in its audience
+ *   and in effect.
  */
 export function audience(user: AuthUser, grantScope = 'memory:read'): SQL {
   if (user.link) return sql`0`;
@@ -174,6 +175,7 @@ export function audience(user: AuthUser, grantScope = 'memory:read'): SQL {
     SELECT 1 FROM shared_memories psrc WHERE psrc.id = sm.promoted_from AND psrc.status = 'approved' AND psrc.is_internal = 0))
     AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories dms ON dms.id = dm.memory_id
       AND dms.version = dm.memory_version AND dms.status = 'approved' AND dms.is_internal = sm.is_internal AND dms.scope_key = sm.scope_key
+      AND (dms.effective_from IS NULL OR dms.effective_from <= datetime('now')) AND (dms.expires_at IS NULL OR dms.expires_at > datetime('now'))
       WHERE dm.digest_id = sm.id AND dms.id IS NULL)`;
   if (user.connector) {
     return sql`(sm.is_internal = 0 AND ${projects} AND ${liveGrant(user, grantScope, col('sm.project_id'))}
@@ -919,13 +921,17 @@ export async function withdrawPromoted(env: MemoryEnv, ids: number[]) {
   if (promoted.length) await closeRevisions(env.DB, promoted, 'proposed');
 }
 
-/** An approved memory replaces the ones it names with `supersedes`: they end when it takes effect, or now. */
+/**
+ * An approved memory replaces the ones it names with `supersedes`, and a project card the earlier cards of its audience:
+ * they end when it takes effect, or now.
+ */
 export async function afterApproval(env: MemoryEnv, user: Pick<AuthUser, 'id'> | null, m: SharedMemoryRow) {
   const until = m.effective_from ?? nowSql();
+  const cards = m.source_fingerprint.startsWith('dream:card:') ? sql`OR sm.source_fingerprint LIKE 'dream:card:%'` : sql``;
   const old = await runRetire(
     env,
-    sql`sm.id IN (SELECT target_id FROM shared_memory_links WHERE memory_id = ${m.id} AND target_type = 'memory' AND relation = 'supersedes')
-      AND sm.scope_key = ${m.scope_key} AND sm.status = 'approved' AND sm.id <> ${m.id}`,
+    sql`(sm.id IN (SELECT target_id FROM shared_memory_links WHERE memory_id = ${m.id} AND target_type = 'memory' AND relation = 'supersedes')
+      ${cards}) AND sm.scope_key = ${m.scope_key} AND sm.status = 'approved' AND sm.id <> ${m.id}`,
     sql`status = 'superseded', superseded_by = ${m.id}, updated_by = ${user?.id ?? null}, updated_at = ${nextAt(nowSql())},
       expires_at = CASE WHEN sm.expires_at IS NOT NULL AND sm.expires_at < ${until} THEN sm.expires_at ELSE ${until} END`
   );
@@ -1162,9 +1168,13 @@ function markdown(m: SharedMemoryRow, projectKey: string | null) {
 export const isDigest = (m: Pick<SharedMemoryRow, 'source_fingerprint'>) => /^(digest|dream):/.test(m.source_fingerprint);
 export const NOT_DIGEST = sql`sm.source_fingerprint NOT LIKE 'digest:%' AND sm.source_fingerprint NOT LIKE 'dream:%'`;
 
+/** The `sync_error` the `brain_user_suspending` trigger leaves on a row whose R2 copy suspension removed. */
+const SUSPENDED_COPY = 'ユーザー停止により同期を解除しました';
+
 /**
  * A member back from suspension gets back the copies outside D1 that suspension removed: the scheduled worker rebuilds
- * the Vectorize and Agent Memory copies, and with R2 sync on their memories wait as `pending` for the next sync.
+ * the Vectorize and Agent Memory copies, and with R2 sync on, the rows that had an R2 copy show as `failed` until the
+ * member runs a sync. Rows that were only in D1 stay as they were.
  */
 export async function resumeCopies(env: MemoryEnv, userId: number) {
   const [brain, settings] = await Promise.all([brainSettings(env.DB), memorySettings(env.DB)]);
@@ -1180,10 +1190,9 @@ export async function resumeCopies(env: MemoryEnv, userId: number) {
     );
   if (env.STORAGE && settings.memory_r2_sync_enabled)
     work.push(
-      env.DB.prepare(`UPDATE shared_memories SET sync_state = 'failed', sync_error = ?2 WHERE ${own} AND sync_state = 'local_only'`).bind(
-        userId,
-        'メンバーの再開後、R2 へまだ書き出していません。tasklog memory sync で再同期してください'
-      )
+      env.DB.prepare(
+        `UPDATE shared_memories SET sync_state = 'failed', sync_error = ?2 WHERE ${own} AND sync_state = 'local_only' AND sync_error = ?3`
+      ).bind(userId, 'メンバーの再開後、R2 へまだ書き出していません。tasklog memory sync で再同期してください', SUSPENDED_COPY)
     );
   if (work.length) await env.DB.batch(work);
 }
@@ -1326,32 +1335,47 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
 }
 
 /**
- * Builds D1 statements to protect memories citing a Wiki page when that Wiki turns internal, guarded by `wikiGuard`
- * so the Wiki update and memory protection commit atomically in the same batch (never mutating memories on 409 conflict).
+ * Statements that move the shared project memories matching `cites` to their project's internal audience and revoke
+ * those of AI connections, ending their copies outside D1. Run in the batch of the change that makes the original
+ * internal, with `cites` guarded by that change, so a 409 conflict never moves a memory.
  */
-export function protectWikiMemoryStatements(db: D1Database, projectId: number, wikiId: number, wikiGuard: SQL): D1PreparedStatement[] {
-  const cites = sql`sm.project_id = ${projectId} AND sm.is_internal = 0 AND (sm.source_wiki_id = ${wikiId}
-    OR sm.id IN (SELECT memory_id FROM shared_memory_links WHERE target_type = 'wiki' AND target_id = ${wikiId}))
-    AND (${wikiGuard})`;
+function protectStatements(db: D1Database, cites: SQL): D1PreparedStatement[] {
   const now = nowSql();
+  const later = sql`updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`;
   return [
     ...retire(
       db,
-      sql`${cites} AND sm.scope_type = 'project'`,
-      sql`is_internal = 1, scope_key = ${`project-p${projectId}-internal`}, scope_generation = sm.scope_generation + 1,
-        updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`
+      sql`${cites} AND sm.is_internal = 0 AND sm.scope_type = 'project'`,
+      sql`is_internal = 1, scope_key = 'project-p' || sm.project_id || '-internal', scope_generation = sm.scope_generation + 1, ${later}`
     ),
     ...retire(
       db,
-      sql`${cites} AND sm.scope_type = 'bot' AND sm.status <> 'revoked'`,
-      sql`status = 'revoked', revoked_at = ${now},
-        updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`
+      sql`${cites} AND sm.is_internal = 0 AND sm.scope_type = 'bot' AND sm.status <> 'revoked'`,
+      sql`status = 'revoked', revoked_at = ${now}, ${later}`
     ),
   ];
 }
 
-/** Post-commit follow-up for `protectWikiMemoryStatements`: closes revoked revisions, withdraws promotions, flushes R2 keys, re-syncs internal copies. */
-export async function finishProtectWikiMemories(env: MemoryEnv, results: D1Result[]) {
+/** `protectStatements` for a Wiki page turning internal: the memories citing or linking it. */
+export function protectWikiMemoryStatements(db: D1Database, projectId: number, wikiId: number, wikiGuard: SQL): D1PreparedStatement[] {
+  return protectStatements(
+    db,
+    sql`sm.project_id = ${projectId} AND (sm.source_wiki_id = ${wikiId}
+      OR sm.id IN (SELECT memory_id FROM shared_memory_links WHERE target_type = 'wiki' AND target_id = ${wikiId})) AND (${wikiGuard})`
+  );
+}
+
+/** `protectStatements` for a comment turning internal: the memories taken from it, including approved AI drafts. */
+export function protectCommentMemoryStatements(db: D1Database, commentId: number, guard: SQL): D1PreparedStatement[] {
+  return protectStatements(
+    db,
+    sql`sm.origin IN ('source', 'ai') AND sm.id IN (SELECT memory_id FROM brain_sources WHERE source_type = 'comment' AND source_id = ${commentId})
+      AND (${guard})`
+  );
+}
+
+/** Post-commit follow-up for `protectStatements`: closes revoked revisions, withdraws promotions, flushes R2 keys, re-syncs internal copies. */
+export async function finishProtectMemories(env: MemoryEnv, results: D1Result[]) {
   const movedKeys = results[0];
   const movedIds = (results[1].results as { id: number }[]).map((r) => r.id);
   const revokedKeys = results[2];
@@ -1369,7 +1393,7 @@ export async function finishProtectWikiMemories(env: MemoryEnv, results: D1Resul
  */
 export async function protectWikiMemories(env: MemoryEnv, projectId: number, wikiId: number) {
   const results = await env.DB.batch(protectWikiMemoryStatements(env.DB, projectId, wikiId, sql`1`));
-  await finishProtectWikiMemories(env, results);
+  await finishProtectMemories(env, results);
 }
 
 /**

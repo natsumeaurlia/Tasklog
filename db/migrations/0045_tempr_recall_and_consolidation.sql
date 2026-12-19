@@ -244,3 +244,17 @@ CREATE TABLE IF NOT EXISTS brain_task_proposal_sources (
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS idx_brain_task_proposal_sources_memory ON brain_task_proposal_sources(memory_id);
+--> statement-breakpoint
+-- Whether the model named this memory as the ground of a proposal. A proposal also stands on every memory the model
+-- read (cited = 0), so a change to any of them withdraws it; only the cited ones are shown.
+ALTER TABLE brain_task_proposal_sources ADD COLUMN cited INTEGER NOT NULL DEFAULT 1;
+--> statement-breakpoint
+-- Before brain_user_suspended clears the R2 key, the rows that had a copy in R2 are marked, so resuming the member
+-- asks for a sync of those rows only and leaves the ones that were in D1 alone.
+CREATE TRIGGER IF NOT EXISTS brain_user_suspending BEFORE UPDATE OF status ON users
+WHEN OLD.status = 'active' AND NEW.status <> 'active'
+BEGIN
+  UPDATE shared_memories SET sync_error = 'ユーザー停止により同期を解除しました' WHERE index_key IS NOT NULL
+    AND ((scope_type = 'personal' AND owner_user_id = NEW.id)
+      OR (scope_type = 'bot' AND connector_grant_id IN (SELECT id FROM mcp_grants WHERE user_id = NEW.id)));
+END;

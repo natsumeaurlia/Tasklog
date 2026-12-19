@@ -3,7 +3,7 @@ import { defineHandler } from 'void';
 import { callCloudflareOrExternalLLM, handleLlmFailure, spendAiRequest } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
-import { fenced, fencedAttribute } from '#server/brain/poisoning.ts';
+import { fenced, fencedAttribute, plain } from '#server/brain/poisoning.ts';
 import { brainSettings, privacyTerms } from '#server/brain/settings.ts';
 import { getProjectByKeyOrId } from '#server/db.ts';
 import { json, error, parseBody } from '#server/http.ts';
@@ -41,8 +41,11 @@ const KIND_LABELS: Record<string, string> = {
   denial: '否定・訂正',
 };
 
-/** Text outside the memory fences, from issues, Wiki pages or the conversation, can neither open nor close one. */
-const unfenced = (text: string) => text.replace(/<(?=\s*\/?\s*memor)/gi, '&lt;');
+/**
+ * Text outside the memory fences, from issues, Wiki pages or the conversation, can neither open nor close one, also
+ * when written in fullwidth letters or with zero-width characters between them.
+ */
+const unfenced = (text: string) => plain(text).replace(/<(?=\s*\/?\s*memor)/gi, '&lt;');
 
 /** One memory as untrusted reference data: no text inside can close the fence or open another. */
 function memoryBlock(m: MemoryView) {

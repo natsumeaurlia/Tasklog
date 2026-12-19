@@ -4,7 +4,7 @@ import { nowSql } from '../http.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { pendingEdges } from './consolidation.ts';
-import { pendingTaskProposals } from './dreaming.ts';
+import { failedTaskProposals, pendingTaskProposals } from './dreaming.ts';
 import { pruneEntities } from './entities.ts';
 import { queueBackfill } from './ingest.ts';
 import { deleteTargets, MAX_DELETE_ATTEMPTS, queueStatus, runBrainQueue } from './queue.ts';
@@ -80,7 +80,10 @@ async function health(env: MemoryEnv) {
     fallback_rate: rate(searches.fallback, searches.total),
     empty_result_rate: rate(searches.empty, searches.total),
     retrieval_error_rate: rate(searches.error, searches.total),
-    usefulness_rate: rate(usage.used, usage.retrieved),
+    // Several people may report one shown memory as used, so the rate stops at 1 and the counts come as they are.
+    usefulness_rate: rate(Math.min(usage.used, usage.retrieved), usage.retrieved),
+    used_count: usage.used,
+    retrieved_count: usage.retrieved,
     staleness_rate: rate(memories.stale, memories.approved),
     conflict_rate: rate(memories.conflicted, memories.approved),
     write_queue_lag_seconds: Math.max(0, queue.lag),
@@ -92,7 +95,7 @@ async function health(env: MemoryEnv) {
 export async function brainOverview(env: MemoryEnv, user: AuthUser) {
   const db = env.DB;
   const s = await brainSettings(db);
-  const [budget, queue, projects, counts, consent, legs, edges, retrieval, tasks] = await Promise.all([
+  const [budget, queue, projects, counts, consent, legs, edges, retrieval, tasks, failed] = await Promise.all([
     budgetToday(db),
     queueStatus(db),
     db
@@ -118,6 +121,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
     pendingEdges(db, user),
     health(env),
     pendingTaskProposals(db, user),
+    failedTaskProposals(db),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
   return {
@@ -149,6 +153,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
     leg_stats: legs.results,
     pending_edges: edges,
     task_proposals: tasks,
+    failed_task_proposals: failed,
     health: retrieval,
   };
 }

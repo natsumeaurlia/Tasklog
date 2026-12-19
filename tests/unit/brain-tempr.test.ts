@@ -546,6 +546,41 @@ describe('Relations and nightly digests', () => {
     );
   });
 
+  it('keeps an accepted relation through later edits while both memories stay approved', async () => {
+    const s = await memorySpace();
+    const detail = await s.remember('sato', approved('TASK', { kind: 'rule', title: '送付日の連絡', body: '送付日を顧客窓口に伝える' }));
+    const main = await s.remember('sato', approved('TASK', { kind: 'rule', title: '請求書の再発行', body: '経理の承認後に行う' }));
+    s.sqlite
+      .prepare(
+        `INSERT INTO brain_edges (memory_id, target_id, memory_version, target_version, relation, state) VALUES (?, ?, 1, 1, 'extends', 'accepted')`
+      )
+      .run(main.id, detail.id);
+    const linked = async () => ids(await s.recall('sato', { q: '請求書の再発行は？' }));
+    assert.deepEqual(await linked(), [main.id, detail.id]);
+    await s.ok('sato', 'PATCH', `/api/memories/${detail.id}`, { body: '送付日を顧客窓口にメールで伝える' });
+    assert.deepEqual(await linked(), [main.id, detail.id], 'an edit does not undo the decision');
+    await s.ok('sato', 'PATCH', `/api/memories/${detail.id}`, { action: 'revoke' });
+    assert.deepEqual(await linked(), [main.id]);
+  });
+
+  it('never proposes a relation to a nightly digest or card', async () => {
+    const s = await memorySpace();
+    await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });
+    const issue = s.rows('SELECT id FROM issues WHERE project_id = 1 ORDER BY id LIMIT 1')[0].id as number;
+    const rule = await s.remember(
+      'sato',
+      approved('TASK', { kind: 'rule', title: '集計日', body: '毎月末に売上を集計する', source_issue: issue })
+    );
+    const card = await s.remember('sato', approved('TASK', { kind: 'observation', title: '集計日', body: '毎月末に売上を集計する（M1）' }));
+    s.sqlite.prepare("UPDATE shared_memories SET source_fingerprint = 'dream:card:test', origin = 'ai' WHERE id = ?").run(card.id);
+    await drain(s);
+    assert.deepEqual(
+      s.rows('SELECT memory_id, target_id FROM brain_edges WHERE ? IN (memory_id, target_id)', card.id),
+      [],
+      `M${rule.id} and its card are not related`
+    );
+  });
+
   it('brings in a denial through an accepted relation', async () => {
     const s = await memorySpace();
     await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });

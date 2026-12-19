@@ -249,8 +249,9 @@ const common = (
   scoped: SQL
 ) => sql`common AS (SELECT m.entity_id FROM brain_entity_mentions m JOIN shared_memories sm ON sm.id = m.memory_id
   WHERE ${scoped} GROUP BY m.entity_id HAVING COUNT(*) > MAX(3, (SELECT COUNT(*) FROM shared_memories sm WHERE ${scoped}) / 5))`;
-export const VALID_EDGE = sql`e.state = 'accepted' AND e.memory_version = (SELECT version FROM shared_memories WHERE id = e.memory_id)
-  AND e.target_version = (SELECT version FROM shared_memories WHERE id = e.target_id)`;
+/** A relation a person accepted holds while both memories stay approved, whatever later edits change. */
+export const VALID_EDGE = sql`e.state = 'accepted' AND (SELECT status FROM shared_memories WHERE id = e.memory_id) = 'approved'
+  AND (SELECT status FROM shared_memories WHERE id = e.target_id) = 'approved'`;
 
 /**
  * One hop from the seeds in one D1 batch: memory links both ways, accepted relations of the current versions, shared

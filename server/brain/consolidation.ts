@@ -43,8 +43,8 @@ export interface Note {
 }
 
 export const NOTE = sql`sm.id, sm.version, sm.scope_key, sm.kind, sm.title, sm.body, sm.content_hash, sm.updated_at`;
-/** Only approved, shareable memories are related, and only to others of the very same audience. */
-const RELATABLE = sql`sm.status = 'approved' AND sm.privacy_state <> 'held' AND sm.scope_type <> 'personal'`;
+/** Only approved, shareable memories are related, never a digest or card, and only to others of the very same audience. */
+const RELATABLE = sql`sm.status = 'approved' AND sm.privacy_state <> 'held' AND sm.scope_type <> 'personal' AND ${NOT_DIGEST}`;
 /** A proposal no longer applies once either side has a new version or is no longer approved. */
 const STALE_EDGES = `DELETE FROM brain_edges WHERE state = 'proposed' AND (
   memory_version <> COALESCE((SELECT version FROM shared_memories WHERE id = brain_edges.memory_id AND status = 'approved'), -1)
@@ -172,25 +172,43 @@ export async function proposeRelations(env: MemoryEnv, s: BrainSettings, remaini
 }
 
 /**
- * Observations and handoffs approved at least 30 days ago, of one project audience, shareable, never a digest or a
- * promotion, not tied to an internal page a reader of the digest might not see, and not already in a digest that
- * stands, so later nights reach the ones after the first twenty.
+ * Observations and handoffs approved at least 30 days ago and in effect, of one project audience, shareable, never a
+ * digest or a promotion, not tied to an internal page a reader of the digest might not see, and not already in a digest
+ * that stands, so later nights reach the ones after the first twenty.
  */
 const OLD_NOTE = sql`sm.status = 'approved' AND sm.scope_type = 'project' AND sm.privacy_state <> 'held'
   AND sm.kind IN ('observation', 'handoff') AND COALESCE(sm.approved_at, sm.created_at) <= datetime('now', '-30 days')
+  AND (sm.effective_from IS NULL OR sm.effective_from <= datetime('now')) AND (sm.expires_at IS NULL OR sm.expires_at > datetime('now'))
   AND ${NOT_DIGEST} AND sm.promoted_from IS NULL
   AND NOT EXISTS (SELECT 1 FROM shared_memory_links ml JOIN wikis lw ON lw.id = ml.target_id
     WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki' AND lw.is_internal = 1)
   AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm JOIN shared_memories d ON d.id = dm.digest_id
     WHERE dm.memory_id = sm.id AND dm.memory_version = sm.version AND d.status IN ('proposed', 'approved')
       AND d.source_fingerprint LIKE 'digest:%')`;
-/** A digest some member of which is no longer the approved version it was written from, in the digest's audience. */
+/** A digest or card some member of which is no longer the approved version it was written from, in its audience and in effect. */
 const STALE_DIGESTS = `DELETE FROM shared_memories WHERE (source_fingerprint LIKE 'digest:%' OR source_fingerprint LIKE 'dream:%')
-  AND status IN ('proposed', 'approved')
   AND EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories m ON m.id = dm.memory_id
     AND m.version = dm.memory_version AND m.status = 'approved' AND m.is_internal = shared_memories.is_internal
-    AND m.scope_key = shared_memories.scope_key
-    WHERE dm.digest_id = shared_memories.id AND m.id IS NULL)`;
+    AND m.scope_key = shared_memories.scope_key AND (m.effective_from IS NULL OR m.effective_from <= datetime('now'))
+    AND (m.expires_at IS NULL OR m.expires_at > datetime('now'))
+    WHERE dm.digest_id = shared_memories.id AND m.id IS NULL)
+  RETURNING source_fingerprint, status`;
+
+/**
+ * Deletes the digests and cards whose members changed, ended or left, so no copy of their text stays in D1. Runs every
+ * five minutes whatever is switched on. Only a person dismisses one, so the same members approved again unchanged may be
+ * summed up again, unless a person had revoked it.
+ */
+export async function dropStaleDigests(db: D1Database) {
+  const stale = await db.prepare(STALE_DIGESTS).all<{ source_fingerprint: string; status: string }>();
+  const kept = stale.results.filter((r) => r.status !== 'revoked').map((r) => r.source_fingerprint);
+  if (kept.length)
+    await db
+      .prepare('DELETE FROM brain_digest_dismissed WHERE fingerprint IN (SELECT value FROM json_each(?))')
+      .bind(JSON.stringify(kept))
+      .run();
+  return stale.results.length;
+}
 
 interface Member {
   id: number;
@@ -304,7 +322,7 @@ export async function summarized(db: D1Database, fingerprint: string) {
 /**
  * Once a UTC day at 18:00 (or when `force`d), drafts a digest of the old observations and handoffs of up to four
  * audiences, continuing after the last one done, then dreams over the projects (see `dreaming.ts`). Digests and cards
- * whose members changed are deleted here. An audience with fewer than five such memories, with no original to cite, or
+ * whose members changed are deleted here too. An audience with fewer than five such memories, with no original to cite, or
  * whose digest of these exact versions exists or was dismissed costs no model call.
  */
 export async function runNightlyConsolidation(
@@ -337,12 +355,7 @@ async function draftDigests(
 ) {
   result.ran = true;
   await env.DB.prepare(STALE_EDGES).run();
-  const stale = await env.DB.prepare(`${STALE_DIGESTS} RETURNING source_fingerprint`).all<{ source_fingerprint: string }>();
-  // Only a person dismisses a digest, so the same members, approved again unchanged, may be summed up again.
-  await env.DB.prepare('DELETE FROM brain_digest_dismissed WHERE fingerprint IN (SELECT value FROM json_each(?))')
-    .bind(JSON.stringify(stale.results.map((r) => r.source_fingerprint)))
-    .run();
-  result.removed = stale.results.length;
+  result.removed = await dropStaleDigests(env.DB);
   await pruneEntities(env.DB);
   const db = orm(env.DB);
   const groups = await db.all<{ scope_key: string }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${OLD_NOTE}
