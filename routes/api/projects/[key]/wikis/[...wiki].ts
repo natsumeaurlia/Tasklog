@@ -7,6 +7,7 @@ import { recordActivity } from '#server/db.ts';
 import { claimInlineAttachments, deleteWithFiles } from '#server/files.ts';
 import { asText, conflict, error, json, nextUpdatedAt, nowSql, parseBody, safeJsonParse } from '#server/http.ts';
 import { deleteSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
+import { finishProtectWikiMemories, protectWikiMemoryStatements } from '#server/memory.ts';
 import { orm } from '#server/orm.ts';
 import { listedFiles } from '#server/project-share.ts';
 import {
@@ -177,32 +178,47 @@ export const PATCH = defineHandler(async (c) => {
       : safeJsonParse(wiki.tags_json, []);
   const nextVersion = (wiki.version || 1) + 1;
   const now = nextUpdatedAt(wiki.updated_at);
+  const turningInternal = !wiki.is_internal && nextIsInternal === 1;
+  const wikiWhere = and(
+    eq(wikis.id, wiki.id),
+    connectorWriteWhere(user, wiki.project_id),
+    expectedVersion !== null ? eq(wikis.version, expectedVersion) : undefined,
+    expectedUpdatedAt !== null ? eq(wikis.updated_at, expectedUpdatedAt) : undefined
+  );
+  const updateStmt = db
+    .update(wikis)
+    .set({
+      name: nextName,
+      content: nextContent,
+      tags_json: JSON.stringify(nextTags),
+      version: nextVersion,
+      // Bound even when undefined (a DB without the column), so it fails as before instead of Drizzle dropping the column.
+      is_internal: sql`${sql.param(nextIsInternal, wikis.is_internal)}`,
+      updated_by: user.id,
+      updated_at: now,
+    })
+    .where(wikiWhere)
+    .returning();
 
-  const updated = (
-    await db
-      .update(wikis)
-      .set({
-        name: nextName,
-        content: nextContent,
-        tags_json: JSON.stringify(nextTags),
-        version: nextVersion,
-        // Bound even when undefined (a DB without the column), so it fails as before instead of Drizzle dropping the column.
-        is_internal: sql`${sql.param(nextIsInternal, wikis.is_internal)}`,
-        updated_by: user.id,
-        updated_at: now,
-      })
-      .where(
-        and(
-          eq(wikis.id, wiki.id),
-          connectorWriteWhere(user, wiki.project_id),
-          expectedVersion !== null ? eq(wikis.version, expectedVersion) : undefined,
-          expectedUpdatedAt !== null ? eq(wikis.updated_at, expectedUpdatedAt) : undefined
-        )
-      )
-      .returning()
-  ).at(0);
-  if (!updated) {
-    return conflict(await loadWikiConflictSnapshot(env.DB, wiki.id, wiki));
+  let updated;
+  if (turningInternal) {
+    // Commit Wiki update and memory internal-protection atomically so a 409 conflict never mutates related memories.
+    const { sql: updateSql, params: updateParams } = updateStmt.toSQL();
+    const protectStmts = protectWikiMemoryStatements(
+      env.DB,
+      project.id,
+      wiki.id,
+      sql`EXISTS (SELECT 1 FROM wikis w WHERE w.id = ${wiki.id} AND w.version = ${nextVersion} AND w.updated_at = ${now} AND w.is_internal = 1)`
+    );
+    const batchResults = await env.DB.batch([env.DB.prepare(updateSql).bind(...updateParams), ...protectStmts]);
+    updated = (batchResults[0].results as (typeof wiki)[]).at(0);
+    if (!updated) return conflict(await loadWikiConflictSnapshot(env.DB, wiki.id, wiki));
+    await finishProtectWikiMemories(env, batchResults.slice(1));
+  } else {
+    updated = (await updateStmt).at(0);
+    if (!updated) {
+      return conflict(await loadWikiConflictSnapshot(env.DB, wiki.id, wiki));
+    }
   }
 
   await db

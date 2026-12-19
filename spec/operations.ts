@@ -99,6 +99,10 @@ const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
 const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
 const CLI_AUTH_CODE: Fields = { code: reqStr('確認コード（例: WDJB-MJHT）') };
 const TEAM_P: Fields = { team: id('チーム') };
+const MEMORY = '/api/memories/{memory}';
+const MEMORY_P: Fields = { memory: id('共有メモリ') };
+const MEMORY_SCOPES = ['personal', 'org', 'project', 'bot'] as const;
+const MEMORY_KINDS = ['handoff', 'decision', 'rule', 'exception', 'observation', 'denial'] as const;
 
 const AUTH = '/api/auth';
 const ME = '/api/users/me';
@@ -1652,9 +1656,245 @@ const SECTIONS = [
     del('ai.prompts.delete', '/api/ai/prompts/{prompt}', '保存済みのプロンプトを削除する', { params: { prompt: id('プロンプト') } }),
   ]),
 
+  section('memory', '共有メモリ', '次の担当へ引き継ぐ承認済みの要点。出典・版・公開範囲つきで検索する。', [
+    get('memory.recall', '/api/memories/recall', '共有メモリを根拠付きで検索する', {
+      description:
+        '閲覧できる承認済みの現行版だけを返す。人による否定（kind=denial）と確定済みの記録を先に並べる。insufficient_evidence が true のときは根拠が足りない。as_of を指定するとその時点の版を historical として返す。',
+      query: {
+        q: reqStr('質問や探す内容', { positional: true }),
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        scope_type: str('共有範囲', { enum: MEMORY_SCOPES }),
+        as_of: str('この時点の版を返す（YYYY-MM-DD または UTC の YYYY-MM-DDTHH:MM:SSZ）'),
+        include_history: bool('置換済み・過去の版も historical として含める'),
+        limit: int('最大件数（1〜20、既定 5）'),
+        match_threshold: num('AI Search の一致しきい値（0.1〜0.95、既定は組織設定の値）'),
+      },
+      cli: 'memory recall',
+      tool: 'recall_memories',
+    }),
+    get('memory.list', '/api/memories', '共有メモリの一覧を取得する', {
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        scope_type: str('共有範囲', { enum: MEMORY_SCOPES }),
+        status: str('状態。省略時はすべて', { enum: ['all', 'proposed', 'approved', 'superseded', 'revoked'] }),
+        source_issue_id: int('出典の課題ID'),
+        source_wiki_id: int('出典の Wiki ページID'),
+        sync_state: str('クラウド索引の同期状態', { enum: ['local_only', 'pending', 'synced', 'stale', 'failed'] }),
+        q: str('タイトル・本文・適用先に含まれる文字列'),
+        include_expired: bool('期限切れも含める'),
+        limit: int('最大件数（1〜100、既定 50）'),
+        offset: int('読み飛ばす件数'),
+      },
+      cli: 'memory list',
+      tool: 'list_memories',
+      list: ls('memories', 'id', 'scope_type', 'status', 'kind', 'title', 'version', 'updated_at'),
+    }),
+    get('memory.get', MEMORY, '共有メモリと版の履歴、関連、Wiki の改訂状況を取得する', {
+      params: MEMORY_P,
+      cli: 'memory get',
+      tool: 'get_memory',
+    }),
+    post('memory.create', '/api/memories', '共有メモリを登録する', {
+      description:
+        '共有範囲はログイン中の利用者と指定したプロジェクトからサーバーが決める。AI 連携からの登録は常に候補（proposed）になり、承認は Tasklog で行う。社内限定の Wiki を出典にすると社内限定になる。',
+      body: {
+        title: reqStr('タイトル'),
+        body: reqStr('本文（共有する要点）'),
+        scope_type: str('共有範囲。省略時は個人', { enum: MEMORY_SCOPES }),
+        project: str('プロジェクトキーまたはID（project と bot で必須）', { short: 'p' }),
+        is_internal: bool('社内限定にする（project のみ）'),
+        connector_grant_id: int('bot のとき、対象の AI 連携の接続ID'),
+        kind: str('種類', { enum: MEMORY_KINDS }),
+        authority: str('確度', { enum: ['user_confirmed', 'candidate', 'system_observed'] }),
+        status: str('proposed（候補）または approved（承認して登録）', { enum: ['proposed', 'approved'] }),
+        applies_to: str('適用先・適用条件'),
+        source_issue: str('出典の課題キーまたは課題ID'),
+        source_wiki_id: int('出典の Wiki ページID'),
+        source_wiki_version: int('参照した Wiki の版。省略時は現在の版'),
+        source_document_id: int('出典のドキュメントID'),
+        source_section: str('出典の該当節'),
+        effective_from: str('発効日時（YYYY-MM-DD または UTC の YYYY-MM-DDTHH:MM:SSZ）'),
+        expires_at: str('期限（同上）'),
+        links: f('object[]', '関連 [{target_type: issue|wiki|document|memory, target_id, relation}]'),
+        supersedes_id: int('承認時に置き換える同じ共有範囲のメモリのID'),
+        confirm_privacy: bool('個人情報の検査で保留になった内容を、人が確かめたうえで承認する'),
+      },
+      cli: 'memory create',
+      tool: 'create_memory',
+    }),
+    patch('memory.update', MEMORY, '共有メモリを編集・承認・失効・置換する', {
+      description:
+        'action を省略すると内容を編集し版を上げる。approve は候補を承認、revoke は失効、supersede は superseded_by のメモリで置き換える。いずれもクラウド索引の古い版を先に外す。',
+      params: MEMORY_P,
+      body: {
+        action: str('操作', { enum: ['approve', 'revoke', 'supersede'] }),
+        superseded_by: int('supersede のとき、置き換え先のメモリID'),
+        title: str('タイトル'),
+        body: str('本文'),
+        kind: str('種類', { enum: MEMORY_KINDS }),
+        applies_to: str('適用先・適用条件'),
+        source_section: str('出典の該当節'),
+        source_wiki_version: int('参照した Wiki の版'),
+        is_internal: bool('社内限定にする（project のみ）'),
+        effective_from: str('発効日時'),
+        expires_at: str('期限'),
+        confirm_privacy: bool('個人情報の検査で保留になった内容を、人が確かめたうえで承認・編集する'),
+        expected_version: int('楽観ロック用。取得時の version', { apiOnly: true }),
+        expected_updated_at: str('楽観ロック用。取得時の updated_at', { apiOnly: true }),
+      },
+      cli: 'memory update',
+      tool: 'update_memory',
+    }),
+    del('memory.delete', MEMORY, '共有メモリを削除する', { params: MEMORY_P, cli: 'memory delete', tool: 'delete_memory' }),
+    post('memory.sync', `${MEMORY}/sync`, '共有メモリのクラウド索引を同期し直す（承認済みでなければ削除する）', {
+      params: MEMORY_P,
+      cli: 'memory sync',
+      tool: 'sync_memory',
+    }),
+    post('memory.usage', `${MEMORY}/usage`, '読んだ共有メモリを実際の作業に使ったことを報告する', {
+      description: '日ごとの件数だけを数え、誰が報告したかは保存しない。Tasklog Brain の参照回数に表れる。',
+      params: MEMORY_P,
+      cli: 'memory used',
+      tool: 'report_memory_usage',
+    }),
+    post('memory.promote', `${MEMORY}/promote`, '承認済みのプロジェクトのメモリを、スペース全体の候補として複製する', {
+      description: '候補は管理者が承認するまで共有されない。社内限定のメモリは広げられない。元のメモリが失効すると候補に戻る。',
+      params: MEMORY_P,
+      cli: 'memory promote',
+    }),
+  ]),
+
+  section('brain', 'ナレッジ', 'Wiki・課題・ドキュメントから出典つきの知識を自動で育て、Skills と利用状況を扱う。', [
+    get('brain.graph', '/api/brain/graph', '閲覧できる知識・出典・Skills のつながりを取得する', {
+      description: '権限の外の点・線は含めない。メモリは最大 400 件まで取得し、接続するプロジェクト・出典・Skill のノードを返す。',
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        days: int('参照・利用回数の集計期間（1〜365、既定 90）'),
+        until: str('この時点までに作られたものだけ（YYYY-MM-DD）'),
+        candidates: bool('承認待ちの候補も含める'),
+      },
+      cli: 'brain graph',
+    }),
+    get('brain.stats', '/api/brain/stats', '検索・参照・実利用・Skills の利用の集計を取得する', {
+      description: '閲覧できる知識と Skills の日ごとの件数だけを返す。検索語や個人の行動は保存していない。',
+      query: { project: str('プロジェクトキーまたはID', { short: 'p' }), days: int('集計する日数（1〜365、既定 30）') },
+      cli: 'brain stats',
+    }),
+    get('brain.skills.list', '/api/brain/skills', '使える Skill（承認済みの再利用手順）を一覧する', {
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        q: str('タイトル・説明に含まれる文字列'),
+        include_drafts: bool('管理できる Skill の候補や停止中のものも含める'),
+      },
+      cli: 'brain skill list',
+      tool: 'list_skills',
+      list: ls('skills', 'id', 'name', 'title', 'status', 'current_version', 'fetched', 'succeeded', 'failed'),
+    }),
+    get('brain.skills.get', '/api/brain/skills/{skill}', 'Skill の現行版を SKILL.md の形で取得する', {
+      description: '根拠の記録がすべて承認済みで閲覧できる版だけ本文を返す。取得は利用回数に数える（purpose=view を除く）。',
+      params: { skill: id('Skill') },
+      query: { purpose: str('use（既定、利用回数に数える）または view', { enum: ['use', 'view'] }) },
+      cli: 'brain skill get',
+      tool: 'get_skill',
+    }),
+    post('brain.skills.create', '/api/brain/skills', 'Skill を登録する（最初の版は候補）', {
+      body: {
+        title: reqStr('タイトル'),
+        description: reqStr('いつ使うかの説明'),
+        body: reqStr('手順（「使う場面」「手順」「完了の確認」の節を含む Markdown。根拠は M123 の形で書く）'),
+        project: str('プロジェクトキーまたはID。省略時はスペース全体', { short: 'p' }),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID'),
+      },
+      cli: 'brain skill create',
+    }),
+    post('brain.skills.propose', '/api/brain/skills/{skill}/versions', 'Skill の新しい版を候補として出す', {
+      params: { skill: id('Skill') },
+      body: {
+        description: reqStr('いつ使うかの説明'),
+        body: reqStr('手順（Markdown）'),
+        change_note: str('前の版からの変更点'),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID'),
+      },
+      cli: 'brain skill propose',
+    }),
+    patch('brain.skills.update', '/api/brain/skills/{skill}', 'Skill の版を承認・却下する、以前の版に戻す、停止・再開する', {
+      description: '承認は検証に通った候補だけ。自分で書いた版は別の担当者（または管理者）が承認する。',
+      params: { skill: id('Skill') },
+      body: {
+        action: reqStr('操作', { enum: ['approve', 'reject', 'rollback', 'retire', 'activate'] }),
+        version: int('approve / reject / rollback の対象の版'),
+      },
+      cli: 'brain skill update',
+    }),
+    post('brain.skills.report', '/api/brain/skills/{skill}/report', 'Skill を使った結果を報告する', {
+      description: '成否と、個人情報を除いた短いメモだけを保存し、報告した人は保存しない。失敗のメモは次の版の改善に使う。',
+      params: { skill: id('Skill') },
+      body: {
+        outcome: reqStr('結果', { enum: ['success', 'failure', 'partial'] }),
+        version: int('使用した Skill の版番号（省略時は現行版）'),
+        note: str('うまくいかなかった点など（1,000文字以内）'),
+      },
+      cli: 'brain skill report',
+      tool: 'report_skill_usage',
+    }),
+    post('brain.reflect', '/api/brain/reflect', '承認済みの記録から Skill の候補を作る、または既存の Skill の改善版を作る', {
+      description: 'AI が使えない・同意がない・予算切れのときはテンプレートで作る。候補は検証と承認のあとでだけ使われる。',
+      body: {
+        project: str('プロジェクトキーまたはID（skill_id がないとき必須）', { short: 'p' }),
+        skill_id: int('改善する Skill のID'),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID。省略時は利用の多い記録から選ぶ'),
+      },
+      cli: 'brain reflect',
+    }),
+    get('brain.get', '/api/brain', 'Tasklog Brain の設定・接続・予算・処理状況を取得する', { access: 'admin', cli: 'brain status' }),
+    patch('brain.update', '/api/brain', 'Tasklog Brain の設定を変更する', {
+      description:
+        '外部サービス（Workers AI・Vectorize・Agent Memory）は consent: true の同意がないと有効にできない。同意を取り消すか止めたサービスへ送った複製は削除の列に入る。',
+      access: 'admin',
+      body: {
+        enabled: bool('Wiki・課題・ドキュメントの変更を取り込む'),
+        consent: bool('外部サービスへの送信と費用に同意する（false で取り消す）'),
+        ai_enabled: bool('Workers AI で要約・抽出する'),
+        vector_enabled: bool('Vectorize で意味検索する'),
+        agent_memory_enabled: bool('Agent Memory にも保存して検索する'),
+        daily_calls: int('1 日の外部呼び出しの上限'),
+        daily_tokens: int('1 日のトークンの上限'),
+        paused: bool('外部サービスの利用を止める（false で再開）'),
+        private_terms: str('外部へ出さない語（顧客名など。1 行に 1 つ）'),
+      },
+      cli: 'brain settings',
+    }),
+    patch('brain.projects', '/api/brain/projects', 'プロジェクトごとに取り込む対象と承認の要否を決める', {
+      description: '0: 取り込まない、1: 候補として取り込み人が承認する、2: 確定した出典として承認済みで取り込む。',
+      access: 'admin',
+      body: {
+        project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
+        issues: int('完了した課題（0〜2）'),
+        wikis: int('Wiki（0〜2）'),
+        documents: int('ドキュメント（0〜2）'),
+      },
+      cli: 'brain project',
+    }),
+    post('brain.backfill', '/api/brain/backfill', '既存の Wiki・課題・ドキュメントを取り込みの列に入れる', {
+      access: 'admin',
+      body: {
+        project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
+        types: list('取り込む種別。issue / wiki / document のうち 1 つ以上', { required: true, enum: ['issue', 'wiki', 'document'] }),
+        after_id: int('前回の next_after_id（500 件超の続きから取り込むとき）'),
+      },
+      cli: 'brain backfill',
+    }),
+    post('brain.process', '/api/brain/process', '取り込みと削除の列を今すぐ少しだけ処理する', {
+      access: 'admin',
+      body: { retry_failed: bool('失敗した処理をやり直す') },
+      cli: 'brain process',
+    }),
+  ]),
+
   section('org', '組織管理', '組織設定、監査ログ、SCIM。管理者向け。', [
     get('org.get', '/api/org', '組織設定を取得する', {
-      description: 'API キーやシークレットは返さず、設定済みかどうか（has_...）だけを返す。',
+      description:
+        'API キーやシークレットは返さず、設定済みかどうか（has_...）だけを返す。memory_..._bound は共有メモリが使う AI Search・Agent Memory・R2 の接続の有無。',
     }),
     patch('org.update', '/api/org', '組織設定を更新する', {
       description:
@@ -1666,6 +1906,11 @@ const SECTIONS = [
         allowed_ips: list('許可する IP アドレスまたは CIDR'),
         sso_enabled: bool('SSO を有効にする'),
         ai_enabled: bool('AI アシスタントを有効にする'),
+        memory_ai_search_enabled: bool(
+          '共有メモリの検索に AI Search を使う（AI Search のみを切り替える。Vectorize・Agent Memory はナレッジ設定で個別に管理）'
+        ),
+        memory_r2_sync_enabled: bool('承認した共有メモリを R2 の memories/ に同期する（無効にすると新しい同期を止める）'),
+        memory_match_threshold: num('AI Search の一致しきい値（0.1〜0.95、既定 0.4）'),
       },
     }),
     get('org.updates', '/api/org/updates', '更新候補と実行履歴を確認する（更新を許可された管理者のブラウザーのみ）', { access: 'session' }),
