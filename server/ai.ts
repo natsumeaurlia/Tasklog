@@ -73,7 +73,7 @@ const OPENAI_CHAT_COMPLETIONS_URL = 'https://api.openai.com/v1/chat/completions'
 type AiEnv = Pick<Env, 'WORKERS_AI_MODEL' | 'AI_SEARCH'> & { AI?: Env['AI'] };
 
 type AiSettings = Pick<OrgSettingsRow, 'ai_enabled' | 'ai_provider' | 'ai_api_key'>;
-type SearchSettings = Partial<Pick<OrgSettingsRow, 'memory_ai_search_enabled' | 'memory_match_threshold'>>;
+type SearchSettings = Partial<Pick<OrgSettingsRow, 'memory_match_threshold'>>;
 
 /** The backend that answers AI requests: off for the organization, the chosen provider, or null when that provider is not set up. */
 function aiBackend(env: AiEnv, org: AiSettings | null): 'disabled' | 'cloudflare' | 'openai' | null {
@@ -139,7 +139,7 @@ async function callWorkersAi(
   const query = rag ? rag.query.trim() : '';
   const allowed = new Set((rag?.allowedProjectKeys || []).map((k) => k.toUpperCase()));
   const hidden = new Set(rag?.hiddenStorageKeys);
-  if (env.AI_SEARCH && org?.memory_ai_search_enabled !== 0 && query && allowed.size > 0) {
+  if (env.AI_SEARCH && query && allowed.size > 0) {
     try {
       const searchRes = await env.AI_SEARCH.search(aiSearchRequest(query, org?.memory_match_threshold ?? 0.4));
       const chunks = aiSearchChunks(searchRes).filter(

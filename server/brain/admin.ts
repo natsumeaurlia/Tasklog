@@ -1,4 +1,4 @@
-import { flushKeys, MemoryError, projectIdOf, type MemoryEnv } from '../memory.ts';
+import { flushKeys, idValue, MemoryError, projectIdOf, type MemoryEnv } from '../memory.ts';
 import { nowSql } from '../http.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { queueBackfill } from './ingest.ts';
@@ -26,7 +26,7 @@ interface ProjectLevels {
 export async function brainOverview(env: MemoryEnv) {
   const db = env.DB;
   const s = await brainSettings(db);
-  const [budget, queue, projects, counts] = await Promise.all([
+  const [budget, queue, projects, counts, consent] = await Promise.all([
     budgetToday(db),
     queueStatus(db),
     db
@@ -41,11 +41,11 @@ export async function brainOverview(env: MemoryEnv) {
         `SELECT origin, status, privacy_state, COUNT(*) AS n FROM shared_memories WHERE origin IN ('source', 'ai') GROUP BY origin, status, privacy_state`
       )
       .all<{ origin: string; status: string; privacy_state: string; n: number }>(),
+    db
+      .prepare('SELECT u.name FROM org_settings o LEFT JOIN users u ON u.id = o.brain_consent_by WHERE o.id = 1')
+      .first<{ name: string | null }>(),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
-  const consent = await db
-    .prepare('SELECT u.name FROM org_settings o LEFT JOIN users u ON u.id = o.brain_consent_by WHERE o.id = 1')
-    .first<{ name: string | null }>();
   return {
     settings: {
       enabled: s.enabled,
@@ -89,6 +89,7 @@ function count(body: RequestBody, key: string, max: number): number | undefined 
 /**
  * Changes the switches. An external service is turned on only with the administrator's consent, given in this request or
  * before; withdrawing the consent or turning a service off removes the copies already sent, through the deletion queue.
+ * Turning Vectorize or Agent Memory on queues existing approved memories for synchronization.
  */
 export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestBody) {
   const db = env.DB;
@@ -116,10 +117,12 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
   if (consent === true && !s.consentAt) {
     set('brain_consent_at', nowSql());
     set('brain_consent_by', user.id);
+    sets.push('brain_consent_generation = brain_consent_generation + 1');
   }
   if (consent === false) {
     set('brain_consent_at', null);
     set('brain_consent_by', null);
+    sets.push('brain_consent_generation = brain_consent_generation + 1');
   }
   const calls = count(body, 'daily_calls', 100_000);
   if (calls !== undefined) set('brain_daily_calls', calls);
@@ -140,6 +143,7 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
     set('brain_private_terms', body.private_terms);
   }
   if (!sets.length) throw new MemoryError('変更する項目を指定してください');
+
   const removals: D1PreparedStatement[] = [];
   if (consent === false) {
     removals.push(
@@ -154,19 +158,49 @@ export async function updateBrain(env: MemoryEnv, user: AuthUser, body: RequestB
   if (!next.vector_enabled) removals.push(db.prepare('UPDATE shared_memories SET vector_id = NULL WHERE vector_id IS NOT NULL'));
   if (!next.agent_memory_enabled)
     removals.push(db.prepare('UPDATE shared_memories SET external_memory_id = NULL WHERE external_memory_id IS NOT NULL'));
-  const results = await db.batch([...removals, db.prepare(`UPDATE org_settings SET ${sets.join(', ')} WHERE id = 1`).bind(...binds)]);
+
+  const syncNew: D1PreparedStatement[] = [];
+  const vectorTurnedOn = consented && next.vector_enabled && (!s.vector || !s.consentAt);
+  const agentTurnedOn = consented && next.agent_memory_enabled && (!s.agentMemory || !s.consentAt);
+  if (vectorTurnedOn || agentTurnedOn) {
+    syncNew.push(
+      db
+        .prepare(
+          `INSERT INTO brain_queue (task, target_type, target_id)
+           SELECT 'sync', 'memory', id FROM shared_memories
+           WHERE status = 'approved' AND privacy_state <> 'held'
+             AND ((? = 1 AND vector_id IS NULL) OR (? = 1 AND external_memory_id IS NULL))
+           ON CONFLICT (task, target_type, target_id) DO UPDATE SET run_after = datetime('now'), generation = generation + 1, state = 'pending', attempts = 0`
+        )
+        .bind(vectorTurnedOn ? 1 : 0, agentTurnedOn ? 1 : 0)
+    );
+  }
+
+  const results = await db.batch([
+    ...removals,
+    db.prepare(`UPDATE org_settings SET ${sets.join(', ')} WHERE id = 1`).bind(...binds),
+    ...syncNew,
+  ]);
   if (consent === false) await flushKeys(env, results);
   forgetPrivacyTerms();
   return brainOverview(env);
 }
 
-/** Which originals of one project are taken in: 0 none, 1 as candidates a person approves, 2 approved at once. */
+/** Which originals of one project are taken in: 0 none, 1 as candidates a person approves, 2 approved at once. Unspecified fields keep their stored values. */
 export async function updateProjectLevels(env: MemoryEnv, user: AuthUser, body: RequestBody) {
   const db = env.DB;
   const projectId = await projectIdOf(db, body.project);
   if (projectId < 0) throw new MemoryError('プロジェクトが見つかりません', 404, 'NOT_FOUND');
+  const existing = await db
+    .prepare('SELECT issues, wikis, documents FROM brain_project_settings WHERE project_id = ?')
+    .bind(projectId)
+    .first<{ issues: number; wikis: number; documents: number }>();
+  if (!SOURCE_KINDS.some((kind) => body[kind] !== undefined)) {
+    throw new MemoryError('issues / wikis / documents のいずれかを指定してください');
+  }
   const levels = SOURCE_KINDS.map((kind) => {
-    const value = body[kind] ?? 0;
+    if (body[kind] === undefined) return existing?.[kind] ?? 0;
+    const value = body[kind];
     if (!LEVELS.some((l) => l === value)) throw new MemoryError(`${kind} は 0 / 1 / 2 のいずれかで指定してください`);
     return Number(value);
   });
@@ -181,17 +215,19 @@ export async function updateProjectLevels(env: MemoryEnv, user: AuthUser, body: 
   return brainOverview(env);
 }
 
-/** Queues what already exists in a project, by the kinds an administrator names, for the scheduled worker to take in. */
+/** Queues what already exists in a project, by the kinds an administrator names, for the scheduled worker to take in. Supports cursor pagination via `after_id`. */
 export async function backfill(env: MemoryEnv, body: RequestBody) {
   const db = env.DB;
   const s = await brainSettings(db);
-  if (!s.enabled) throw new MemoryError('Tasklog Brain を有効にしてから取り込んでください', 409, 'BRAIN_DISABLED');
+  if (!s.enabled) throw new MemoryError('ナレッジの取り込みを有効にしてから実行してください', 409, 'BRAIN_DISABLED');
   const projectId = await projectIdOf(db, body.project);
   if (projectId < 0) throw new MemoryError('プロジェクトが見つかりません', 404, 'NOT_FOUND');
   const asked = Array.isArray(body.types) ? body.types : [];
   const types = (['issue', 'wiki', 'document'] as const).filter((t) => asked.includes(t));
   if (!types.length) throw new MemoryError('types に issue / wiki / document のいずれかを指定してください');
-  return { queued: await queueBackfill(db, projectId, types) };
+  const afterId =
+    body.after_id === undefined || body.after_id === 0 || body.after_id === '0' ? 0 : (idValue(body.after_id, 'after_id') ?? 0);
+  return queueBackfill(db, projectId, types, afterId);
 }
 
 /** An administrator runs a short pass now instead of waiting for the next scheduled one. */

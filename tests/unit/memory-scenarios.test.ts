@@ -40,6 +40,7 @@ async function unrelated(s: MemorySpace) {
 describe('shared memory scenarios', () => {
   it('01: answers with the rule of the revised wiki page and ignores the replaced memory', async () => {
     const s = await memorySpace();
+    s.brainOn({ aiSearch: true });
     const page = s.wiki(1, '集計ルール', '毎週月曜に集計する');
     const v1 = await s.remember(
       'sato',
@@ -78,7 +79,10 @@ describe('shared memory scenarios', () => {
       'sato',
       approved('TASK', { kind: 'rule', title: '集計日', body: '月末に集計する', effective_from: '2026-04-01', supersedes_id: v1.id })
     );
+    s.sqlite.prepare("UPDATE shared_memory_revisions SET created_at = '2026-01-01 00:00:00' WHERE memory_id = ?").run(v1.id);
+    s.sqlite.prepare("UPDATE shared_memory_revisions SET created_at = '2026-03-20 00:00:00' WHERE memory_id = ?").run(v2.id);
 
+    assert.deepEqual((await s.recall('sato', { q: '集計日', as_of: '2025-12-31' })).memories, []);
     const march = await s.recall('sato', { q: '集計日', as_of: '2026-03-15' });
     assert.deepEqual(
       march.memories.map((m: Record<string, unknown>) => [m.id, m.body, m.historical, m.expires_at]),
@@ -101,6 +105,7 @@ describe('shared memory scenarios', () => {
 
   it('03: puts a person denial ahead of the hypothesis a connection proposed', async () => {
     const s = await memorySpace();
+    s.brainOn({ aiSearch: true });
     await unrelated(s);
     const bot = await s.connector('sato', 'tasks:read memory:read memory:propose', [1]);
     const proposed = await bot.tool('propose_memory', {
@@ -140,6 +145,7 @@ describe('shared memory scenarios', () => {
 
   it('04: answers for project B without mixing in project A', async () => {
     const s = await memorySpace();
+    s.brainOn({ aiSearch: true });
     const english = await s.remember('sato', approved('TASK', { title: '報告書の言語', body: '報告書は英語で書く' }));
     await s.remember('sato', approved('WEB', { title: '報告書の言語', body: '報告書は日本語で書く' }));
     s.ai.hits = () => [{ key: s.row(english.id).index_key, scope: WEB }];
@@ -163,7 +169,7 @@ describe('shared memory scenarios', () => {
     const a = await s.remember('sato', approved('TASK', { title: '春の施策', body: '春の施策は申込120件で終了' }));
     const b = await s.remember('tanaka', approved('WEB', { title: '春の施策', body: '春の施策は準備中' }));
     const bot = await s.connector('tanaka', 'tasks:read memory:read', [2]);
-    s.brainOn({ agentMemory: true });
+    s.brainOn({ agentMemory: true, aiSearch: true });
     s.ai.hits = () => [{ key: s.row(a.id).index_key, scope: TASK }];
     s.ai.candidates = () => ({ candidates: [{ id: 'x', sessionId: 'am-a' }] });
     s.sqlite.prepare("UPDATE shared_memories SET external_memory_id = 'am-a' WHERE id = ?").run(a.id);
@@ -265,6 +271,7 @@ describe('shared memory scenarios', () => {
 
   it('09: passes partial results through as recorded, with the issue they came from', async () => {
     const s = await memorySpace();
+    s.brainOn();
     const body = '実行受付10件のうち完了8件、残り2件は結果不明。自動で再実行しない。';
     await s.remember('sato', approved('TASK', { kind: 'observation', title: '一括送信の実施結果', body, source_issue: 'TASK-1' }));
 
@@ -281,6 +288,7 @@ describe('shared memory scenarios', () => {
 
   it('10: reports an unmeasured improvement as lacking evidence', async () => {
     const s = await memorySpace();
+    s.brainOn();
     await unrelated(s);
     await s.remember(
       'sato',
@@ -299,6 +307,7 @@ describe('shared memory scenarios', () => {
 
   it('11: brings the exception written late in a long page together with its section', async () => {
     const s = await memorySpace();
+    s.brainOn();
     const page = s.wiki(1, '送信ルール', `## 原則\n平日の午前に送る。\n${'背景の説明。'.repeat(120)}\n## 例外\n祝日は翌営業日に送る。`);
     await s.remember(
       'sato',

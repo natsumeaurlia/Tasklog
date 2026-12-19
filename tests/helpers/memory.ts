@@ -161,14 +161,14 @@ export async function memorySpace() {
   const recall = async (handle: string, params: Record<string, string>) =>
     ok(handle, 'GET', `/api/memories/recall?${new URLSearchParams(params).toString()}`);
   const titles = (result: { memories: { title: string }[] }) => result.memories.map((m) => m.title);
-  /** Turns Tasklog Brain on with the given external services, consented by the administrator. */
-  const brainOn = (services: { ai?: boolean; vector?: boolean; agentMemory?: boolean } = {}) =>
+  /** Turns Knowledge external services on with the given flags, consented by the administrator. */
+  const brainOn = (services: { ai?: boolean; vector?: boolean; agentMemory?: boolean; aiSearch?: boolean } = {}) =>
     sqlite
       .prepare(
         `UPDATE org_settings SET brain_enabled = 1, brain_ai_enabled = ?, brain_vector_enabled = ?, brain_agent_memory_enabled = ?,
-         brain_consent_at = datetime('now'), brain_consent_by = 1 WHERE id = 1`
+         memory_ai_search_enabled = ?, brain_consent_at = datetime('now'), brain_consent_by = 1 WHERE id = 1`
       )
-      .run(services.ai ? 1 : 0, services.vector ? 1 : 0, services.agentMemory ? 1 : 0);
+      .run(services.ai ? 1 : 0, services.vector ? 1 : 0, services.agentMemory ? 1 : 0, services.aiSearch ? 1 : 0);
   const row = (id: number) => sqlite.prepare('SELECT * FROM shared_memories WHERE id = ?').get(id) as Record<string, any>;
   const rows = (query: string, ...params: (string | number)[]) =>
     sqlite

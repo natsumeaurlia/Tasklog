@@ -3,6 +3,7 @@ import { defineHandler } from 'void';
 import { callCloudflareOrExternalLLM, handleLlmFailure, spendAiRequest } from '#server/ai.ts';
 import { recordAuditLog } from '#server/audit.ts';
 import { requireAuth } from '#server/auth.ts';
+import { brainSettings, privacyTerms } from '#server/brain/settings.ts';
 import { getProjectByKeyOrId } from '#server/db.ts';
 import { json, error, parseBody } from '#server/http.ts';
 import { recallMemories, type MemoryView } from '#server/memory.ts';
@@ -10,6 +11,7 @@ import { orm, rawBatchItem } from '#server/orm.ts';
 import { projectRole, visibleInternalSql, visibleProjects } from '#server/projects.ts';
 import { orgSettings } from '#server/schema.ts';
 import type { IssueRow, ProjectRow, WikiRow } from '#server/types.ts';
+import { redactFields } from '../../../spec/redact.ts';
 
 type ChatContextIssue = Pick<IssueRow, 'issue_key' | 'summary' | 'due_date' | 'start_date' | 'start_time' | 'due_time' | 'priority_id'> & {
   project_key: string;
@@ -137,14 +139,33 @@ export const POST = defineHandler(async (c) => {
     issues.push(...closedRes.results);
   }
 
-  // The answer goes on without memories when recall fails.
-  const recalled = user.link
+  // Shared memories are only sent to the chat LLM once external processing consent is active and not paused,
+  // and each memory passes through the same outbound privacy check/redaction as other external sinks.
+  const brain = user.link ? null : await brainSettings(c.env.DB);
+  const canSendMemories = !user.link && !!brain?.consentAt && !brain.paused;
+  const recalled = !canSendMemories
     ? null
     : await recallMemories(c.env, user, { query: message, projectId: project?.id, limit: MAX_MEMORIES }).catch((err: unknown) => {
         console.error('Memory recall failed:', err);
         return null;
       });
-  const memories = recalled?.memories ?? [];
+  const terms = recalled?.memories.length && brain ? await privacyTerms(c.env.DB, brain) : null;
+  const memories: MemoryView[] = [];
+  for (const m of recalled?.memories ?? []) {
+    if (m.privacy_state === 'held') continue;
+    const checked = redactFields(
+      { title: m.title, body: m.body, applies_to: m.applies_to, source_section: m.source_section },
+      terms ?? undefined
+    );
+    if (checked.state === 'held') continue;
+    memories.push({
+      ...m,
+      title: checked.fields.title,
+      body: checked.fields.body,
+      applies_to: checked.fields.applies_to,
+      source_section: checked.fields.source_section,
+    });
+  }
 
   // AI Search indexes the stored files, so its answer must not quote a file `requireAttachment` would refuse the asker.
   let hiddenStorageKeys: string[] = [];

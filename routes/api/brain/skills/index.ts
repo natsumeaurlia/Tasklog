@@ -1,7 +1,7 @@
 import { defineHandler } from 'void';
 import { requireAuth } from '#server/auth.ts';
 import { createSkill, listSkills } from '#server/brain/skills.ts';
-import { json, parseBody } from '#server/http.ts';
+import { error, json, parseBodyStrict } from '#server/http.ts';
 import { answerMemory, projectIdOf } from '#server/memory.ts';
 import { parseBoolFlag } from '#server/projects.ts';
 
@@ -23,5 +23,7 @@ export const GET = defineHandler(async (c) => {
 export const POST = defineHandler(async (c) => {
   const { denied, user } = requireAuth(c.get('currentUser'));
   if (denied) return denied;
-  return answerMemory(async () => json(await createSkill(c.env, user, await parseBody(c.req.raw)), 201));
+  const body = await parseBodyStrict(c.req.raw);
+  if (!body) return error('リクエストボディの JSON が正しくありません', 400);
+  return answerMemory(async () => json(await createSkill(c.env, user, body), 201));
 });

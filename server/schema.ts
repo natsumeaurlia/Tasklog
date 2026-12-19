@@ -169,7 +169,7 @@ export const orgSettings = sqliteTable('org_settings', {
   resend_from: text().notNull().default(''),
   sso_issuer: text().default(''),
   workers_ai_model: text().notNull().default(''),
-  memory_ai_search_enabled: integer().notNull().default(1),
+  memory_ai_search_enabled: integer().notNull().default(0),
   memory_r2_sync_enabled: integer().notNull().default(1),
   memory_match_threshold: real().notNull().default(0.4),
   brain_enabled: integer().notNull().default(0),
@@ -184,6 +184,7 @@ export const orgSettings = sqliteTable('org_settings', {
   brain_paused_until: text(),
   brain_pause_reason: text().notNull().default(''),
   brain_private_terms: text().notNull().default(''),
+  brain_consent_generation: integer().notNull().default(0),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {

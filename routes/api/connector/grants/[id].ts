@@ -11,13 +11,14 @@ export const DELETE = defineHandler(async (c) => {
   const id = digitsParam(c, 'id');
   if (!id) return error('接続が見つかりません。', 404);
   const db = c.env.DB;
-  // The memories of the connection are withdrawn from cloud storage in the same batch that removes it.
+  // The memories of the connection are withdrawn from cloud storage and their current revision closed in the same batch.
+  const memoryStmts = grantMemoryChanges(db, Number(id), user.id, null);
   const results = await db.batch([
-    ...grantMemoryChanges(db, Number(id), user.id, null),
+    ...memoryStmts,
     db.prepare('DELETE FROM mcp_grants WHERE id=? AND user_id=? RETURNING id').bind(id, user.id),
   ]);
   await flushKeys(c.env, results);
-  return results[2].results.length ? json({ ok: true }) : error('接続が見つかりません。', 404);
+  return results[memoryStmts.length].results.length ? json({ ok: true }) : error('接続が見つかりません。', 404);
 });
 
 export const PATCH = defineHandler(async (c) => {
@@ -29,8 +30,9 @@ export const PATCH = defineHandler(async (c) => {
   const db = c.env.DB;
   const projects = await selectedProjects(db, user, ids);
   if (!projects) return error('プロジェクトを共有できません。', 403);
+  const memoryStmts = grantMemoryChanges(db, Number(id), user.id, projects);
   const results = await db.batch([
-    ...grantMemoryChanges(db, Number(id), user.id, projects),
+    ...memoryStmts,
     db
       .prepare('UPDATE mcp_grants SET project_ids=? WHERE id=? AND user_id=? AND code_hash IS NULL AND expires_at>?')
       .bind(projects, id, user.id, Date.now()),
@@ -42,5 +44,5 @@ export const PATCH = defineHandler(async (c) => {
       .bind(id, projects, id, user.id),
   ]);
   await flushKeys(c.env, results);
-  return results[2].meta.changes ? json({ ok: true }) : error('接続が見つかりません。', 404);
+  return results[memoryStmts.length].meta.changes ? json({ ok: true }) : error('接続が見つかりません。', 404);
 });

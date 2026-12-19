@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { recallMemories, recallTerms } from '../../server/memory.ts';
 import type { AuthUser } from '../../server/types.ts';
 import { memorySpace } from '../helpers/memory.ts';
+import { seededApiKey } from '../helpers/memory-db.ts';
 
 const TASK = 'project-p1-shared';
 
@@ -48,6 +49,7 @@ describe('shared memory recall', () => {
 
   it('filters AI Search by scope before retrieval and returns canonical D1 text in hit order', async () => {
     const s = await seeded();
+    s.brainOn({ aiSearch: true });
     const second = await s.remember('sato', {
       scope_type: 'project',
       project: 'TASK',
@@ -136,6 +138,7 @@ describe('shared memory recall', () => {
 
   it('drops a hit when access is withdrawn while AI Search is answering', async () => {
     const s = await seeded();
+    s.brainOn({ aiSearch: true });
     s.ai.hits = () => {
       s.sqlite.prepare('DELETE FROM project_members WHERE project_id = 1 AND user_id = ?').run(s.userId('suzuki'));
       return [{ key: s.keyOf(s.current.id) }];
@@ -147,7 +150,7 @@ describe('shared memory recall', () => {
 
   it('falls back to D1 full-text search when AI Search and Agent Memory fail', async () => {
     const s = await seeded();
-    s.brainOn({ agentMemory: true });
+    s.brainOn({ agentMemory: true, aiSearch: true });
     s.ai.hits = () => {
       throw new Error('upstream 500');
     };
@@ -313,5 +316,94 @@ describe('shared memory lifecycle', () => {
     const personal = await s.remember('sato', { title: '自分用', body: 'メモ' });
     assert.equal((await s.call('admin', 'GET', `/api/memories/${personal.id}`)).status, 404);
     assert.equal((await s.call('admin', 'GET', '/api/memories/99999')).status, 404);
+  });
+
+  it('enforces consent gates, redacts chat memories, validates inputs strictly, and withdraws promotions on revoke', async () => {
+    const s = await memorySpace();
+    const pub = await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      title: '経理手順',
+      body: '窓口に連絡する',
+    });
+    // Before consent: recall stays on D1 only (no AI Search call) and chat does not send shared memories.
+    s.sqlite.prepare('UPDATE org_settings SET memory_ai_search_enabled = 1 WHERE id = 1').run();
+    await s.recall('sato', { q: '経理手順' });
+    assert.equal(s.searches.length, 0);
+    const preChat = await s.ok('sato', 'POST', '/api/ai/chat', { projectKey: 'TASK', message: '経理手順は？' });
+    assert.equal(preChat.context.memories, 0);
+
+    // After consent: held memories are skipped and private terms are redacted before chat LLM prompt injection.
+    s.brainOn({ aiSearch: true });
+    s.sqlite.prepare("UPDATE org_settings SET brain_private_terms = '特別顧客' WHERE id = 1").run();
+    await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      title: '経理手順の補足',
+      body: '特別顧客の請求は月末締め',
+    });
+    s.sqlite
+      .prepare(
+        "INSERT INTO shared_memories (scope_type, scope_key, project_id, status, privacy_state, title, body, created_by) VALUES ('project', 'project-p1-shared', 1, 'approved', 'held', '経理手順の保留', 'マイナンバー情報', ?)"
+      )
+      .run(s.userId('sato'));
+    s.sqlite
+      .prepare(
+        "INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens) SELECT id, '経理 手順 保留', 'マイナンバー' FROM shared_memories WHERE title = '経理手順の保留'"
+      )
+      .run();
+    const postChat = await s.ok('sato', 'POST', '/api/ai/chat', { projectKey: 'TASK', message: '経理手順は？' });
+    assert.ok(postChat.context.memories >= 1);
+    const lastPrompt = s.ai.prompts.at(-1)!;
+    assert.ok(!lastPrompt.includes('特別顧客'));
+    assert.ok(!lastPrompt.includes('マイナンバー'));
+
+    // Malformed JSON and invalid numeric query params return 400.
+    const badJson = await s.app.request(`/api/memories/${pub.id}`, {
+      method: 'PATCH',
+      headers: { 'X-API-Key': seededApiKey(s.sqlite, 'sato'), 'Content-Type': 'application/json' },
+      body: '{invalid',
+    });
+    assert.equal(badJson.status, 400);
+    assert.equal((await s.call('sato', 'GET', '/api/memories?limit=1.5')).status, 400);
+    assert.equal((await s.call('sato', 'GET', '/api/memories?offset=Infinity')).status, 400);
+    assert.equal((await s.call('sato', 'GET', '/api/memories/recall?q=経理&limit=1.5')).status, 400);
+    assert.equal((await s.call('sato', 'GET', '/api/memories/recall?q=経理&match_threshold=NaN')).status, 400);
+
+    // Org proposed candidate is visible to creator and admin, hidden from unrelated members; revoking source withdraws promotion.
+    const promoted = (await s.ok('sato', 'POST', `/api/memories/${pub.id}/promote`, {}, 201)).memory;
+    assert.equal(promoted.status, 'proposed');
+    assert.equal((await s.call('suzuki', 'GET', `/api/memories/${promoted.id}`)).status, 404);
+    assert.equal((await s.call('sato', 'POST', `/api/memories/${pub.id}/promote`)).status, 409);
+    await s.ok('admin', 'PATCH', `/api/memories/${promoted.id}`, { action: 'approve' });
+    assert.equal(s.row(promoted.id).status, 'approved');
+    await s.ok('sato', 'PATCH', `/api/memories/${pub.id}`, { action: 'revoke' });
+    assert.equal(s.row(promoted.id).status, 'proposed');
+    assert.equal((await s.call('suzuki', 'GET', `/api/memories/${promoted.id}`)).status, 404);
+
+    // Internal wiki cannot back an org memory; failed wiki 409 conflict leaves citing memory untouched.
+    const internalWiki = s.wiki(1, '内部議事録', '本文', 1);
+    assert.equal(
+      (await s.call('admin', 'POST', '/api/memories', { scope_type: 'org', title: '全社', body: '本文', source_wiki_id: internalWiki }))
+        .status,
+      400
+    );
+    const pubWiki = s.wiki(1, '手順ページ', '初版', 0);
+    const linked = await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      title: '手順メモ',
+      body: '手順の要約',
+      source_wiki_id: pubWiki,
+    });
+    const conflictRes = await s.call('sato', 'PATCH', `/api/projects/TASK/wikis/${pubWiki}`, {
+      is_internal: true,
+      expected_version: 99,
+    });
+    assert.equal(conflictRes.status, 409);
+    assert.equal(s.row(linked.id).is_internal, 0);
   });
 });

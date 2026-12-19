@@ -545,7 +545,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           ? [{ id: 'files', label: 'ファイル', icon: ICONS.files, href: `/projects/${proj.project_key}/files` }]
           : []),
         ...(!state.user?.link
-          ? [{ id: 'memories', label: 'Tasklog Brain', icon: ICONS.pin, href: `/projects/${proj.project_key}/memories` }]
+          ? [{ id: 'memories', label: 'ナレッジ', icon: ICONS.pin, href: `/projects/${proj.project_key}/memories` }]
           : []),
         ...(!state.user?.link && state.user?.role !== 'guest' && proj.my_role !== 'guest'
           ? [{ id: 'releases', label: 'リリース', icon: ICONS.package, href: `/projects/${proj.project_key}/releases` }]
@@ -692,7 +692,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 <a href="/space-settings?tab=users" data-nav="/space-settings?tab=users" class="${spaceSubnav === 'members' ? 'active' : ''}">メンバー</a>
                 <a href="/search" data-nav="/search" class="${spaceSubnav === 'search' ? 'active' : ''}">課題の検索</a>
                 <a href="/gantt" data-nav="/gantt" class="${spaceSubnav === 'gantt' ? 'active' : ''}">ガントチャート</a>
-                ${state.user?.link ? '' : `<a href="/brain" data-nav="/brain" class="${spaceSubnav === 'brain' ? 'active' : ''}">Tasklog Brain</a>`}
+                ${state.user?.link ? '' : `<a href="/brain" data-nav="/brain" class="${spaceSubnav === 'brain' ? 'active' : ''}">ナレッジ</a>`}
                 ${
                   isSpaceAdmin()
                     ? `<a href="/org" data-nav="/org" class="${spaceSubnav === 'org' ? 'active' : ''}">組織管理${state.pendingUsers ? ` <span class="nav-count-badge">${state.pendingUsers}</span>` : ''}</a>`
@@ -799,7 +799,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
             <span class="dropdown-box-header-nav-label">プロジェクト横断：</span>
             <a href="/search" data-nav="/search">課題の検索</a>
             <a href="/gantt" data-nav="/gantt">ガントチャート</a>
-            <a href="/brain" data-nav="/brain">Tasklog Brain</a>
+            <a href="/brain" data-nav="/brain">ナレッジ</a>
           </nav>
         </div>
         ${dropdownBoxSearch('dd-proj-search', 'プロジェクトを検索')}

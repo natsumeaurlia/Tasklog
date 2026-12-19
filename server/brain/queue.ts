@@ -1,10 +1,11 @@
 import { sql } from 'drizzle-orm';
+import { flushStorageDeletes } from '../files.ts';
 import { outboundText, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { SharedMemoryRow } from '../types.ts';
 import { forgetOriginal, ingestOriginal } from './ingest.ts';
 import { deleteVectors, embed, forgetAgentMemorySession, ProviderUnavailable, rememberInAgentMemory, upsertVector } from './providers.ts';
-import { brainSettings, externalReady, type BrainSettings } from './settings.ts';
+import { brainSettings, externalBlock, type BrainSettings } from './settings.ts';
 
 const MAX_ATTEMPTS = 3;
 const MAX_DELETE_ATTEMPTS = 10;
@@ -18,81 +19,200 @@ interface Job {
   attempts: number;
 }
 
+/** Signals a temporary pause (manual stop, quota or daily budget): re-queue without burning retry attempts. */
+class SyncDeferred extends Error {
+  readonly runAfter: string | null;
+  constructor(runAfter: string | null = null) {
+    super('copy deferred');
+    this.runAfter = runAfter;
+  }
+}
+
 /** The id an approved version has outside D1: a Vectorize vector id or an Agent Memory session id, 64 bytes at most. */
 export const copyId = (m: Pick<SharedMemoryRow, 'id' | 'version' | 'scope_generation'>) =>
   `tl-m${m.id}-v${m.version}-g${m.scope_generation}`;
 
+const stageDeleteIntent = (db: D1Database, target: 'vector' | 'agent_memory', scope: string, ref: string) =>
+  db
+    .prepare(
+      `INSERT INTO brain_external_deletes (target, scope_key, ref, run_after) VALUES (?, ?, ?, datetime('now', '+5 minutes'))
+       ON CONFLICT (target, ref) DO UPDATE SET scope_key = excluded.scope_key, run_after = excluded.run_after, attempts = 0`
+    )
+    .bind(target, scope, ref)
+    .run();
+
+const promoteDeleteNow = (db: D1Database, target: 'vector' | 'agent_memory', scope: string, ref: string) =>
+  db
+    .prepare(
+      `INSERT INTO brain_external_deletes (target, scope_key, ref, run_after) VALUES (?, ?, ?, datetime('now'))
+       ON CONFLICT (target, ref) DO UPDATE SET scope_key = excluded.scope_key, run_after = datetime('now'), attempts = 0`
+    )
+    .bind(target, scope, ref)
+    .run();
+
 /**
- * Brings the Vectorize and Agent Memory copies of one memory in line with D1. A copy is written only for approved text
- * that passed the privacy check, with the service switched on; it is removed when any of that stops holding. A
- * service out of budget or quota keeps the copy it has and is tried again later.
+ * Brings the Vectorize and Agent Memory copies of one memory in line with D1.
+ * Before writing outside D1, a write-ahead delete intent is recorded with a 5-minute grace window so that a crash,
+ * timeout, or concurrent consent withdrawal never leaves an orphaned external copy. Committing the copy ID in D1
+ * re-checks consent generation and service enablement atomically, and only then removes the write-ahead delete intent.
  */
-async function syncCopies(env: MemoryEnv, s: BrainSettings, id: number) {
+async function syncCopies(env: MemoryEnv, id: number, remainingMs: () => number) {
   const db = env.DB;
+  const s = await brainSettings(db);
   const [m] = await orm(db).all<SharedMemoryRow>(sql`SELECT * FROM shared_memories WHERE id = ${id}`);
   if (!(m as SharedMemoryRow | undefined)) return;
   const outbound = await outboundText(db, m, s);
   const text = outbound && `${outbound.title}\n${outbound.body}${outbound.applies_to ? `\n適用: ${outbound.applies_to}` : ''}`;
-  const same = sql`id = ${m.id} AND version = ${m.version} AND scope_generation = ${m.scope_generation} AND status = 'approved'`;
   const wanted = copyId(m);
-  let retry = false;
+  let deferred = false;
+  let deferUntil: string | null = null;
+  let transientError = false;
 
-  if (text && externalReady(env, s, 'vector')) {
+  const vectorBlock = externalBlock(env, s, 'vector');
+  if (text && vectorBlock === null) {
     if (m.vector_id !== wanted) {
       try {
-        const [values] = await embed(env, s, [text], 'document');
-        await upsertVector(env, s, wanted, m.scope_key, values, m.id);
-        const saved = await orm(db).run(sql`UPDATE shared_memories SET vector_id = ${wanted} WHERE ${same}`);
-        if (!saved.meta.changes) await queueDelete(db, 'vector', m.scope_key, wanted);
+        // Record write-ahead delete intent BEFORE calling Vectorize so timeouts/crashes are cleaned up.
+        await stageDeleteIntent(db, 'vector', m.scope_key, wanted);
+        const [values] = await embed(env, s, [text], 'document', remainingMs());
+        await upsertVector(env, s, wanted, m.scope_key, values, m.id, remainingMs());
+        const saved = await db
+          .prepare(
+            `UPDATE shared_memories SET vector_id = ?
+             WHERE id = ? AND version = ? AND scope_generation = ? AND status = 'approved'
+               AND EXISTS (SELECT 1 FROM org_settings WHERE id = 1 AND brain_consent_at IS NOT NULL
+                 AND brain_consent_generation = ? AND brain_vector_enabled = 1)`
+          )
+          .bind(wanted, m.id, m.version, m.scope_generation, s.consentGeneration)
+          .run();
+        if (saved.meta.changes) {
+          await db.prepare("DELETE FROM brain_external_deletes WHERE target = 'vector' AND ref = ?").bind(wanted).run();
+        } else {
+          await promoteDeleteNow(db, 'vector', m.scope_key, wanted);
+        }
       } catch (err) {
         if (!(err instanceof ProviderUnavailable)) throw err;
-        retry = err.reason !== 'blocked';
+        if (err.reason === 'quota' || err.reason === 'budget' || err.reason === 'blocked') {
+          deferred = true;
+          const fresh = await brainSettings(db);
+          deferUntil = fresh.pausedUntil;
+        } else {
+          transientError = true;
+        }
       }
+    }
+  } else if (text && (vectorBlock === 'stopped' || vectorBlock === 'quota')) {
+    if (m.vector_id !== wanted) {
+      deferred = true;
+      deferUntil = s.pausedUntil;
     }
   } else if (m.vector_id && (!text || !s.vector || !s.consentAt)) {
     await db.prepare('UPDATE shared_memories SET vector_id = NULL WHERE id = ?').bind(m.id).run();
   }
 
-  if (text && externalReady(env, s, 'agent_memory')) {
+  const amBlock = externalBlock(env, s, 'agent_memory');
+  if (text && amBlock === null) {
     if (m.external_memory_id !== wanted) {
       try {
-        await rememberInAgentMemory(env, s, m.scope_key, wanted, text);
-        const saved = await orm(db).run(sql`UPDATE shared_memories SET external_memory_id = ${wanted} WHERE ${same}`);
-        if (!saved.meta.changes) await queueDelete(db, 'agent_memory', m.scope_key, wanted);
+        await stageDeleteIntent(db, 'agent_memory', m.scope_key, wanted);
+        await rememberInAgentMemory(env, s, m.scope_key, wanted, text, remainingMs());
+        const saved = await db
+          .prepare(
+            `UPDATE shared_memories SET external_memory_id = ?
+             WHERE id = ? AND version = ? AND scope_generation = ? AND status = 'approved'
+               AND EXISTS (SELECT 1 FROM org_settings WHERE id = 1 AND brain_consent_at IS NOT NULL
+                 AND brain_consent_generation = ? AND brain_agent_memory_enabled = 1)`
+          )
+          .bind(wanted, m.id, m.version, m.scope_generation, s.consentGeneration)
+          .run();
+        if (saved.meta.changes) {
+          await db.prepare("DELETE FROM brain_external_deletes WHERE target = 'agent_memory' AND ref = ?").bind(wanted).run();
+        } else {
+          await promoteDeleteNow(db, 'agent_memory', m.scope_key, wanted);
+        }
       } catch (err) {
         if (!(err instanceof ProviderUnavailable)) throw err;
-        retry ||= err.reason !== 'blocked';
+        if (err.reason === 'quota' || err.reason === 'budget' || err.reason === 'blocked') {
+          deferred = true;
+          const fresh = await brainSettings(db);
+          deferUntil ??= fresh.pausedUntil;
+        } else {
+          transientError = true;
+        }
       }
+    }
+  } else if (text && (amBlock === 'stopped' || amBlock === 'quota')) {
+    if (m.external_memory_id !== wanted) {
+      deferred = true;
+      deferUntil ??= s.pausedUntil;
     }
   } else if (m.external_memory_id && (!text || !s.agentMemory || !s.consentAt)) {
     await db.prepare('UPDATE shared_memories SET external_memory_id = NULL WHERE id = ?').bind(m.id).run();
   }
-  if (retry) throw new Error('copy deferred');
+
+  if (transientError) throw new Error('copy deferred');
+  if (deferred) throw new SyncDeferred(deferUntil);
 }
 
-const queueDelete = (db: D1Database, target: 'vector' | 'agent_memory', scope: string, ref: string) =>
-  db.prepare('INSERT OR IGNORE INTO brain_external_deletes (target, scope_key, ref) VALUES (?, ?, ?)').bind(target, scope, ref).run();
-
-async function runJob(env: MemoryEnv, s: BrainSettings, job: Job) {
-  if (job.task === 'sync') return syncCopies(env, s, job.target_id);
+async function runJob(env: MemoryEnv, s: BrainSettings, job: Job, remainingMs: () => number) {
+  if (job.task === 'sync') return syncCopies(env, job.target_id, remainingMs);
   if (job.task === 'forget') return forgetOriginal(env, job.target_type as 'issue', job.target_id);
   if (job.target_type === 'memory' || job.target_type === 'comment') return;
-  await ingestOriginal(env, s, job.target_type, job.target_id);
+  await ingestOriginal(env, s, job.target_type, job.target_id, remainingMs);
 }
 
-/** Deletes copies outside D1 that D1 no longer names. Failures wait and are tried again, and stay listed in the settings. */
-async function runDeletes(env: MemoryEnv, limit: number) {
+/** Deletes copies outside D1 that D1 no longer names. Only bound targets are fetched before LIMIT so unbound rows never starve bound ones. */
+async function runDeletes(env: MemoryEnv, limit: number, remainingMs: () => number) {
+  if (remainingMs() <= 500) return 0;
   const db = env.DB;
+  let deleted = 0;
+
+  // Reclaim any expired write-ahead R2 intents whose objects were never committed as active index_key.
+  if (env.STORAGE) {
+    const intents = (
+      await db
+        .prepare("SELECT r2_key FROM brain_r2_intents WHERE run_after <= datetime('now') ORDER BY run_after LIMIT ?")
+        .bind(limit)
+        .all<{ r2_key: string }>()
+    ).results.map((r) => r.r2_key);
+    if (intents.length) {
+      const [queued] = await db.batch([
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO pending_storage_deletes (r2_key)
+             SELECT value FROM json_each(?)
+             WHERE NOT EXISTS (SELECT 1 FROM shared_memories WHERE index_key = value)
+             RETURNING r2_key`
+          )
+          .bind(JSON.stringify(intents)),
+        db.prepare('DELETE FROM brain_r2_intents WHERE r2_key IN (SELECT value FROM json_each(?))').bind(JSON.stringify(intents)),
+      ]);
+      const orphanKeys = (queued.results as { r2_key: string }[]).map((r) => r.r2_key);
+      if (orphanKeys.length) {
+        await flushStorageDeletes({ DB: env.DB, STORAGE: env.STORAGE }, orphanKeys)
+          .then(() => {
+            deleted += orphanKeys.length;
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  const targets: ('vector' | 'agent_memory')[] = [];
+  if (env.VECTORIZE) targets.push('vector');
+  if (env.AGENT_MEMORY) targets.push('agent_memory');
+  if (!targets.length || remainingMs() <= 500) return deleted;
+
   const due = (
     await db
       .prepare(
-        `SELECT id, target, scope_key, ref, attempts FROM brain_external_deletes WHERE run_after <= datetime('now') AND attempts < ?
+        `SELECT id, target, scope_key, ref, attempts FROM brain_external_deletes
+         WHERE target IN (SELECT value FROM json_each(?)) AND attempts < ? AND run_after <= datetime('now')
          ORDER BY id LIMIT ?`
       )
-      .bind(MAX_DELETE_ATTEMPTS, limit)
+      .bind(JSON.stringify(targets), MAX_DELETE_ATTEMPTS, limit)
       .all<{ id: number; target: 'vector' | 'agent_memory'; scope_key: string; ref: string; attempts: number }>()
   ).results;
-  let deleted = 0;
   const done = async (ids: number[]) => {
     if (ids.length)
       await db.prepare('DELETE FROM brain_external_deletes WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(ids)).run();
@@ -107,12 +227,14 @@ async function runDeletes(env: MemoryEnv, limit: number) {
       .bind(err instanceof Error && err.message === 'timeout' ? 'timeout' : 'failed', row.id)
       .run();
   };
+
   const vectors = due.filter((d) => d.target === 'vector');
-  if (vectors.length && env.VECTORIZE) {
+  if (vectors.length && env.VECTORIZE && remainingMs() > 500) {
     try {
       await deleteVectors(
         env,
-        vectors.map((d) => d.ref)
+        vectors.map((d) => d.ref),
+        remainingMs()
       );
       await done(vectors.map((d) => d.id));
     } catch (err) {
@@ -120,9 +242,9 @@ async function runDeletes(env: MemoryEnv, limit: number) {
     }
   }
   for (const row of due.filter((d) => d.target === 'agent_memory')) {
-    if (!env.AGENT_MEMORY) continue;
+    if (!env.AGENT_MEMORY || remainingMs() <= 500) break;
     try {
-      await forgetAgentMemorySession(env, row.scope_key, row.ref);
+      await forgetAgentMemorySession(env, row.scope_key, row.ref, remainingMs());
       await done([row.id]);
     } catch (err) {
       await failed(row, err);
@@ -138,55 +260,111 @@ export interface QueueRun {
 }
 
 /**
- * One pass of the scheduled worker, bounded in items and time so a tick stays short. When Tasklog Brain is off or
- * stopped, only deletions run: forgetting what was deleted never waits for a switch.
+ * One pass of the scheduled worker, bounded in items and time.
+ * Uses `brain_queue_locks` per `(task, target_type, target_id)` so concurrent passes never run old and new generations
+ * of the same target simultaneously, and only increments `attempts` when a job actually starts executing.
  */
 export async function runBrainQueue(env: MemoryEnv, { maxItems = 15, deadlineMs = 20_000 } = {}): Promise<QueueRun> {
   const db = env.DB;
   const started = Date.now();
+  const remainingMs = () => deadlineMs - (Date.now() - started);
   const s = await brainSettings(db);
   const working = s.enabled && !s.paused;
-  await db.prepare("UPDATE brain_queue SET state = 'pending' WHERE state = 'running' AND run_after < datetime('now', '-15 minutes')").run();
-  const jobs = (
+
+  await db.batch([
+    db.prepare("DELETE FROM brain_queue_locks WHERE lease_until <= datetime('now')"),
+    db.prepare(
+      `UPDATE brain_queue SET state = 'pending' WHERE state = 'running' AND run_after < datetime('now', '-15 minutes')
+       AND NOT EXISTS (SELECT 1 FROM brain_queue_locks l WHERE l.task = brain_queue.task AND l.target_type = brain_queue.target_type AND l.target_id = brain_queue.target_id)`
+    ),
+  ]);
+
+  const candidates = (
     await db
       .prepare(
-        `UPDATE brain_queue SET state = 'running', attempts = attempts + 1, run_after = datetime('now')
-         WHERE id IN (SELECT id FROM brain_queue WHERE state = 'pending' AND run_after <= datetime('now') AND (? OR task <> 'ingest')
-           ORDER BY task = 'forget' DESC, run_after, id LIMIT ?)
-         RETURNING id, task, target_type, target_id, generation, attempts`
+        `SELECT id, task, target_type, target_id, generation, attempts FROM brain_queue q
+         WHERE q.state = 'pending' AND q.run_after <= datetime('now') AND (? OR q.task <> 'ingest')
+           AND NOT EXISTS (SELECT 1 FROM brain_queue_locks l WHERE l.task = q.task AND l.target_type = q.target_type AND l.target_id = q.target_id AND l.lease_until > datetime('now'))
+         ORDER BY q.task = 'forget' DESC, q.run_after, q.id LIMIT ?`
       )
       .bind(working ? 1 : 0, maxItems)
       .all<Job>()
   ).results;
+
   const run: QueueRun = { processed: 0, failed: 0, deleted: 0 };
-  for (const job of jobs) {
-    if (Date.now() - started > deadlineMs) {
-      await db.prepare("UPDATE brain_queue SET state = 'pending' WHERE id = ? AND state = 'running'").bind(job.id).run();
+  for (const job of candidates) {
+    if (remainingMs() <= 500) break;
+    const leaseId = crypto.randomUUID();
+    const lock = await db
+      .prepare(
+        `INSERT OR IGNORE INTO brain_queue_locks (task, target_type, target_id, lease_id, lease_until)
+         VALUES (?, ?, ?, ?, datetime('now', '+5 minutes')) RETURNING lease_id`
+      )
+      .bind(job.task, job.target_type, job.target_id, leaseId)
+      .first<{ lease_id: string }>();
+    if (!lock) continue;
+
+    // Claim the exact generation we saw; only mark running and record start once the lease is ours.
+    const claimed = await db
+      .prepare(
+        `UPDATE brain_queue SET state = 'running', run_after = datetime('now')
+         WHERE id = ? AND state = 'pending' AND generation = ? RETURNING id, task, target_type, target_id, generation, attempts`
+      )
+      .bind(job.id, job.generation)
+      .first<Job>();
+    if (!claimed) {
+      await db
+        .prepare('DELETE FROM brain_queue_locks WHERE task = ? AND target_type = ? AND target_id = ? AND lease_id = ?')
+        .bind(job.task, job.target_type, job.target_id, leaseId)
+        .run();
       continue;
     }
+
     try {
-      await runJob(env, s, job);
-      await db.prepare('DELETE FROM brain_queue WHERE id = ? AND generation = ?').bind(job.id, job.generation).run();
+      await runJob(env, s, claimed, remainingMs);
+      await db.prepare('DELETE FROM brain_queue WHERE id = ? AND generation = ?').bind(claimed.id, claimed.generation).run();
       run.processed++;
     } catch (err) {
-      const last = job.attempts >= MAX_ATTEMPTS;
-      console.error(`Tasklog Brain ${job.task} of ${job.target_type} failed:`, err instanceof Error ? err.name : 'error');
-      await db
-        .prepare(
-          `UPDATE brain_queue SET state = ?, last_error = ?, run_after = datetime('now', '+' || (5 << attempts) || ' minutes')
-           WHERE id = ? AND generation = ?`
-        )
-        .bind(
-          last ? 'failed' : 'pending',
-          err instanceof Error && err.message === 'copy deferred' ? 'deferred' : 'failed',
-          job.id,
-          job.generation
-        )
-        .run();
-      if (last) run.failed++;
+      if (err instanceof SyncDeferred) {
+        // Temporary pause/quota/budget: re-queue without burning an attempt.
+        const nextRun = err.runAfter ? sql`${err.runAfter}` : sql`datetime('now', '+15 minutes')`;
+        await orm(db).run(
+          sql`UPDATE brain_queue SET state = 'pending', last_error = 'deferred', run_after = ${nextRun}
+              WHERE id = ${claimed.id} AND generation = ${claimed.generation}`
+        );
+      } else {
+        const nextAttempts = claimed.attempts + 1;
+        const last = nextAttempts >= MAX_ATTEMPTS;
+        console.error(`Tasklog Brain ${claimed.task} of ${claimed.target_type} failed:`, err instanceof Error ? err.name : 'error');
+        await db
+          .prepare(
+            `UPDATE brain_queue SET state = ?, attempts = ?, last_error = ?, run_after = datetime('now', '+' || (5 << ?) || ' minutes')
+             WHERE id = ? AND generation = ?`
+          )
+          .bind(
+            last ? 'failed' : 'pending',
+            nextAttempts,
+            err instanceof Error && err.message === 'copy deferred' ? 'deferred' : 'failed',
+            nextAttempts,
+            claimed.id,
+            claimed.generation
+          )
+          .run();
+        if (last) run.failed++;
+      }
+    } finally {
+      // If a newer generation arrived while we held the lock, ensure it is pending for the next tick.
+      await db.batch([
+        db
+          .prepare("UPDATE brain_queue SET state = 'pending' WHERE id = ? AND state = 'running' AND generation <> ?")
+          .bind(claimed.id, claimed.generation),
+        db
+          .prepare('DELETE FROM brain_queue_locks WHERE task = ? AND target_type = ? AND target_id = ? AND lease_id = ?')
+          .bind(job.task, job.target_type, job.target_id, leaseId),
+      ]);
     }
   }
-  run.deleted = await runDeletes(env, 20);
+  run.deleted = await runDeletes(env, 20, remainingMs);
   return run;
 }
 

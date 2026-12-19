@@ -1,4 +1,4 @@
-import { asText } from '../spec/values.ts';
+import { asText, isRecord } from '../spec/values.ts';
 import type { RequestBody } from './types.ts';
 
 export { asText };
@@ -39,6 +39,25 @@ export async function parseBody(request: Request): Promise<RequestBody> {
     return Object.fromEntries(fd.entries());
   }
   return {};
+}
+
+/**
+ * Parses a JSON or form request body while distinguishing malformed JSON from an empty body.
+ * Returns `null` when a JSON request cannot be parsed or is not a plain object.
+ */
+export async function parseBodyStrict(request: Request): Promise<RequestBody | null> {
+  const ct = request.headers.get('Content-Type') || '';
+  if (ct.includes('application/json')) {
+    const raw = (await request.text()).trim();
+    if (!raw) return {};
+    try {
+      const body: unknown = JSON.parse(raw);
+      return isRecord(body) ? body : null;
+    } catch {
+      return null;
+    }
+  }
+  return parseBody(request);
 }
 
 export function parseCookies(request: Request): Record<string, string> {

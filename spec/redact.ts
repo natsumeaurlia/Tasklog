@@ -113,8 +113,8 @@ const SENSITIVE =
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-function dictionary(terms: readonly string[] | undefined): RegExp | null {
-  const words = [...new Set((terms ?? []).map((t) => t.trim()).filter((t) => t.length >= 2))].sort((a, b) => b.length - a.length);
+function dictionary(terms: readonly string[] | undefined, minLength = 2): RegExp | null {
+  const words = [...new Set((terms ?? []).map((t) => t.trim()).filter((t) => t.length >= minLength))].sort((a, b) => b.length - a.length);
   // A handle such as `dev` is matched as a whole word, so `development` keeps its letters.
   const pattern = (w: string) => (/^[\w.@+-]+$/.test(w) ? `(?<![\\w])${escapeRegExp(w)}(?![\\w])` : escapeRegExp(w));
   return words.length ? new RegExp(words.map(pattern).join('|'), 'gi') : null;
@@ -126,9 +126,10 @@ const compiled = new WeakMap<PrivacyTerms, [string, RegExp | null, string][]>();
 function dictionaries(terms: PrivacyTerms): [string, RegExp | null, string][] {
   const known = compiled.get(terms);
   if (known) return known;
+  // Admin-configured private terms allow 1-character words (e.g. a single-kanji surname or code), while member handles need 2+.
   const lists: [string, RegExp | null, string][] = [
-    ['private_term', dictionary(terms.private), '[非公開語]'],
-    ['member', dictionary(terms.members), '[メンバー]'],
+    ['private_term', dictionary(terms.private, 1), '[非公開語]'],
+    ['member', dictionary(terms.members, 2), '[メンバー]'],
   ];
   compiled.set(terms, lists);
   return lists;
@@ -163,7 +164,8 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   }
   const reasons: string[] = [];
   if (SENSITIVE.test(out)) reasons.push('sensitive_category');
-  if (/\d{7,}/.test(out.replace(/\[[^\]]*\]/g, ''))) reasons.push('unremoved_number');
+  // None of the redaction labels contain digits, so scanning `out` directly catches `[12345678]` in linear time.
+  if (/\d{7,}/.test(out)) reasons.push('unremoved_number');
   const state: PrivacyState = reasons.length ? 'held' : Object.keys(found).length ? 'redacted' : 'clean';
   return { text: out, state, found, reasons };
 }
@@ -213,10 +215,11 @@ const GUARDED_PATHS = /^\/api\/(?:memories|brain)(?:\/|$)/;
 const GUARDED_FIELDS = ['title', 'body', 'applies_to', 'description', 'note', 'change_note', 'source_section'];
 
 /**
- * A transport that checks what a terminal sends to the shared memory and Tasklog Brain: the search words and the free text
- * leave with personal data and secrets removed, and a request the check cannot settle is not sent at all.
+ * A transport that checks what a terminal sends to the shared memory and knowledge endpoints: search words and free text
+ * leave with pattern-based personal data, secrets and any local private terms removed, and a request the check cannot
+ * settle is not sent at all. Server-side member and organization dictionaries still run on receipt.
  */
-export function privacyTransport(next: Transport): Transport {
+export function privacyTransport(next: Transport, terms?: PrivacyTerms): Transport {
   return async (request) => {
     if (!GUARDED_PATHS.test(request.path)) return next(request);
     const fields: Record<string, string> = {};
@@ -225,7 +228,7 @@ export function privacyTransport(next: Transport): Transport {
       const value = request.body?.[key];
       if (typeof value === 'string') fields[key] = value;
     }
-    const checked = redactFields(fields);
+    const checked = redactFields(fields, terms);
     if (checked.state === 'held') {
       throw new ApiError(
         409,

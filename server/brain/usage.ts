@@ -9,10 +9,10 @@ export interface UsageHit {
 export const usageDay = () => new Date().toISOString().slice(0, 10);
 
 /**
- * Adds to today's counters. Only what was used and how often is kept: never who, nor the words of a search. A failure
- * to count is logged and the request goes on.
+ * Adds to today's counters. Only what was used and how often is kept: never who, nor the words of a search.
+ * Passive reads log and continue on error; explicit report endpoints pass `strict: true` so failures propagate.
  */
-export async function countUsage(db: D1Database, hits: UsageHit[]) {
+export async function countUsage(db: D1Database, hits: UsageHit[], { strict = false } = {}) {
   if (!hits.length) return;
   const counts = new Map<string, UsageHit & { n: number }>();
   for (const hit of hits) {
@@ -34,6 +34,7 @@ export async function countUsage(db: D1Database, hits: UsageHit[]) {
       )
     );
   } catch (err) {
+    if (strict) throw err;
     console.error('Tasklog Brain usage count failed:', err instanceof Error ? err.name : 'error');
   }
 }

@@ -44,11 +44,21 @@ const Skills = v.object({
   ),
 });
 
-const operation = (id: string) => OPERATIONS.find((op) => op.id === id)!;
+export const localPrivacyTerms = (env: Record<string, string | undefined>) => {
+  const raw = env.TASKLOG_PRIVATE_TERMS;
+  if (!raw) return undefined;
+  const terms = raw
+    .split(/[\n,]/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+  return terms.length ? { private: terms } : undefined;
+};
 const oneLine = (text: string, max: number) => {
   const line = text.replace(/\s+/g, ' ').trim();
   return line.length > max ? `${line.slice(0, max)}...` : line;
 };
+
+const operation = (id: string) => OPERATIONS.find((op) => op.id === id)!;
 
 /** `tasklog brain context`: what an agent reads when it starts a task, marked as reference material rather than instructions. */
 export async function brainContext(argv: readonly string[], io: Io): Promise<number> {
@@ -68,7 +78,7 @@ export async function brainContext(argv: readonly string[], io: Io): Promise<num
   if (!query) throw new UsageError('探す内容を指定してください（例: tasklog brain context -p TASK "請求書の再発行"）');
   const project = flagValue(parsed, 'project') ?? resolveSettings(io.env).project;
   const limit = Math.min(10, Math.max(1, Number(flagValue(parsed, 'limit')) || 5));
-  const transport = privacyTransport(io.connect(requireConnection(io.env)));
+  const transport = privacyTransport(io.connect(requireConnection(io.env)), localPrivacyTerms(io.env));
   const [recalled, listed] = await Promise.all([
     callOperation(operation('memory.recall'), { q: query, project, limit }, transport),
     callOperation(operation('brain.skills.list'), { project }, transport),
@@ -85,6 +95,7 @@ export async function brainContext(argv: readonly string[], io: Io): Promise<num
   for (const m of memories.memories) {
     const sources = m.sources.map((s) => `${s.label ?? '非公開の出典'}${s.stale ? '（出典が更新済み）' : ''}`).join(', ');
     lines.push(`- M${m.id} v${m.version} [${m.kind}] ${oneLine(m.title, 80)}${sources ? `（出典: ${sources}）` : ''}`);
+    if (m.applies_to.trim()) lines.push(`  適用: ${oneLine(m.applies_to, 160)}`);
     lines.push(`  ${oneLine(m.body, 240)}`);
   }
   if (memories.insufficient_evidence) lines.push('- 根拠が足りません。推測で補わず、担当者に確認してください');
@@ -92,7 +103,10 @@ export async function brainContext(argv: readonly string[], io: Io): Promise<num
   if (!skills.length) lines.push('- ありません');
   for (const s of skills.slice(0, 10))
     lines.push(`- ${s.id} ${s.name}: ${oneLine(s.description ?? s.title, 160)}（tasklog brain skill get ${s.id}）`);
-  lines.push('', '使い終えたら: tasklog memory used <メモリID> / tasklog brain skill report <SkillのID> --outcome success|failure|partial');
+  lines.push(
+    '',
+    '使い終えたら: tasklog memory used <メモリID> / tasklog brain skill report <SkillのID> --version <版> --outcome success|failure|partial'
+  );
   io.out(lines.join('\n'));
   return 0;
 }

@@ -4,7 +4,7 @@ import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
 import { redactFields, redactText } from '../spec/redact.ts';
 import { aiSearchChunks, aiSearchRequest, chunkKey, chunkMetadata } from './ai.ts';
 import { embed, ProviderUnavailable, queryVectors, recallFromAgentMemory } from './brain/providers.ts';
-import { brainSettings, externalReady, privacyTerms, type BrainSettings } from './brain/settings.ts';
+import { brainSettings, externalReady, privacyTerms, takeCall, type BrainSettings } from './brain/settings.ts';
 import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
 import { flushStorageDeletes } from './files.ts';
@@ -136,48 +136,77 @@ export function liveGrant(user: AuthUser, scope: string, project: SQL): SQL {
 }
 
 /**
- * Every original a taken memory came from still exists, in the memory's project, and the reader may open it now. A
- * deleted original, a comment or page turned internal, or an issue moved away hides the memory at once.
+ * Every original a memory cites still exists and is readable by the caller now.
+ * - Automatic (`source`/`ai`) memories require at least one `brain_sources` row and every row must be visible.
+ * - Manual memories citing a Wiki (`source_wiki_id`) or linking to an internal Wiki require that Wiki to be visible.
  */
 function sourcesVisible(user: AuthUser): SQL {
   const project = (alias: string) => visibleProjectsWhere(user, col(`${alias}.project_id`));
   const internal = (projectCol: string, internalCol: string) =>
     user.connector ? sql`${col(internalCol)} = 0` : visibleInternalWhere(user, col(projectCol), col(internalCol));
-  return sql`NOT EXISTS (SELECT 1 FROM brain_sources bs WHERE bs.memory_id = sm.id AND NOT CASE bs.source_type
-    WHEN 'issue' THEN EXISTS (SELECT 1 FROM issues bi WHERE bi.id = bs.source_id AND bi.project_id = bs.project_id AND ${project('bi')})
-    WHEN 'comment' THEN EXISTS (SELECT 1 FROM issue_comments bc JOIN issues bci ON bci.id = bc.issue_id WHERE bc.id = bs.source_id
-      AND bci.project_id = bs.project_id AND ${project('bci')} AND ${internal('bci.project_id', 'bc.is_internal')})
-    WHEN 'wiki' THEN EXISTS (SELECT 1 FROM wikis bw WHERE bw.id = bs.source_id AND bw.project_id = bs.project_id AND ${project('bw')}
-      AND ${internal('bw.project_id', 'bw.is_internal')})
-    WHEN 'document' THEN EXISTS (SELECT 1 FROM documents bd WHERE bd.id = bs.source_id AND bd.project_id = bs.project_id AND ${project('bd')})
-    ELSE 0 END)`;
+  return sql`((sm.origin NOT IN ('source', 'ai') OR EXISTS (SELECT 1 FROM brain_sources bs0 WHERE bs0.memory_id = sm.id))
+    AND NOT EXISTS (SELECT 1 FROM brain_sources bs WHERE bs.memory_id = sm.id AND NOT CASE bs.source_type
+      WHEN 'issue' THEN EXISTS (SELECT 1 FROM issues bi WHERE bi.id = bs.source_id AND bi.project_id = bs.project_id AND ${project('bi')})
+      WHEN 'comment' THEN EXISTS (SELECT 1 FROM issue_comments bc JOIN issues bci ON bci.id = bc.issue_id WHERE bc.id = bs.source_id
+        AND bci.project_id = bs.project_id AND ${project('bci')} AND ${internal('bci.project_id', 'bc.is_internal')})
+      WHEN 'wiki' THEN EXISTS (SELECT 1 FROM wikis bw WHERE bw.id = bs.source_id AND bw.project_id = bs.project_id AND ${project('bw')}
+        AND ${internal('bw.project_id', 'bw.is_internal')})
+      WHEN 'document' THEN EXISTS (SELECT 1 FROM documents bd WHERE bd.id = bs.source_id AND bd.project_id = bs.project_id AND ${project('bd')})
+      ELSE 0 END)
+    AND (sm.source_wiki_id IS NULL OR EXISTS (SELECT 1 FROM wikis mw WHERE mw.id = sm.source_wiki_id
+      AND ${project('mw')} AND ${internal('mw.project_id', 'mw.is_internal')}))
+    AND NOT EXISTS (SELECT 1 FROM shared_memory_links ml JOIN wikis lw ON lw.id = ml.target_id
+      WHERE ml.memory_id = sm.id AND ml.target_type = 'wiki' AND lw.is_internal = 1
+        AND NOT (${project('lw')} AND ${internal('lw.project_id', 'lw.is_internal')})))`;
 }
 
 /**
  * The rows of `shared_memories sm` the caller may read at the moment the query runs. Every read embeds it, so access
  * withdrawn while an external search was in flight applies to that search's results.
+ * - `org` candidates (`status = 'proposed'`) are visible only to admins and the proposer until approved.
+ * - Approved promotions (`promoted_from`) stay visible only while their source memory remains approved and non-internal.
  */
 export function audience(user: AuthUser, grantScope = 'memory:read'): SQL {
   if (user.link) return sql`0`;
   const projects = visibleProjectsWhere(user, col('sm.project_id'));
+  const promotionLive = sql`(sm.promoted_from IS NULL OR sm.status <> 'approved' OR EXISTS (
+    SELECT 1 FROM shared_memories psrc WHERE psrc.id = sm.promoted_from AND psrc.status = 'approved' AND psrc.is_internal = 0))`;
   if (user.connector) {
     return sql`(sm.is_internal = 0 AND ${projects} AND ${liveGrant(user, grantScope, col('sm.project_id'))}
       AND (sm.scope_type = 'project' OR (sm.scope_type = 'bot' AND sm.connector_grant_id = ${user.connector.grantId}))
-      AND ${sourcesVisible(user)})`;
+      AND ${promotionLive} AND ${sourcesVisible(user)})`;
   }
   return sql`(EXISTS (SELECT 1 FROM users au WHERE au.id = ${user.id} AND au.status = 'active' AND (
     (sm.scope_type = 'personal' AND sm.owner_user_id = au.id)
-    OR (sm.scope_type = 'org' AND au.role <> 'guest')
+    OR (sm.scope_type = 'org' AND au.role <> 'guest' AND (sm.status <> 'proposed' OR au.role = 'admin' OR sm.created_by = au.id))
     OR (sm.scope_type IN ('project', 'bot') AND ${projects} AND ${internalVisible(user, 'sm')}
       AND (sm.scope_type = 'project' OR au.role = 'admin'
         OR EXISTS (SELECT 1 FROM mcp_grants mg WHERE mg.id = sm.connector_grant_id AND mg.user_id = au.id)))))
-    AND ${sourcesVisible(user)})`;
+    AND ${promotionLive} AND ${sourcesVisible(user)})`;
 }
 
 const visibleIn = (user: AuthUser, table: string) => visibleProjectsWhere(user, col(table + '.project_id'));
 
+/** Computes per-row management permission in SQL to match `canManage` without N+1 queries. */
+function canManageSql(user: AuthUser): SQL {
+  if (user.connector || user.link) return sql`0`;
+  if (user.role === 'admin') {
+    return sql`CASE WHEN sm.scope_type = 'personal' THEN (sm.owner_user_id = ${user.id}) ELSE 1 END`;
+  }
+  const projectMember = sql`EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = sm.project_id AND pm.user_id = ${user.id} AND pm.role <> 'guest')`;
+  if (user.role === 'guest') {
+    return sql`CASE WHEN sm.scope_type = 'personal' AND sm.owner_user_id = ${user.id} THEN 1 ELSE 0 END`;
+  }
+  return sql`CASE
+    WHEN sm.scope_type = 'personal' THEN (sm.owner_user_id = ${user.id})
+    WHEN sm.scope_type = 'org' THEN 0
+    WHEN sm.scope_type = 'project' THEN ${projectMember}
+    WHEN sm.scope_type = 'bot' THEN (${projectMember} AND EXISTS (SELECT 1 FROM mcp_grants mg WHERE mg.id = sm.connector_grant_id AND mg.user_id = ${user.id}))
+    ELSE 0 END`;
+}
+
 const RECORD = (user: AuthUser) => sql`p.project_key AS project_key, si.issue_key AS source_issue_key, sw.name AS source_wiki_name,
-  sw.version AS source_wiki_current_version, sd.title AS source_document_title
+  sw.version AS source_wiki_current_version, sd.title AS source_document_title, (${canManageSql(user)}) AS can_manage
   FROM shared_memories sm LEFT JOIN projects p ON p.id = sm.project_id
   LEFT JOIN issues si ON si.id = sm.source_issue_id AND ${visibleIn(user, 'si')}
   LEFT JOIN wikis sw ON sw.id = sm.source_wiki_id AND ${visibleIn(user, 'sw')} AND ${internalVisible(user, 'sw')}
@@ -189,6 +218,7 @@ type MemoryRecord = SharedMemoryRow & {
   source_wiki_name: string | null;
   source_wiki_current_version: number | null;
   source_document_title: string | null;
+  can_manage?: number;
 };
 
 export interface MemoryLinkView {
@@ -202,6 +232,7 @@ function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] =
   const {
     source_fingerprint: _fingerprint,
     content_hash: _hash,
+    can_manage,
     index_key,
     external_memory_id,
     vector_id,
@@ -216,6 +247,7 @@ function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] =
   const wiki = source_wiki_name !== null;
   return {
     ...rest,
+    manage: can_manage === 1,
     source_issue_id: source_issue_key === null ? null : row.source_issue_id,
     source_issue_key,
     source_wiki_id: wiki ? row.source_wiki_id : null,
@@ -258,24 +290,36 @@ export interface SourceView {
   stale: boolean;
 }
 
-/** The originals of taken memories. A memory is readable only while all of them are, so no further check is needed. */
-async function sourcesOf(db: D1Database, ids: number[]) {
+/**
+ * The originals of taken memories, resolved via LEFT JOINs with authorization enforced directly in this query
+ * (avoiding both 8 correlated scalar subqueries per row and TOCTOU label disclosure if a wiki turns internal).
+ */
+async function sourcesOf(db: D1Database, user: AuthUser, ids: number[]) {
   const sources = new Map<number, SourceView[]>(ids.map((id) => [id, []]));
   if (!ids.length) return sources;
+  const internalCol = (projectCol: string, isInternalCol: string) =>
+    user.connector ? sql`${col(isInternalCol)} = 0` : visibleInternalWhere(user, col(projectCol), col(isInternalCol));
   const rows = await orm(db).all<Omit<SourceView, 'stale'> & { memory_id: number; current_version: string | null }>(sql`
     SELECT bs.memory_id, bs.source_type, bs.source_id, bs.source_version, p.project_key,
       CASE bs.source_type
-        WHEN 'issue' THEN (SELECT issue_key || ' ' || summary FROM issues WHERE id = bs.source_id)
-        WHEN 'comment' THEN (SELECT i.issue_key FROM issue_comments c JOIN issues i ON i.id = c.issue_id WHERE c.id = bs.source_id)
-        WHEN 'wiki' THEN (SELECT name FROM wikis WHERE id = bs.source_id)
-        ELSE (SELECT title FROM documents WHERE id = bs.source_id) END AS label,
+        WHEN 'issue' THEN CASE WHEN si.id IS NOT NULL THEN si.issue_key || ' ' || si.summary END
+        WHEN 'comment' THEN sci.issue_key
+        WHEN 'wiki' THEN sw.name
+        ELSE sd.title END AS label,
       CASE bs.source_type
-        WHEN 'issue' THEN (SELECT updated_at FROM issues WHERE id = bs.source_id)
-        WHEN 'comment' THEN (SELECT updated_at FROM issue_comments WHERE id = bs.source_id)
-        WHEN 'wiki' THEN (SELECT CAST(version AS TEXT) FROM wikis WHERE id = bs.source_id)
-        ELSE (SELECT updated_at FROM documents WHERE id = bs.source_id) END AS current_version
-    FROM brain_sources bs LEFT JOIN projects p ON p.id = bs.project_id
-    WHERE bs.memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) ORDER BY bs.source_type, bs.source_id`);
+        WHEN 'issue' THEN si.updated_at
+        WHEN 'comment' THEN sc.updated_at
+        WHEN 'wiki' THEN CASE WHEN sw.id IS NOT NULL THEN CAST(sw.version AS TEXT) END
+        ELSE sd.updated_at END AS current_version
+    FROM brain_sources bs
+    LEFT JOIN projects p ON p.id = bs.project_id AND ${visibleProjectsWhere(user, col('p.id'))}
+    LEFT JOIN issues si ON bs.source_type = 'issue' AND si.id = bs.source_id AND ${visibleIn(user, 'si')}
+    LEFT JOIN issue_comments sc ON bs.source_type = 'comment' AND sc.id = bs.source_id
+    LEFT JOIN issues sci ON sc.id IS NOT NULL AND sci.id = sc.issue_id AND ${visibleIn(user, 'sci')} AND ${internalCol('sci.project_id', 'sc.is_internal')}
+    LEFT JOIN wikis sw ON bs.source_type = 'wiki' AND sw.id = bs.source_id AND ${visibleIn(user, 'sw')} AND ${internalVisible(user, 'sw')}
+    LEFT JOIN documents sd ON bs.source_type = 'document' AND sd.id = bs.source_id AND ${visibleIn(user, 'sd')}
+    WHERE bs.memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+    ORDER BY bs.source_type, bs.source_id`);
   for (const { memory_id, current_version, ...source } of rows) {
     sources.get(memory_id)?.push({ ...source, stale: current_version !== null && current_version !== source.source_version });
   }
@@ -284,7 +328,7 @@ async function sourcesOf(db: D1Database, ids: number[]) {
 
 async function withLinks(db: D1Database, user: AuthUser, rows: MemoryRecord[]): Promise<MemoryView[]> {
   const ids = rows.map((r) => r.id);
-  const [links, sources] = await Promise.all([linksOf(db, user, ids), sourcesOf(db, ids)]);
+  const [links, sources] = await Promise.all([linksOf(db, user, ids), sourcesOf(db, user, ids)]);
   return rows.map((row) => ({ ...memoryView(row, user, links.get(row.id)), sources: sources.get(row.id) ?? [] }));
 }
 
@@ -309,18 +353,18 @@ export async function getMemory(db: D1Database, user: AuthUser, id: number, view
   return { memory, revisions };
 }
 
-/** An AI or a person reports that a memory it read was used in the work; only the count of the day is kept. */
+/** An AI or a person reports that a memory it read was used in the work; write errors propagate so callers can retry. */
 export async function reportMemoryUse(db: D1Database, user: AuthUser, id: number) {
   denyLink(user);
   const row = await visibleRecord(db, user, id);
   if (row.status !== 'approved') throw new MemoryError('利用を報告できるのは承認済みのメモリだけです', 409, 'CONFLICT');
-  await countUsage(db, [{ type: 'memory', id, event: 'used' }]);
+  await countUsage(db, [{ type: 'memory', id, event: 'used' }], { strict: true });
   return { ok: true, id, version: row.version };
 }
 
 /**
  * Proposes an approved project memory for the whole space. The copy waits for an administrator, and goes back to review
- * when the memory it came from ends; an internal memory never widens.
+ * when the memory it came from ends; an internal memory never widens. Enforced at DB level via unique partial index.
  */
 export async function promoteMemory(env: MemoryEnv, user: AuthUser, id: number) {
   if (user.connector) throw forbidden('AI 連携からは共有範囲を広げられません');
@@ -330,15 +374,15 @@ export async function promoteMemory(env: MemoryEnv, user: AuthUser, id: number) 
     throw new MemoryError('スペース全体へ広げられるのは承認済みのプロジェクトのメモリだけです', 409, 'CONFLICT');
   }
   if (row.is_internal === 1) throw forbidden('社内限定のメモリはスペース全体へ広げられません');
-  const open = await db
-    .prepare("SELECT id FROM shared_memories WHERE promoted_from = ? AND status IN ('proposed', 'approved')")
-    .bind(id)
-    .first();
-  if (open) throw new MemoryError('このメモリはすでにスペース全体への候補があります', 409, 'CONFLICT');
   const { title, body, kind, applies_to } = row;
-  const created = await createMemory(env, user, { scope_type: 'org', title, body, kind, applies_to });
-  await db.prepare('UPDATE shared_memories SET promoted_from = ? WHERE id = ?').bind(id, created.memory.id).run();
-  return created;
+  try {
+    return await createMemory(env, user, { scope_type: 'org', title, body, kind, applies_to }, { promotedFrom: id });
+  } catch (err) {
+    if (err instanceof Error && /UNIQUE constraint failed/i.test(err.message)) {
+      throw new MemoryError('このメモリはすでにスペース全体への候補があります', 409, 'CONFLICT');
+    }
+    throw err;
+  }
 }
 
 export interface MemoryListFilter {
@@ -400,15 +444,18 @@ export function recallTerms(query: string): string[] {
   return picked.slice(0, 12);
 }
 
-/** Full-text hits holding at least half of the question's words, best bm25 first. */
-function ftsHits(terms: string[]): SQL {
+/** Full-text hits filtered to the caller's visible audience & scope BEFORE applying LIMIT 200, best bm25 first. */
+function ftsHits(user: AuthUser, options: Pick<RecallOptions, 'projectId' | 'scopeType'>, live: SQL, terms: string[]): SQL {
   if (!terms.length) return sql`SELECT NULL AS id, NULL AS score WHERE 0`;
   const match = terms.map((t) => (t.endsWith('*') ? `"${t.slice(0, -1)}"*` : `"${t}"`)).join(' OR ');
   const words = terms.filter((t) => !t.endsWith('*'));
-  const held = words.map((t) => sql`(instr(' ' || title_tokens || ' ' || body_tokens || ' ', ${` ${t} `}) > 0)`);
+  const held = words.map((t) => sql`(instr(' ' || f.title_tokens || ' ' || f.body_tokens || ' ', ${` ${t} `}) > 0)`);
   const enough = words.length > 1 ? sql`AND (${sql.join(held, sql` + `)}) * 2 >= ${words.length}` : sql``;
-  return sql`SELECT rowid AS id, bm25(shared_memory_fts, 5.0, 1.0) AS score FROM shared_memory_fts
-    WHERE shared_memory_fts MATCH ${match} ${enough} ORDER BY score LIMIT 200`;
+  return sql`SELECT f.rowid AS id, bm25(shared_memory_fts, 5.0, 1.0) AS score
+    FROM shared_memory_fts f
+    JOIN shared_memories sm ON sm.id = f.rowid
+    WHERE shared_memory_fts MATCH ${match} ${enough} AND ${audience(user)} AND ${live} ${filterSql(options)}
+    ORDER BY score LIMIT 200`;
 }
 
 interface Revision {
@@ -469,25 +516,29 @@ export async function memorySettings(db: D1Database): Promise<MemorySettings> {
     .from(orgSettings)
     .where(eq(orgSettings.id, 1))
     .get();
-  return row ?? { memory_ai_search_enabled: 1, memory_r2_sync_enabled: 1, memory_match_threshold: 0.4 };
+  return row ?? { memory_ai_search_enabled: 0, memory_r2_sync_enabled: 1, memory_match_threshold: 0.4 };
 }
 
 export const clampThreshold = (value: number) => Math.min(0.95, Math.max(0.1, value));
 
-/** Index keys AI Search returned for exactly the scope it was asked about, best first across scopes. */
-async function searchKeys(env: MemoryEnv, scopes: string[], query: string, threshold: number) {
+/** Index keys AI Search returned for exactly the scope it was asked about, respecting daily call budget and fresh settings. */
+async function searchKeys(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string, threshold: number) {
   const search = env.AI_SEARCH!;
   const results = await Promise.allSettled(
-    scopes.map(async (scope) =>
-      aiSearchChunks(await search.search(aiSearchRequest(query, threshold, { scope }))).flatMap((chunk) => {
+    scopes.map(async (scope) => {
+      const budget = await takeCall(env.DB, brain);
+      if (!budget.ok) return { keys: [] as string[], degraded: true };
+      const hits = aiSearchChunks(await search.search(aiSearchRequest(query, threshold, { scope }))).flatMap((chunk) => {
         const key = chunkKey(chunk);
         return chunkMetadata(chunk).scope === scope && key ? [key] : [];
-      })
-    )
+      });
+      return { keys: hits, degraded: false };
+    })
   );
   const failed = results.find((r) => r.status === 'rejected');
-  if (failed) console.error('AI Search memory recall failed:', failed.reason);
-  const lists = results.map((r) => (r.status === 'fulfilled' ? r.value : []));
+  if (failed) console.error('AI Search memory recall failed:', failed.reason instanceof Error ? failed.reason.name : 'error');
+  const lists = results.map((r) => (r.status === 'fulfilled' ? r.value.keys : []));
+  const budgetDegraded = results.some((r) => r.status === 'fulfilled' && r.value.degraded);
   const keys = [
     ...new Set(
       lists
@@ -496,7 +547,7 @@ async function searchKeys(env: MemoryEnv, scopes: string[], query: string, thres
         .map((h) => h.key)
     ),
   ];
-  return { keys, degraded: !!failed };
+  return { keys, degraded: budgetDegraded || !!failed };
 }
 
 /** Session ids Agent Memory found, one profile per audience. Its answer and summaries are never used. */
@@ -555,21 +606,21 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   if (!scopeRows.length) return result([]);
   const scopes = scopeRows.map((r) => r.scope_key);
 
-  // Services outside D1 get the question only after personal data and secrets are removed, and nothing when unsure.
+  // Services outside D1 require administrator consent, active status, daily budget, and redacted non-held search terms.
   const brain = await brainSettings(env.DB);
   const wanted = {
-    aiSearch: !!env.AI_SEARCH && settings.memory_ai_search_enabled !== 0,
+    aiSearch: externalReady(env, brain, 'ai_search', settings.memory_ai_search_enabled !== 0),
     agentMemory: externalReady(env, brain, 'agent_memory'),
     vector: externalReady(env, brain, 'vector'),
   };
-  const outbound = redactText(query, await privacyTerms(env.DB));
+  const outbound = redactText(query, await privacyTerms(env.DB, brain));
   const sendable = outbound.state === 'held' ? '' : outbound.text.trim();
   degraded.privacy_hold = !sendable && (wanted.aiSearch || wanted.agentMemory || wanted.vector);
   let keys: string[] = [];
   let ids: string[] = [];
   let vectors: string[] = [];
   const [aiSearch, agentMemory, vector] = await Promise.all([
-    sendable && wanted.aiSearch ? searchKeys(env, scopes, sendable, threshold) : null,
+    sendable && wanted.aiSearch ? searchKeys(env, brain, scopes, sendable, threshold) : null,
     sendable && wanted.agentMemory ? agentMemoryIds(env, brain, scopes, sendable) : null,
     sendable && wanted.vector ? vectorIds(env, brain, scopes, sendable) : null,
   ]);
@@ -580,7 +631,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const limit = Math.min(20, Math.max(1, options.limit ?? 5));
   const keysJson = JSON.stringify(keys);
   const vectorsJson = JSON.stringify(vectors);
-  const fts = ftsHits(recallTerms(query));
+  const fts = ftsHits(user, options, live, recallTerms(query));
   const found = sql`(sm.index_key IN (SELECT value FROM json_each(${keysJson}))
     OR sm.external_memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
     OR sm.vector_id IN (SELECT value FROM json_each(${vectorsJson})) OR fts.id IS NOT NULL
@@ -592,32 +643,36 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const base = sql`WITH fts AS (${fts}) SELECT sm.*, ${RECORD(user)} LEFT JOIN fts ON fts.id = sm.id WHERE ${audience(user)} ${filterSql(options)}`;
 
   const rows = options.asOf ? [] : await db.all<MemoryRecord>(sql`${base} AND ${current(now)} AND ${found} ${order} LIMIT ${limit}`);
-  const past = history
-    ? await db.all<MemoryRecord & Revision>(sql`WITH fts AS (${fts})
-        SELECT sm.*, r.version AS revision, r.status AS r_status, r.title AS r_title, r.body AS r_body, r.applies_to AS r_applies_to,
-          r.source_section AS r_source_section, r.source_wiki_version AS r_source_wiki_version, r.effective_from AS r_effective_from,
-          r.expires_at AS r_expires_at, ${RECORD(user)}
-        JOIN shared_memory_revisions r ON r.memory_id = sm.id LEFT JOIN fts ON fts.id = sm.id
-        WHERE ${audience(user)} ${filterSql(options)} AND sm.status IN ('approved', 'superseded') AND r.status IN ('approved', 'superseded')
-        AND ${revisionVisible(user)}
-        AND ${
-          options.asOf
-            ? sql`(r.effective_from IS NULL OR r.effective_from <= ${options.asOf}) AND (r.expires_at IS NULL OR r.expires_at > ${options.asOf})`
-            : sql`(r.version < sm.version OR sm.status = 'superseded' OR sm.expires_at <= ${now})`
-        }
-        AND (${found} OR instr(r.title || char(10) || r.body || char(10) || r.applies_to, ${query}) > 0)
-        ${order}, r.version DESC LIMIT ${limit}`)
-    : [];
-  for (const row of [...rows, ...past]) fingerprints.set(row.id, row.source_fingerprint);
-  const views = await withLinks(env.DB, user, rows);
-  const pastViews = await withLinks(env.DB, user, past.map(asRevision));
+  const remaining = Math.max(0, limit - rows.length);
+  const past =
+    history && remaining > 0
+      ? await db.all<MemoryRecord & Revision>(sql`WITH fts AS (${fts})
+          SELECT sm.*, r.version AS revision, r.status AS r_status, r.title AS r_title, r.body AS r_body, r.applies_to AS r_applies_to,
+            r.source_section AS r_source_section, r.source_wiki_version AS r_source_wiki_version, r.effective_from AS r_effective_from,
+            r.expires_at AS r_expires_at, ${RECORD(user)}
+          JOIN shared_memory_revisions r ON r.memory_id = sm.id LEFT JOIN fts ON fts.id = sm.id
+          WHERE ${audience(user)} ${filterSql(options)} AND sm.status IN ('approved', 'superseded') AND r.status IN ('approved', 'superseded')
+          AND ${revisionVisible(user)}
+          AND ${
+            options.asOf
+              ? sql`r.created_at <= ${options.asOf} AND (r.effective_from IS NULL OR r.effective_from <= ${options.asOf}) AND (r.expires_at IS NULL OR r.expires_at > ${options.asOf})`
+              : sql`(r.version < sm.version OR sm.status = 'superseded' OR sm.expires_at <= ${now})`
+          }
+          AND (${found} OR instr(r.title || char(10) || r.body || char(10) || r.applies_to, ${query}) > 0)
+          ${order}, r.version DESC LIMIT ${remaining}`)
+      : [];
+  const combined = [...rows, ...past].slice(0, limit);
+  const currentRows = combined.slice(0, Math.min(rows.length, combined.length));
+  const pastRows = combined.slice(currentRows.length) as (MemoryRecord & Revision)[];
+  for (const row of combined) fingerprints.set(row.id, row.source_fingerprint);
+  const [views, pastViews] = await Promise.all([withLinks(env.DB, user, currentRows), withLinks(env.DB, user, pastRows.map(asRevision))]);
   await countUsage(env.DB, [
     { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },
-    ...rows.map((row) => ({ type: 'memory' as const, id: row.id, event: 'retrieved' as const })),
+    ...currentRows.map((row) => ({ type: 'memory' as const, id: row.id, event: 'retrieved' as const })),
   ]);
   return result([
     ...views,
-    ...pastViews.map((view, i) => ({ ...view, version: past[i].revision, current_version: past[i].version, historical: true })),
+    ...pastViews.map((view, i) => ({ ...view, version: pastRows[i].revision, current_version: pastRows[i].version, historical: true })),
   ]);
 }
 
@@ -802,10 +857,17 @@ async function readLinks(
   if (!Array.isArray(value) || value.length > MAX_LINKS) throw new MemoryError(`links は${MAX_LINKS}件までの配列で指定してください`);
   const links: LinkInput[] = [];
   let internal = false;
-  for (const raw of value as { target_type?: unknown; target_id?: unknown; relation?: unknown }[]) {
-    const target_type = oneOf(raw.target_type, LINK_TARGETS, 'links.target_type') ?? 'issue';
-    const relation = oneOf(raw.relation, RELATIONS, 'links.relation') ?? 'derived_from';
-    const target = await resolveTarget(db, user, scoped, target_type, raw.target_id);
+  for (const raw of value) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new MemoryError('links の各要素はオブジェクトで指定してください');
+    }
+    const item = raw as { target_type?: unknown; target_id?: unknown; relation?: unknown };
+    if (item.target_id === undefined || item.target_id === null || item.target_id === '') {
+      throw new MemoryError('links.target_id を指定してください');
+    }
+    const target_type = oneOf(item.target_type, LINK_TARGETS, 'links.target_type') ?? 'issue';
+    const relation = oneOf(item.relation, RELATIONS, 'links.relation') ?? 'derived_from';
+    const target = await resolveTarget(db, user, scoped, target_type, item.target_id);
     internal ||= target.is_internal === 1;
     links.push({ target_type, target_id: target.id, relation });
   }
@@ -878,7 +940,7 @@ export async function contentHash(c: Pick<Content, 'title' | 'body' | 'applies_t
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function createMemory(env: MemoryEnv, user: AuthUser, body: RequestBody) {
+export async function createMemory(env: MemoryEnv, user: AuthUser, body: RequestBody, internalOpts: { promotedFrom?: number } = {}) {
   const db = env.DB;
   const scoped = await resolveScope(db, user, body);
   const requested = oneOf(body.status, ['proposed', 'approved'] as const, 'status') ?? 'proposed';
@@ -902,9 +964,10 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
       target_id: (await resolveTarget(db, user, scoped, 'memory', supersedes)).id,
       relation: 'supersedes',
     });
-  // A summary of an internal page stays internal, and never reaches a connection.
+  // A summary of an internal page stays internal: never widens to `org` and never reaches a connection.
   if (sources.wiki?.is_internal === 1 || internal) {
     if (scoped.scope_type === 'bot') throw new MemoryError('社内限定の Wiki を出典にしたメモリは AI 連携専用にできません');
+    if (scoped.scope_type === 'org') throw new MemoryError('社内限定の資料を出典にしたメモリはスペース全体に登録できません');
     if (scoped.scope_type === 'project') scoped.is_internal = 1;
   }
   if (requested === 'approved' && !(await canManage(db, user, scoped))) throw forbidden('このメモリを承認する権限がありません');
@@ -939,6 +1002,7 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
       content_hash: await contentHash(content),
       status: approved ? 'approved' : 'proposed',
       source_fingerprint: fingerprint(content, derived),
+      promoted_from: internalOpts.promotedFrom ?? null,
       approved_by: approved ? user.id : null,
       approved_at: approved ? now : null,
       created_by: user.id,
@@ -996,6 +1060,17 @@ export async function runRetire(env: MemoryEnv, where: SQL, changes: SQL): Promi
   return (results[1].results as { id: number }[]).map((r) => r.id);
 }
 
+/** A space-wide summary promoted from a memory goes back to review when that memory ends or turns internal. */
+export async function withdrawPromoted(env: MemoryEnv, ids: number[]) {
+  if (!ids.length) return;
+  const promoted = await runRetire(
+    env,
+    sql`sm.promoted_from IN (SELECT value FROM json_each(${JSON.stringify(ids)})) AND sm.status = 'approved'`,
+    sql`status = 'proposed', approved_at = NULL, approved_by = NULL, updated_at = ${nowSql()}`
+  );
+  if (promoted.length) await closeRevisions(env.DB, promoted, 'proposed');
+}
+
 /** An approved memory replaces the ones it names with `supersedes`: they end when it takes effect, or now. */
 export async function afterApproval(env: MemoryEnv, user: Pick<AuthUser, 'id'> | null, m: SharedMemoryRow) {
   const until = m.effective_from ?? nowSql();
@@ -1006,7 +1081,10 @@ export async function afterApproval(env: MemoryEnv, user: Pick<AuthUser, 'id'> |
     sql`status = 'superseded', superseded_by = ${m.id}, updated_by = ${user?.id ?? null}, updated_at = ${nextAt(nowSql())},
       expires_at = CASE WHEN sm.expires_at IS NOT NULL AND sm.expires_at < ${until} THEN sm.expires_at ELSE ${until} END`
   );
-  if (old.length) await closeRevisions(env.DB, old, 'superseded');
+  if (old.length) {
+    await closeRevisions(env.DB, old, 'superseded');
+    await withdrawPromoted(env, old);
+  }
   await syncMemory(env, m.id);
 }
 
@@ -1036,7 +1114,7 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
   const stale = async () => new MemoryConflict((await getMemory(db, user, id, false)).memory);
   if ((expectedVersion !== undefined && expectedVersion !== row.version) || (expectedAt !== undefined && expectedAt !== row.updated_at))
     throw await stale();
-  const unchanged = sql`sm.id = ${id} AND sm.version = ${row.version} AND sm.updated_at = ${row.updated_at}`;
+  const unchanged = sql`sm.id = ${id} AND sm.version = ${row.version} AND sm.updated_at = ${row.updated_at} AND sm.status = ${row.status}`;
   const action = oneOf(body.action, ['approve', 'revoke', 'supersede'] as const, 'action');
   const now = nowSql();
 
@@ -1054,6 +1132,7 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
     if (row.status === 'revoked') throw new MemoryError('このメモリは失効済みです', 409, 'CONFLICT');
     const updatedAt = nextAt(row.updated_at);
     let changes = sql`status = 'revoked', revoked_by = ${user.id}, revoked_at = ${now}, updated_by = ${user.id}, updated_at = ${updatedAt}`;
+    let supersedeTargetId: number | null = null;
     if (action === 'supersede') {
       const by = idValue(body.superseded_by, 'superseded_by');
       const next = by === undefined ? null : await visibleRecord(db, user, by).catch(() => null);
@@ -1063,15 +1142,27 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
       const until = next.effective_from ?? now;
       changes = sql`status = 'superseded', superseded_by = ${next.id}, updated_by = ${user.id}, updated_at = ${updatedAt},
         expires_at = CASE WHEN sm.expires_at IS NOT NULL AND sm.expires_at < ${until} THEN sm.expires_at ELSE ${until} END`;
-      await db
-        .prepare(
-          "INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation) VALUES (?, 'memory', ?, 'supersedes')"
-        )
-        .bind(next.id, id)
-        .run();
+      supersedeTargetId = next.id;
     }
-    if (!(await runRetire(env, unchanged, changes)).length) throw await stale();
+    const stmts = [
+      ...retire(db, unchanged, changes),
+      ...(supersedeTargetId !== null
+        ? [
+            db
+              .prepare(
+                `INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation)
+                 SELECT ?, 'memory', ?, 'supersedes'
+                 WHERE EXISTS (SELECT 1 FROM shared_memories WHERE id = ? AND status = 'superseded' AND superseded_by = ? AND updated_at = ?)`
+              )
+              .bind(supersedeTargetId, id, id, supersedeTargetId, updatedAt),
+          ]
+        : []),
+    ];
+    const results = await db.batch(stmts);
+    await flushKeys(env, results);
+    if (!results[1].results.length) throw await stale();
     await closeRevisions(db, [id], action === 'revoke' ? 'revoked' : 'superseded');
+    await withdrawPromoted(env, [id]);
     await syncMemory(env, id);
   } else {
     await editMemory(env, user, row, body, unchanged, stale);
@@ -1091,6 +1182,18 @@ export function nextAt(previous: string) {
   return now > previous ? now : new Date(Date.parse(previous.replace(' ', 'T') + 'Z') + 1000).toISOString().replace('T', ' ').slice(0, 19);
 }
 
+const EDITABLE_KEYS = [
+  'title',
+  'body',
+  'kind',
+  'applies_to',
+  'source_wiki_version',
+  'source_section',
+  'effective_from',
+  'expires_at',
+  'is_internal',
+] as const;
+
 async function editMemory(
   env: MemoryEnv,
   user: AuthUser,
@@ -1102,6 +1205,9 @@ async function editMemory(
   const db = env.DB;
   if (row.status === 'revoked' || row.status === 'superseded')
     throw new MemoryError('失効・置換済みのメモリは編集できません。新しいメモリを登録してください。', 409, 'CONFLICT');
+  if (!EDITABLE_KEYS.some((key) => body[key] !== undefined)) {
+    throw new MemoryError('変更する項目を指定してください');
+  }
   const content: Content = {
     title: textField(body, 'title') ?? row.title,
     body: textField(body, 'body') ?? row.body,
@@ -1156,10 +1262,12 @@ async function editMemory(
     ...ftsOf(db, saved),
   ]);
   if (saved.status === 'approved') await syncMemory(env, saved.id);
+  if (rescoped && internal === 1) await withdrawPromoted(env, [saved.id]);
 }
 
 export async function deleteMemory(env: MemoryEnv, user: AuthUser, id: number) {
   const row = await manageable(env.DB, user, id);
+  await withdrawPromoted(env, [id]);
   const removed = await env.DB.prepare('DELETE FROM shared_memories WHERE id = ? AND updated_at = ? RETURNING index_key')
     .bind(id, row.updated_at)
     .first<{ index_key: string | null }>();
@@ -1203,18 +1311,22 @@ export function queueCopySync(db: D1Database, id: number) {
     .run();
 }
 
-/** Text that may leave D1, or null: not approved, held by the privacy check, or taken automatically without consent. */
+/** Text that may leave D1 (including `source_section` redacted), or null when not approved, held, or taken without consent. */
 export async function outboundText(db: D1Database, m: SharedMemoryRow, brain?: BrainSettings) {
   if (m.status !== 'approved' || m.privacy_state === 'held') return null;
-  if ((m.origin === 'source' || m.origin === 'ai') && !(brain ?? (await brainSettings(db))).consentAt) return null;
-  const checked = redactFields({ title: m.title, body: m.body, applies_to: m.applies_to }, await privacyTerms(db));
+  const settings = brain ?? (await brainSettings(db));
+  if ((m.origin === 'source' || m.origin === 'ai') && !settings.consentAt) return null;
+  const checked = redactFields(
+    { title: m.title, body: m.body, applies_to: m.applies_to, source_section: m.source_section },
+    await privacyTerms(db, settings)
+  );
   return checked.state === 'held' ? null : checked.fields;
 }
 
 /**
  * Puts an approved memory's current version in cloud storage under a key of its id, version and audience generation,
- * then points D1 at it and deletes the key it replaces. Anything else, sync switched off, or text that may not leave
- * D1 removes the copy. The Vectorize and Agent Memory copies follow through the scheduled worker.
+ * then points D1 at it (re-checking consent generation for automatic memories) and deletes the replaced key.
+ * Vectorize/Agent Memory copies are queued whenever enabled with consent even while temporarily paused.
  */
 export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
   const db = env.DB;
@@ -1222,13 +1334,16 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
   if (!m) return;
   const [settings, brain] = await Promise.all([memorySettings(db), brainSettings(db)]);
   const outbound = await outboundText(db, m, brain);
-  if (
-    m.vector_id ||
-    m.external_memory_id ||
-    (outbound && (externalReady(env, brain, 'vector') || externalReady(env, brain, 'agent_memory')))
-  )
+  const vectorWanted = !!env.AI && !!env.VECTORIZE && brain.vector && !!brain.consentAt;
+  const agentWanted = !!env.AGENT_MEMORY && brain.agentMemory && !!brain.consentAt;
+  if (m.vector_id || m.external_memory_id || (outbound && (vectorWanted || agentWanted))) {
     await queueCopySync(db, m.id);
-  const same = sql`sm.id = ${m.id} AND sm.version = ${m.version} AND sm.scope_generation = ${m.scope_generation} AND sm.status = 'approved'`;
+  }
+  const consentGuard =
+    m.origin === 'source' || m.origin === 'ai'
+      ? sql`AND EXISTS (SELECT 1 FROM org_settings WHERE id = 1 AND memory_r2_sync_enabled = 1 AND brain_consent_at IS NOT NULL AND brain_consent_generation = ${brain.consentGeneration})`
+      : sql`AND EXISTS (SELECT 1 FROM org_settings WHERE id = 1 AND memory_r2_sync_enabled = 1)`;
+  const same = sql`sm.id = ${m.id} AND sm.version = ${m.version} AND sm.scope_generation = ${m.scope_generation} AND sm.status = 'approved' ${consentGuard}`;
   if (!outbound || !env.STORAGE || settings.memory_r2_sync_enabled === 0) {
     if (m.index_key) {
       const results = await db.batch([
@@ -1249,6 +1364,14 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
       : await db.prepare('SELECT project_key FROM projects WHERE id = ?').bind(m.project_id).first<{ project_key: string }>();
   const projectKey = project?.project_key ?? null;
   try {
+    // Write-ahead delete intent BEFORE STORAGE.put so a crash or concurrent consent revocation cannot orphan the R2 object.
+    await db
+      .prepare(
+        `INSERT INTO brain_r2_intents (r2_key, memory_id, run_after) VALUES (?, ?, datetime('now', '+5 minutes'))
+         ON CONFLICT (r2_key) DO UPDATE SET memory_id = excluded.memory_id, run_after = excluded.run_after`
+      )
+      .bind(key, m.id)
+      .run();
     await env.STORAGE.put(key, markdown({ ...m, ...outbound }, projectKey), {
       httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
       customMetadata: {
@@ -1268,11 +1391,28 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
         sql`UPDATE shared_memories AS sm SET index_key = ${key}, sync_state = 'synced', sync_error = '', synced_at = ${nowSql()} WHERE ${same} RETURNING id`
       ),
     ]);
-    // Changed while the object was written: the newer change writes its own key, this one is never read.
-    if (!results[1].results.length) await db.prepare('INSERT OR IGNORE INTO pending_storage_deletes (r2_key) VALUES (?)').bind(key).run();
+    // Changed or consent revoked while the object was written: queue and immediately flush the orphan key.
+    if (results[1].results.length) {
+      await db.prepare('DELETE FROM brain_r2_intents WHERE r2_key = ?').bind(key).run();
+    } else {
+      const cleanup = await db.batch([
+        db.prepare('INSERT OR IGNORE INTO pending_storage_deletes (r2_key) VALUES (?) RETURNING r2_key').bind(key),
+        db.prepare('DELETE FROM brain_r2_intents WHERE r2_key = ?').bind(key),
+      ]);
+      await flushKeys(env, cleanup);
+    }
     await flushKeys(env, results);
   } catch (err) {
     console.error('Memory sync failed:', err instanceof Error ? err.name : 'error');
+    // Keep/promote the write-ahead intent so a timed-out write that landed on R2 is still reclaimed.
+    await db
+      .prepare(
+        `UPDATE brain_r2_intents SET run_after = datetime('now') WHERE r2_key = ?
+         AND NOT EXISTS (SELECT 1 FROM shared_memories WHERE index_key = ?)`
+      )
+      .bind(key, key)
+      .run()
+      .catch(() => {});
     await db
       .prepare("UPDATE shared_memories SET sync_state = 'failed', sync_error = ? WHERE id = ?")
       .bind('R2 への書き出しに失敗しました。再同期してください', m.id)
@@ -1281,38 +1421,76 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
 }
 
 /**
- * A Wiki page turned internal: project memories citing it become internal with a new audience generation, and memories
- * of a single connection citing it are revoked, so a summary of the page never reaches a connection or a shared index.
+ * Builds D1 statements to protect memories citing a Wiki page when that Wiki turns internal, guarded by `wikiGuard`
+ * so the Wiki update and memory protection commit atomically in the same batch (never mutating memories on 409 conflict).
  */
-export async function protectWikiMemories(env: MemoryEnv, projectId: number, wikiId: number) {
+export function protectWikiMemoryStatements(db: D1Database, projectId: number, wikiId: number, wikiGuard: SQL): D1PreparedStatement[] {
   const cites = sql`sm.project_id = ${projectId} AND sm.is_internal = 0 AND (sm.source_wiki_id = ${wikiId}
-    OR sm.id IN (SELECT memory_id FROM shared_memory_links WHERE target_type = 'wiki' AND target_id = ${wikiId}))`;
-  const moved = await runRetire(
-    env,
-    sql`${cites} AND sm.scope_type = 'project'`,
-    sql`is_internal = 1, scope_key = ${`project-p${projectId}-internal`}, scope_generation = sm.scope_generation + 1, updated_at = ${nowSql()}`
-  );
-  const revoked = await runRetire(
-    env,
-    sql`${cites} AND sm.scope_type = 'bot' AND sm.status <> 'revoked'`,
-    sql`status = 'revoked', revoked_at = ${nowSql()}, updated_at = ${nowSql()}`
-  );
-  if (revoked.length) await closeRevisions(env.DB, revoked, 'revoked');
-  for (const id of moved) await syncMemory(env, id);
+    OR sm.id IN (SELECT memory_id FROM shared_memory_links WHERE target_type = 'wiki' AND target_id = ${wikiId}))
+    AND (${wikiGuard})`;
+  const now = nowSql();
+  return [
+    ...retire(
+      db,
+      sql`${cites} AND sm.scope_type = 'project'`,
+      sql`is_internal = 1, scope_key = ${`project-p${projectId}-internal`}, scope_generation = sm.scope_generation + 1,
+        updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`
+    ),
+    ...retire(
+      db,
+      sql`${cites} AND sm.scope_type = 'bot' AND sm.status <> 'revoked'`,
+      sql`status = 'revoked', revoked_at = ${now},
+        updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`
+    ),
+  ];
+}
+
+/** Post-commit follow-up for `protectWikiMemoryStatements`: closes revoked revisions, withdraws promotions, flushes R2 keys, re-syncs internal copies. */
+export async function finishProtectWikiMemories(env: MemoryEnv, results: D1Result[]) {
+  const movedKeys = results[0];
+  const movedIds = (results[1].results as { id: number }[]).map((r) => r.id);
+  const revokedKeys = results[2];
+  const revokedIds = (results[3].results as { id: number }[]).map((r) => r.id);
+  await flushKeys(env, [movedKeys]);
+  await flushKeys(env, [revokedKeys]);
+  if (revokedIds.length) await closeRevisions(env.DB, revokedIds, 'revoked');
+  if (movedIds.length) await withdrawPromoted(env, movedIds);
+  if (revokedIds.length) await withdrawPromoted(env, revokedIds);
+  for (const id of movedIds) await syncMemory(env, id);
 }
 
 /**
- * Statements to run with a change of a connection: memories of that connection for projects it no longer shares are
- * revoked and their cloud copies queued for deletion, in the same batch as the change.
+ * Standalone helper for tests/callers: moves project memories citing an internal wiki to internal and revokes bot memories.
+ */
+export async function protectWikiMemories(env: MemoryEnv, projectId: number, wikiId: number) {
+  const results = await env.DB.batch(protectWikiMemoryStatements(env.DB, projectId, wikiId, sql`1`));
+  await finishProtectWikiMemories(env, results);
+}
+
+/**
+ * Statements to run with a change of a connection: revokes memories of that connection for projects it no longer shares,
+ * guarantees `updated_at` advances past same-second optimistic locks, closes their current revision to `'revoked'`,
+ * and queues their cloud copies for deletion in the same atomic batch.
  */
 export function grantMemoryChanges(db: D1Database, grantId: number, userId: number, projectIds: string | null): D1PreparedStatement[] {
   const leaving =
     projectIds === null
       ? sql`sm.connector_grant_id = ${grantId}`
       : sql`sm.connector_grant_id = ${grantId} AND sm.project_id NOT IN (SELECT value FROM json_each(${projectIds}))`;
-  return retire(
-    db,
-    sql`${leaving} AND EXISTS (SELECT 1 FROM mcp_grants WHERE id = ${grantId} AND user_id = ${userId})`,
-    sql`status = 'revoked', revoked_at = ${nowSql()}, updated_at = ${nowSql()}`
-  );
+  const where = sql`${leaving} AND EXISTS (SELECT 1 FROM mcp_grants WHERE id = ${grantId} AND user_id = ${userId})`;
+  const now = nowSql();
+  return [
+    ...retire(
+      db,
+      where,
+      sql`status = 'revoked', revoked_at = ${now},
+        updated_at = CASE WHEN sm.updated_at >= ${now} THEN datetime(sm.updated_at, '+1 second') ELSE ${now} END`
+    ),
+    statement(
+      db,
+      sql`UPDATE shared_memory_revisions SET status = 'revoked'
+        WHERE memory_id IN (SELECT sm.id FROM shared_memories sm WHERE ${where})
+          AND version = (SELECT sm.version FROM shared_memories sm WHERE sm.id = shared_memory_revisions.memory_id)`
+    ),
+  ];
 }

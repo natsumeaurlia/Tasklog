@@ -5,18 +5,18 @@ import {
   afterApproval,
   closeRevisions,
   contentHash,
-  ftsOf,
+  flushKeys,
   nextAt,
-  revisionOf,
   runRetire,
   scopeKeyOf,
   syncMemory,
+  withdrawPromoted,
   type MemoryEnv,
 } from '../memory.ts';
 import { nowSql } from '../http.ts';
 import { RESOLUTION_MAP } from '../issues.ts';
+import { tokenizeJapaneseForFts } from '../jp-search.ts';
 import { orm } from '../orm.ts';
-import { sharedMemories } from '../schema.ts';
 import type { MemoryKind, SharedMemoryRow } from '../types.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
 import { brainSettings, externalReady, privacyTerms, type BrainSettings } from './settings.ts';
@@ -30,6 +30,8 @@ const MAX_COMMENTS = 3;
 const MAX_AI_ITEMS = 5;
 
 interface Section {
+  /** Stable slot identifier derived from raw heading + occurrence index before redaction or clipping. */
+  slot: string;
   key: string;
   title: string;
   text: string;
@@ -58,32 +60,76 @@ async function levelOf(db: D1Database, projectId: number, type: Original['type']
   return row?.level ?? 0;
 }
 
-/** Headings split a page into sections; text inside code fences never starts one. */
-export function sectionsOf(markdown: string, fallbackTitle: string): { heading: string; text: string }[] {
-  const parts: { heading: string; lines: string[] }[] = [{ heading: '', lines: [] }];
-  let fence = false;
+/**
+ * Strips HTML comments iteratively without regex multi-character sanitization pitfalls:
+ * removes balanced `<!-- ... -->` blocks and any unclosed trailing `<!--`.
+ */
+function stripHtmlComments(input: string): string {
+  let out = input;
+  for (;;) {
+    const start = out.indexOf('<!--');
+    if (start < 0) return out;
+    const end = out.indexOf('-->', start + 4);
+    if (end < 0) return out.slice(0, start);
+    out = out.slice(0, start) + out.slice(end + 3);
+  }
+}
+
+/** Deterministic 10-hex-char hash so display heading edits, redactions, or collisions cannot alias two distinct slots. */
+function slotHash(text: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 16777619);
+    h2 = Math.imul(h2 ^ (c + i), 2246822519);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).slice(0, 2)}`;
+}
+
+/** Headings split a page into sections; matching fence char and length close code blocks so `~~~` inside ```` ``` ```` never leaks headings. */
+export function sectionsOf(markdown: string, fallbackTitle: string): { slot: string; heading: string; text: string }[] {
+  const parts: { rawHeading: string; lines: string[] }[] = [{ rawHeading: '', lines: [] }];
+  let fence: { char: '`' | '~'; len: number } | null = null;
   for (const line of markdown.replace(/\r\n/g, '\n').split('\n')) {
-    if (/^\s*(```|~~~)/.test(line)) fence = !fence;
+    const openOrClose = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (openOrClose) {
+      const marker = openOrClose[1];
+      const ch = marker[0] as '`' | '~';
+      const rest = openOrClose[2];
+      if (!fence) {
+        if (ch === '~' || !rest.includes('`')) fence = { char: ch, len: marker.length };
+      } else if (ch === fence.char && marker.length >= fence.len && /^\s*$/.test(rest)) {
+        fence = null;
+      }
+    }
     const heading = fence ? null : /^#{1,3}\s+(.+?)\s*#*\s*$/.exec(line);
-    if (heading) parts.push({ heading: heading[1].trim(), lines: [] });
+    if (heading) parts.push({ rawHeading: heading[1].trim(), lines: [] });
     else parts[parts.length - 1].lines.push(line);
   }
-  const seen = new Map<string, number>();
+  const rawSeen = new Map<string, number>();
+  const displaySeen = new Set<string>();
   return parts
-    .map((p) => ({
-      heading: p.heading || fallbackTitle,
-      text: p.lines
-        .join('\n')
-        .replace(/<!--[\s\S]*?-->/g, '')
+    .map((p) => {
+      const base = p.rawHeading || fallbackTitle;
+      const text = stripHtmlComments(p.lines.join('\n'))
         .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-        .trim(),
-    }))
+        .trim();
+      return { base, text };
+    })
     .filter((p) => p.text.length >= 10)
     .slice(0, MAX_SECTIONS)
     .map((p) => {
-      const n = (seen.get(p.heading) ?? 0) + 1;
-      seen.set(p.heading, n);
-      return n === 1 ? p : { ...p, heading: `${p.heading} (${n})` };
+      const occ = (rawSeen.get(p.base) ?? 0) + 1;
+      rawSeen.set(p.base, occ);
+      let display = occ === 1 ? p.base : `${p.base} (${occ})`;
+      let suffix = occ;
+      while (displaySeen.has(display)) {
+        suffix++;
+        display = `${p.base} (${suffix})`;
+      }
+      displaySeen.add(display);
+      return { slot: slotHash(`${p.base}\0${occ}`), heading: display, text: p.text };
     });
 }
 
@@ -104,7 +150,12 @@ async function loadOriginal(db: D1Database, type: Original['type'], id: number):
       projectId: w.project_id,
       internal: w.is_internal,
       version: String(w.version),
-      sections: sectionsOf(w.content ?? '', w.name).map((s) => ({ key: s.heading, title: `${w.name} / ${s.heading}`, text: s.text })),
+      sections: sectionsOf(w.content ?? '', w.name).map((s) => ({
+        slot: s.slot,
+        key: s.heading,
+        title: `${w.name} / ${s.heading}`,
+        text: s.text,
+      })),
       comments: [],
       level: await levelOf(db, w.project_id, type),
     };
@@ -123,7 +174,12 @@ async function loadOriginal(db: D1Database, type: Original['type'], id: number):
       projectId: d.project_id,
       internal: 0,
       version: d.updated_at,
-      sections: sectionsOf(d.content ?? '', d.title).map((s) => ({ key: s.heading, title: `${d.title} / ${s.heading}`, text: s.text })),
+      sections: sectionsOf(d.content ?? '', d.title).map((s) => ({
+        slot: s.slot,
+        key: s.heading,
+        title: `${d.title} / ${s.heading}`,
+        text: s.text,
+      })),
       comments: [],
       level: await levelOf(db, d.project_id, type),
     };
@@ -167,14 +223,15 @@ async function loadOriginal(db: D1Database, type: Original['type'], id: number):
     projectId: issue.project_id,
     internal: 0,
     version: issue.updated_at,
-    sections: issue.closed && text.length >= 10 ? [{ key: '結論', title: `${issue.issue_key} ${issue.summary}`, text }] : [],
+    sections:
+      issue.closed && text.length >= 10 ? [{ slot: 'conclusion', key: '結論', title: `${issue.issue_key} ${issue.summary}`, text }] : [],
     comments: comments.map((c) => ({ id: c.id, version: c.updated_at })),
     level: await levelOf(db, issue.project_id, 'issue'),
   };
 }
 
-const fingerprintOf = (o: Pick<Original, 'type' | 'id'>, key: string) =>
-  o.type === 'wiki' ? `wiki:${o.id}:${key}` : o.type === 'document' ? `doc:${o.id}:${key}` : `issue:${o.id}`;
+const fingerprintOf = (o: Pick<Original, 'type' | 'id'>, slot: string) =>
+  o.type === 'wiki' ? `wiki:${o.id}:${slot}` : o.type === 'document' ? `doc:${o.id}:${slot}` : `issue:${o.id}`;
 
 const sourceColumns = (o: Pick<Original, 'type' | 'id'>) => ({
   source_issue_id: o.type === 'issue' ? o.id : null,
@@ -216,6 +273,7 @@ interface Draft {
   contradicts?: number;
 }
 
+/** Inserts a taken memory together with its initial revision, FTS row, brain_sources and optional contradiction link in one atomic batch. */
 async function insertTaken(env: MemoryEnv, o: Original, d: Draft): Promise<SharedMemoryRow> {
   const db = env.DB;
   const scoped = {
@@ -226,72 +284,164 @@ async function insertTaken(env: MemoryEnv, o: Original, d: Draft): Promise<Share
     is_internal: o.internal,
   };
   const now = nowSql();
-  const row = await orm(db)
-    .insert(sharedMemories)
-    .values({
-      ...scoped,
-      ...sourceColumns(o),
-      scope_key: scopeKeyOf(scoped),
-      kind: d.kind,
-      authority: d.origin === 'source' ? 'system_observed' : 'candidate',
-      origin: d.origin,
-      status: d.approve ? 'approved' : 'proposed',
-      title: d.title,
-      body: d.body,
-      applies_to: d.applies_to,
-      source_wiki_version: o.type === 'wiki' ? Number(o.version) : null,
-      source_section: d.section,
-      source_fingerprint: d.fingerprint,
-      privacy_state: d.privacy,
-      content_hash: await contentHash(d),
-      approved_at: d.approve ? now : null,
-      created_at: now,
-      updated_at: now,
-    })
-    .returning()
-    .get();
-  await db.batch([
-    revisionOf(db, row, null),
-    ...ftsOf(db, row),
-    ...sourceRows(db, row.id, o),
+  const cols = sourceColumns(o);
+  const status = d.approve ? 'approved' : 'proposed';
+  const hash = await contentHash(d);
+  const titleTokens = tokenizeJapaneseForFts(d.title);
+  const bodyTokens = tokenizeJapaneseForFts(`${d.body}\n${d.applies_to}`);
+  const wikiVer = o.type === 'wiki' ? Number(o.version) : null;
+
+  const insertStmt = db
+    .prepare(
+      `INSERT INTO shared_memories (
+        scope_type, scope_key, project_id, owner_user_id, connector_grant_id, is_internal,
+        source_issue_id, source_wiki_id, source_wiki_version, source_document_id, source_section, source_fingerprint,
+        kind, authority, origin, status, title, body, applies_to, privacy_state, content_hash, approved_at, created_at, updated_at
+      ) VALUES (?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`
+    )
+    .bind(
+      scoped.scope_type,
+      scopeKeyOf(scoped),
+      scoped.project_id,
+      scoped.is_internal,
+      cols.source_issue_id,
+      cols.source_wiki_id,
+      wikiVer,
+      cols.source_document_id,
+      d.section,
+      d.fingerprint,
+      d.kind,
+      d.origin === 'source' ? 'system_observed' : 'candidate',
+      d.origin,
+      status,
+      d.title,
+      d.body,
+      d.applies_to,
+      d.privacy,
+      hash,
+      d.approve ? now : null,
+      now,
+      now
+    );
+
+  // Within this single D1 batch transaction, MAX(id) on shared_memories is the AUTOINCREMENT id just inserted by statement 0.
+  const latestId = '(SELECT MAX(id) FROM shared_memories)';
+  const results = await db.batch([
+    insertStmt,
+    db.prepare(
+      `INSERT INTO shared_memory_revisions (memory_id, version, status, is_internal, title, body, applies_to, source_section,
+        source_wiki_version, effective_from, expires_at, updated_by)
+       SELECT id, version, status, is_internal, title, body, applies_to, source_section, source_wiki_version, effective_from, expires_at, NULL
+       FROM shared_memories WHERE id = ${latestId}`
+    ),
+    db.prepare(`INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens) VALUES (${latestId}, ?, ?)`).bind(titleTokens, bodyTokens),
+    db
+      .prepare(`INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version) VALUES (${latestId}, ?, ?, ?, ?)`)
+      .bind(o.type, o.id, o.projectId, o.version),
+    ...o.comments.map((c) =>
+      db
+        .prepare(
+          `INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version) VALUES (${latestId}, 'comment', ?, ?, ?)`
+        )
+        .bind(c.id, o.projectId, c.version)
+    ),
     ...(d.contradicts
       ? [
           db
             .prepare(
-              "INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation) VALUES (?, 'memory', ?, 'contradicts')"
+              `INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation) VALUES (${latestId}, 'memory', ?, 'contradicts')`
             )
-            .bind(row.id, d.contradicts),
+            .bind(d.contradicts),
         ]
       : []),
   ]);
+  const row = (results[0].results as SharedMemoryRow[])[0];
   if (d.approve) await afterApproval(env, null, row);
   return row;
 }
 
-/** A new version of the same section from the same original: the original is the record, so it replaces the old text. */
+/** A new version of the same section from the same original: updates memory, revision, FTS and sources atomically in one batch. */
 async function reviseTaken(env: MemoryEnv, o: Original, row: SharedMemoryRow, d: Draft) {
   const db = env.DB;
-  // A changed original goes back to review unless the administrator trusts it, even if the earlier text was approved.
   const status = d.approve ? 'approved' : 'proposed';
   const now = nowSql();
-  const ids = await runRetire(
-    env,
-    sql`sm.id = ${row.id} AND sm.version = ${row.version}`,
-    sql`title = ${d.title}, body = ${d.body}, applies_to = ${d.applies_to}, source_section = ${d.section}, version = sm.version + 1,
-      status = ${status}, privacy_state = ${d.privacy}, content_hash = ${await contentHash(d)},
-      source_wiki_version = ${o.type === 'wiki' ? Number(o.version) : null}, approved_at = ${status === 'approved' ? now : null},
-      updated_at = ${nextAt(row.updated_at)}`
-  );
-  if (!ids.length) return;
-  const [saved] = await orm(db).all<SharedMemoryRow>(sql`SELECT * FROM shared_memories WHERE id = ${row.id}`);
-  await db.batch([
+  const nextVersion = row.version + 1;
+  const updatedAt = nextAt(row.updated_at);
+  const hash = await contentHash(d);
+  const wikiVer = o.type === 'wiki' ? Number(o.version) : null;
+  const titleTokens = tokenizeJapaneseForFts(d.title);
+  const bodyTokens = tokenizeJapaneseForFts(`${d.body}\n${d.applies_to}`);
+  const moved = `EXISTS (SELECT 1 FROM shared_memories WHERE id = ? AND version = ? AND updated_at = ?)`;
+
+  const results = await db.batch([
     db
-      .prepare('UPDATE shared_memory_revisions SET expires_at = ? WHERE memory_id = ? AND version = ? AND expires_at IS NULL')
-      .bind(now, row.id, row.version),
-    revisionOf(db, saved, null),
-    ...ftsOf(db, saved),
-    ...sourceRows(db, row.id, o),
+      .prepare(
+        'INSERT OR IGNORE INTO pending_storage_deletes (r2_key) SELECT index_key FROM shared_memories WHERE id = ? AND version = ? AND index_key IS NOT NULL RETURNING r2_key'
+      )
+      .bind(row.id, row.version),
+    db
+      .prepare(
+        `UPDATE shared_memories SET title = ?, body = ?, applies_to = ?, source_section = ?, version = ?, status = ?,
+          privacy_state = ?, content_hash = ?, source_wiki_version = ?, approved_at = ?, updated_at = ?,
+          index_key = NULL, external_memory_id = NULL, vector_id = NULL,
+          sync_state = CASE WHEN index_key IS NULL AND external_memory_id IS NULL AND vector_id IS NULL THEN sync_state ELSE 'stale' END
+         WHERE id = ? AND version = ? RETURNING id`
+      )
+      .bind(
+        d.title,
+        d.body,
+        d.applies_to,
+        d.section,
+        nextVersion,
+        status,
+        d.privacy,
+        hash,
+        wikiVer,
+        status === 'approved' ? now : null,
+        updatedAt,
+        row.id,
+        row.version
+      ),
+    db
+      .prepare(`UPDATE shared_memory_revisions SET expires_at = ? WHERE memory_id = ? AND version = ? AND expires_at IS NULL AND ${moved}`)
+      .bind(now, row.id, row.version, row.id, nextVersion, updatedAt),
+    db
+      .prepare(
+        `INSERT INTO shared_memory_revisions (memory_id, version, status, is_internal, title, body, applies_to, source_section,
+          source_wiki_version, effective_from, expires_at, updated_by)
+         SELECT id, version, status, is_internal, title, body, applies_to, source_section, source_wiki_version, effective_from, expires_at, NULL
+         FROM shared_memories WHERE id = ? AND version = ? AND updated_at = ?`
+      )
+      .bind(row.id, nextVersion, updatedAt),
+    db.prepare(`DELETE FROM shared_memory_fts WHERE rowid = ? AND ${moved}`).bind(row.id, row.id, nextVersion, updatedAt),
+    db
+      .prepare(`INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens) SELECT ?, ?, ? WHERE ${moved}`)
+      .bind(row.id, titleTokens, bodyTokens, row.id, nextVersion, updatedAt),
+    db.prepare(`DELETE FROM brain_sources WHERE memory_id = ? AND ${moved}`).bind(row.id, row.id, nextVersion, updatedAt),
+    db
+      .prepare(
+        `INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version) SELECT ?, ?, ?, ?, ? WHERE ${moved}`
+      )
+      .bind(row.id, o.type, o.id, o.projectId, o.version, row.id, nextVersion, updatedAt),
+    ...o.comments.map((c) =>
+      db
+        .prepare(
+          `INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version) SELECT ?, 'comment', ?, ?, ? WHERE ${moved}`
+        )
+        .bind(row.id, c.id, o.projectId, c.version, row.id, nextVersion, updatedAt)
+    ),
+    ...(d.contradicts
+      ? [
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO shared_memory_links (memory_id, target_type, target_id, relation) SELECT ?, 'memory', ?, 'contradicts' WHERE ${moved}`
+            )
+            .bind(row.id, d.contradicts, row.id, nextVersion, updatedAt),
+        ]
+      : []),
   ]);
+  await flushKeys(env, results);
+  if (!results[1].results.length) return;
   await syncMemory(env, row.id);
 }
 
@@ -306,17 +456,6 @@ async function withdraw(env: MemoryEnv, ids: number[]) {
   await withdrawPromoted(env, revoked);
 }
 
-/** A space-wide summary promoted from a memory goes back to review when that memory ends. */
-export async function withdrawPromoted(env: MemoryEnv, ids: number[]) {
-  if (!ids.length) return;
-  const promoted = await runRetire(
-    env,
-    sql`sm.promoted_from IN (SELECT value FROM json_each(${JSON.stringify(ids)})) AND sm.status = 'approved'`,
-    sql`status = 'proposed', approved_at = NULL, approved_by = NULL, updated_at = ${nowSql()}`
-  );
-  if (promoted.length) await closeRevisions(env.DB, promoted, 'proposed');
-}
-
 function draftOf(o: Original, section: Section, terms: PrivacyTerms): Draft {
   const checked = redactFields(
     { title: clip(section.title, 200), body: clip(section.text, SECTION_CHARS), section: clip(section.key, 200) },
@@ -329,7 +468,7 @@ function draftOf(o: Original, section: Section, terms: PrivacyTerms): Draft {
     body: checked.fields.body,
     applies_to: '',
     section: checked.fields.section,
-    fingerprint: fingerprintOf(o, checked.fields.section),
+    fingerprint: fingerprintOf(o, section.slot),
     origin: 'source',
     // Quoted from an original the administrator trusts, and nothing the privacy or instruction check could not settle.
     approve: o.level === 2 && checked.state !== 'held' && quoted,
@@ -361,17 +500,25 @@ const SYSTEM = [
   `出力は JSON {"items":[{"kind":"decision|rule|exception|handoff|observation","title":"","body":"","applies_to":"","quote":""}]} だけで、最大${MAX_AI_ITEMS}件です。`,
 ].join('\n');
 
-/** Candidates drafted by Gemma from the checked text. Each must quote the original, or it is dropped. */
-async function aiDrafts(env: MemoryEnv, s: BrainSettings, o: Original, text: string, terms: PrivacyTerms): Promise<Draft[] | null> {
+/** Candidates drafted by Gemma from the checked text. Returns null on failure or malformed JSON so existing drafts are kept. */
+async function aiDrafts(
+  env: MemoryEnv,
+  s: BrainSettings,
+  o: Original,
+  text: string,
+  terms: PrivacyTerms,
+  remainingMs?: () => number
+): Promise<Draft[] | null> {
   let answer: unknown;
   try {
-    answer = await generateJson(env, s, SYSTEM, `<source>\n${asQuotedData(text)}\n</source>`);
+    answer = await generateJson(env, s, SYSTEM, `<source>\n${asQuotedData(text)}\n</source>`, 1200, remainingMs?.());
   } catch (err) {
     if (err instanceof ProviderUnavailable) return null;
     throw err;
   }
+  if (answer === null || typeof answer !== 'object') return null;
   const parsed = v.safeParse(AiItems, answer);
-  if (!parsed.success) return [];
+  if (!parsed.success) return null;
   const source = squash(text);
   const drafts: Draft[] = [];
   for (const item of parsed.output.items.slice(0, MAX_AI_ITEMS)) {
@@ -397,13 +544,14 @@ async function aiDrafts(env: MemoryEnv, s: BrainSettings, o: Original, text: str
 }
 
 /** An approved memory of the same audience and title that says something else: the candidate is linked to it, never merged. */
-async function contradiction(db: D1Database, o: Original, d: Draft): Promise<number | undefined> {
+async function contradiction(db: D1Database, o: Original, d: Draft, excludeId?: number): Promise<number | undefined> {
+  const hash = await contentHash(d);
   const row = await db
     .prepare(
-      `SELECT id FROM shared_memories WHERE project_id = ? AND is_internal = ? AND scope_type = 'project' AND status = 'approved'
-       AND title = ? AND content_hash <> ? LIMIT 1`
+      `SELECT id FROM shared_memories WHERE project_id = ? AND scope_type = 'project' AND status = 'approved'
+       AND is_internal = ? AND title = ? AND content_hash <> ? AND id <> ? LIMIT 1`
     )
-    .bind(o.projectId, o.internal, d.title, await contentHash(d))
+    .bind(o.projectId, o.internal, d.title, hash, excludeId ?? -1)
     .first<{ id: number }>();
   return row?.id;
 }
@@ -417,9 +565,16 @@ export interface IngestResult {
 
 /**
  * Brings the memories taken from one original in line with it. Sections it no longer has are withdrawn, changed
- * sections get a new version, and with AI switched on, Gemma drafts candidates a person approves.
+ * sections get a new version, conflicts with existing approved memories are routed to human review, and with AI
+ * switched on, Gemma drafts candidates a person approves.
  */
-export async function ingestOriginal(env: MemoryEnv, s: BrainSettings, type: Original['type'], id: number): Promise<IngestResult> {
+export async function ingestOriginal(
+  env: MemoryEnv,
+  _s: BrainSettings,
+  type: Original['type'],
+  id: number,
+  remainingMs?: () => number
+): Promise<IngestResult> {
   const db = env.DB;
   const result: IngestResult = { created: 0, revised: 0, withdrawn: 0, candidates: 0 };
   const o = await loadOriginal(db, type, id);
@@ -435,10 +590,15 @@ export async function ingestOriginal(env: MemoryEnv, s: BrainSettings, type: Ori
   for (const d of drafts) {
     const known = byFingerprint.get(d.fingerprint);
     byFingerprint.delete(d.fingerprint);
+    const conflictId = await contradiction(db, o, d, known?.id);
+    if (conflictId !== undefined) {
+      d.approve = false;
+      d.contradicts = conflictId;
+    }
     if (!known) {
       await insertTaken(env, o, d);
       result.created++;
-    } else if (known.content_hash !== (await contentHash(d)) || known.is_internal !== o.internal) {
+    } else if (known.content_hash !== (await contentHash(d)) || known.is_internal !== o.internal || d.contradicts !== undefined) {
       if (known.is_internal !== o.internal) {
         await withdraw(env, [known.id]);
         await insertTaken(env, o, d);
@@ -453,9 +613,10 @@ export async function ingestOriginal(env: MemoryEnv, s: BrainSettings, type: Ori
   await withdraw(env, gone);
   result.withdrawn = gone.length;
 
-  if (externalReady(env, s, 'ai') && o.sections.length) {
+  const fresh = await brainSettings(db);
+  if (externalReady(env, fresh, 'ai') && o.sections.length && (!remainingMs || remainingMs() > 1000)) {
     const text = redactText(o.sections.map((x) => `## ${x.key}\n${x.text}`).join('\n\n'), terms);
-    const ai = text.state === 'held' ? null : await aiDrafts(env, s, o, text.text, terms);
+    const ai = text.state === 'held' ? null : await aiDrafts(env, fresh, o, text.text, terms, remainingMs);
     if (ai) {
       const earlier = await takenFrom(db, o, 'ai');
       const kept = new Set<string>();
@@ -476,52 +637,78 @@ export async function ingestOriginal(env: MemoryEnv, s: BrainSettings, type: Ori
 }
 
 /**
- * An original was deleted: memories taken only from it are deleted with their copies, and a conclusion that quoted a
- * deleted comment is taken again from what remains of the issue.
+ * An original was deleted: memories citing it (including any revisions that quoted a deleted comment) are removed
+ * with their copies, and when a comment on a still-active closed issue was deleted, the issue is re-ingested cleanly
+ * from its remaining public comments so no quote of the deleted comment ever returns in current or historical reads.
  */
 export async function forgetOriginal(env: MemoryEnv, type: SourceType, id: number) {
   const db = env.DB;
   const rows = (
     await db
       .prepare(
-        `SELECT DISTINCT bs.memory_id, (SELECT b2.source_id FROM brain_sources b2 WHERE b2.memory_id = bs.memory_id AND b2.source_type = 'issue') AS issue_id
-         FROM brain_sources bs WHERE bs.source_type = ? AND bs.source_id = ?`
+        `SELECT DISTINCT bs.memory_id, sm.origin,
+          (SELECT b2.source_id FROM brain_sources b2 WHERE b2.memory_id = bs.memory_id AND b2.source_type = 'issue') AS issue_id
+         FROM brain_sources bs LEFT JOIN shared_memories sm ON sm.id = bs.memory_id
+         WHERE bs.source_type = ? AND bs.source_id = ?`
       )
       .bind(type, id)
-      .all<{ memory_id: number; issue_id: number | null }>()
+      .all<{ memory_id: number; origin: string | null; issue_id: number | null }>()
   ).results;
-  const issues = new Set<number>();
+  const issuesToRebuild = new Set<number>();
   const doomed: number[] = [];
   for (const r of rows) {
-    if (type === 'comment' && r.issue_id !== null) issues.add(r.issue_id);
-    else doomed.push(r.memory_id);
+    doomed.push(r.memory_id);
+    if (type === 'comment' && r.issue_id !== null && r.origin === 'source') issuesToRebuild.add(r.issue_id);
   }
   await withdrawPromoted(env, doomed);
-  if (doomed.length)
+  if (doomed.length) {
+    // Delete memories (CASCADE removes brain_sources & shared_memory_revisions, trigger queues R2/Vectorize/AgentMemory deletes).
     await db.prepare('DELETE FROM shared_memories WHERE id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(doomed)).run();
-  for (const issueId of issues) {
-    await db.prepare("DELETE FROM brain_sources WHERE source_type = 'comment' AND source_id = ?").bind(id).run();
+  }
+  for (const issueId of issuesToRebuild) {
     await ingestOriginal(env, { ...(await brainSettings(db)), ai: false }, 'issue', issueId);
   }
 }
 
-/** Existing originals a person chose, queued for taking. Issues count only once closed. */
-export async function queueBackfill(db: D1Database, projectId: number, types: Original['type'][]): Promise<number> {
+export interface BackfillResult {
+  queued: number;
+  next_after_id: number;
+  has_more: boolean;
+}
+
+/** Existing originals a person chose, queued for taking in deterministic ID order with cursor pagination past 500 items. */
+export async function queueBackfill(db: D1Database, projectId: number, types: Original['type'][], afterId = 0): Promise<BackfillResult> {
+  const PAGE = 500;
   const queries: Record<Original['type'], string> = {
-    wiki: 'SELECT id FROM wikis WHERE project_id = ?',
-    document: 'SELECT id FROM documents WHERE project_id = ?',
-    issue: 'SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.project_id = ? AND st.is_closed = 1',
+    wiki: 'SELECT id FROM wikis WHERE project_id = ? AND id > ? ORDER BY id ASC LIMIT ?',
+    document: 'SELECT id FROM documents WHERE project_id = ? AND id > ? ORDER BY id ASC LIMIT ?',
+    issue:
+      'SELECT i.id FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.project_id = ? AND st.is_closed = 1 AND i.id > ? ORDER BY i.id ASC LIMIT ?',
   };
   let queued = 0;
+  let maxId = afterId;
+  let hasMore = false;
   for (const type of types) {
+    const rows = (
+      await db
+        .prepare(queries[type])
+        .bind(projectId, afterId, PAGE + 1)
+        .all<{ id: number }>()
+    ).results;
+    if (rows.length > PAGE) hasMore = true;
+    const batch = rows.slice(0, PAGE);
+    if (!batch.length) continue;
+    const ids = batch.map((r) => r.id);
+    if (ids[ids.length - 1] > maxId) maxId = ids[ids.length - 1];
     const result = await db
       .prepare(
-        `INSERT INTO brain_queue (task, target_type, target_id) SELECT 'ingest', ?, id FROM (${queries[type]} LIMIT 500) WHERE true
+        `INSERT INTO brain_queue (task, target_type, target_id)
+         SELECT 'ingest', ?, value FROM json_each(?) WHERE true
          ON CONFLICT (task, target_type, target_id) DO UPDATE SET run_after = datetime('now'), generation = generation + 1, state = 'pending', attempts = 0`
       )
-      .bind(type, projectId)
+      .bind(type, JSON.stringify(ids))
       .run();
     queued += result.meta.changes;
   }
-  return queued;
+  return { queued, next_after_id: maxId, has_more: hasMore };
 }

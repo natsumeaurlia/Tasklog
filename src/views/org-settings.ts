@@ -40,6 +40,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
     ...(state.canUpdate ? [{ id: 'updates', label: 'バージョンと更新' }] : []),
   ];
   let section = navItems.some((n) => n.id === initialSection) ? initialSection : 'access';
+  let loadSeq = 0;
 
   async function saveOrgPatch(payload: Record<string, unknown>) {
     try {
@@ -53,16 +54,19 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
   }
 
   async function load() {
+    const req = ++loadSeq;
+    const currentSection = section;
     const [orgRes, spaceRes, usersRes, pendingRes, invitedRes, suspendedRes, emailStatus, failedMemories] = await Promise.all([
       api('/api/org'),
-      section === 'access' ? api('/api/space') : Promise.resolve({ space: state.space }),
-      section === 'users' ? api('/api/users') : Promise.resolve({ users: [] }),
+      currentSection === 'access' ? api('/api/space') : Promise.resolve({ space: state.space }),
+      currentSection === 'users' ? api('/api/users') : Promise.resolve({ users: [] }),
       api('/api/users?status=pending'),
-      section === 'users' ? api('/api/users?status=invited') : Promise.resolve({ users: [] }),
-      section === 'users' ? api('/api/users?status=suspended') : Promise.resolve({ users: [] }),
-      section === 'email' ? api('/api/org/email-status') : Promise.resolve(null),
-      section === 'memory' ? api('/api/memories?status=all&sync_state=failed&limit=20') : Promise.resolve(null),
+      currentSection === 'users' ? api('/api/users?status=invited') : Promise.resolve({ users: [] }),
+      currentSection === 'users' ? api('/api/users?status=suspended') : Promise.resolve({ users: [] }),
+      currentSection === 'email' ? api('/api/org/email-status') : Promise.resolve(null),
+      currentSection === 'memory' ? api('/api/memories?status=all&sync_state=failed&limit=20') : Promise.resolve(null),
     ]);
+    if (req !== loadSeq || container.isConnected === false) return;
     const org = orgRes.org;
     const space = spaceRes.space;
     const users = usersRes.users || [];
@@ -432,12 +436,12 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
           <div class="card-header"><span>Cloudflare の検索と保存</span></div>
           <div class="card-body">
             <p class="text-sm">AI Search: <strong>${bound(orgRes.memory_ai_search_bound)}</strong> ・ Agent Memory: <strong>${bound(orgRes.memory_agent_memory_bound)}</strong> ・ R2: <strong>${bound(orgRes.memory_r2_bound)}</strong></p>
-            <p class="text-xs text-muted">Wiki・課題・ドキュメントからの自動取り込み、Workers AI・Vectorize・Agent Memory の利用と同意、1 日の上限は <a href="/brain?tab=settings" data-nav="/brain?tab=settings">Tasklog Brain の設定</a>で行います。</p>
-            ${toggleSwitch('memory_ai_search_enabled', org.memory_ai_search_enabled, 'AI Search で検索する', 'オフにすると、共有メモリと資料の検索は Tasklog 内の全文検索だけで行います')}
+            <p class="text-xs text-muted">Wiki・課題・ドキュメントからの自動取り込み、Workers AI・Vectorize・Agent Memory の利用と同意、1 日の上限は <a href="/brain?tab=settings" data-nav="/brain?tab=settings">ナレッジの設定</a>で行います。</p>
+            ${toggleSwitch('memory_ai_search_enabled', org.memory_ai_search_enabled, '共有メモリの検索に AI Search を使う', '共有メモリの検索で AI Search を使うかを切り替えます（ナレッジ設定での外部サービス同意後に有効になります）。Vectorize や Agent Memory の設定はナレッジ設定で個別に管理します')}
             ${toggleSwitch('memory_r2_sync_enabled', org.memory_r2_sync_enabled, '承認済みのメモリを R2 に書き出す', 'AI Search の索引に載せるためのコピーです。オフにすると既存のコピーも次の更新時に消します')}
             <div class="form-group mt-3" style="max-width:240px;">
               <label class="form-label" for="memory-threshold">一致のしきい値（0.1〜0.95）</label>
-              <input class="form-control" type="number" id="memory-threshold" name="memory_match_threshold" min="0.1" max="0.95" step="0.05" value="${esc(org.memory_match_threshold)}" />
+              <input class="form-control" type="number" id="memory-threshold" name="memory_match_threshold" min="0.1" max="0.95" step="any" value="${esc(org.memory_match_threshold)}" />
             </div>
             <button type="submit" class="btn btn-primary btn-sm">保存</button>
           </div>
@@ -534,8 +538,11 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
         b.onclick = async () => {
           b.disabled = true;
           try {
-            await api(`/api/memories/${b.dataset.memorySync}/sync`, { method: 'POST' });
-            toast('再同期しました');
+            const res = await api(`/api/memories/${b.dataset.memorySync}/sync`, { method: 'POST' });
+            const syncState = res?.memory?.sync_state;
+            if (syncState === 'synced') toast('再同期しました');
+            else if (syncState === 'local_only') toast(res.memory.sync_error || '設定または確認待ちのため D1 のみに保持しています');
+            else toast(res?.memory?.sync_error || '再同期に失敗しました', 'error');
             await load();
           } catch (err) {
             toast((err as Error).message, 'error');

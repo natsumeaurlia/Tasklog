@@ -1,7 +1,7 @@
 import '../css/memories.css';
-import { api, esc, formatDateShort, openModal, state, toast, type ApiData, type ApiError } from '../api.ts';
+import { api, esc, formatDateShort, openModal, toast, type ApiData, type ApiError } from '../api.ts';
 
-export const KIND_LABELS: Record<string, string> = {
+export const KIND_LABELS: Partial<Record<string, string>> = {
   handoff: '引き継ぎ',
   decision: '判断',
   rule: 'ルール',
@@ -9,7 +9,7 @@ export const KIND_LABELS: Record<string, string> = {
   observation: '観測',
   denial: '否定・訂正',
 };
-const STATUS_LABELS: Record<string, string> = { proposed: '候補', approved: '承認済み', superseded: '置換済み', revoked: '失効' };
+const STATUS_LABELS: Partial<Record<string, string>> = { proposed: '候補', approved: '承認済み', superseded: '置換済み', revoked: '失効' };
 const SCOPE_LABELS: Record<string, string> = {
   personal: '自分だけ',
   org: '社内共通（ゲストを除く全員）',
@@ -53,16 +53,17 @@ function sourceHtml(m: ApiData) {
   return parts.length ? `出典: ${parts.join(' / ')} ${stale}` : '<span class="memory-flag">出典なし</span>';
 }
 
-/** One memory with its provenance; the buttons appear only where `manage` is set, and the server checks again. */
-export function memoryCard(m: ApiData, manage = false) {
+/** One memory with its provenance; management buttons follow the server-computed `m.manage` flag when available. */
+export function memoryCard(m: ApiData, manage?: boolean) {
+  const canManage = typeof m.manage === 'boolean' ? m.manage : Boolean(manage);
   const period =
     m.effective_from || m.expires_at
       ? `有効期間: ${formatDateShort(m.effective_from) || '-'} から ${formatDateShort(m.expires_at) || '-'}`
       : '';
-  const actions = manage
+  const actions = canManage
     ? [
         m.status === 'proposed' &&
-          `<button type="button" class="btn btn-xs" data-memory-action="approve" data-memory="${m.id}">承認</button>`,
+          `<button type="button" class="btn btn-xs btn-primary" data-memory-action="approve" data-memory="${m.id}">承認</button>`,
         m.status === 'approved' &&
           `<button type="button" class="btn btn-xs" data-memory-action="revoke" data-memory="${m.id}">失効</button>`,
         m.status === 'approved' &&
@@ -72,14 +73,14 @@ export function memoryCard(m: ApiData, manage = false) {
         `<button type="button" class="btn btn-xs" data-memory-action="delete" data-memory="${m.id}">削除</button>`,
       ]
     : [];
-  return `<article class="memory-card memory-${esc(m.status)}${m.kind === 'denial' ? ' memory-denial' : ''}">
+  return `<article class="memory-card memory-${esc(m.status)} memory-kind-${esc(m.kind)}${m.kind === 'denial' ? ' memory-denial' : ''}">
     <header>
-      <span class="memory-kind">${esc(KIND_LABELS[m.kind])}</span>
+      <span class="memory-kind">${esc(KIND_LABELS[m.kind] ?? m.kind)}</span>
       <strong>${esc(m.title)}</strong>
-      <span class="memory-meta">${esc(m.historical ? `過去の版 v${m.version}（現在 v${m.current_version}）` : `${STATUS_LABELS[m.status]} ・ v${m.version}`)}${m.authority === 'candidate' ? ' ・ AI 由来' : ''}${ORIGINS[m.origin] ? ` ・ ${ORIGINS[m.origin]}` : ''}</span>
+      <span class="memory-meta">${esc(m.historical ? `過去の版 v${m.version}（現在 v${m.current_version}）` : `${STATUS_LABELS[m.status] ?? m.status} ・ v${m.version}`)}${m.authority === 'candidate' ? ' ・ AI 由来' : ''}${ORIGINS[m.origin] ? ` ・ ${ORIGINS[m.origin]}` : ''}</span>
     </header>
     ${m.privacy_state === 'held' ? '<p class="memory-flag">個人情報や秘密値の可能性があります。内容を確かめてから承認してください。外部へは送られません。</p>' : ''}
-    ${m.privacy_state === 'redacted' ? '<small>個人情報や秘密値を伏せて共有しています。</small>' : ''}
+    ${m.privacy_state === 'redacted' ? '<small class="memory-redacted-note">個人情報や秘密値を伏せて共有しています。</small>' : ''}
     <p class="memory-body">${esc(m.body)}</p>
     <small>${[m.applies_to && `適用: ${esc(m.applies_to)}`, period && esc(period), `共有先: ${esc(scopeLabel(m))}`].filter(Boolean).join(' ・ ')}</small>
     <small>${sourceHtml(m)}</small>
@@ -196,6 +197,7 @@ export function openHandoff(source: HandoffSource, onSaved: () => void) {
               expires_at: field('expires_at') || undefined,
               source_issue: source.issue?.key,
               source_wiki_id: source.wiki?.id,
+              source_wiki_version: source.wiki?.version,
               source_section: field('source_section') || undefined,
             },
           });
@@ -221,11 +223,10 @@ export function openHandoff(source: HandoffSource, onSaved: () => void) {
 export async function mountMemories(host: HTMLElement, title: string, query: Record<string, string>, empty = '') {
   const reload = async () => {
     const { memories } = await api('/api/memories?' + new URLSearchParams({ status: 'all', include_expired: 'true', ...query }));
-    const manage = state.user?.role !== 'guest';
     host.innerHTML =
       memories.length || empty
         ? `<section class="card mb-3 memory-section"><div class="card-header"><span>${esc(title)} (${memories.length})</span></div>
-          <div class="memory-list">${memories.length ? memories.map((m: ApiData) => memoryCard(m, manage)).join('') : `<p class="text-sm text-muted">${esc(empty)}</p>`}</div></section>`
+          <div class="memory-list">${memories.length ? memories.map((m: ApiData) => memoryCard(m)).join('') : `<p class="text-sm text-muted">${esc(empty)}</p>`}</div></section>`
         : '';
   };
   bindMemoryActions(host, reload);

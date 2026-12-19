@@ -1764,12 +1764,12 @@ const SECTIONS = [
     }),
   ]),
 
-  section('brain', 'Tasklog Brain', 'Wiki・課題・ドキュメントから出典つきの知識を自動で育て、Skills と利用状況を扱う。', [
+  section('brain', 'ナレッジ', 'Wiki・課題・ドキュメントから出典つきの知識を自動で育て、Skills と利用状況を扱う。', [
     get('brain.graph', '/api/brain/graph', '閲覧できる知識・出典・Skills のつながりを取得する', {
-      description: '権限の外の点・線は含めない。最大 400 点。',
+      description: '権限の外の点・線は含めない。メモリは最大 400 件まで取得し、接続するプロジェクト・出典・Skill のノードを返す。',
       query: {
         project: str('プロジェクトキーまたはID', { short: 'p' }),
-        days: int('この日数の間に更新されたものだけ（1〜3650）'),
+        days: int('参照・利用回数の集計期間（1〜365、既定 90）'),
         until: str('この時点までに作られたものだけ（YYYY-MM-DD）'),
         candidates: bool('承認待ちの候補も含める'),
       },
@@ -1831,6 +1831,7 @@ const SECTIONS = [
       params: { skill: id('Skill') },
       body: {
         outcome: reqStr('結果', { enum: ['success', 'failure', 'partial'] }),
+        version: int('使用した Skill の版番号（省略時は現行版）'),
         note: str('うまくいかなかった点など（1,000文字以内）'),
       },
       cli: 'brain skill report',
@@ -1876,7 +1877,11 @@ const SECTIONS = [
     }),
     post('brain.backfill', '/api/brain/backfill', '既存の Wiki・課題・ドキュメントを取り込みの列に入れる', {
       access: 'admin',
-      body: { project: reqStr('プロジェクトキーまたはID', { short: 'p' }), types: list('issue / wiki / document') },
+      body: {
+        project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
+        types: list('取り込む種別。issue / wiki / document のうち 1 つ以上', { required: true, enum: ['issue', 'wiki', 'document'] }),
+        after_id: int('前回の next_after_id（500 件超の続きから取り込むとき）'),
+      },
       cli: 'brain backfill',
     }),
     post('brain.process', '/api/brain/process', '取り込みと削除の列を今すぐ少しだけ処理する', {
@@ -1901,7 +1906,9 @@ const SECTIONS = [
         allowed_ips: list('許可する IP アドレスまたは CIDR'),
         sso_enabled: bool('SSO を有効にする'),
         ai_enabled: bool('AI アシスタントを有効にする'),
-        memory_ai_search_enabled: bool('共有メモリの検索に AI Search を使う（無効にすると D1 の全文検索だけ）'),
+        memory_ai_search_enabled: bool(
+          '共有メモリの検索に AI Search を使う（AI Search のみを切り替える。Vectorize・Agent Memory はナレッジ設定で個別に管理）'
+        ),
         memory_r2_sync_enabled: bool('承認した共有メモリを R2 の memories/ に同期する（無効にすると新しい同期を止める）'),
         memory_match_threshold: num('AI Search の一致しきい値（0.1〜0.95、既定 0.4）'),
       },

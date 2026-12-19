@@ -486,6 +486,7 @@ export interface OrgSettingsRow {
   brain_agent_memory_enabled: number;
   brain_consent_by: number | null;
   brain_consent_at: string | null;
+  brain_consent_generation: number;
   brain_daily_calls: number;
   brain_daily_tokens: number;
   brain_paused: number;

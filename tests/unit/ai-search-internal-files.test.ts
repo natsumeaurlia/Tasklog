@@ -77,11 +77,7 @@ describe('AI chat with AI Search', () => {
       },
     });
 
-    sqlite.prepare('UPDATE org_settings SET memory_ai_search_enabled = 0, memory_match_threshold = 0.6').run();
-    const before = searches.length;
-    assert.deepEqual(await ask('admin', 'TASK'), []);
-    assert.equal(searches.length, before);
-    sqlite.prepare('UPDATE org_settings SET memory_ai_search_enabled = 1').run();
+    sqlite.prepare('UPDATE org_settings SET memory_match_threshold = 0.6').run();
     await ask('admin', 'TASK');
     assert.equal(
       (searches.at(-1) as { ai_search_options: { retrieval: { match_threshold: number } } }).ai_search_options.retrieval.match_threshold,

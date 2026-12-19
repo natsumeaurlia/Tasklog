@@ -1,8 +1,17 @@
 import { asText } from '../http.ts';
 import type { AgentMemoryProfile } from '../types.ts';
-import { addTokens, externalReady, pauseForQuota, takeCall, type BrainEnv, type BrainSettings, type External } from './settings.ts';
+import {
+  brainSettings,
+  externalReady,
+  pauseForQuota,
+  settleTokens,
+  takeCall,
+  type BrainEnv,
+  type BrainSettings,
+  type External,
+} from './settings.ts';
 
-/** Workers AI models of Tasklog Brain (checked against the Cloudflare model pages, 2026-12-19). */
+/** Workers AI models of Tasklog Knowledge (checked against the Cloudflare model pages, 2026-12-19). */
 export const GENERATION_MODEL = '@cf/google/gemma-4-26b-a4b-it';
 export const EMBEDDING_MODEL = '@cf/google/embeddinggemma-2';
 export const EMBEDDING_DIMENSIONS = 768;
@@ -23,6 +32,7 @@ export class ProviderUnavailable extends Error {
 }
 
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  if (ms <= 0) return Promise.reject(new Error('timeout'));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error('timeout')), ms);
@@ -33,12 +43,32 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
 /** Workers AI error 3036 is the end of the daily free allocation and 5035 a model that needs the paid plan. */
 const quotaError = (err: unknown) => /\b(3036|5035)\b|daily free allocation|requires a Workers Paid plan/i.test(String(err));
 
-async function call<T>(env: BrainEnv, s: BrainSettings, kind: External, ms: number, work: () => Promise<T>): Promise<T> {
-  if (!externalReady(env, s, kind)) throw new ProviderUnavailable(kind, 'blocked');
-  if (!(await takeCall(env.DB, s))) throw new ProviderUnavailable(kind, 'budget');
+const boundTimeout = (baseMs: number, budgetMs?: number) => (budgetMs === undefined ? baseMs : Math.min(baseMs, budgetMs));
+
+/**
+ * Re-reads fresh settings from D1 right before every external call, reserves budget atomically (calls + estimated tokens),
+ * and settles actual token usage on the same UTC day when the call returns.
+ */
+async function call<T>(
+  env: BrainEnv,
+  kind: External,
+  ms: number,
+  work: () => Promise<T>,
+  opts: { reserveTokens?: number; actualTokens?: (value: T) => number; budgetMs?: number } = {}
+): Promise<T> {
+  const effectiveMs = boundTimeout(ms, opts.budgetMs);
+  if (effectiveMs <= 0) throw new ProviderUnavailable(kind, 'failed');
+  const fresh = await brainSettings(env.DB);
+  if (!externalReady(env, fresh, kind)) throw new ProviderUnavailable(kind, 'blocked');
+  const reservation = await takeCall(env.DB, fresh, opts.reserveTokens ?? 0);
+  if (!reservation.ok) throw new ProviderUnavailable(kind, 'budget');
   try {
-    return await withTimeout(work(), ms);
+    const out = await withTimeout(work(), effectiveMs);
+    const actual = opts.actualTokens ? opts.actualTokens(out) : reservation.reserved;
+    await settleTokens(env.DB, reservation.day, reservation.reserved, actual);
+    return out;
   } catch (err) {
+    await settleTokens(env.DB, reservation.day, reservation.reserved, 0).catch(() => {});
     if (quotaError(err)) {
       await pauseForQuota(env.DB, kind === 'agent_memory' ? 'Agent Memory の利用上限' : 'Workers AI の無料枠または契約の上限');
       throw new ProviderUnavailable(kind, 'quota');
@@ -63,21 +93,37 @@ const tokensOf = (usage: ChatCompletion['usage']) =>
 const runModel = (env: BrainEnv, model: string, input: Record<string, unknown>) =>
   (env.AI!.run as (model: string, input: Record<string, unknown>) => Promise<unknown>)(model, input);
 
+/** Rough upper-bound token estimate for Japanese/UTF-8 text before calling a model. */
+const estimateTokens = (text: string) => Math.max(1, Math.ceil(text.length * 0.75));
+
 /** One JSON answer from Gemma 4 on Workers AI. Only text that passed the privacy check is ever given. */
-export async function generateJson(env: BrainEnv, s: BrainSettings, system: string, user: string, maxTokens = 1200): Promise<unknown> {
-  const result = await call(env, s, 'ai', TIMEOUT_MS.generate, async () => {
-    return (await runModel(env, GENERATION_MODEL, {
-      messages: [
-        { role: 'system', content: system },
-        { role: 'user', content: user.slice(0, LIMITS.generateChars) },
-      ],
-      chat_template_kwargs: { enable_thinking: false },
-      response_format: { type: 'json_object' },
-      temperature: 0.1,
-      max_tokens: maxTokens,
-    })) as ChatCompletion | null;
-  });
-  await addTokens(env.DB, tokensOf(result?.usage));
+export async function generateJson(
+  env: BrainEnv,
+  _s: BrainSettings,
+  system: string,
+  user: string,
+  maxTokens = 1200,
+  budgetMs?: number
+): Promise<unknown> {
+  const clipped = user.slice(0, LIMITS.generateChars);
+  const reserveTokens = estimateTokens(system) + estimateTokens(clipped) + maxTokens;
+  const result = await call(
+    env,
+    'ai',
+    TIMEOUT_MS.generate,
+    async () =>
+      (await runModel(env, GENERATION_MODEL, {
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: clipped },
+        ],
+        chat_template_kwargs: { enable_thinking: false },
+        response_format: { type: 'json_object' },
+        temperature: 0.1,
+        max_tokens: maxTokens,
+      })) as ChatCompletion | null,
+    { reserveTokens, actualTokens: (r) => tokensOf(r?.usage), budgetMs }
+  );
   const content = result?.choices?.[0]?.message?.content ?? result?.response;
   if (content && typeof content === 'object') return content;
   const text = asText(content).trim();
@@ -99,14 +145,28 @@ interface EmbeddingResponse {
 /**
  * EmbeddingGemma 2 vectors of 768 dimensions. Queries and documents take the task prefixes its model page asks for.
  */
-export async function embed(env: BrainEnv, s: BrainSettings, texts: string[], as: 'query' | 'document'): Promise<number[][]> {
+export async function embed(
+  env: BrainEnv,
+  _s: BrainSettings,
+  texts: string[],
+  as: 'query' | 'document',
+  budgetMs?: number
+): Promise<number[][]> {
   const input = texts
     .slice(0, LIMITS.embedBatch)
     .map((t) => (as === 'query' ? `task: search result | query: ${t}` : `title: none | text: ${t}`).slice(0, LIMITS.embedChars));
-  const result = await call(env, s, 'vector', TIMEOUT_MS.embed, async () => {
-    return (await runModel(env, EMBEDDING_MODEL, { input, dimensions: EMBEDDING_DIMENSIONS })) as EmbeddingResponse | null;
-  });
-  await addTokens(env.DB, Number(result?.usage?.total_tokens ?? result?.usage?.prompt_tokens) || 0);
+  const reserveTokens = input.reduce((sum, t) => sum + estimateTokens(t), 0);
+  const result = await call(
+    env,
+    'vector',
+    TIMEOUT_MS.embed,
+    async () => (await runModel(env, EMBEDDING_MODEL, { input, dimensions: EMBEDDING_DIMENSIONS })) as EmbeddingResponse | null,
+    {
+      reserveTokens,
+      actualTokens: (r) => Number(r?.usage?.total_tokens ?? r?.usage?.prompt_tokens) || 0,
+      budgetMs,
+    }
+  );
   const vectors: number[][] = [];
   for (const [i, item] of (result?.data ?? []).entries()) {
     const at = typeof item.index === 'number' ? item.index : i;
@@ -119,50 +179,80 @@ export async function embed(env: BrainEnv, s: BrainSettings, texts: string[], as
 
 const fits = (text: string) => utf8.encode(text).length <= LIMITS.idBytes;
 
-export async function upsertVector(env: BrainEnv, s: BrainSettings, id: string, namespace: string, values: number[], memoryId: number) {
+export async function upsertVector(
+  env: BrainEnv,
+  _s: BrainSettings,
+  id: string,
+  namespace: string,
+  values: number[],
+  memoryId: number,
+  budgetMs?: number
+) {
   if (!fits(id) || !fits(namespace)) throw new ProviderUnavailable('vector', 'failed');
-  await call(env, s, 'vector', TIMEOUT_MS.vector, () =>
-    env.VECTORIZE!.upsert([{ id, values, namespace, metadata: { memory_id: memoryId } }])
+  await call(
+    env,
+    'vector',
+    TIMEOUT_MS.vector,
+    () => env.VECTORIZE!.upsert([{ id, values, namespace, metadata: { memory_id: memoryId } }]),
+    {
+      budgetMs,
+    }
   );
 }
 
 /** Ids of the nearest vectors in one audience's namespace. The caller reads each one again from D1. */
-export async function queryVectors(env: BrainEnv, s: BrainSettings, values: number[], namespace: string): Promise<string[]> {
-  const result = (await call(env, s, 'vector', TIMEOUT_MS.vector, () =>
+export async function queryVectors(env: BrainEnv, _s: BrainSettings, values: number[], namespace: string): Promise<string[]> {
+  const result = (await call(env, 'vector', TIMEOUT_MS.vector, () =>
     env.VECTORIZE!.query(values, { topK: 10, namespace, returnMetadata: 'none' })
   )) as { matches?: { id?: unknown }[] } | null;
   return (result?.matches ?? []).flatMap((m) => (typeof m.id === 'string' && m.id ? [m.id] : []));
 }
 
 /** Deletion does not need consent or budget: once a copy exists it is removed even after the service is switched off. */
-export async function deleteVectors(env: BrainEnv, ids: string[]) {
+export async function deleteVectors(env: BrainEnv, ids: string[], budgetMs?: number) {
   if (!env.VECTORIZE || !ids.length) return;
-  await withTimeout(env.VECTORIZE.deleteByIds(ids), TIMEOUT_MS.vector);
+  await withTimeout(env.VECTORIZE.deleteByIds(ids), boundTimeout(TIMEOUT_MS.vector, budgetMs));
 }
 
-async function profileOf(env: BrainEnv, scope: string): Promise<AgentMemoryProfile> {
-  return withTimeout(Promise.resolve(env.AGENT_MEMORY!.getProfile(scope)), TIMEOUT_MS.agentMemory);
+async function profileOf(env: BrainEnv, scope: string, budgetMs?: number): Promise<AgentMemoryProfile> {
+  return withTimeout(Promise.resolve(env.AGENT_MEMORY!.getProfile(scope)), boundTimeout(TIMEOUT_MS.agentMemory, budgetMs));
 }
 
 /** Stores one approved version under a session id of its own, so it can be found and deleted by that id. */
-export async function rememberInAgentMemory(env: BrainEnv, s: BrainSettings, scope: string, sessionId: string, content: string) {
-  await call(env, s, 'agent_memory', TIMEOUT_MS.agentMemory, async () => {
-    const profile = await profileOf(env, scope);
-    return profile.remember({ content: content.slice(0, 8000), sessionId });
-  });
+export async function rememberInAgentMemory(
+  env: BrainEnv,
+  _s: BrainSettings,
+  scope: string,
+  sessionId: string,
+  content: string,
+  budgetMs?: number
+) {
+  await call(
+    env,
+    'agent_memory',
+    TIMEOUT_MS.agentMemory,
+    async () => {
+      const profile = await profileOf(env, scope, budgetMs);
+      return profile.remember({ content: content.slice(0, 8000), sessionId });
+    },
+    { budgetMs }
+  );
 }
 
 /** Session ids of the candidates Agent Memory found. Its synthesized answer is never used. */
-export async function recallFromAgentMemory(env: BrainEnv, s: BrainSettings, scope: string, query: string): Promise<string[]> {
+export async function recallFromAgentMemory(env: BrainEnv, _s: BrainSettings, scope: string, query: string): Promise<string[]> {
   if (utf8.encode(query).length > LIMITS.recallBytes) return [];
-  const result = (await call(env, s, 'agent_memory', TIMEOUT_MS.agentMemory, async () => (await profileOf(env, scope)).recall(query))) as {
+  const result = (await call(env, 'agent_memory', TIMEOUT_MS.agentMemory, async () => (await profileOf(env, scope)).recall(query))) as {
     candidates?: unknown;
   } | null;
   const candidates = Array.isArray(result?.candidates) ? (result.candidates as { sessionId?: unknown }[]) : [];
   return candidates.flatMap((c) => (typeof c.sessionId === 'string' && c.sessionId ? [c.sessionId] : []));
 }
 
-export async function forgetAgentMemorySession(env: BrainEnv, scope: string, sessionId: string) {
+export async function forgetAgentMemorySession(env: BrainEnv, scope: string, sessionId: string, budgetMs?: number) {
   if (!env.AGENT_MEMORY) return;
-  await withTimeout((async () => (await profileOf(env, scope)).deleteSession(sessionId))(), TIMEOUT_MS.agentMemory);
+  await withTimeout(
+    (async () => (await profileOf(env, scope, budgetMs)).deleteSession(sessionId))(),
+    boundTimeout(TIMEOUT_MS.agentMemory, budgetMs)
+  );
 }

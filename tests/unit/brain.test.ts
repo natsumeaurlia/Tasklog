@@ -478,4 +478,87 @@ describe('Tasklog Brain: skills, usage and the graph', () => {
     s.sqlite.prepare('UPDATE wikis SET is_internal = 1 WHERE id = ?').run(id);
     assert.deepEqual((await s.ok('suzuki', 'GET', '/api/brain/stats')).skills, []);
   });
+
+  it('hardens HTML comment stripping, closed-issue inserts, exact skill version reporting, and write-ahead R2/vector deletes', async () => {
+    const s = await memorySpace();
+    await turnOn(s, { wikis: 2, issues: 2 });
+    // Nested HTML comment and tilde inside backtick code fence do not corrupt section extraction.
+    const wikiId = await page(
+      s,
+      '記法テスト',
+      '<!<!-- 隠しコメント -->-->\n## ルール\n```\n~~~\n## 擬似見出し\n```\n本番デプロイは承認後に行う。\n## ルール\nロールバック手順を確認する。'
+    );
+    await drain(s);
+    const rows = taken(s, wikiId);
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => !r.body.includes('隠しコメント') && !r.title.includes('擬似見出し')));
+
+    // Closed issue inserted directly triggers brain_issue_added.
+    const closedStatus = Number(
+      (s.sqlite.prepare('SELECT id FROM statuses WHERE project_id = 1 AND is_closed = 1 LIMIT 1').get() as { id: number }).id
+    );
+    const createdIssue = await s.ok(
+      'sato',
+      'POST',
+      '/api/projects/TASK/issues',
+      { summary: '即時完了の障害対応', description: '接続タイムアウトを 30 秒に調整した。', status_id: closedStatus },
+      201
+    );
+    assert.ok(
+      s.rows("SELECT target_id FROM brain_queue WHERE task = 'ingest' AND target_type = 'issue' AND target_id = ?", createdIssue.issue.id)
+        .length === 1
+    );
+
+    // Exact skill citation boundary & explicit version reporting.
+    const r1 = await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      title: '根拠A',
+      body: 'ルールAを実施',
+    });
+    const r2 = await s.remember('sato', {
+      scope_type: 'project',
+      project: 'TASK',
+      status: 'approved',
+      title: '根拠B',
+      body: 'ルールBを実施',
+    });
+    const { skill } = await s.ok('sato', 'POST', '/api/brain/reflect', { project: 'TASK', memory_ids: [r1.id] }, 201);
+    await s.ok('sato', 'PATCH', `/api/brain/skills/${skill.id}`, { action: 'approve', version: 1 });
+    await s.ok(
+      'sato',
+      'POST',
+      `/api/brain/skills/${skill.id}/versions`,
+      {
+        description: '更新手順',
+        body: `## 使う場面\n- 実施時\n\n## 手順\n1. ルールA（M${r1.id}）\n2. ルールB（M${r2.id}）\n\n## 完了の確認\n- 確認した`,
+        memory_ids: [r1.id, r2.id],
+      },
+      201
+    );
+    await s.ok('tanaka', 'PATCH', `/api/brain/skills/${skill.id}`, { action: 'approve', version: 2 });
+    // Report outcome specifically against v1 even though v2 is current.
+    const rep = await s.ok('sato', 'POST', `/api/brain/skills/${skill.id}/report`, { version: 1, outcome: 'partial', note: 'v1 への報告' });
+    assert.equal(rep.version, 1);
+
+    // Invalid days parameter returns 400 on graph and stats.
+    assert.equal((await s.call('sato', 'GET', '/api/brain/graph?days=Infinity')).status, 400);
+    assert.equal((await s.call('sato', 'GET', '/api/brain/stats?days=0')).status, 400);
+
+    // Expired write-ahead R2 intent for an uncommitted orphan object is reclaimed by queue pass.
+    await s.bucket.put('memories/project-p1-shared/orphan-crash.md', 'orphan');
+    s.sqlite
+      .prepare(
+        "INSERT INTO brain_r2_intents (r2_key, memory_id, run_after) VALUES ('memories/project-p1-shared/orphan-crash.md', ?, datetime('now', '-1 minute'))"
+      )
+      .run(r1.id);
+    await drain(s);
+    assert.equal(await s.bucket.get('memories/project-p1-shared/orphan-crash.md'), null);
+
+    // Backfill returns cursor metadata.
+    const bf = await s.ok('admin', 'POST', '/api/brain/backfill', { project: 'TASK', types: ['wiki'], after_id: 0 });
+    assert.equal(typeof bf.queued, 'number');
+    assert.equal(typeof bf.has_more, 'boolean');
+  });
 });

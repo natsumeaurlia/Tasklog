@@ -60,6 +60,7 @@ describe('shared memory through AI connections', () => {
 
   it('reads project-shared memories and its own bot memories, never personal, org or internal ones', async () => {
     const s = await memorySpace();
+    s.brainOn({ aiSearch: true });
     const bot = await s.connector('sato', 'tasks:read memory:read', [1]);
     const other = await s.connector('sato', 'tasks:read memory:read', [1]);
     const shared = { scope_type: 'project', project: 'TASK', status: 'approved' };

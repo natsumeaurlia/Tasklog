@@ -93,4 +93,25 @@ describe('privacy check before sharing and sending', () => {
     );
     assert.equal(sent.length, 3);
   });
+
+  it('masks 1-char private terms, catches bracketed long numbers in linear time, and applies transport terms', async () => {
+    const oneChar = redactText('甲社の契約を確認する', { private: ['甲'] });
+    assert.equal(oneChar.text, '[非公開語]社の契約を確認する');
+    assert.equal(redactText('番号 [12345678] を確認').state, 'held');
+    const started = performance.now();
+    const brackets = redactText('['.repeat(20_000) + '安全');
+    assert.equal(brackets.state, 'clean');
+    assert.ok(performance.now() - started < 500);
+
+    const sent: ApiRequest[] = [];
+    const transport = privacyTransport(
+      async (request) => {
+        sent.push(request);
+        return { status: 200, data: {} };
+      },
+      { private: ['秘匿顧客'] }
+    );
+    await transport({ method: 'GET', path: '/api/memories/recall', query: { q: '秘匿顧客の請求日' } });
+    assert.equal(sent[0].query.q, '[非公開語]の請求日');
+  });
 });

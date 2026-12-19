@@ -90,7 +90,7 @@ BEGIN
   DELETE FROM shared_memory_fts WHERE rowid = OLD.id;
 END;
 --> statement-breakpoint
-ALTER TABLE org_settings ADD COLUMN memory_ai_search_enabled INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE org_settings ADD COLUMN memory_ai_search_enabled INTEGER NOT NULL DEFAULT 0;
 --> statement-breakpoint
 ALTER TABLE org_settings ADD COLUMN memory_r2_sync_enabled INTEGER NOT NULL DEFAULT 1;
 --> statement-breakpoint
