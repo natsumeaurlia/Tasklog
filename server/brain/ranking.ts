@@ -88,22 +88,35 @@ const STOP_WORDS = new Set(
 );
 const stem = (word: string) => (word.length > 4 ? word.replace(/(?:ies|es|ed|ing|s)$/, '') : word);
 
-/** Kanji and katakana bigrams and Latin word stems of a text, leaving out hiragana grammar and English stop words. */
-export function contentUnits(text: string): string[] {
-  const units = new Set<string>();
+/**
+ * The words of a text, each as its kanji and katakana bigrams or its Latin stem, leaving out hiragana grammar, English
+ * stop words and words that only ask (何日, 誰).
+ */
+export function contentWords(text: string): string[][] {
+  const words: string[][] = [];
   for (const run of segmentNormalizedRuns(normalizeJapanese(text.replace(HIRAGANA, ' ')))) {
     if (run.text.length < 2) continue;
-    if (run.kind === 'cjk') for (const bigram of cjkBigrams(run.text)) units.add(bigram);
-    else if (!STOP_WORDS.has(run.text)) units.add(stem(run.text));
+    if (run.kind === 'word') {
+      if (!STOP_WORDS.has(run.text)) words.push([stem(run.text)]);
+    } else if (!/^[何誰幾]/.test(run.text)) words.push(cjkBigrams(run.text));
   }
-  return [...units];
+  return words;
 }
+
+export const contentUnits = (text: string) => [...new Set(contentWords(text).flat())];
 
 /** The share of `units` a text contains after normalization. */
 export function coverage(units: readonly string[], text: string): number {
   if (!units.length) return 0;
   const target = normalizeJapanese(text);
   return units.filter((u) => target.includes(u)).length / units.length;
+}
+
+/** The mean share of each word's units a text contains, so that one long katakana word cannot stand for the question. */
+export function wordCoverage(words: readonly string[][], text: string): number {
+  if (!words.length) return 0;
+  const target = normalizeJapanese(text);
+  return words.reduce((sum, word) => sum + word.filter((u) => target.includes(u)).length / word.length, 0) / words.length;
 }
 
 /** FTS5 phrases of the kanji, katakana and Latin runs of a question, any of which may match. */

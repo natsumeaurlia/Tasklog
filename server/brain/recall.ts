@@ -1,3 +1,5 @@
+// The one-hop neighborhood of seeds follows rahilp/second-brain-cloudflare (src/recall/neighborhood.ts).
+// Copyright (c) 2026 Rahil Pirani, MIT License.
 import { sql, type SQL } from 'drizzle-orm';
 import { redactText } from '../../spec/redact.ts';
 import { aiSearchChunks, aiSearchRequest, chunkKey, chunkMetadata } from '../ai.ts';
@@ -24,17 +26,19 @@ import {
 } from '../memory.ts';
 import { orm } from '../orm.ts';
 import { visibleProjectsWhere } from '../projects.ts';
-import type { AuthUser, MemoryScopeType } from '../types.ts';
+import type { AuthUser, MemoryKind, MemoryScopeType } from '../types.ts';
 import { embed, estimateMicroUsd, ProviderUnavailable, queryVectors, recallFromAgentMemory } from './providers.ts';
 import {
   classifyQueryIntent,
   contentUnits,
+  contentWords,
   coverage,
   floorBoundedTimeDecay,
   lookupTokens,
   mmrSelect,
   phraseQuery,
   weightedRrfFuse,
+  wordCoverage,
   type Arm,
 } from './ranking.ts';
 import { rerank, RERANK } from './rerank.ts';
@@ -278,8 +282,18 @@ interface Candidate {
   fingerprint: string;
 }
 
-const textOf = (row: Pick<MemoryRecord, 'title' | 'body' | 'applies_to' | 'source_section'>) =>
-  `${row.title}\n${row.body}\n${row.applies_to}\n${row.source_section}`;
+/** Words for a kind, so that "the decisions of November" covers a decision that does not say so. */
+const KIND_WORDS: Record<MemoryKind, string> = {
+  decision: '決定 判断 decision decided',
+  rule: 'ルール 規則 rule',
+  denial: '否定 訂正 denial',
+  exception: '例外 exception',
+  handoff: '引き継ぎ 引継 handoff',
+  observation: '観測 observation',
+};
+
+const textOf = (row: Pick<MemoryRecord, 'title' | 'body' | 'applies_to' | 'source_section' | 'kind'>) =>
+  `${row.title}\n${row.body}\n${row.applies_to}\n${row.source_section}\n${KIND_WORDS[row.kind]}`;
 
 const strongly = (c: Candidate, units: string[], vector: number) =>
   c.legs.includes('lookup') ||
@@ -326,7 +340,10 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
       },
     };
   };
-  const history = !!options.asOf || !!options.includeHistory || time.history;
+  window = await windowOf(env.DB, user, options, time);
+  // A point the question names ("v3.2 時点") reads as of then, and a period that has ended may want versions replaced since.
+  const asOf = options.asOf ?? window?.point ?? undefined;
+  const history = !!asOf || !!options.includeHistory || time.history || (!!window?.to && window.to <= now);
   const live = history ? sql`sm.status IN ('approved', 'superseded')` : current(now);
   const scoped = sql`${audience(user)} AND ${live} ${filterSql(options)}`;
   const scopeRows = query
@@ -357,7 +374,6 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
     return t ? leg(t) : { refs: [], degraded: true };
   };
 
-  window = await windowOf(env.DB, user, options, time);
   const phrase = phraseQuery(query);
   const lookups = [...new Set([...(query.length > 1 ? [query] : []), ...lookupTokens(query)].map((t) => t.toLowerCase()))];
   const lanes: [Leg, SQL | null][] = [
@@ -438,9 +454,10 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
 
   const limit = Math.min(20, Math.max(1, options.limit ?? 5));
   const units = contentUnits(time.cleanedQuery);
+  const words = contentWords(time.cleanedQuery);
   const intent = classifyQueryIntent(query);
   const byId = new Map(fused.map((f) => [f.id, f]));
-  const rows = options.asOf
+  const rows = asOf
     ? []
     : await db.all<MemoryRecord>(sql`SELECT sm.*, ${RECORD(user)} WHERE sm.id IN (SELECT value FROM json_each(${JSON.stringify(pool)}))
         AND ${audience(user)} AND ${current(now)} ${filterSql(options)}`);
@@ -477,7 +494,9 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const relevant = (c: Candidate) =>
     c.legs.some((l) => l === 'lookup' || l === 'agent_memory' || l === 'ai_search') ||
     (vectorScore.get(c.id) ?? 0) >= VECTOR_KEEP ||
-    (units.length ? coverage(units, textOf(c.row)) >= 0.5 : c.legs.some((l) => l === 'exact' || l === 'loose' || l === 'temporal'));
+    (units.length
+      ? coverage(units, textOf(c.row)) >= 0.5 && wordCoverage(words, textOf(c.row)) >= 0.5
+      : c.legs.some((l) => l === 'exact' || l === 'loose' || l === 'temporal'));
   const direct = new Set(reranked.ranked.filter(relevant).map((c) => c.id));
   const hop = (h: Neighbor) => h.seed === 0 || direct.has(h.seed);
   const kept = reranked.ranked.filter((c) => direct.has(c.id) || hops.some((h) => h.id === c.id && hop(h)));
@@ -500,10 +519,10 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   if (chosen.length) confidence = chosen.some((c) => strongly(c, units, vectorScore.get(c.id) ?? 0)) ? 'strong' : 'weak';
 
   const remaining = Math.max(0, limit - chosen.length);
-  const past = history && remaining > 0 ? await pastVersions(env.DB, user, options, now, query, pool) : [];
+  const past = history && remaining > 0 ? await pastVersions(env.DB, user, { ...options, asOf }, now, query, pool) : [];
   const older = past
     .map((p) => ({ past: p, c: candidate(asRevision(p)) }))
-    .filter(({ c }) => relevant(c) || pool.includes(c.id))
+    .filter(({ c }) => relevant(c) || direct.has(c.id))
     .sort((a, b) => b.c.score - a.c.score || b.past.revision - a.past.revision)
     .slice(0, remaining)
     .map(({ past }) => past);

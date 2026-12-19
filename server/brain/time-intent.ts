@@ -1,5 +1,7 @@
 // Japanese and English dates and periods in a question, read by rule in Asia/Tokyo and turned into UTC
 // 'YYYY-MM-DD HH:MM:SS' bounds. Nothing here is stored or sent anywhere.
+// Period reading follows rahilp/second-brain-cloudflare (src/text/temporal.ts).
+// Copyright (c) 2026 Rahil Pirani, MIT License.
 type Range = [start: number, end: number];
 type Edge = 'from' | 'to' | 'before' | 'at';
 

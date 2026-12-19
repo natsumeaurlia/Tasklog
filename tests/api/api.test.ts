@@ -786,6 +786,19 @@ describe('Tasklog API', () => {
     assert.equal(reflected.status, 201, JSON.stringify(reflected.data));
     const skill = reflected.data.skill.id;
     assert.equal((await req(`/api/brain/skills/${skill}`, { method: 'PATCH', body: { action: 'approve', version: 1 } })).status, 200);
+    const context = await req('/api/brain/context?project=BRN&max_tokens=800');
+    assert.ok(context.status === 200 && context.data.text.includes('第3営業日'), JSON.stringify(context.data));
+    for (const body of ['毎週金曜に売上を集計する', '毎週金曜に売上を集計し、翌週の月曜に共有する'])
+      await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'BRN', status: 'approved', kind: 'rule', title: '集計日', body },
+      });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    const overview = (await req('/api/brain')).data;
+    assert.ok(Array.isArray(overview.leg_stats), JSON.stringify(overview));
+    const [edge] = overview.pending_edges as { id: number; relation: string }[];
+    assert.equal(edge.relation, 'updates', JSON.stringify(overview.pending_edges));
+    assert.equal((await req(`/api/brain/edges/${edge.id}`, { method: 'PATCH', body: { action: 'accept' } })).status, 200);
 
     const login = await req('/api/auth/login', {
       method: 'POST',

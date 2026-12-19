@@ -1,3 +1,5 @@
+// Digest eligibility and the nightly pass follow rahilp/second-brain-cloudflare (src/compression/eligibility.ts,
+// src/compression/nightly.ts, src/compression/digest.ts). Copyright (c) 2026 Rahil Pirani, MIT License.
 import { sql } from 'drizzle-orm';
 import * as v from 'valibot';
 import { asQuotedData, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
