@@ -866,9 +866,9 @@ describe('Tasklog API', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sql }),
       });
-      const data = await res.json();
+      const data = await res.json<{ result: { results: { columns: string[]; rows: unknown[][] } }[] }>();
       assert.equal(res.status, 200, JSON.stringify(data));
-      const [{ results }] = data.result as { results: { columns: string[]; rows: unknown[][] } }[];
+      const [{ results }] = data.result;
       return results.rows.map((row) => Object.fromEntries(results.columns.map((c, i) => [c, row[i]])));
     };
     const nightly = async (day: string) => {
@@ -880,8 +880,11 @@ describe('Tasklog API', () => {
       });
       assert.equal(res.status, 200, await res.text());
     };
-    const digests = () =>
-      d1("SELECT id, status, index_key, sync_state FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' ORDER BY id");
+    const digests = async () =>
+      (await d1("SELECT id, status, index_key, sync_state FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' ORDER BY id")) as {
+        id: number;
+        status: string;
+      }[];
     assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'まとめ検証', project_key: 'DGT' } })).status, 201);
     const issue = (await req('/api/projects/DGT/issues', { method: 'POST', body: { summary: '月次の作業' } })).data.issue;
     const members: number[] = [];
