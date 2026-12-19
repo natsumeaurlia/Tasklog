@@ -49,7 +49,7 @@ function overlap(a: Note, b: Note) {
 /** The relation word overlap alone supports, from `a` to `b`, or null. A denial contradicts what it overlaps. */
 export function lexicalRelation(a: Note, b: Note): { relation: Relation; from: Note; to: Note } | null {
   const share = overlap(a, b);
-  const [newer, older] = a.updated_at >= b.updated_at ? [a, b] : [b, a];
+  const [newer, older] = a.updated_at > b.updated_at || (a.updated_at === b.updated_at && a.id > b.id) ? [a, b] : [b, a];
   if (a.content_hash === b.content_hash || share >= 0.9) return { relation: 'duplicates', from: newer, to: older };
   if (share < 0.3) return null;
   if ((a.kind === 'denial') !== (b.kind === 'denial'))
@@ -290,7 +290,7 @@ export async function pendingEdges(db: D1Database, user: AuthUser, limit = 20) {
     memory_title: string;
     target_title: string;
   }>(sql`
-    SELECT e.id, e.relation, e.memory_id, e.target_id, e.quote_a, e.quote_b, e.created_at, a.title AS memory_title, b.title AS target_title
+    SELECT e.id, e.relation, e.memory_id, e.target_id, e.quote_a, e.quote_b, e.created_at, a.project_id, a.title AS memory_title, b.title AS target_title
     FROM brain_edges e JOIN shared_memories a ON a.id = e.memory_id JOIN shared_memories b ON b.id = e.target_id
     WHERE e.state = 'proposed' AND e.memory_version = a.version AND e.target_version = b.version
       AND ${reads('e.memory_id')} AND ${reads('e.target_id')}

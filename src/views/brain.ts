@@ -47,6 +47,9 @@ const RELATION_LABELS: Partial<Record<string, string>> = {
   observes: '観測',
   supersedes: '置換',
   contradicts: '矛盾',
+  updates: '更新',
+  extends: '補足',
+  duplicates: '重複',
   promoted_from: '昇格元',
   in_project: '所属',
   uses: '根拠',
@@ -969,6 +972,18 @@ function table(head: string[], rows: unknown[][]) {
     <tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${String(c)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;
 }
 
+const RERANK_MODES = { off: 'しない（既定）', auto: '上位が拮抗したときだけ', on: '3 件以上なら毎回' };
+const LEG_LABELS: Partial<Record<string, string>> = {
+  exact: '語句',
+  loose: '部分一致',
+  lookup: '識別子',
+  temporal: '時期',
+  semantic: '意味',
+  agent_memory: 'Agent Memory',
+  ai_search: 'AI Search',
+  graph: '関係',
+};
+
 const settingsView: View = async (panel, ctx) => {
   const o = await api('/api/brain');
   if (panel.isConnected === false) return;
@@ -990,6 +1005,10 @@ const settingsView: View = async (panel, ctx) => {
       <span><strong>${label}</strong>（${e.ready ? '利用中' : esc(BLOCKS[e.block] ?? e.block)}）<br><small class="text-muted">${note}</small></span></label>`;
   };
   const queue = (o.queue.queue as ApiData[]).map((q) => `${q.task}/${q.state}: ${q.n}`).join(' ・ ') || '待ちなし';
+  const legs =
+    (o.leg_stats as ApiData[]).map((l) => `${LEG_LABELS[l.leg] ?? l.leg} ${l.found} / ${l.kept}`).join(' ・ ') || 'まだありません';
+  const projectId = projects.find((p: ApiData) => p.project_key === ctx.projectKey)?.project_id;
+  const edges = (o.pending_edges as ApiData[]).filter((e) => !ctx.projectKey || e.project_id === projectId);
   const deletes =
     (o.queue.external_deletes as ApiData[])
       .map((d) => `${d.target}: 待ち ${d.pending} / 再試行 ${d.retrying} / 失敗 ${d.failed}`)
@@ -1031,13 +1050,39 @@ const settingsView: View = async (panel, ctx) => {
         <label class="form-label">1 日の呼び出し上限<input class="form-control" type="number" name="daily_calls" min="0" max="100000" value="${s.daily_calls}"></label>
         <label class="form-label">1 日のトークン上限<input class="form-control" type="number" name="daily_tokens" min="0" max="50000000" value="${s.daily_tokens}"></label>
       </div>
-      <p class="text-xs text-muted">今日の利用: 呼び出し ${o.budget.calls} 回 ・ トークン ${o.budget.tokens}${s.paused_until ? ` ・ ${esc(s.pause_reason)}（${esc(formatDateTime(s.paused_until))} まで停止）` : ''}</p>
+      <div class="memory-form-row">
+        <label class="form-label">検索の 1 日の回数上限<input class="form-control" type="number" name="search_daily_calls" min="0" max="1000000" value="${s.search_daily_calls}"></label>
+        <label class="form-label">検索の 1 日のトークン上限<input class="form-control" type="number" name="search_daily_tokens" min="0" max="500000000" value="${s.search_daily_tokens}"></label>
+        <label class="form-label">検索結果の並べ直し<select class="form-control" name="rerank_mode">${Object.entries(RERANK_MODES)
+          .map(([mode, label]) => `<option value="${mode}"${s.rerank_mode === mode ? ' selected' : ''}>${label}</option>`)
+          .join('')}</select></label>
+      </div>
+      <p class="text-xs text-muted">今日の利用: 取り込み ${o.budget.calls} 回・${o.budget.tokens} トークン ・ 検索 ${o.budget.search_calls} 回・${o.budget.search_tokens} トークン ・ 概算 ${(o.budget.estimated_micro_usd / 1_000_000).toFixed(4)} USD${s.paused_until ? ` ・ ${esc(s.pause_reason)}（${esc(formatDateTime(s.paused_until))} まで停止）` : ''}${s.rerank_paused_until ? ` ・ 並べ直しは ${esc(formatDateTime(s.rerank_paused_until))} まで休止` : ''}</p>
       <label class="form-label">外部へ出さない語（顧客名など。1 行に 1 つ）<textarea class="form-control" name="private_terms" rows="3" maxlength="4000">${esc(s.private_terms)}</textarea></label>
       <button type="button" class="btn btn-xs" data-pause>${s.paused ? '外部サービスを再開する' : '外部サービスをすぐ止める'}</button>
     </section>`
     }
     <section class="card card-body">
+      <h2 class="brain-sub">記録の関係の提案</h2>
+      ${
+        ctx.projectKey
+          ? ''
+          : `<label class="brain-switch"><input type="checkbox" name="consolidation_enabled"${s.consolidation_enabled ? ' checked' : ''}><span><strong>関係の提案と、古い観測・引き継ぎのまとめの候補を作る</strong><br>
+        <small class="text-muted">同じ共有範囲の記録だけを比べます。元の記録は変えず、承認した関係だけを検索に使います。まとめは候補として「確認待ち」に入ります。</small></span></label>`
+      }
+      ${table(
+        ['記録', '関係', '相手', ''],
+        edges.map((e: ApiData) => [
+          `${esc(e.memory_title)}${e.quote_a ? `<br><small class="text-muted">${esc(e.quote_a)}</small>` : ''}`,
+          esc(RELATION_LABELS[e.relation] ?? e.relation),
+          `${esc(e.target_title)}${e.quote_b ? `<br><small class="text-muted">${esc(e.quote_b)}</small>` : ''}`,
+          `<span data-edge="${Number(e.id)}"><button type="button" class="btn btn-xs" data-edge-action="accept">承認</button> <button type="button" class="btn btn-xs" data-edge-action="reject">却下</button></span>`,
+        ])
+      )}
+    </section>
+    <section class="card card-body">
       <h2 class="brain-sub">処理状況</h2>
+      <p class="text-sm">検索の系統（直近 7 日、見つけた件数 / 回答に残った件数）: ${esc(legs)}</p>
       <p class="text-sm">取り込みの列: ${esc(queue)}</p>
       <p class="text-sm">外部の複製の削除: ${esc(deletes)}</p>
       <div class="memory-actions"><button type="button" class="btn btn-xs" data-process>今すぐ処理</button><button type="button" class="btn btn-xs" data-retry>失敗をやり直して処理</button></div>
@@ -1068,6 +1113,10 @@ const settingsView: View = async (panel, ctx) => {
         agent_memory_enabled: checked('agent_memory_enabled'),
         daily_calls: Number(value('daily_calls')),
         daily_tokens: Number(value('daily_tokens')),
+        search_daily_calls: Number(value('search_daily_calls')),
+        search_daily_tokens: Number(value('search_daily_tokens')),
+        rerank_mode: value('rerank_mode'),
+        consolidation_enabled: checked('consolidation_enabled'),
         private_terms: value('private_terms'),
         ...(checked('consent') ? { consent: true } : {}),
       });
@@ -1117,6 +1166,13 @@ const settingsView: View = async (panel, ctx) => {
       confirm('同意を取り消すと外部サービスはすべてオフになり、送った複製は削除の列に入ります。よろしいですか？')
     )
       void act(() => api('/api/brain', { method: 'PATCH', body: { consent: false } }), '同意を取り消しました');
+    const edge = target.dataset.edgeAction;
+    if (edge)
+      void act(
+        () =>
+          api(`/api/brain/edges/${target.closest<HTMLElement>('[data-edge]')?.dataset.edge}`, { method: 'PATCH', body: { action: edge } }),
+        edge === 'accept' ? '関係を承認しました' : '提案を却下しました'
+      );
     if (target.hasAttribute('data-pause'))
       void act(() => api('/api/brain', { method: 'PATCH', body: { paused: !s.paused } }), s.paused ? '再開しました' : '止めました');
     if (target.hasAttribute('data-process') || target.hasAttribute('data-retry'))

@@ -1,4 +1,4 @@
-import { redactText, type PrivacyTerms } from '../../spec/redact.ts';
+import { escapeRegExp, redactText, type PrivacyTerms } from '../../spec/redact.ts';
 import { normalizeJapanese } from '../jp-search.ts';
 import type { SharedMemoryRow } from '../types.ts';
 import { lookupTokens } from './ranking.ts';
@@ -30,11 +30,12 @@ export function extractEntities(
 ): EntityName[] {
   const text = `${m.title}\n${m.body}\n${m.applies_to}`;
   const found: EntityName[] = [...extra];
-  for (const name of [hints.projectKey, hints.projectName]) if (name && text.includes(name)) found.push({ kind: 'system', name });
+  for (const name of [hints.projectKey, hints.projectName])
+    if (name && new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(name)}(?![A-Za-z0-9])`).test(text)) found.push({ kind: 'system', name });
   for (const name of [hints.wikiName, m.source_section, ...[...text.matchAll(/^#{1,4}\s+(.+)$/gm)].map((h) => h[1])])
     if (name) found.push({ kind: 'topic', name });
   for (const [, name] of text.matchAll(/`([^`\n]{2,60})`/g)) found.push({ kind: 'term', name });
-  for (const name of [...lookupTokens(text), ...(text.match(/\b[a-z]+[A-Z][A-Za-z0-9]*\b/g) ?? [])])
+  for (const name of [...lookupTokens(text), ...(text.match(/\b[A-Z]?[a-z]+(?:[A-Z][a-z0-9]+)+\b/g) ?? [])])
     if (/\p{L}/u.test(name) && !name.includes('://')) found.push({ kind: 'component', name });
   const seen = new Set<string>();
   return found
@@ -77,7 +78,8 @@ export async function mentionStatements(db: D1Database, m: MentionTarget, extra:
     terms ? Promise.resolve(terms) : privacyTerms(db),
   ]);
   const names = extractEntities(m, { projectKey: hints?.project_key, projectName: hints?.name, wikiName: hints?.wiki }, extra)
-    .filter((e) => redactText(e.name, checked).state === 'clean')
+    // The saved text is already redacted, so a bracketed label marks where a name was taken out.
+    .filter((e) => redactText(e.name, checked).state === 'clean' && !/\[[^\]\n]+\]/.test(e.name))
     .map((e) => ({ ...e, norm: entityNorm(e.name) }));
   const project = m.project_id ?? 0;
   const json = JSON.stringify(names);

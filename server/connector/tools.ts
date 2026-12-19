@@ -445,11 +445,11 @@ async function memoryRequest(grant: Connection, req: Parameters<Transport>[0], s
   return send(req);
 }
 
-/** `memory:read` reads the context of one shared project; Skills are added by the handler only with `skills:read`. */
+/** `memory:read` reads the context of one shared project, with its Skills only under `skills:read`. */
 async function contextRequest(grant: Connection, req: Parameters<Transport>[0], send: Transport, missing: Awaited<ReturnType<Transport>>) {
   const project = req.query.project ? sharedProject(grant.projects, req.query.project) : undefined;
   if (req.method !== 'GET' || !grant.scope.includes('memory:read') || !project) return missing;
-  return send({ ...req, query: { ...req.query, project: String(project.id) } });
+  return send({ ...req, query: { ...req.query, project: String(project.id), skills: String(grant.scope.includes('skills:read')) } });
 }
 
 /** `skills:read` lists and fetches skills of the shared projects and reports how one went; nothing else under /api/brain. */

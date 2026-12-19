@@ -3,6 +3,7 @@ import { requireAuth } from '#server/auth.ts';
 import { projectContext } from '#server/brain/context.ts';
 import { json } from '#server/http.ts';
 import { answerMemory, MemoryError, projectIdOf } from '#server/memory.ts';
+import { parseBoolFlag } from '#server/projects.ts';
 
 export const GET = defineHandler(async (c) => {
   const { denied, user } = requireAuth(c.get('currentUser'));
@@ -18,6 +19,7 @@ export const GET = defineHandler(async (c) => {
         projectId: await projectIdOf(c.env.DB, project),
         topic: c.req.query('topic')?.trim().slice(0, 200) || undefined,
         maxTokens: max ? Number(max) : undefined,
+        skills: c.req.query('skills') === undefined || parseBoolFlag(c.req.query('skills')),
       })
     );
   });

@@ -111,7 +111,7 @@ const RULES: readonly Rule[] = [
 const SENSITIVE =
   /マイナンバー|個人番号|病歴|病名|診断書|障害者手帳|前科|犯罪歴|信条|宗教|人種|性的指向|妊娠|給与明細|年収|口座番号|暗証番号|パスポート番号|免許証番号|保険証番号|クレジットカード番号|本籍|健康診断/;
 
-const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function dictionary(terms: readonly string[] | undefined, minLength = 2): RegExp | null {
   const words = [...new Set((terms ?? []).map((t) => t.trim()).filter((t) => t.length >= minLength))].sort((a, b) => b.length - a.length);

@@ -33,7 +33,7 @@ export function blendRerankerScores<T extends { id: number; score: number }>(
   percentiles: ReadonlyMap<number, number>
 ): T[] {
   const factor = (item: T) => item.score * Math.max(RERANK.floor, 1 + RERANK.weight * (2 * percentiles.get(item.id)! - 1));
-  const seen = ranked.filter((item) => percentiles.has(item.id)).sort((a, b) => factor(b) - factor(a) || a.score - b.score);
+  const seen = ranked.filter((item) => percentiles.has(item.id)).sort((a, b) => factor(b) - factor(a) || b.score - a.score);
   return ranked.map((item) => (percentiles.has(item.id) ? { ...seen.shift()!, score: item.score } : item));
 }
 

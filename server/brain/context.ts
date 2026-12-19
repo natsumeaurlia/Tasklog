@@ -30,7 +30,11 @@ export const clampContextTokens = (value: number | undefined) => Math.min(8000, 
  * caller may use. A topic keeps only memories that name it. Lines are added until `maxTokens` (counted as characters,
  * which overestimates) would be passed. No model is called, so nothing needs consent or budget.
  */
-export async function projectContext(env: MemoryEnv, user: AuthUser, o: { projectId: number; topic?: string; maxTokens?: number }) {
+export async function projectContext(
+  env: MemoryEnv,
+  user: AuthUser,
+  o: { projectId: number; topic?: string; maxTokens?: number; skills?: boolean }
+) {
   denyLink(user);
   const maxTokens = clampContextTokens(o.maxTokens);
   const now = nowSql();
@@ -46,7 +50,7 @@ export async function projectContext(env: MemoryEnv, user: AuthUser, o: { projec
   if (!(project as { project_key: string } | undefined)) throw new MemoryError('プロジェクトが見つかりません', 404, 'NOT_FOUND');
   const units = contentUnits(o.topic ?? '');
   const relevance = (m: MemoryRecord) => (units.length ? coverage(units, `${m.title}\n${m.body}\n${m.applies_to}`) : 1);
-  const { skills } = await listSkills(env, user, { projectId: o.projectId, q: undefined });
+  const { skills } = o.skills === false ? { skills: [] } : await listSkills(env, user, { projectId: o.projectId, q: undefined });
   const lines = [`# ${project.project_key} の文脈${o.topic ? `（${o.topic.slice(0, 100)}）` : ''}`];
   let used = lines[0].length;
   let truncated = false;

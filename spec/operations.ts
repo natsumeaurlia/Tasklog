@@ -1787,6 +1787,7 @@ const SECTIONS = [
         project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
         topic: str('この話題を含む記録と Skill だけに絞る'),
         max_tokens: int('おおよその上限（200〜8000、既定 1500）'),
+        skills: bool('使える Skills を含める（既定 true）'),
       },
       cli: 'brain brief',
       tool: 'get_context',

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
-import { EMBEDDING_MODEL, GENERATION_MODEL } from '../../server/brain/providers.ts';
+import { EMBEDDING_MODEL, GENERATION_MODEL, RERANK_MODEL } from '../../server/brain/providers.ts';
 import { digest } from '../../server/connector/oauth.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryBucket, createMemoryDb, seededApiKey } from './memory-db.ts';
@@ -56,6 +56,10 @@ export async function memorySpace() {
     candidates: (_scope: string): unknown => ({ count: 0, answer: '', candidates: [] }),
     /** The JSON Gemma answers with, in the chat completion shape Workers AI returns for it. */
     generate: (_input: Record<string, any>): unknown => ({ items: [] }),
+    /** bge-reranker scores, by submitted index. */
+    rerank: (input: Record<string, any>): unknown => ({
+      response: (input.contexts as unknown[]).map((_, id) => ({ id, score: 0 })),
+    }),
     /** An error a model throws instead of answering, such as `new Error('3036: daily free allocation')`. */
     fail: (_model: string): unknown => null,
     prompts: [] as string[],
@@ -82,6 +86,7 @@ export async function memorySpace() {
             usage: { prompt_tokens: texts.length * 8, total_tokens: texts.length * 8 },
           };
         }
+        if (model === RERANK_MODEL) return ai.rerank(input);
         ai.prompts.push((input.messages as { content: string }[]).map((m) => m.content).join('\n'));
         if (model !== GENERATION_MODEL) return { response: 'ok' };
         return {
