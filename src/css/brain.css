@@ -166,6 +166,10 @@
   background: var(--brand-primary);
 }
 
+.kn-tab-badge[hidden] {
+  display: none;
+}
+
 .kn-tab-badge {
   display: inline-flex;
   align-items: center;
@@ -269,8 +273,8 @@
 .brain-canvas {
   display: block;
   width: 100%;
-  height: min(72vh, 660px);
-  min-height: 440px;
+  height: min(62vh, 560px);
+  min-height: 400px;
   cursor: grab;
   touch-action: none;
 }
@@ -486,7 +490,7 @@
   flex-direction: column;
   gap: 12px;
   padding: 16px 16px 18px;
-  max-height: min(72vh, 660px);
+  max-height: min(62vh, 560px);
   overflow-y: auto;
   border-left: 1px solid rgba(148, 163, 184, 0.16);
   background: rgba(9, 14, 28, 0.9);
