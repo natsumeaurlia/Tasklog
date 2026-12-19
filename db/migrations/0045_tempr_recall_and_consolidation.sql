@@ -205,8 +205,15 @@ ALTER TABLE brain_consolidation_state ADD COLUMN last_dream_day TEXT;
 --> statement-breakpoint
 ALTER TABLE brain_consolidation_state ADD COLUMN dream_cursor TEXT NOT NULL DEFAULT '';
 --> statement-breakpoint
--- The version of a memory whose pairs the nightly pass has read for contradictions, so an unchanged pair is read once.
-ALTER TABLE brain_memory_state ADD COLUMN dream_version INTEGER NOT NULL DEFAULT 0;
+-- Pairs of memories the nightly pass has read for a relation, at both versions and whatever it found, so an unchanged
+-- pair is read once.
+CREATE TABLE IF NOT EXISTS brain_pair_reads (
+  memory_id INTEGER NOT NULL REFERENCES shared_memories(id) ON DELETE CASCADE,
+  target_id INTEGER NOT NULL REFERENCES shared_memories(id) ON DELETE CASCADE,
+  memory_version INTEGER NOT NULL,
+  target_version INTEGER NOT NULL,
+  PRIMARY KEY (memory_id, target_id)
+);
 --> statement-breakpoint
 -- Next tasks the nightly pass proposes from a project's shared memories, for a project member to turn into an issue.
 CREATE TABLE IF NOT EXISTS brain_task_proposals (

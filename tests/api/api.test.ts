@@ -962,6 +962,16 @@ describe('Tasklog API', () => {
 
   it('dreams on D1: a card, a contradiction and a task a member turns into one issue, and hides the card when a member changes', async () => {
     assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Dreaming 検証', project_key: 'DRM' } })).status, 201);
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    assert.equal(
+      (await req('/api/projects/DRM/members', { method: 'POST', body: { user_id: login.data.user.id, role: 'member' } })).status,
+      201
+    );
     const issue = (await req('/api/projects/DRM/issues', { method: 'POST', body: { summary: '請求の締め' } })).data.issue;
     const wiki = (await req('/api/projects/DRM/wikis', { method: 'POST', body: { name: '請求の手順', content: '締め日は 25 日' } })).data
       .wiki;
@@ -998,6 +1008,10 @@ describe('Tasklog API', () => {
       200
     );
 
+    // This project's shared audience comes first in the night, whatever other tests left.
+    await d1(
+      "UPDATE brain_consolidation_state SET dream_cursor = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRM') || '-internal'"
+    );
     await nightly('2026-01-03');
     const scope = "scope_key = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRM') || '-shared'";
     const [card] = (await d1(`SELECT id, status FROM shared_memories WHERE source_fingerprint LIKE 'dream:card:%' AND ${scope}`)) as {
@@ -1012,9 +1026,9 @@ describe('Tasklog API', () => {
       (t) => t.project_key === 'DRM'
     );
     assert.deepEqual(task.memory_ids, [handoff]);
-    const accepted = await req(`/api/brain/proposals/${task.id}`, { method: 'POST', body: { action: 'accept' } });
+    const accepted = await req(`/api/brain/proposals/${task.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } });
     assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
-    assert.equal((await req(`/api/brain/proposals/${task.id}`, { method: 'POST', body: { action: 'accept' } })).status, 409);
+    assert.equal((await req(`/api/brain/proposals/${task.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } })).status, 409);
     const listed = (await req('/api/projects/DRM/issues')).data.issues as { id: number }[];
     assert.ok(listed.some((i) => i.id === accepted.data.issue.id));
 

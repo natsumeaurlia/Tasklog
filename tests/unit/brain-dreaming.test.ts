@@ -147,7 +147,54 @@ describe('Nightly dreaming', () => {
       assert.deepEqual(await seen(), [false, false], label);
       assert.deepEqual([s.row(card.id).status, s.row(card.id).vector_id], ['proposed', null], label);
       assert.equal((await s.call('admin', 'GET', `/api/memories/${card.id}`)).status, 404, label);
+
+      await runNightlyConsolidation(s.env, night(21));
+      assert.equal(s.rows('SELECT 1 FROM shared_memories WHERE id = ?', card.id).length, 0, `${label}: the stale card is deleted`);
+      assert.deepEqual(s.rows('SELECT * FROM brain_digest_dismissed'), [], `${label}: no person dismissed it`);
+      assert.equal(cards(s).length, 1, `${label}: the members as they are now get a new card`);
     }
+  });
+
+  it('does not draft a card again from the same versions once a person deleted or revoked it', async () => {
+    const decisions: [string, (s: MemorySpace, id: number) => Promise<unknown>][] = [
+      ['deleted', (s, id) => s.ok('admin', 'DELETE', `/api/memories/${id}`)],
+      [
+        'revoked',
+        async (s, id) => {
+          await s.ok('admin', 'PATCH', `/api/memories/${id}`, { action: 'approve' });
+          return s.ok('admin', 'PATCH', `/api/memories/${id}`, { action: 'revoke' });
+        },
+      ],
+    ];
+    for (const [label, decide] of decisions) {
+      const s = await memorySpace();
+      await project(s);
+      await runNightlyConsolidation(s.env, night(20));
+      const [card] = cards(s);
+      await decide(s, card.id);
+      assert.deepEqual(s.rows('SELECT fingerprint FROM brain_digest_dismissed'), [{ fingerprint: card.source_fingerprint }], label);
+      assert.equal((await runNightlyConsolidation(s.env, night(21))).dream?.cards, 0, label);
+    }
+  });
+
+  it('reads each pair once at its versions, four a night, until every pair is read', async () => {
+    const s = await memorySpace();
+    await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });
+    s.brainOn({ ai: true });
+    gemma(s, { card: { title: '要点', body: '要点（M1）' } });
+    const issue = s.rows('SELECT id FROM issues WHERE project_id = 1 ORDER BY id LIMIT 1')[0].id as number;
+    for (const [title, body] of [
+      ['会議室の予約', '会議室は前日までに予約する'],
+      ['経費の精算', '経費は月末までに精算する'],
+      ['名刺の発注', '名刺は総務に頼む'],
+      ['休暇の申請', '休暇は一週間前に申請する'],
+      ['鍵の返却', '鍵は退館時に返す'],
+    ])
+      await s.remember('sato', approved({ kind: 'rule', title, body, source_issue: issue }));
+    const calls = [];
+    for (const day of [20, 21, 22, 23]) calls.push((await runNightlyConsolidation(s.env, night(day))).dream?.calls);
+    assert.deepEqual(calls, [5, 4, 2, 0], 'ten pairs: the card and four pairs, four, two, then nothing');
+    assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 10);
   });
 
   it('never proposes a task from an internal memory, keeps internal and personal memories off the shared card', async () => {

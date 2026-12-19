@@ -209,7 +209,8 @@ async function draftCard(
 /**
  * Pairs of rules, decisions, denials and exceptions that share an entity, an original or most of their words, that no
  * relation or contradiction link joins yet, and that were not read at these versions. Up to four a night are judged,
- * by the model when it may read both, else by word overlap; what is found is proposed for a person to accept.
+ * by the model when it may read both, else by word overlap; what is found is proposed for a person to accept. Each pair
+ * judged is recorded at both versions whatever was found, so later nights move on to the rest.
  */
 async function readPairs(
   env: MemoryEnv,
@@ -231,8 +232,8 @@ async function readPairs(
       WHERE memory_id IN (SELECT value FROM json_each(${ids}))`),
     db.all<{ a: number; b: number }>(sql`SELECT memory_id AS a, target_id AS b FROM brain_edges
       WHERE memory_id IN (SELECT value FROM json_each(${ids})) AND target_id IN (SELECT value FROM json_each(${ids}))`),
-    db.all<{ memory_id: number; dream_version: number }>(sql`SELECT memory_id, dream_version FROM brain_memory_state
-      WHERE memory_id IN (SELECT value FROM json_each(${ids}))`),
+    db.all<{ memory_id: number; target_id: number; memory_version: number; target_version: number }>(sql`SELECT * FROM brain_pair_reads
+      WHERE memory_id IN (SELECT value FROM json_each(${ids})) AND target_id IN (SELECT value FROM json_each(${ids}))`),
   ]);
   const links = await db.all<{ a: number; b: number }>(sql`SELECT memory_id AS a, target_id AS b FROM shared_memory_links
     WHERE relation = 'contradicts' AND target_type = 'memory' AND memory_id IN (SELECT value FROM json_each(${ids}))`);
@@ -246,7 +247,11 @@ async function readPairs(
       if (id !== null) keys.get(m.id)!.add(`${type}${id}`);
   for (const r of [...mentions, ...sources]) keys.get(r.memory_id)?.add(r.key);
   const taken = new Set([...joined, ...links].flatMap(({ a, b }) => [`${a}:${b}`, `${b}:${a}`]));
-  const seen = new Map(read.map((r) => [r.memory_id, r.dream_version]));
+  const pairKey = (a: { id: number; version: number }, b: { id: number; version: number }) =>
+    a.id < b.id ? `${a.id}:${a.version}:${b.id}:${b.version}` : `${b.id}:${b.version}:${a.id}:${a.version}`;
+  const seen = new Set(
+    read.map((r) => pairKey({ id: r.memory_id, version: r.memory_version }, { id: r.target_id, version: r.target_version }))
+  );
   const words = new Map(standing.map((m) => [m.id, new Set(contentUnits(`${m.title}\n${m.body}`))]));
   const share = (a: Material, b: Material) => {
     const [x, y] = [words.get(a.id)!, words.get(b.id)!];
@@ -257,7 +262,7 @@ async function readPairs(
   for (const [i, a] of standing.entries())
     for (const b of standing.slice(i + 1)) {
       if (taken.has(`${a.id}:${b.id}`)) continue;
-      if ((seen.get(a.id) ?? 0) >= a.version && (seen.get(b.id) ?? 0) >= b.version) continue;
+      if (seen.has(pairKey(a, b))) continue;
       if ([...keys.get(a.id)!].some((k) => keys.get(b.id)!.has(k)) || share(a, b) >= 0.3) due.push([a, b]);
     }
   const done = due.slice(0, pairs.left);
@@ -276,16 +281,15 @@ async function readPairs(
     await proposeEdge(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']);
     dream.edges++;
   }
-  const waiting = new Set(due.slice(done.length).flatMap(([a, b]) => [a.id, b.id]));
-  const finished = standing.filter((m) => !waiting.has(m.id));
-  if (finished.length)
+  if (done.length)
     await env.DB.batch(
-      finished.map((m) =>
-        env.DB.prepare(
-          `INSERT INTO brain_memory_state (memory_id, dream_version) VALUES (?, ?)
-           ON CONFLICT (memory_id) DO UPDATE SET dream_version = excluded.dream_version`
-        ).bind(m.id, m.version)
-      )
+      done.map(([a, b]) => {
+        const [lo, hi] = a.id < b.id ? [a, b] : [b, a];
+        return env.DB.prepare(
+          `INSERT INTO brain_pair_reads (memory_id, target_id, memory_version, target_version) VALUES (?, ?, ?, ?)
+           ON CONFLICT (memory_id, target_id) DO UPDATE SET memory_version = excluded.memory_version, target_version = excluded.target_version`
+        ).bind(lo.id, hi.id, lo.version, hi.version);
+      })
     );
 }
 
@@ -450,11 +454,12 @@ export async function decideTaskProposal(env: Env, ctx: BackgroundContext, user:
       fields.values
     );
   } catch (err) {
+    // Only a refused reference is known to fail before the issue row is written; anything later stays claimed.
+    if (!(err instanceof IssueValidationError)) throw err;
     await env.DB.prepare("UPDATE brain_task_proposals SET state = 'proposed', decided_by = NULL, decided_at = NULL WHERE id = ?")
       .bind(id)
       .run();
-    if (err instanceof IssueValidationError) throw new MemoryError(err.message);
-    throw err;
+    throw new MemoryError(err.message);
   }
   const [accepted] = await db.all(sql`UPDATE brain_task_proposals SET state = 'accepted', created_issue_id = ${issue.id}
     WHERE id = ${id} RETURNING id, state, created_issue_id`);

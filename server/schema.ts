@@ -1229,8 +1229,18 @@ export const brainMemoryState = sqliteTable('brain_memory_state', {
   memory_id: integer().primaryKey(),
   relations_version: integer().notNull().default(0),
   lease_until: text(),
-  dream_version: integer().notNull().default(0),
 });
+
+export const brainPairReads = sqliteTable(
+  'brain_pair_reads',
+  {
+    memory_id: integer().notNull(),
+    target_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    target_version: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.memory_id, t.target_id] })]
+);
 
 export const brainDigestMembers = sqliteTable(
   'brain_digest_members',
