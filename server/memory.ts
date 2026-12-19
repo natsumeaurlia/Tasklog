@@ -1178,8 +1178,9 @@ export async function resumeCopies(env: MemoryEnv, userId: number) {
     );
   if (env.STORAGE && settings.memory_r2_sync_enabled)
     work.push(
-      env.DB.prepare(`UPDATE shared_memories SET sync_state = 'pending', sync_error = '' WHERE ${own} AND sync_state = 'local_only'`).bind(
-        userId
+      env.DB.prepare(`UPDATE shared_memories SET sync_state = 'failed', sync_error = ?2 WHERE ${own} AND sync_state = 'local_only'`).bind(
+        userId,
+        'メンバーの再開後、R2 へまだ書き出していません。tasklog memory sync で再同期してください'
       )
     );
   if (work.length) await env.DB.batch(work);

@@ -255,7 +255,12 @@ export async function runNightlyConsolidation(
   if (!claimed) return result;
   result.ran = true;
   await env.DB.prepare(STALE_EDGES).run();
-  result.removed = (await env.DB.prepare(STALE_DIGESTS).run()).meta.changes;
+  const stale = await env.DB.prepare(`${STALE_DIGESTS} RETURNING source_fingerprint`).all<{ source_fingerprint: string }>();
+  // Only a person dismisses a digest, so the same members, approved again unchanged, may be summed up again.
+  await env.DB.prepare('DELETE FROM brain_digest_dismissed WHERE fingerprint IN (SELECT value FROM json_each(?))')
+    .bind(JSON.stringify(stale.results.map((r) => r.source_fingerprint)))
+    .run();
+  result.removed = stale.results.length;
   await pruneEntities(env.DB);
   const db = orm(env.DB);
   const groups = await db.all<{ scope_key: string }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${OLD_NOTE}

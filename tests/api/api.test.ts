@@ -851,7 +851,7 @@ describe('Tasklog API', () => {
       await req('/api/auth/login', { method: 'POST', cookie: null, body: { email: 'sato@tasklog.example', password: PASSWORD } })
     );
     const kept = (await req(`/api/memories/${mine.id}`, { cookie: again })).data.memory;
-    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'pending']);
+    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'failed']);
     const synced = (await req(`/api/memories/${mine.id}/sync`, { method: 'POST', cookie: again })).data.memory;
     assert.ok(synced.index_key && synced.sync_state === 'synced', JSON.stringify(synced));
     const { health } = (await req('/api/brain')).data;
@@ -921,6 +921,7 @@ describe('Tasklog API', () => {
     await nightly('2026-01-02');
     const [second] = await digests();
     assert.ok(second.id !== first.id, 'the stale digest is gone and the current versions get a new one');
+    assert.deepEqual(await d1('SELECT COUNT(*) AS n FROM brain_digest_dismissed'), [{ n: 0 }], 'deleting a stale digest dismisses nothing');
     assert.equal((await req(`/api/memories/${second.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
     assert.equal((await req(`/api/memories/${members[1]}`, { method: 'DELETE' })).status, 200);
     assert.equal((await req(`/api/memories/${second.id}`)).status, 404);

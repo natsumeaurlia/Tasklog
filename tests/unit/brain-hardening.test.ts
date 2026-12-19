@@ -245,8 +245,13 @@ describe('Suspended and deleted members', () => {
         .map((r) => r.target_id),
       [own.id, botted.id].sort((a, b) => a - b)
     );
-    assert.deepEqual([s.row(own.id).sync_state, s.row(botted.id).sync_state], ['pending', 'pending']);
+    assert.deepEqual([s.row(own.id).sync_state, s.row(botted.id).sync_state], ['failed', 'failed']);
     await drain(s);
+    const listed = await s.ok('sato', 'GET', '/api/memories?status=all&sync_state=failed&limit=20');
+    assert.ok(
+      listed.memories.some((m: { id: number }) => m.id === own.id),
+      'the owner finds it to sync again'
+    );
     assert.ok(
       [...s.vectors.keys()].some((id) => id.includes(`m${own.id}-`)) && [...s.vectors.keys()].some((id) => id.includes(`m${botted.id}-`))
     );
@@ -572,6 +577,7 @@ describe('Nightly digests follow their members', () => {
 
       await runNightlyConsolidation(s.env, new Date(Date.now() + 86_400_000), { force: true });
       assert.equal(s.rows('SELECT 1 FROM shared_memories WHERE id = ?', digest.id).length, 0, `${label}: the stale digest is deleted`);
+      assert.equal(s.rows('SELECT 1 FROM brain_digest_dismissed').length, 0, `${label}: no person dismissed it`);
     }
   });
 
