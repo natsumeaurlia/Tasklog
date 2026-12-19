@@ -1190,17 +1190,33 @@ export const brainEntities = sqliteTable('brain_entities', {
   created_at: text().notNull().default(now),
 });
 
-export const brainEntityAliases = sqliteTable(
-  'brain_entity_aliases',
-  { norm: text().notNull(), entity_id: integer().notNull() },
-  (t) => [primaryKey({ columns: [t.norm, t.entity_id] })]
-);
+export const brainEntityAliases = sqliteTable('brain_entity_aliases', { norm: text().notNull(), entity_id: integer().notNull() }, (t) => [
+  primaryKey({ columns: [t.norm, t.entity_id] }),
+]);
 
 export const brainEntityMentions = sqliteTable(
   'brain_entity_mentions',
-  { entity_id: integer().notNull(), memory_id: integer().notNull(), memory_version: integer().notNull(), weight: real().notNull().default(1) },
+  {
+    entity_id: integer().notNull(),
+    memory_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    weight: real().notNull().default(1),
+  },
   (t) => [primaryKey({ columns: [t.entity_id, t.memory_id] })]
 );
+
+export const brainBudget = sqliteTable('brain_budget', {
+  day: text().primaryKey(),
+  calls: integer().notNull().default(0),
+  tokens: integer().notNull().default(0),
+  search_calls: integer().notNull().default(0),
+  search_tokens: integer().notNull().default(0),
+  estimated_micro_usd: integer().notNull().default(0),
+  search_total: integer().notNull().default(0),
+  search_fallback: integer().notNull().default(0),
+  search_empty: integer().notNull().default(0),
+  search_error: integer().notNull().default(0),
+});
 
 export const brainLegStats = sqliteTable(
   'brain_leg_stats',

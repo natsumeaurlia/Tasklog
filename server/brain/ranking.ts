@@ -105,6 +105,24 @@ export function contentWords(text: string): string[][] {
 
 export const contentUnits = (text: string) => [...new Set(contentWords(text).flat())];
 
+const KIND_NAMES = (
+  [
+    ['decision', '決定事項|決定|判断|決ま|decisions?|decided'],
+    ['rule', 'ルール|規則|rules?'],
+    ['denial', '否定|訂正|denials?'],
+    ['exception', '例外|exceptions?'],
+    ['handoff', '引き?継ぎ|引継|hand-?offs?'],
+    ['observation', '観測|observations?'],
+  ] as const
+).map(([kind, words]) => [kind, new RegExp(`(?<![A-Za-z])(?:${words})(?![A-Za-z])`, 'i')] as const);
+const KIND_WORD = new RegExp(KIND_NAMES.map(([, pattern]) => pattern.source).join('|'), 'gi');
+
+/** The kinds a question names ("11月の決定", "rules of v3.2"). */
+export const kindsNamed = (text: string): MemoryKind[] => KIND_NAMES.filter(([, pattern]) => pattern.test(text)).map(([kind]) => kind);
+
+/** A question without the words that name a kind, which say what sort of record is wanted rather than what it is about. */
+export const withoutKindWords = (text: string) => text.replace(KIND_WORD, ' ');
+
 /** The share of `units` a text contains after normalization. */
 export function coverage(units: readonly string[], text: string): number {
   if (!units.length) return 0;

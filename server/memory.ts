@@ -1118,11 +1118,22 @@ export function queueCopySync(db: D1Database, id: number) {
     .run();
 }
 
-/** Text that may leave D1 (including `source_section` redacted), or null when not approved, held, or taken without consent. */
+/**
+ * Text that may leave D1 (including `source_section` redacted), or null when not approved, held, taken without consent,
+ * or personal or of an AI connection whose member is no longer active.
+ */
 export async function outboundText(db: D1Database, m: SharedMemoryRow, brain?: BrainSettings) {
   if (m.status !== 'approved' || m.privacy_state === 'held') return null;
   const settings = brain ?? (await brainSettings(db));
   if ((m.origin === 'source' || m.origin === 'ai') && !settings.consentAt) return null;
+  if (
+    (m.scope_type === 'personal' || m.scope_type === 'bot') &&
+    !(await db
+      .prepare(`SELECT 1 FROM users WHERE status = 'active' AND id = COALESCE(?, (SELECT user_id FROM mcp_grants WHERE id = ?))`)
+      .bind(m.owner_user_id, m.connector_grant_id)
+      .first())
+  )
+    return null;
   const checked = redactFields(
     { title: m.title, body: m.body, applies_to: m.applies_to, source_section: m.source_section },
     await privacyTerms(db, settings)

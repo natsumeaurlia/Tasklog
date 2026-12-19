@@ -1,9 +1,12 @@
+import { sql } from 'drizzle-orm';
 import { flushKeys, idValue, MemoryError, projectIdOf, type MemoryEnv } from '../memory.ts';
 import { nowSql } from '../http.ts';
+import { orm } from '../orm.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
 import { pendingEdges } from './consolidation.ts';
 import { queueBackfill } from './ingest.ts';
 import { queueStatus, runBrainQueue } from './queue.ts';
+import { VALID_EDGE } from './recall.ts';
 import { brainSettings, budgetToday, externalBlock, forgetPrivacyTerms, RERANK_MODES, type External, type RerankMode } from './settings.ts';
 
 const LEVELS = [0, 1, 2] as const;
@@ -29,11 +32,59 @@ interface ProjectLevels {
   documents: number;
 }
 
+const WEEK = sql`date('now', '-6 days')`;
+const rate = (n: number, of: number) => (of ? Math.round((n / of) * 1000) / 1000 : null);
+
+/**
+ * How retrieval has gone over the last 7 days, from counters alone: searches answered from D1 because an outside
+ * service failed or was held back, with no answer, or failed; memories used per memory shown; approved memories with an
+ * outdated original or a contradiction; and how long the oldest background job has waited. A rate is null with nothing
+ * to divide by.
+ */
+async function health(db: D1Database) {
+  const [[searches], [usage], [memories], [queue]] = await Promise.all([
+    orm(db).all<{ total: number; fallback: number; empty: number; error: number }>(sql`SELECT COALESCE(SUM(search_total), 0) AS total,
+      COALESCE(SUM(search_fallback), 0) AS fallback, COALESCE(SUM(search_empty), 0) AS empty, COALESCE(SUM(search_error), 0) AS error
+      FROM brain_budget WHERE day >= ${WEEK}`),
+    orm(db).all<{ used: number; retrieved: number }>(sql`SELECT COALESCE(SUM(CASE WHEN event = 'used' THEN count END), 0) AS used,
+      COALESCE(SUM(CASE WHEN event = 'retrieved' THEN count END), 0) AS retrieved
+      FROM brain_usage WHERE target_type = 'memory' AND day >= ${WEEK}`),
+    orm(db).all<{ approved: number; stale: number; conflicted: number }>(sql`
+      WITH approved AS (SELECT id FROM shared_memories WHERE status = 'approved'),
+      pairs AS (
+        SELECT memory_id AS a, target_id AS b FROM shared_memory_links WHERE target_type = 'memory' AND relation = 'contradicts'
+        UNION ALL SELECT e.memory_id, e.target_id FROM brain_edges e WHERE e.relation = 'contradicts' AND ${VALID_EDGE}),
+      conflicted AS (SELECT a AS id FROM pairs WHERE b IN (SELECT id FROM approved) UNION SELECT b FROM pairs WHERE a IN (SELECT id FROM approved))
+      SELECT (SELECT COUNT(*) FROM approved) AS approved,
+        (SELECT COUNT(*) FROM conflicted WHERE id IN (SELECT id FROM approved)) AS conflicted,
+        (SELECT COUNT(*) FROM shared_memories sm WHERE sm.status = 'approved' AND (
+          EXISTS (SELECT 1 FROM wikis w WHERE w.id = sm.source_wiki_id AND w.version > sm.source_wiki_version)
+          OR EXISTS (SELECT 1 FROM brain_sources bs
+            LEFT JOIN issues i ON bs.source_type = 'issue' AND i.id = bs.source_id
+            LEFT JOIN issue_comments c ON bs.source_type = 'comment' AND c.id = bs.source_id
+            LEFT JOIN wikis w ON bs.source_type = 'wiki' AND w.id = bs.source_id
+            LEFT JOIN documents d ON bs.source_type = 'document' AND d.id = bs.source_id
+            WHERE bs.memory_id = sm.id
+              AND bs.source_version <> COALESCE(i.updated_at, c.updated_at, CAST(w.version AS TEXT), d.updated_at, bs.source_version)))) AS stale`),
+    orm(db).all<{ lag: number }>(sql`SELECT COALESCE(CAST((julianday('now') - julianday(MIN(created_at))) * 86400 AS INTEGER), 0) AS lag
+      FROM (SELECT created_at FROM brain_queue WHERE state <> 'failed' UNION ALL SELECT created_at FROM brain_external_deletes)`),
+  ]);
+  return {
+    fallback_rate: rate(searches.fallback, searches.total),
+    empty_result_rate: rate(searches.empty, searches.total),
+    retrieval_error_rate: rate(searches.error, searches.total),
+    usefulness_rate: rate(usage.used, usage.retrieved),
+    staleness_rate: rate(memories.stale, memories.approved),
+    conflict_rate: rate(memories.conflicted, memories.approved),
+    write_queue_lag_seconds: Math.max(0, queue.lag),
+  };
+}
+
 /** Everything the settings screen shows: the switches, whether each service is bound and usable, today's budget, and the queue. */
 export async function brainOverview(env: MemoryEnv, user: AuthUser) {
   const db = env.DB;
   const s = await brainSettings(db);
-  const [budget, queue, projects, counts, consent, legs, edges] = await Promise.all([
+  const [budget, queue, projects, counts, consent, legs, edges, retrieval] = await Promise.all([
     budgetToday(db),
     queueStatus(db),
     db
@@ -57,6 +108,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
       )
       .all<{ leg: string; found: number; kept: number }>(),
     pendingEdges(db, user),
+    health(db),
   ]);
   const external = (kind: External) => ({ ready: externalBlock(env, s, kind) === null, block: externalBlock(env, s, kind) });
   return {
@@ -87,6 +139,7 @@ export async function brainOverview(env: MemoryEnv, user: AuthUser) {
     knowledge: counts.results,
     leg_stats: legs.results,
     pending_edges: edges,
+    health: retrieval,
   };
 }
 

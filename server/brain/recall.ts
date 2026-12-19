@@ -14,6 +14,7 @@ import {
   denyLink,
   filterSql,
   MAX_SCOPES,
+  MemoryError,
   memorySettings,
   RECORD,
   revisionVisible,
@@ -26,7 +27,7 @@ import {
 } from '../memory.ts';
 import { orm } from '../orm.ts';
 import { visibleProjectsWhere } from '../projects.ts';
-import type { AuthUser, MemoryKind, MemoryScopeType } from '../types.ts';
+import type { AuthUser, MemoryScopeType } from '../types.ts';
 import { embed, estimateMicroUsd, ProviderUnavailable, queryVectors, recallFromAgentMemory } from './providers.ts';
 import {
   classifyQueryIntent,
@@ -34,15 +35,26 @@ import {
   contentWords,
   coverage,
   floorBoundedTimeDecay,
+  kindsNamed,
+  lookupShaped,
   lookupTokens,
   mmrSelect,
   phraseQuery,
   weightedRrfFuse,
+  withoutKindWords,
   wordCoverage,
   type Arm,
 } from './ranking.ts';
 import { rerank, RERANK } from './rerank.ts';
-import { brainSettings, externalReady, privacyTerms, settleSearchBudget, takeSearchBudget, type SearchTicket } from './settings.ts';
+import {
+  brainSettings,
+  countSearch,
+  externalReady,
+  privacyTerms,
+  settleSearchBudget,
+  takeSearchBudget,
+  type SearchTicket,
+} from './settings.ts';
 import { parseTimeIntent } from './time-intent.ts';
 import { countUsage } from './usage.ts';
 
@@ -129,12 +141,12 @@ interface Window {
 /** When a memory took effect, else when it was approved or written. */
 const TAKEN = sql`COALESCE(sm.effective_from, sm.approved_at, sm.created_at)`;
 
+/** Taken in the period, or valid through part of it. A memory with no end date belongs to the period it started in. */
 function temporalHits(scoped: SQL, w: Window): SQL {
   const inside = w.point
     ? sql`${TAKEN} <= ${w.point} AND (sm.expires_at IS NULL OR sm.expires_at > ${w.point})`
     : sql`((${TAKEN} >= ${w.from ?? ''} AND ${TAKEN} < ${w.to ?? '9999'})
-        OR ((sm.effective_from IS NOT NULL OR sm.expires_at IS NOT NULL)
-          AND COALESCE(sm.effective_from, '') < ${w.to ?? '9999'} AND COALESCE(sm.expires_at, '9999') > ${w.from ?? ''}))`;
+        OR (sm.expires_at IS NOT NULL AND COALESCE(sm.effective_from, '') < ${w.to ?? '9999'} AND sm.expires_at > ${w.from ?? ''}))`;
   return sql`SELECT sm.id FROM shared_memories sm WHERE ${inside} AND ${scoped} ORDER BY ${TAKEN} DESC, sm.id DESC LIMIT ${POOL}`;
 }
 
@@ -234,7 +246,7 @@ interface Neighbor {
 /** Entities so common that sharing one says nothing: mentioned by more than a fifth of approved memories. */
 const COMMON = sql`common AS (SELECT entity_id FROM brain_entity_mentions GROUP BY entity_id
   HAVING COUNT(*) > MAX(3, (SELECT COUNT(*) FROM shared_memories WHERE status = 'approved') / 5))`;
-const VALID_EDGE = sql`e.state = 'accepted' AND e.memory_version = (SELECT version FROM shared_memories WHERE id = e.memory_id)
+export const VALID_EDGE = sql`e.state = 'accepted' AND e.memory_version = (SELECT version FROM shared_memories WHERE id = e.memory_id)
   AND e.target_version = (SELECT version FROM shared_memories WHERE id = e.target_id)`;
 
 /**
@@ -282,18 +294,8 @@ interface Candidate {
   fingerprint: string;
 }
 
-/** Words for a kind, so that "the decisions of November" covers a decision that does not say so. */
-const KIND_WORDS: Record<MemoryKind, string> = {
-  decision: '決定 判断 decision decided',
-  rule: 'ルール 規則 rule',
-  denial: '否定 訂正 denial',
-  exception: '例外 exception',
-  handoff: '引き継ぎ 引継 handoff',
-  observation: '観測 observation',
-};
-
-const textOf = (row: Pick<MemoryRecord, 'title' | 'body' | 'applies_to' | 'source_section' | 'kind'>) =>
-  `${row.title}\n${row.body}\n${row.applies_to}\n${row.source_section}\n${KIND_WORDS[row.kind]}`;
+const textOf = (row: Pick<MemoryRecord, 'title' | 'body' | 'applies_to' | 'source_section'>) =>
+  `${row.title}\n${row.body}\n${row.applies_to}\n${row.source_section}`;
 
 const strongly = (c: Candidate, units: string[], vector: number) =>
   c.legs.includes('lookup') ||
@@ -310,6 +312,23 @@ const strongly = (c: Candidate, units: string[], vector: number) =>
  */
 export async function recallMemories(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   denyLink(user);
+  try {
+    const answer = await recall(env, user, options);
+    await countSearch(env.DB, { empty: !answer.memories.length, fallback: Object.values(answer.degraded).some(Boolean) });
+    return answer;
+  } catch (err) {
+    if (!(err instanceof MemoryError)) await countSearch(env.DB, { error: true });
+    throw err;
+  }
+}
+
+/**
+ * Which legs a question needs. One made only of identifiers that D1 finds, or only of a period (and perhaps a kind),
+ * is answered from D1 without spending the search budget.
+ */
+type Strategy = 'hybrid' | 'identifier' | 'time';
+
+async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   const db = orm(env.DB);
   const settings = await memorySettings(env.DB);
   const threshold = clampThreshold(options.threshold ?? settings.memory_match_threshold);
@@ -321,6 +340,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const fingerprints = new Map<number, string>();
   let confidence: 'strong' | 'weak' | 'none' = 'none';
   let window: Window | null = null;
+  let strategy: Strategy = 'hybrid';
   const result = (memories: MemoryView[]) => {
     const evidence = new Set(memories.map((m) => fingerprints.get(m.id) ?? '').filter(Boolean)).size;
     return {
@@ -331,6 +351,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
       degraded,
       threshold,
       match_confidence: memories.length ? confidence : 'none',
+      strategy,
       time_intent: {
         from: window?.from ?? null,
         to: window?.to ?? null,
@@ -374,6 +395,12 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
     return t ? leg(t) : { refs: [], degraded: true };
   };
 
+  // Words that name a kind choose the kind; the rest is what the question is about.
+  const plain = withoutKindWords(time.cleanedQuery);
+  const units = contentUnits(plain);
+  const words = contentWords(plain);
+  const kinds = kindsNamed(time.cleanedQuery);
+  const identifiers = time.cleanedQuery.split(/\s+/).filter(Boolean);
   const phrase = phraseQuery(query);
   const lookups = [...new Set([...(query.length > 1 ? [query] : []), ...lookupTokens(query)].map((t) => t.toLowerCase()))];
   const lanes: [Leg, SQL | null][] = [
@@ -394,12 +421,25 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
     ['temporal', window && temporalHits(scoped, window)],
   ];
   const used = lanes.filter((lane): lane is [Leg, SQL] => lane[1] !== null);
-  const [lexical, aiSearch, agentMemory, vector] = await Promise.all([
-    env.DB.batch(used.map(([, q]) => statement(env.DB, q))),
-    ask(wanted.aiSearch, (t) => searchKeys(env, t, scopes, sendable, threshold)),
-    ask(wanted.agentMemory, (t) => agentMemoryIds(env, t, scopes, sendable)),
-    ask(wanted.vector, (t) => vectorIds(env, t, scopes, sendable)),
-  ]);
+  const lexicalHits = () => env.DB.batch(used.map(([, q]) => statement(env.DB, q)));
+  const externals = () =>
+    Promise.all([
+      ask(wanted.aiSearch, (t) => searchKeys(env, t, scopes, sendable, threshold)),
+      ask(wanted.agentMemory, (t) => agentMemoryIds(env, t, scopes, sendable)),
+      ask(wanted.vector, (t) => vectorIds(env, t, scopes, sendable)),
+    ]);
+  const skipped = [null, null, null] as const;
+  let lexical: Awaited<ReturnType<typeof lexicalHits>>;
+  let aiSearch: External | null, agentMemory: External | null, vector: External | null;
+  if ((window || time.release) && !words.length) {
+    strategy = 'time';
+    lexical = await lexicalHits();
+    [aiSearch, agentMemory, vector] = skipped;
+  } else if (identifiers.length && identifiers.every(lookupShaped)) {
+    lexical = await lexicalHits();
+    if (lexical[used.findIndex(([leg]) => leg === 'lookup')].results.length) strategy = 'identifier';
+    [aiSearch, agentMemory, vector] = strategy === 'identifier' ? skipped : await externals();
+  } else [lexical, [aiSearch, agentMemory, vector]] = await Promise.all([lexicalHits(), externals()]);
   if (aiSearch) degraded.ai_search = aiSearch.degraded;
   if (agentMemory) degraded.agent_memory = agentMemory.degraded;
   if (vector) degraded.vector = vector.degraded;
@@ -453,8 +493,6 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const pool = [...new Set([...fused.slice(0, POOL).map((f) => f.id), ...[...perSeed.values()].flat()])];
 
   const limit = Math.min(20, Math.max(1, options.limit ?? 5));
-  const units = contentUnits(time.cleanedQuery);
-  const words = contentWords(time.cleanedQuery);
   const intent = classifyQueryIntent(query);
   const byId = new Map(fused.map((f) => [f.id, f]));
   const rows = asOf
@@ -477,7 +515,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
     rows.map(candidate).sort((a, b) => b.score - a.score || a.id - b.id),
     {
       env,
-      brain,
+      brain: strategy === 'hybrid' ? brain : { ...brain, rerankMode: 'off' },
       ticket,
       query: sendable,
       units,
@@ -496,7 +534,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
     (vectorScore.get(c.id) ?? 0) >= VECTOR_KEEP ||
     (units.length
       ? coverage(units, textOf(c.row)) >= 0.5 && wordCoverage(words, textOf(c.row)) >= 0.5
-      : c.legs.some((l) => l === 'exact' || l === 'loose' || l === 'temporal'));
+      : c.legs.some((l) => (window ? l === 'temporal' : l === 'exact' || l === 'loose')) && (!kinds.length || kinds.includes(c.row.kind)));
   const direct = new Set(reranked.ranked.filter(relevant).map((c) => c.id));
   const hop = (h: Neighbor) => h.seed === 0 || direct.has(h.seed);
   const kept = reranked.ranked.filter((c) => direct.has(c.id) || hops.some((h) => h.id === c.id && hop(h)));
@@ -541,6 +579,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const stats = new Map<string, { found: number; kept: number }>();
   for (const arm of arms) stats.set(arm.name, { found: arm.ids.length, kept: 0 });
   for (const legs of legsOf.values()) for (const leg of legs) if (stats.has(leg)) stats.get(leg)!.kept++;
+  if (strategy !== 'hybrid') stats.set(`route_${strategy}`, { found: 1, kept: Number(chosen.length > 0) });
   await Promise.all([
     countUsage(env.DB, [
       { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },

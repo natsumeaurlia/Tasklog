@@ -93,3 +93,28 @@ CREATE TABLE IF NOT EXISTS brain_consolidation_state (
   topic_cursor TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+--> statement-breakpoint
+-- Searches per UTC day: all of them, those answered from D1 because an outside service failed or was held back, those
+-- with no answer, and those that failed. Counts only.
+ALTER TABLE brain_budget ADD COLUMN search_total INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE brain_budget ADD COLUMN search_fallback INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE brain_budget ADD COLUMN search_empty INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+ALTER TABLE brain_budget ADD COLUMN search_error INTEGER NOT NULL DEFAULT 0;
+--> statement-breakpoint
+-- A suspended member's personal memories and the memories of their AI connections leave every outside copy at once:
+-- the R2 file is queued for deletion, and clearing the vector and Agent Memory ids queues those through
+-- brain_copies_replaced. Reading already stops with the account; the rows stay for a later decision.
+CREATE TRIGGER IF NOT EXISTS brain_user_suspended AFTER UPDATE OF status ON users
+WHEN OLD.status = 'active' AND NEW.status <> 'active'
+BEGIN
+  INSERT OR IGNORE INTO pending_storage_deletes (r2_key)
+    SELECT index_key FROM shared_memories WHERE index_key IS NOT NULL
+      AND ((scope_type = 'personal' AND owner_user_id = NEW.id)
+        OR (scope_type = 'bot' AND connector_grant_id IN (SELECT id FROM mcp_grants WHERE user_id = NEW.id)));
+  UPDATE shared_memories SET vector_id = NULL, external_memory_id = NULL, index_key = NULL, sync_state = 'local_only'
+    WHERE (scope_type = 'personal' AND owner_user_id = NEW.id)
+      OR (scope_type = 'bot' AND connector_grant_id IN (SELECT id FROM mcp_grants WHERE user_id = NEW.id));
+END;

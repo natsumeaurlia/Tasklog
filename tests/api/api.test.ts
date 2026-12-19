@@ -830,6 +830,30 @@ describe('Tasklog API', () => {
     await req('/api/brain/process', { method: 'POST', body: {} });
     assert.ok(!(await nodes('/api/brain/graph', sato)).includes(wikiNode));
     assert.deepEqual((await req('/api/brain/skills?project=BRN', { cookie: sato })).data.skills, []);
+
+    // Suspending a member through SCIM clears the outside copies of their personal memories in the same D1 write.
+    const mine = (
+      await req('/api/memories', { method: 'POST', cookie: sato, body: { status: 'approved', title: '自分用', body: '自分の手順' } })
+    ).data.memory;
+    assert.ok(mine.index_key, JSON.stringify(mine));
+    const { token } = (await req('/api/org/scim-token', { method: 'POST' })).data;
+    const off = await req(`/api/scim/v2/Users/${login.data.user.id}`, {
+      method: 'PATCH',
+      cookie: null,
+      headers: { Authorization: `Bearer ${token}` },
+      body: { Operations: [{ op: 'replace', value: { active: false } }] },
+    });
+    assert.equal(off.status, 200, JSON.stringify(off.data));
+    assert.equal((await req('/api/memories/recall?q=手順', { cookie: sato })).status, 401);
+    assert.equal((await req(`/api/org/users/${login.data.user.id}`, { method: 'PATCH', body: { status: 'active' } })).status, 200);
+    await req('/api/org', { method: 'PATCH', body: { scim_enabled: false } });
+    const again = sessionCookie(
+      await req('/api/auth/login', { method: 'POST', cookie: null, body: { email: 'sato@tasklog.example', password: PASSWORD } })
+    );
+    const kept = (await req(`/api/memories/${mine.id}`, { cookie: again })).data.memory;
+    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'local_only']);
+    const { health } = (await req('/api/brain')).data;
+    assert.ok(health.write_queue_lag_seconds >= 0 && 'conflict_rate' in health && 'usefulness_rate' in health, JSON.stringify(health));
   });
 
   describe('API reference, MCP server and CLI', () => {

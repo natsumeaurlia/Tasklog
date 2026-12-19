@@ -207,6 +207,19 @@ export async function settleSearchBudget(db: D1Database, ticket: SearchTicket) {
     .run();
 }
 
+/** One search in today's counters, never its question or its user. A lost count never fails the search. */
+export async function countSearch(db: D1Database, outcome: { empty?: boolean; fallback?: boolean; error?: boolean }) {
+  await db
+    .prepare(
+      `INSERT INTO brain_budget (day, search_total, search_fallback, search_empty, search_error) VALUES (?, 1, ?, ?, ?)
+       ON CONFLICT(day) DO UPDATE SET search_total = search_total + 1, search_fallback = search_fallback + excluded.search_fallback,
+         search_empty = search_empty + excluded.search_empty, search_error = search_error + excluded.search_error`
+    )
+    .bind(today(), Number(!!outcome.fallback), Number(!!outcome.empty), Number(!!outcome.error))
+    .run()
+    .catch((err: unknown) => console.error('Tasklog Brain search count failed:', err));
+}
+
 export async function budgetToday(db: D1Database) {
   return (
     (await db

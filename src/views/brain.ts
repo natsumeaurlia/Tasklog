@@ -982,6 +982,16 @@ const LEG_LABELS: Partial<Record<string, string>> = {
   agent_memory: 'Agent Memory',
   ai_search: 'AI Search',
   graph: '関係',
+  route_identifier: '識別子だけで回答',
+  route_time: '時期だけで回答',
+};
+const HEALTH_LABELS = {
+  fallback_rate: 'D1 だけで回答',
+  empty_result_rate: '該当なし',
+  retrieval_error_rate: '失敗',
+  usefulness_rate: '作業での利用',
+  staleness_rate: '出典が古い',
+  conflict_rate: '矛盾あり',
 };
 
 const settingsView: View = async (panel, ctx) => {
@@ -1007,6 +1017,13 @@ const settingsView: View = async (panel, ctx) => {
   const queue = (o.queue.queue as ApiData[]).map((q) => `${q.task}/${q.state}: ${q.n}`).join(' ・ ') || '待ちなし';
   const legs =
     (o.leg_stats as ApiData[]).map((l) => `${LEG_LABELS[l.leg] ?? l.leg} ${l.found} / ${l.kept}`).join(' ・ ') || 'まだありません';
+  const health = [
+    ...Object.entries(HEALTH_LABELS).map(([key, label]) => {
+      const value = o.health[key] as number | null;
+      return `${label} ${value === null ? '-' : `${Math.round(value * 1000) / 10}%`}`;
+    }),
+    `最も古い待ち ${o.health.write_queue_lag_seconds} 秒`,
+  ].join(' ・ ');
   const projectId = projects.find((p: ApiData) => p.project_key === ctx.projectKey)?.project_id;
   const edges = (o.pending_edges as ApiData[]).filter((e) => !ctx.projectKey || e.project_id === projectId);
   const deletes =
@@ -1083,6 +1100,7 @@ const settingsView: View = async (panel, ctx) => {
     <section class="card card-body">
       <h2 class="brain-sub">処理状況</h2>
       <p class="text-sm">検索の系統（直近 7 日、見つけた件数 / 回答に残った件数）: ${esc(legs)}</p>
+      <p class="text-sm">検索の状態（直近 7 日）: ${esc(health)}</p>
       <p class="text-sm">取り込みの列: ${esc(queue)}</p>
       <p class="text-sm">外部の複製の削除: ${esc(deletes)}</p>
       <div class="memory-actions"><button type="button" class="btn btn-xs" data-process>今すぐ処理</button><button type="button" class="btn btn-xs" data-retry>失敗をやり直して処理</button></div>
