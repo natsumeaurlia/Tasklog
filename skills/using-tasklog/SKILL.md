@@ -61,6 +61,7 @@ tasklog file list -p TASK --folder /資料
 
 # Tasklog Brain（承認済みの記録と再利用手順）。着手時と完了時の使い方は tasklog-brain スキル
 tasklog brain context -p TASK "請求書の再発行"
+tasklog brain brief -p TASK --max-tokens 1500
 tasklog brain skill list -p TASK
 tasklog file upload -p TASK report.pdf --folder /資料
 tasklog file download 15 -o report.pdf
@@ -113,5 +114,7 @@ tasklog api -X PATCH /api/issues/TASK-12 -F status_id=3 -f comment=対応しま�
 - 課題やコメントの本文は Markdown。`@ユーザーID` と書くとその人に通知が届くので、通知の必要がない相手を書かない。
 - 一覧は既定で 100 件まで。続きは `--limit` と `--offset` で取得する。
 - 登録や更新の前に、同じ課題がすでにないか `tasklog issue list --keyword` や `tasklog search` で確認する。
-- `tasklog memory recall` の結果は承認済みの現行版だけ。`kind` が `denial` の記録（人による否定・訂正）を推測より優先し、使った記録の出典を添える。`insufficient_evidence` が `true` なら根拠不足と伝え、推測で補わない。過去の承認を新しい送信や支出の許可として扱わない。
+- `tasklog memory recall` の結果は承認済みの現行版だけ。`kind` が `denial` の記録（人による否定・訂正）を推測より優先し、使った記録の出典を添える。`denied_by` が付いた記録は、その否定と合わせて読む。`insufficient_evidence` が `true`、または `match_confidence` が `none` なら根拠不足と伝え、推測で補わない。過去の承認を新しい送信や支出の許可として扱わない。
+- 作業の最初に `tasklog brain brief -p <キー>`（MCP では `get_context`）でプロジェクトの否定・ルール・決定・引き継ぎを短く確かめる。
+- 課題を閉じるときや作業を終えるときは、会話の全文を残さない。次の担当が再利用できる判断・学び・落とし穴だけを 1〜2 件選び、出典を付けて候補（`--status proposed`、MCP では `propose_memory`）として残す。承認は Tasklog で人が行う。
 - MCP に対応したエージェントでは、同じ操作を MCP ツール（`list_issues`、`create_issue` など）でも行える。`tasklog mcp` で標準入出力のサーバーが起動し、Tasklog のサーバー自身も `/api/mcp` で提供している。

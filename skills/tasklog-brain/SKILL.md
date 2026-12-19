@@ -47,7 +47,7 @@ Tasklog Brain は、チームが承認した記録（共有メモリ）と再利
    tasklog brain skill report <SkillのID> --outcome failure --note "手順2の宛先が古かった"
    ```
 
-3. 次の担当が知っておくべき決定や例外は、出典を付けて候補として残す。承認は Tasklog で人が行います。
+3. 次の担当が再利用できる判断・学び・落とし穴だけを 1〜2 件選び、出典を付けて候補として残す。会話の全文や作業ログは残しません。承認は Tasklog で人が行います。
 
    ```bash
    tasklog memory create -p TASK --scope-type project --status proposed --kind decision \

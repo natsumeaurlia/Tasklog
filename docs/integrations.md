@@ -73,17 +73,26 @@ ChatGPT や Claude などの AI 連携（`/api/connector/mcp`）では、同意�
 
 Tasklog Brain の Skill は、承認済みの共有メモリから作る再利用手順です。候補は検証（節の構成、根拠の引用、個人情報、指示のような文）に通り、人が承認してから使えるようになります。自分で書いた版は別の担当者か管理者が承認します。根拠のメモリが失効・置換・非公開になると、その版は本文を返さなくなります。
 
-| MCP ツール            | CLI                                                 | 内容                                                        |
-| --------------------- | --------------------------------------------------- | ----------------------------------------------------------- |
-| `list_skills`         | `tasklog brain skill list`                          | 使える Skill の一覧                                         |
-| `get_skill`           | `tasklog brain skill get <ID>`                      | 現行版を SKILL.md の形で取得（利用回数に数える）            |
-| `report_skill_usage`  | `tasklog brain skill report <ID> --outcome success` | 使った結果（success / failure / partial）と短いメモ         |
-| `report_memory_usage` | `tasklog memory used <ID>`                          | 作業に使ったメモリの報告                                    |
-| なし                  | `tasklog brain context -p TASK <探す内容>`          | 着手時に、関係するメモリと使える Skill を参考資料として表示 |
+| MCP ツール            | CLI                                                 | 内容                                                         |
+| --------------------- | --------------------------------------------------- | ------------------------------------------------------------ |
+| `list_skills`         | `tasklog brain skill list`                          | 使える Skill の一覧                                          |
+| `get_skill`           | `tasklog brain skill get <ID>`                      | 現行版を SKILL.md の形で取得（利用回数に数える）             |
+| `report_skill_usage`  | `tasklog brain skill report <ID> --outcome success` | 使った結果（success / failure / partial）と短いメモ          |
+| `report_memory_usage` | `tasklog memory used <ID>`                          | 作業に使ったメモリの報告                                     |
+| なし                  | `tasklog brain context -p TASK <探す内容>`          | 着手時に、関係するメモリと使える Skill を参考資料として表示  |
+| `get_context`         | `tasklog brain brief -p TASK`                       | プロジェクトの否定・ルール・決定・引き継ぎを短くまとめて取得 |
 
 候補づくり・承認・版の切り戻し・停止は Tasklog の画面か CLI（`tasklog brain reflect` / `tasklog brain skill update`）で行います。AI 連携から Skill を登録・承認することはできません。
 
 AI 連携（`/api/connector/mcp`）では、同意画面で「Skills の取得と結果の報告」（`skills:read`）を選んだ接続だけが Skill を扱えます。既存の接続に権限は加わりません。返すのは選択したプロジェクトの Skill だけで、社内限定とスペース共通の Skill は含みません。
+
+`get_context` は `memory:read` のある接続で使え、D1 だけで作るので AI を呼びません。`max_tokens`（200〜8000、既定 1500）を超えない範囲で、否定・訂正とルールを先に並べます。Skills は `skills:read` のある接続にだけ含めます。
+
+`recall_memories` の各結果には、見つけた系統（`match_legs`）、否定している記録（`denied_by`）、矛盾する記録（`conflicts`）、根拠の強さ（`evidence_strength`）が付きます。順位づけの仕組みと設定は[デプロイガイド](deployment.md#検索の順位づけ)にまとめています。
+
+#### 設計の出典
+
+検索の順位融合・時間減衰・質問の性質の判定・並べ直し・時期の読み取り・1 ホップの近傍・夜間のまとめの条件は、[rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare)（Copyright (c) 2026 Rahil Pirani, MIT License）の式と設計を参考にしています。
 
 #### 手元の AI から使う
 
