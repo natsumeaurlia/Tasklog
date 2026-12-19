@@ -6,6 +6,7 @@ import { VERSION } from '../../spec/version.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
 import { requireConnection } from './config.ts';
 import type { Io } from './io.ts';
+import { privacyTransport } from '../../spec/redact.ts';
 
 const HELP = [
   'AI エージェント向けの MCP（Model Context Protocol）サーバーを、標準入出力で起動します。',
@@ -48,7 +49,7 @@ export async function mcp(argv: readonly string[], io: Io): Promise<number> {
     throw new UsageError(`不明なツールセットです: ${unknown.join(', ')}。指定できる値: ${GROUPS.map((group) => group.id).join(', ')}`);
   }
   const answer = createMcpServer({
-    transport: io.connect(requireConnection(io.env)),
+    transport: privacyTransport(io.connect(requireConnection(io.env))),
     version: VERSION,
     toolsets,
     readOnly: flagOn(parsed, 'read-only') || ['1', 'true'].includes(io.env.TASKLOG_READ_ONLY ?? ''),

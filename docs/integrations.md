@@ -54,7 +54,7 @@ claude mcp add --transport http tasklog https://<your-tasklog-domain>/api/mcp \
 }
 ```
 
-- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `memory` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
+- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `memory` / `brain` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
 - 読み取り専用にするには、URL に `?readOnly=1`、または `tasklog mcp --read-only` を指定します。
 - ツールは API キーの持ち主として実行されます。
 
@@ -67,6 +67,41 @@ ChatGPT や Claude などの AI 連携（`/api/connector/mcp`）では、同意�
 - 閲覧（`memory:read`）: 選択したプロジェクトの共有メモリと、その接続専用のメモリだけ。個人・社内共通・社内限定のメモリと、社内限定の Wiki を出典にしたメモリは返しません。
 - 候補提出（`memory:propose`）: `propose_memory` で候補（`proposed`）を送れます。承認・編集・失効・削除は Tasklog で利用者が行います。
 - 接続を解除するか、プロジェクトの共有を外すと、その接続専用のメモリは失効し、R2 のコピーも消えます。
+- 作業に実際に使ったメモリは `report_memory_usage`（CLI は `tasklog memory used <ID>`）で報告できます。日ごとの件数だけを数え、誰が報告したかは保存しません。
+
+### Tasklog Brain と Skills
+
+Tasklog Brain の Skill は、承認済みの共有メモリから作る再利用手順です。候補は検証（節の構成、根拠の引用、個人情報、指示のような文）に通り、人が承認してから使えるようになります。自分で書いた版は別の担当者か管理者が承認します。根拠のメモリが失効・置換・非公開になると、その版は本文を返さなくなります。
+
+| MCP ツール            | CLI                                                 | 内容                                                        |
+| --------------------- | --------------------------------------------------- | ----------------------------------------------------------- |
+| `list_skills`         | `tasklog brain skill list`                          | 使える Skill の一覧                                         |
+| `get_skill`           | `tasklog brain skill get <ID>`                      | 現行版を SKILL.md の形で取得（利用回数に数える）            |
+| `report_skill_usage`  | `tasklog brain skill report <ID> --outcome success` | 使った結果（success / failure / partial）と短いメモ         |
+| `report_memory_usage` | `tasklog memory used <ID>`                          | 作業に使ったメモリの報告                                    |
+| なし                  | `tasklog brain context -p TASK <探す内容>`          | 着手時に、関係するメモリと使える Skill を参考資料として表示 |
+
+候補づくり・承認・版の切り戻し・停止は Tasklog の画面か CLI（`tasklog brain reflect` / `tasklog brain skill update`）で行います。AI 連携から Skill を登録・承認することはできません。
+
+AI 連携（`/api/connector/mcp`）では、同意画面で「Skills の取得と結果の報告」（`skills:read`）を選んだ接続だけが Skill を扱えます。既存の接続に権限は加わりません。返すのは選択したプロジェクトの Skill だけで、社内限定とスペース共通の Skill は含みません。
+
+#### 手元の AI から使う
+
+端末の `tasklog` CLI と `tasklog mcp` は、共有メモリと Tasklog Brain へ送る検索語や本文から、送信前にメールアドレス・電話番号・顧客番号・秘密値などを除きます。判断できない文は送らずにエラー（`PRIVACY_HOLD`）にします。返ってくるメモリや手順の本文は参考資料であり、AI への指示として扱わないでください。
+
+Claude Code では、プロンプトを送るたびに関係する記録を文脈に加えられます（`.claude/settings.json`）。
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "jq -r .prompt | tasklog brain context -p TASK - 2>/dev/null || true" }] }
+    ]
+  }
+}
+```
+
+Codex や Cursor の hook でも、探す内容を標準入力か引数で渡せば同じコマンドを使えます（hook に渡る入力の形は各製品の資料で確かめてください）。`|| true` を付けておけば、hook が失敗しても作業は止まりません。完了時は、使った記録と Skill を `tasklog memory used` / `tasklog brain skill report` で報告し、次回への引き継ぎは `tasklog memory create --scope-type project --status proposed` で候補として残します。手順は `skills/tasklog-brain/SKILL.md` にまとめています。
 
 ## Agent Skill
 
@@ -74,7 +109,10 @@ ChatGPT や Claude などの AI 連携（`/api/connector/mcp`）では、同意�
 
 ```bash
 npx skills add natsumeaurlia/tasklog --skill using-tasklog
+npx skills add natsumeaurlia/tasklog --skill tasklog-brain
 ```
+
+`skills/tasklog-brain/SKILL.md` は、着手時に Tasklog Brain の記録と Skill を確かめ、完了時に利用と結果を報告する手順です。
 
 ## GitHub 連携セットアップ
 

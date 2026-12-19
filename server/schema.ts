@@ -14,6 +14,8 @@ import type {
   MemoryLinkTarget,
   MemoryScopeType,
   MemoryStatus,
+  MemoryOrigin,
+  MemoryPrivacy,
   MemorySyncState,
   NotificationMode,
   RecentlyViewedRow,
@@ -170,6 +172,18 @@ export const orgSettings = sqliteTable('org_settings', {
   memory_ai_search_enabled: integer().notNull().default(1),
   memory_r2_sync_enabled: integer().notNull().default(1),
   memory_match_threshold: real().notNull().default(0.4),
+  brain_enabled: integer().notNull().default(0),
+  brain_ai_enabled: integer().notNull().default(0),
+  brain_vector_enabled: integer().notNull().default(0),
+  brain_agent_memory_enabled: integer().notNull().default(0),
+  brain_consent_by: integer(),
+  brain_consent_at: text(),
+  brain_daily_calls: integer().notNull().default(200),
+  brain_daily_tokens: integer().notNull().default(200000),
+  brain_paused: integer().notNull().default(0),
+  brain_paused_until: text(),
+  brain_pause_reason: text().notNull().default(''),
+  brain_private_terms: text().notNull().default(''),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {
@@ -1111,6 +1125,11 @@ export const sharedMemories = sqliteTable('shared_memories', {
   updated_by: integer(),
   created_at: text().notNull().default(now),
   updated_at: text().notNull().default(now),
+  origin: text().$type<MemoryOrigin>().notNull().default('manual'),
+  content_hash: text().notNull().default(''),
+  privacy_state: text().$type<MemoryPrivacy>().notNull().default('unchecked'),
+  vector_id: text(),
+  promoted_from: integer(),
 });
 
 export const sharedMemoryRevisions = sqliteTable('shared_memory_revisions', {

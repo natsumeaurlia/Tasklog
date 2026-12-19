@@ -50,6 +50,7 @@ function grantCard(grant: Grant) {
     permissions.push(
       memory.length === 2 ? '共有メモリの閲覧・候補提出' : memory[0] === 'memory:read' ? '共有メモリの閲覧' : '共有メモリの候補提出'
     );
+  if (grant.scope.includes('skills:read')) permissions.push('Skills の取得と結果の報告');
   const projects = grant.projects
     .map((project) => {
       const events = grant.watches.filter((s) => s.project_id === project.id).map((s) => eventLabels.get(s.name) ?? s.name);
@@ -118,7 +119,8 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
         ${scope.includes('items:delete') && (scope.includes('tasks:write') || scope.includes('content:write')) ? option('delete', '削除を許可', '編集できる対象を1件ずつ削除できます。課題や Wiki を消すと、そのコメントや添付も消えます。') : ''}
         ${scope.includes('events:subscribe') ? option('events', '通知の購読を許可', '接続後、Dots などに対象と通知条件を一度伝えると、以降は自動で届きます。') : ''}
         ${scope.includes('memory:read') ? option('memoryRead', '共有メモリの閲覧', '選択したプロジェクトで承認済みの引き継ぎを、出典と版つきで読めます。個人・社内共通・社内限定のメモリは含みません。') : ''}
-        ${scope.includes('memory:propose') ? option('memoryPropose', '共有メモリの候補提出', '次回への引き継ぎを候補として送れます。承認と失効は Tasklog で行います。') : ''}`
+        ${scope.includes('memory:propose') ? option('memoryPropose', '共有メモリの候補提出', '次回への引き継ぎを候補として送れます。承認と失効は Tasklog で行います。') : ''}
+        ${scope.includes('skills:read') ? option('skillsRead', 'Skills の取得と結果の報告', '選択したプロジェクトで承認済みの再利用手順を取得し、使った結果を報告できます。社内限定・スペース共通の Skill は含みません。') : ''}`
         }
         <div class="connector-actions flex justify-end gap-2 mt-3"><button class="btn" type="button" id="deny">${grant ? 'キャンセル' : '拒否'}</button>
         <button class="btn btn-primary" type="submit" disabled>${grant ? '変更を保存' : '選択したプロジェクトを許可'}</button></div>
@@ -183,6 +185,7 @@ export async function renderConnector(root: HTMLElement, current: () => boolean)
               events: selection.has('events'),
               memoryRead: selection.has('memoryRead'),
               memoryPropose: selection.has('memoryPropose'),
+              skillsRead: selection.has('skillsRead'),
             },
           });
           if (current()) location.replace(result.redirect);

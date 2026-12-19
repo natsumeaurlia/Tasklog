@@ -744,6 +744,81 @@ describe('Tasklog API', () => {
     }
   });
 
+  it('takes Wiki and document changes into Tasklog Brain on D1 and shows them only to project members', async () => {
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Brain 検証', project_key: 'BRN' } })).status, 201);
+    assert.equal((await req('/api/brain', { method: 'PATCH', body: { enabled: true } })).status, 200);
+    assert.equal((await req('/api/brain/projects', { method: 'PATCH', body: { project: 'BRN', wikis: 2, documents: 2 } })).status, 200);
+    const wiki = await req('/api/projects/BRN/wikis', {
+      method: 'POST',
+      body: { name: '締めの手順', content: '## 月末\n月末の締めは第3営業日に行い、遅れる場合は前日までに経理へ連絡する。' },
+    });
+    const doc = await req('/api/projects/BRN/documents', {
+      method: 'POST',
+      body: { title: 'リリース手順', content: '## 当日\nリリースは平日の午前に行い、金曜の午後は避ける。' },
+    });
+    const [wikiNode, docNode] = [`w${wiki.data.wiki.id}`, `d${doc.data.document.id}`];
+    // Edits wait two minutes for the next one; taking existing originals makes them due now.
+    const take = async () => {
+      assert.equal(
+        (await req('/api/brain/backfill', { method: 'POST', body: { project: 'BRN', types: ['wiki', 'document'] } })).status,
+        200
+      );
+      assert.equal((await req('/api/brain/process', { method: 'POST', body: {} })).data.failed, 0);
+    };
+    const recall = async (q: string, cookie?: string) => {
+      const r = await req(`/api/memories/recall?project=BRN&q=${encodeURIComponent(q)}`, { cookie });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      return r.data.memories as { body: string; version: number }[];
+    };
+    const nodes = async (path: string, cookie?: string) => {
+      const r = await req(path, { cookie });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      return (r.data.nodes as { id: string; project_key: string | null }[]).filter((n) => n.project_key === 'BRN').map((n) => n.id);
+    };
+    await take();
+
+    const found = await recall('月末の締めはいつ？');
+    assert.ok(found[0].body.includes('第3営業日'), JSON.stringify(found));
+    assert.ok((await nodes('/api/brain/graph')).includes(wikiNode));
+    assert.ok((await nodes('/api/brain/graph?project=BRN&candidates=1')).includes(docNode));
+    assert.equal((await req('/api/brain/stats?project=BRN')).status, 200);
+    const reflected = await req('/api/brain/reflect', { method: 'POST', body: { project: 'BRN' } });
+    assert.equal(reflected.status, 201, JSON.stringify(reflected.data));
+    const skill = reflected.data.skill.id;
+    assert.equal((await req(`/api/brain/skills/${skill}`, { method: 'PATCH', body: { action: 'approve', version: 1 } })).status, 200);
+
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    assert.deepEqual(await nodes('/api/brain/graph', sato), []);
+    assert.deepEqual((await req('/api/brain/skills?project=BRN', { cookie: sato })).data.skills, []);
+    assert.deepEqual(await recall('月末の締めはいつ？', sato), []);
+    await req('/api/projects/BRN/members', { method: 'POST', body: { user_id: login.data.user.id, role: 'member' } });
+    assert.ok((await nodes('/api/brain/graph', sato)).includes(wikiNode));
+    const skills = await req('/api/brain/skills?project=BRN', { cookie: sato });
+    assert.deepEqual(
+      skills.data.skills.map((k: { id: number }) => k.id),
+      [skill]
+    );
+
+    await req(`/api/projects/BRN/wikis/${wiki.data.wiki.id}`, {
+      method: 'PATCH',
+      body: { content: '## 月末\n月末の締めは第5営業日に行う。' },
+    });
+    await take();
+    const revised = await recall('月末の締めはいつ？', sato);
+    assert.ok(revised[0].body.includes('第5営業日') && revised[0].version === 2, JSON.stringify(revised));
+
+    assert.equal((await req(`/api/projects/BRN/wikis/${wiki.data.wiki.id}`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(await recall('月末の締めはいつ？', sato), []);
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    assert.ok(!(await nodes('/api/brain/graph', sato)).includes(wikiNode));
+    assert.deepEqual((await req('/api/brain/skills?project=BRN', { cookie: sato })).data.skills, []);
+  });
+
   describe('API reference, MCP server and CLI', () => {
     let apiKey = '';
     let memberKey = '';

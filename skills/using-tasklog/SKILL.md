@@ -58,6 +58,10 @@ tasklog document view -p TASK 3
 
 # 共有ファイル
 tasklog file list -p TASK --folder /資料
+
+# Tasklog Brain（承認済みの記録と再利用手順）。着手時と完了時の使い方は tasklog-brain スキル
+tasklog brain context -p TASK "請求書の再発行"
+tasklog brain skill list -p TASK
 tasklog file upload -p TASK report.pdf --folder /資料
 tasklog file download 15 -o report.pdf
 

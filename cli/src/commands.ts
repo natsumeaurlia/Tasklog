@@ -8,6 +8,7 @@ import { requireConnection, resolveSettings } from './config.ts';
 import { commandHelp, flagName, positionalArguments, takesProject } from './help.ts';
 import type { Io } from './io.ts';
 import { describe, renderTable } from './output.ts';
+import { privacyTransport } from '../../spec/redact.ts';
 
 /** Flags every command takes. No argument of the catalogue may use one of these names. */
 export const COMMON_FLAGS: readonly FlagSpec[] = [
@@ -114,7 +115,7 @@ export async function runCommand(op: Operation, argv: readonly string[], io: Io)
       args[name] = (await io.readInput()).replace(/\r?\n$/, '');
   }
 
-  const transport = io.connect(requireConnection(io.env));
+  const transport = privacyTransport(io.connect(requireConnection(io.env)));
   if (op.destructive && !flagOn(parsed, 'yes')) {
     if (!io.interactive) throw new UsageError(`「${op.summary}」は元に戻せません。実行するには --yes を付けてください`);
     const target = positionalArguments(op)

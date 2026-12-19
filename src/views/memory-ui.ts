@@ -1,5 +1,5 @@
 import '../css/memories.css';
-import { api, esc, formatDateShort, openModal, state, toast, type ApiData } from '../api.ts';
+import { api, esc, formatDateShort, openModal, state, toast, type ApiData, type ApiError } from '../api.ts';
 
 export const KIND_LABELS: Record<string, string> = {
   handoff: '引き継ぎ',
@@ -18,6 +18,8 @@ const SCOPE_LABELS: Record<string, string> = {
   bot: 'AI 連携の接続専用',
 };
 
+const ORIGINS: Record<string, string> = { source: '出典から自動取り込み', ai: 'AI が抽出した候補' };
+
 const scopeLabel = (m: ApiData) => SCOPE_LABELS[m.is_internal ? 'internal' : m.scope_type];
 
 function wikiSource(m: ApiData) {
@@ -35,6 +37,18 @@ function sourceHtml(m: ApiData) {
     m.source_section && `節「${esc(m.source_section)}」`,
     m.source_document_title && `ドキュメント「${esc(m.source_document_title)}」`,
   ].filter(Boolean);
+  const shown: Record<string, unknown> = { issue: m.source_issue_id, wiki: m.source_wiki_id, document: m.source_document_id };
+  for (const s of (m.sources ?? []) as ApiData[]) {
+    if (shown[s.source_type] === s.source_id) continue;
+    const label = esc(s.label ?? '');
+    const key = esc(String(s.label).split(' ')[0]);
+    const stale = s.stale ? '（更新あり）' : '';
+    parts.push(
+      (s.source_type === 'issue' || s.source_type === 'comment') && s.label
+        ? `<a href="/view/${key}" data-nav="/view/${key}">${label}${s.source_type === 'comment' ? ' のコメント' : ''}</a>${stale}`
+        : `${s.source_type === 'wiki' ? 'Wiki' : 'ドキュメント'}「${label}」${stale}`
+    );
+  }
   const stale = m.wiki_stale ? `<span class="memory-flag">Wiki は v${esc(m.source_wiki_current_version)} に改訂済み</span>` : '';
   return parts.length ? `出典: ${parts.join(' / ')} ${stale}` : '<span class="memory-flag">出典なし</span>';
 }
@@ -51,6 +65,10 @@ export function memoryCard(m: ApiData, manage = false) {
           `<button type="button" class="btn btn-xs" data-memory-action="approve" data-memory="${m.id}">承認</button>`,
         m.status === 'approved' &&
           `<button type="button" class="btn btn-xs" data-memory-action="revoke" data-memory="${m.id}">失効</button>`,
+        m.status === 'approved' &&
+          m.scope_type === 'project' &&
+          !m.is_internal &&
+          `<button type="button" class="btn btn-xs" data-memory-action="promote" data-memory="${m.id}">スペース全体の候補にする</button>`,
         `<button type="button" class="btn btn-xs" data-memory-action="delete" data-memory="${m.id}">削除</button>`,
       ]
     : [];
@@ -58,8 +76,10 @@ export function memoryCard(m: ApiData, manage = false) {
     <header>
       <span class="memory-kind">${esc(KIND_LABELS[m.kind])}</span>
       <strong>${esc(m.title)}</strong>
-      <span class="memory-meta">${esc(m.historical ? `過去の版 v${m.version}（現在 v${m.current_version}）` : `${STATUS_LABELS[m.status]} ・ v${m.version}`)}${m.authority === 'candidate' ? ' ・ AI 由来' : ''}</span>
+      <span class="memory-meta">${esc(m.historical ? `過去の版 v${m.version}（現在 v${m.current_version}）` : `${STATUS_LABELS[m.status]} ・ v${m.version}`)}${m.authority === 'candidate' ? ' ・ AI 由来' : ''}${ORIGINS[m.origin] ? ` ・ ${ORIGINS[m.origin]}` : ''}</span>
     </header>
+    ${m.privacy_state === 'held' ? '<p class="memory-flag">個人情報や秘密値の可能性があります。内容を確かめてから承認してください。外部へは送られません。</p>' : ''}
+    ${m.privacy_state === 'redacted' ? '<small>個人情報や秘密値を伏せて共有しています。</small>' : ''}
     <p class="memory-body">${esc(m.body)}</p>
     <small>${[m.applies_to && `適用: ${esc(m.applies_to)}`, period && esc(period), `共有先: ${esc(scopeLabel(m))}`].filter(Boolean).join(' ・ ')}</small>
     <small>${sourceHtml(m)}</small>
@@ -75,9 +95,25 @@ export function bindMemoryActions(host: HTMLElement, reload: () => Promise<void>
     const { memoryAction: action, memory } = button.dataset;
     if (action === 'delete' && !confirm('このメモリと版の履歴を削除しますか？')) return;
     button.disabled = true;
+    const send = (confirmPrivacy = false) =>
+      action === 'delete'
+        ? api(`/api/memories/${memory}`, { method: 'DELETE' })
+        : action === 'promote'
+          ? api(`/api/memories/${memory}/promote`, { method: 'POST' })
+          : api(`/api/memories/${memory}`, { method: 'PATCH', body: { action, ...(confirmPrivacy ? { confirm_privacy: true } : {}) } });
     try {
-      await api(`/api/memories/${memory}`, action === 'delete' ? { method: 'DELETE' } : { method: 'PATCH', body: { action } });
-      toast(action === 'approve' ? '承認しました。検索の対象になります' : action === 'revoke' ? '失効させました' : '削除しました');
+      await send().catch((err: ApiError) => {
+        if (err.code !== 'PRIVACY_HOLD' || !confirm('個人情報や秘密値の可能性がある内容です。共有してよいことを確かめましたか？'))
+          throw err;
+        return send(true);
+      });
+      toast(
+        {
+          approve: '承認しました。検索の対象になります',
+          revoke: '失効させました',
+          promote: 'スペース全体の候補にしました。管理者の承認後に共有されます',
+        }[action!] ?? '削除しました'
+      );
       await reload();
     } catch (err) {
       toast((err as Error).message, 'error');
@@ -147,7 +183,7 @@ export function openHandoff(source: HandoffSource, onSaved: () => void) {
         const buttons = [...form.querySelectorAll<HTMLButtonElement>('button')];
         buttons.forEach((b) => (b.disabled = true));
         try {
-          await api('/api/memories', {
+          const saved = await api('/api/memories', {
             method: 'POST',
             body: {
               scope_type: scope === 'personal' ? 'personal' : 'project',
@@ -164,7 +200,13 @@ export function openHandoff(source: HandoffSource, onSaved: () => void) {
             },
           });
           close();
-          toast(status === 'approved' ? '共有メモリに登録しました' : '候補として保存しました。承認されると検索の対象になります');
+          toast(
+            saved.memory.status === 'approved'
+              ? `共有メモリに登録しました${saved.privacy?.state === 'redacted' ? '（個人情報や秘密値を伏せました）' : ''}`
+              : saved.privacy?.state === 'held'
+                ? '個人情報や秘密値の可能性があるため候補として保存しました。内容を確かめて承認してください'
+                : '候補として保存しました。承認されると検索の対象になります'
+          );
           onSaved();
         } catch (err) {
           form.querySelector('.memory-form-error')!.textContent = (err as Error).message;

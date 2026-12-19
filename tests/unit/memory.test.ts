@@ -43,7 +43,7 @@ describe('shared memory recall', () => {
     const result = await s.recall('sato', { q: '集計' });
     assert.deepEqual(s.titles(result), ['集計日']);
     assert.equal(result.memories[0].body, '月末集計');
-    assert.deepEqual(result.degraded, { ai_search: false, agent_memory: false });
+    assert.deepEqual(result.degraded, { ai_search: false, agent_memory: false, vector: false, privacy_hold: false });
   });
 
   it('filters AI Search by scope before retrieval and returns canonical D1 text in hit order', async () => {
@@ -78,11 +78,16 @@ describe('shared memory recall', () => {
     });
   });
 
-  it('takes only candidate ids from Agent Memory and counts a memory found twice once', async () => {
+  it('takes only candidate session ids from Agent Memory and counts a memory found twice once', async () => {
     const s = await seeded();
+    s.brainOn({ agentMemory: true });
     s.sqlite.prepare("UPDATE shared_memories SET external_memory_id = 'am-1' WHERE id = ?").run(s.current.id);
     s.sqlite.prepare("UPDATE shared_memories SET external_memory_id = 'am-2' WHERE id = ?").run(s.draft.id);
-    s.ai.candidates = () => ({ answer: '未検証の回答', candidates: [{ id: 'am-1', summary: '未検証' }, { id: 'am-2' }, { id: 7 }] });
+    s.ai.candidates = () => ({
+      count: 3,
+      answer: '未検証の回答',
+      candidates: [{ id: 'x1', summary: '未検証', sessionId: 'am-1', score: 0.9 }, { id: 'x2', sessionId: 'am-2' }, { id: 7 }],
+    });
     s.ai.hits = () => [{ key: s.keyOf(s.current.id) }];
     const result = await s.recall('sato', { q: '支払いの段取り' });
     assert.deepEqual(s.titles(result), ['集計日']);
@@ -91,6 +96,7 @@ describe('shared memory recall', () => {
 
   it('calls no external service for a caller who can read no scope, and keeps long questions out of Agent Memory', async () => {
     const s = await seeded();
+    s.brainOn({ agentMemory: true });
     const before = s.searches.length;
     assert.deepEqual(s.titles(await s.recall('suzuki', { q: '集計', project: 'MKT' })), []);
     const link: AuthUser = {
@@ -121,7 +127,7 @@ describe('shared memory recall', () => {
     assert.equal(edited.version, 2);
     assert.equal(s.row(s.current.id).external_memory_id, null);
     s.ai.hits = () => [{ key: oldKey }];
-    s.ai.candidates = () => ({ candidates: [{ id: 'am-old' }] });
+    s.ai.candidates = () => ({ candidates: [{ id: 'x', sessionId: 'am-old' }] });
     assert.deepEqual(s.titles(await s.recall('sato', { q: '支払い' })), []);
     const fresh = await s.recall('sato', { q: '翌月' });
     assert.equal(fresh.memories[0].body, '翌月初');
@@ -141,6 +147,7 @@ describe('shared memory recall', () => {
 
   it('falls back to D1 full-text search when AI Search and Agent Memory fail', async () => {
     const s = await seeded();
+    s.brainOn({ agentMemory: true });
     s.ai.hits = () => {
       throw new Error('upstream 500');
     };
@@ -149,7 +156,7 @@ describe('shared memory recall', () => {
     };
     const result = await s.recall('sato', { q: '今の集計日は？' });
     assert.deepEqual(s.titles(result), ['集計日']);
-    assert.deepEqual(result.degraded, { ai_search: true, agent_memory: true });
+    assert.deepEqual(result.degraded, { ai_search: true, agent_memory: true, vector: false, privacy_hold: false });
   });
 
   it('searches D1 by the content words of a question, leaving out grammar', () => {

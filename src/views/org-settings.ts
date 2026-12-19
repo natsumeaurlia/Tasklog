@@ -432,6 +432,7 @@ export async function renderOrgSettings(container: HTMLElement, initialSection =
           <div class="card-header"><span>Cloudflare の検索と保存</span></div>
           <div class="card-body">
             <p class="text-sm">AI Search: <strong>${bound(orgRes.memory_ai_search_bound)}</strong> ・ Agent Memory: <strong>${bound(orgRes.memory_agent_memory_bound)}</strong> ・ R2: <strong>${bound(orgRes.memory_r2_bound)}</strong></p>
+            <p class="text-xs text-muted">Wiki・課題・ドキュメントからの自動取り込み、Workers AI・Vectorize・Agent Memory の利用と同意、1 日の上限は <a href="/brain?tab=settings" data-nav="/brain?tab=settings">Tasklog Brain の設定</a>で行います。</p>
             ${toggleSwitch('memory_ai_search_enabled', org.memory_ai_search_enabled, 'AI Search で検索する', 'オフにすると、共有メモリと資料の検索は Tasklog 内の全文検索だけで行います')}
             ${toggleSwitch('memory_r2_sync_enabled', org.memory_r2_sync_enabled, '承認済みのメモリを R2 に書き出す', 'AI Search の索引に載せるためのコピーです。オフにすると既存のコピーも次の更新時に消します')}
             <div class="form-group mt-3" style="max-width:240px;">

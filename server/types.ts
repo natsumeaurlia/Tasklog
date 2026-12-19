@@ -7,6 +7,7 @@ declare global {
     TASKLOG_VERSION_METADATA?: WorkerVersionMetadata;
     AI_SEARCH?: AiSearchBinding;
     AGENT_MEMORY?: AgentMemoryBinding;
+    VECTORIZE?: VectorizeBinding;
     /** The Cloudflare Email binding `void deploy` adds once `email.from` is set. Read only to name the transport. */
     SEND_EMAIL?: SendEmail;
   }
@@ -26,9 +27,22 @@ export interface AiSearchBinding {
   search(input: Record<string, unknown>): Promise<unknown>;
 }
 
-/** Cloudflare Agent Memory, one profile per memory scope. Only the candidate ids of a recall are used. */
+/** Cloudflare Agent Memory (Workers API, 2026-06): one profile per memory scope. Only the session ids of a recall are used. */
+export interface AgentMemoryProfile {
+  recall(query: string, options?: Record<string, unknown>): Promise<unknown>;
+  remember(memory: { content: string; sessionId?: string | null }): Promise<unknown>;
+  deleteSession(sessionId: string): Promise<void>;
+}
+
 export interface AgentMemoryBinding {
-  getProfile(scope: string): { recall(query: string): Promise<unknown>; remember?(input: Record<string, unknown>): Promise<unknown> };
+  getProfile(profileName: string): Promise<AgentMemoryProfile> | AgentMemoryProfile;
+}
+
+/** A Cloudflare Vectorize index of 768 dimensions. One namespace per memory scope. */
+export interface VectorizeBinding {
+  upsert(vectors: { id: string; values: number[]; namespace?: string; metadata?: Record<string, string | number> }[]): Promise<unknown>;
+  query(vector: number[], options: { topK: number; namespace?: string; returnMetadata?: 'none' | 'indexed' | 'all' }): Promise<unknown>;
+  deleteByIds(ids: string[]): Promise<unknown>;
 }
 
 /** JSON request bodies are untyped external input; handlers validate each field they read. */
@@ -466,6 +480,18 @@ export interface OrgSettingsRow {
   memory_ai_search_enabled: number;
   memory_r2_sync_enabled: number;
   memory_match_threshold: number;
+  brain_enabled: number;
+  brain_ai_enabled: number;
+  brain_vector_enabled: number;
+  brain_agent_memory_enabled: number;
+  brain_consent_by: number | null;
+  brain_consent_at: string | null;
+  brain_daily_calls: number;
+  brain_daily_tokens: number;
+  brain_paused: number;
+  brain_paused_until: string | null;
+  brain_pause_reason: string;
+  brain_private_terms: string;
   updated_at: string;
 }
 
@@ -474,6 +500,9 @@ export type MemoryKind = 'handoff' | 'decision' | 'rule' | 'exception' | 'observ
 export type MemoryAuthority = 'user_confirmed' | 'candidate' | 'system_observed';
 export type MemoryStatus = 'proposed' | 'approved' | 'superseded' | 'revoked';
 export type MemorySyncState = 'local_only' | 'pending' | 'synced' | 'stale' | 'failed';
+/** manual: written by a person; source: quoted from an original; ai: drafted by AI from originals; connector: proposed by an AI connection. */
+export type MemoryOrigin = 'manual' | 'source' | 'ai' | 'connector';
+export type MemoryPrivacy = 'unchecked' | 'clean' | 'redacted' | 'held';
 export type MemoryLinkTarget = 'issue' | 'wiki' | 'document' | 'memory';
 export type MemoryLinkRelation = 'derived_from' | 'implements' | 'observes' | 'evidenced_by' | 'supersedes' | 'contradicts';
 
@@ -516,6 +545,11 @@ export interface SharedMemoryRow {
   updated_by: number | null;
   created_at: string;
   updated_at: string;
+  origin: MemoryOrigin;
+  content_hash: string;
+  privacy_state: MemoryPrivacy;
+  vector_id: string | null;
+  promoted_from: number | null;
 }
 
 export interface SharedMemoryRevisionRow {

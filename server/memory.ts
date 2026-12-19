@@ -1,10 +1,14 @@
 import { eq, sql } from 'drizzle-orm';
 import type { SQL } from 'drizzle-orm';
 import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
+import { redactFields, redactText } from '../spec/redact.ts';
 import { aiSearchChunks, aiSearchRequest, chunkKey, chunkMetadata } from './ai.ts';
+import { embed, ProviderUnavailable, queryVectors, recallFromAgentMemory } from './brain/providers.ts';
+import { brainSettings, externalReady, privacyTerms, type BrainSettings } from './brain/settings.ts';
+import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
 import { flushStorageDeletes } from './files.ts';
-import { asText, conflict, error, nowSql } from './http.ts';
+import { conflict, error, nowSql } from './http.ts';
 import { getIssueByKeyOrId } from './issues.ts';
 import { tokenizeJapaneseForFts } from './jp-search.ts';
 import { orm } from './orm.ts';
@@ -22,7 +26,7 @@ import type {
   SharedMemoryRow,
 } from './types.ts';
 
-export type MemoryEnv = Pick<Env, 'DB' | 'AI_SEARCH' | 'AGENT_MEMORY'> & { STORAGE?: Env['STORAGE'] };
+export type MemoryEnv = Pick<Env, 'DB' | 'AI_SEARCH' | 'AGENT_MEMORY' | 'VECTORIZE'> & { STORAGE?: Env['STORAGE']; AI?: Env['AI'] };
 
 export const SCOPE_TYPES = ['personal', 'org', 'project', 'bot'] as const satisfies readonly MemoryScopeType[];
 export const KINDS = ['handoff', 'decision', 'rule', 'exception', 'observation', 'denial'] as const satisfies readonly MemoryKind[];
@@ -38,8 +42,6 @@ const RELATIONS = [
 ] as const satisfies readonly MemoryLinkRelation[];
 const MAX_SCOPES = 8;
 const MAX_LINKS = 20;
-const AGENT_MEMORY_QUERY_BYTES = 1024;
-const utf8 = new TextEncoder();
 const dialect = new SQLiteAsyncDialect();
 
 export class MemoryError extends Error {
@@ -119,13 +121,13 @@ function revisionVisible(user: AuthUser): SQL {
     : visibleInternalWhere(user, col('sm.project_id'), col('r.is_internal'));
 }
 
-function internalVisible(user: AuthUser, table: string): SQL {
+export function internalVisible(user: AuthUser, table: string): SQL {
   return user.connector
     ? sql`${col(table + '.is_internal')} = 0`
     : visibleInternalWhere(user, col(table + '.project_id'), col(table + '.is_internal'));
 }
 
-function liveGrant(user: AuthUser, scope: string, project: SQL): SQL {
+export function liveGrant(user: AuthUser, scope: string, project: SQL): SQL {
   const now = Date.now();
   return sql`EXISTS (SELECT 1 FROM mcp_grants g JOIN users u ON u.id = g.user_id JOIN org_settings o ON o.id = 1 JOIN projects gp ON gp.id = ${project}
     WHERE g.id = ${user.connector?.grantId ?? 0} AND g.user_id = ${user.id} AND g.access_until > ${now} AND g.expires_at > ${now}
@@ -134,22 +136,42 @@ function liveGrant(user: AuthUser, scope: string, project: SQL): SQL {
 }
 
 /**
+ * Every original a taken memory came from still exists, in the memory's project, and the reader may open it now. A
+ * deleted original, a comment or page turned internal, or an issue moved away hides the memory at once.
+ */
+function sourcesVisible(user: AuthUser): SQL {
+  const project = (alias: string) => visibleProjectsWhere(user, col(`${alias}.project_id`));
+  const internal = (projectCol: string, internalCol: string) =>
+    user.connector ? sql`${col(internalCol)} = 0` : visibleInternalWhere(user, col(projectCol), col(internalCol));
+  return sql`NOT EXISTS (SELECT 1 FROM brain_sources bs WHERE bs.memory_id = sm.id AND NOT CASE bs.source_type
+    WHEN 'issue' THEN EXISTS (SELECT 1 FROM issues bi WHERE bi.id = bs.source_id AND bi.project_id = bs.project_id AND ${project('bi')})
+    WHEN 'comment' THEN EXISTS (SELECT 1 FROM issue_comments bc JOIN issues bci ON bci.id = bc.issue_id WHERE bc.id = bs.source_id
+      AND bci.project_id = bs.project_id AND ${project('bci')} AND ${internal('bci.project_id', 'bc.is_internal')})
+    WHEN 'wiki' THEN EXISTS (SELECT 1 FROM wikis bw WHERE bw.id = bs.source_id AND bw.project_id = bs.project_id AND ${project('bw')}
+      AND ${internal('bw.project_id', 'bw.is_internal')})
+    WHEN 'document' THEN EXISTS (SELECT 1 FROM documents bd WHERE bd.id = bs.source_id AND bd.project_id = bs.project_id AND ${project('bd')})
+    ELSE 0 END)`;
+}
+
+/**
  * The rows of `shared_memories sm` the caller may read at the moment the query runs. Every read embeds it, so access
  * withdrawn while an external search was in flight applies to that search's results.
  */
-function audience(user: AuthUser): SQL {
+export function audience(user: AuthUser, grantScope = 'memory:read'): SQL {
   if (user.link) return sql`0`;
   const projects = visibleProjectsWhere(user, col('sm.project_id'));
   if (user.connector) {
-    return sql`(sm.is_internal = 0 AND ${projects} AND ${liveGrant(user, 'memory:read', col('sm.project_id'))}
-      AND (sm.scope_type = 'project' OR (sm.scope_type = 'bot' AND sm.connector_grant_id = ${user.connector.grantId})))`;
+    return sql`(sm.is_internal = 0 AND ${projects} AND ${liveGrant(user, grantScope, col('sm.project_id'))}
+      AND (sm.scope_type = 'project' OR (sm.scope_type = 'bot' AND sm.connector_grant_id = ${user.connector.grantId}))
+      AND ${sourcesVisible(user)})`;
   }
-  return sql`EXISTS (SELECT 1 FROM users au WHERE au.id = ${user.id} AND au.status = 'active' AND (
+  return sql`(EXISTS (SELECT 1 FROM users au WHERE au.id = ${user.id} AND au.status = 'active' AND (
     (sm.scope_type = 'personal' AND sm.owner_user_id = au.id)
     OR (sm.scope_type = 'org' AND au.role <> 'guest')
     OR (sm.scope_type IN ('project', 'bot') AND ${projects} AND ${internalVisible(user, 'sm')}
       AND (sm.scope_type = 'project' OR au.role = 'admin'
-        OR EXISTS (SELECT 1 FROM mcp_grants mg WHERE mg.id = sm.connector_grant_id AND mg.user_id = au.id)))))`;
+        OR EXISTS (SELECT 1 FROM mcp_grants mg WHERE mg.id = sm.connector_grant_id AND mg.user_id = au.id)))))
+    AND ${sourcesVisible(user)})`;
 }
 
 const visibleIn = (user: AuthUser, table: string) => visibleProjectsWhere(user, col(table + '.project_id'));
@@ -179,8 +201,10 @@ export interface MemoryLinkView {
 function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] = []) {
   const {
     source_fingerprint: _fingerprint,
+    content_hash: _hash,
     index_key,
     external_memory_id,
+    vector_id,
     sync_state,
     sync_error,
     synced_at,
@@ -203,11 +227,11 @@ function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] =
     source_document_title,
     wiki_stale: wiki && row.source_wiki_version !== null && (row.source_wiki_current_version ?? 0) > row.source_wiki_version,
     links,
-    ...(user.connector ? {} : { index_key, external_memory_id, sync_state, sync_error, synced_at }),
+    ...(user.connector ? {} : { index_key, external_memory_id, vector_id, sync_state, sync_error, synced_at }),
   };
 }
 
-export type MemoryView = ReturnType<typeof memoryView> & { historical?: boolean; current_version?: number };
+export type MemoryView = ReturnType<typeof memoryView> & { sources: SourceView[]; historical?: boolean; current_version?: number };
 
 /** Outgoing links whose target the reader can see, and which of the given memories a visible memory contradicts. */
 async function linksOf(db: D1Database, user: AuthUser, ids: number[]) {
@@ -224,13 +248,44 @@ async function linksOf(db: D1Database, user: AuthUser, ids: number[]) {
   return links;
 }
 
+export interface SourceView {
+  source_type: 'issue' | 'comment' | 'wiki' | 'document';
+  source_id: number;
+  project_key: string | null;
+  label: string | null;
+  source_version: string;
+  /** The original changed after the memory was taken from it. */
+  stale: boolean;
+}
+
+/** The originals of taken memories. A memory is readable only while all of them are, so no further check is needed. */
+async function sourcesOf(db: D1Database, ids: number[]) {
+  const sources = new Map<number, SourceView[]>(ids.map((id) => [id, []]));
+  if (!ids.length) return sources;
+  const rows = await orm(db).all<Omit<SourceView, 'stale'> & { memory_id: number; current_version: string | null }>(sql`
+    SELECT bs.memory_id, bs.source_type, bs.source_id, bs.source_version, p.project_key,
+      CASE bs.source_type
+        WHEN 'issue' THEN (SELECT issue_key || ' ' || summary FROM issues WHERE id = bs.source_id)
+        WHEN 'comment' THEN (SELECT i.issue_key FROM issue_comments c JOIN issues i ON i.id = c.issue_id WHERE c.id = bs.source_id)
+        WHEN 'wiki' THEN (SELECT name FROM wikis WHERE id = bs.source_id)
+        ELSE (SELECT title FROM documents WHERE id = bs.source_id) END AS label,
+      CASE bs.source_type
+        WHEN 'issue' THEN (SELECT updated_at FROM issues WHERE id = bs.source_id)
+        WHEN 'comment' THEN (SELECT updated_at FROM issue_comments WHERE id = bs.source_id)
+        WHEN 'wiki' THEN (SELECT CAST(version AS TEXT) FROM wikis WHERE id = bs.source_id)
+        ELSE (SELECT updated_at FROM documents WHERE id = bs.source_id) END AS current_version
+    FROM brain_sources bs LEFT JOIN projects p ON p.id = bs.project_id
+    WHERE bs.memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) ORDER BY bs.source_type, bs.source_id`);
+  for (const { memory_id, current_version, ...source } of rows) {
+    sources.get(memory_id)?.push({ ...source, stale: current_version !== null && current_version !== source.source_version });
+  }
+  return sources;
+}
+
 async function withLinks(db: D1Database, user: AuthUser, rows: MemoryRecord[]): Promise<MemoryView[]> {
-  const links = await linksOf(
-    db,
-    user,
-    rows.map((r) => r.id)
-  );
-  return rows.map((row) => memoryView(row, user, links.get(row.id)));
+  const ids = rows.map((r) => r.id);
+  const [links, sources] = await Promise.all([linksOf(db, user, ids), sourcesOf(db, ids)]);
+  return rows.map((row) => ({ ...memoryView(row, user, links.get(row.id)), sources: sources.get(row.id) ?? [] }));
 }
 
 async function visibleRecord(db: D1Database, user: AuthUser, id: number): Promise<MemoryRecord> {
@@ -242,14 +297,48 @@ async function visibleRecord(db: D1Database, user: AuthUser, id: number): Promis
   return row;
 }
 
-export async function getMemory(db: D1Database, user: AuthUser, id: number) {
+/** One memory with its history. `viewed` counts the read, which a person opening it or an AI fetching it is. */
+export async function getMemory(db: D1Database, user: AuthUser, id: number, viewed = true) {
   denyLink(user);
   const row = await visibleRecord(db, user, id);
   const [memory] = await withLinks(db, user, [row]);
   const revisions = await orm(db).all(sql`SELECT r.version, r.status, r.title, r.body, r.applies_to, r.source_section,
     r.source_wiki_version, r.effective_from, r.expires_at, r.created_at FROM shared_memory_revisions r JOIN shared_memories sm ON sm.id = r.memory_id
     WHERE r.memory_id = ${id} AND ${revisionVisible(user)} ORDER BY r.version DESC LIMIT 50`);
+  if (viewed) await countUsage(db, [{ type: 'memory', id, event: 'viewed' }]);
   return { memory, revisions };
+}
+
+/** An AI or a person reports that a memory it read was used in the work; only the count of the day is kept. */
+export async function reportMemoryUse(db: D1Database, user: AuthUser, id: number) {
+  denyLink(user);
+  const row = await visibleRecord(db, user, id);
+  if (row.status !== 'approved') throw new MemoryError('利用を報告できるのは承認済みのメモリだけです', 409, 'CONFLICT');
+  await countUsage(db, [{ type: 'memory', id, event: 'used' }]);
+  return { ok: true, id, version: row.version };
+}
+
+/**
+ * Proposes an approved project memory for the whole space. The copy waits for an administrator, and goes back to review
+ * when the memory it came from ends; an internal memory never widens.
+ */
+export async function promoteMemory(env: MemoryEnv, user: AuthUser, id: number) {
+  if (user.connector) throw forbidden('AI 連携からは共有範囲を広げられません');
+  const db = env.DB;
+  const row = await visibleRecord(db, user, id);
+  if (row.scope_type !== 'project' || row.status !== 'approved') {
+    throw new MemoryError('スペース全体へ広げられるのは承認済みのプロジェクトのメモリだけです', 409, 'CONFLICT');
+  }
+  if (row.is_internal === 1) throw forbidden('社内限定のメモリはスペース全体へ広げられません');
+  const open = await db
+    .prepare("SELECT id FROM shared_memories WHERE promoted_from = ? AND status IN ('proposed', 'approved')")
+    .bind(id)
+    .first();
+  if (open) throw new MemoryError('このメモリはすでにスペース全体への候補があります', 409, 'CONFLICT');
+  const { title, body, kind, applies_to } = row;
+  const created = await createMemory(env, user, { scope_type: 'org', title, body, kind, applies_to });
+  await db.prepare('UPDATE shared_memories SET promoted_from = ? WHERE id = ?').bind(id, created.memory.id).run();
+  return created;
 }
 
 export interface MemoryListFilter {
@@ -410,19 +499,24 @@ async function searchKeys(env: MemoryEnv, scopes: string[], query: string, thres
   return { keys, degraded: !!failed };
 }
 
-/** Candidate ids only: Agent Memory may also return an answer or summary, which is not a source. */
-async function agentMemoryIds(env: MemoryEnv, scopes: string[], query: string) {
-  const memory = env.AGENT_MEMORY!;
-  const results = await Promise.allSettled(scopes.map((scope) => memory.getProfile(scope).recall(query)));
-  const failed = results.find((r) => r.status === 'rejected');
-  if (failed) console.error('Agent Memory recall failed:', failed.reason);
-  const ids = results.flatMap((r) => {
-    const candidates = r.status === 'fulfilled' ? (r.value as { candidates?: unknown } | null)?.candidates : undefined;
-    return Array.isArray(candidates)
-      ? candidates.flatMap((c: { id?: unknown } | null) => (typeof c?.id === 'string' && c.id ? [c.id] : []))
-      : [];
-  });
-  return { ids, degraded: !!failed };
+/** Session ids Agent Memory found, one profile per audience. Its answer and summaries are never used. */
+async function agentMemoryIds(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string) {
+  const results = await Promise.allSettled(scopes.map((scope) => recallFromAgentMemory(env, brain, scope, query)));
+  return { ids: results.flatMap((r) => (r.status === 'fulfilled' ? r.value : [])), degraded: results.some((r) => r.status === 'rejected') };
+}
+
+/** Vector ids nearest to the question in each audience's namespace, best first across namespaces. */
+async function vectorIds(env: MemoryEnv, brain: BrainSettings, scopes: string[], query: string) {
+  try {
+    const [values] = await embed(env, brain, [query], 'query');
+    const results = await Promise.allSettled(scopes.map((scope) => queryVectors(env, brain, values, scope)));
+    const lists = results.map((r) => (r.status === 'fulfilled' ? r.value : []));
+    const ranked = lists.flatMap((list) => list.map((id, rank) => ({ id, rank }))).sort((a, b) => a.rank - b.rank);
+    return { ids: [...new Set(ranked.map((h) => h.id))], degraded: results.some((r) => r.status === 'rejected') };
+  } catch (err) {
+    if (!(err instanceof ProviderUnavailable)) throw err;
+    return { ids: [], degraded: true };
+  }
 }
 
 /**
@@ -435,7 +529,7 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   const db = orm(env.DB);
   const settings = await memorySettings(env.DB);
   const threshold = clampThreshold(options.threshold ?? settings.memory_match_threshold);
-  const degraded = { ai_search: false, agent_memory: false };
+  const degraded = { ai_search: false, agent_memory: false, vector: false, privacy_hold: false };
   const query = options.query.trim().slice(0, 2000);
   const fingerprints = new Map<number, string>();
   const result = (memories: MemoryView[]) => {
@@ -461,27 +555,40 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   if (!scopeRows.length) return result([]);
   const scopes = scopeRows.map((r) => r.scope_key);
 
+  // Services outside D1 get the question only after personal data and secrets are removed, and nothing when unsure.
+  const brain = await brainSettings(env.DB);
+  const wanted = {
+    aiSearch: !!env.AI_SEARCH && settings.memory_ai_search_enabled !== 0,
+    agentMemory: externalReady(env, brain, 'agent_memory'),
+    vector: externalReady(env, brain, 'vector'),
+  };
+  const outbound = redactText(query, await privacyTerms(env.DB));
+  const sendable = outbound.state === 'held' ? '' : outbound.text.trim();
+  degraded.privacy_hold = !sendable && (wanted.aiSearch || wanted.agentMemory || wanted.vector);
   let keys: string[] = [];
   let ids: string[] = [];
-  if (env.AI_SEARCH && settings.memory_ai_search_enabled !== 0) {
-    const found = await searchKeys(env, scopes, query, threshold);
-    keys = found.keys;
-    degraded.ai_search = found.degraded;
-  }
-  if (env.AGENT_MEMORY && utf8.encode(query).length <= AGENT_MEMORY_QUERY_BYTES) {
-    const found = await agentMemoryIds(env, scopes, query);
-    ids = found.ids;
-    degraded.agent_memory = found.degraded;
-  }
+  let vectors: string[] = [];
+  const [aiSearch, agentMemory, vector] = await Promise.all([
+    sendable && wanted.aiSearch ? searchKeys(env, scopes, sendable, threshold) : null,
+    sendable && wanted.agentMemory ? agentMemoryIds(env, brain, scopes, sendable) : null,
+    sendable && wanted.vector ? vectorIds(env, brain, scopes, sendable) : null,
+  ]);
+  if (aiSearch) [keys, degraded.ai_search] = [aiSearch.keys, aiSearch.degraded];
+  if (agentMemory) [ids, degraded.agent_memory] = [agentMemory.ids, agentMemory.degraded];
+  if (vector) [vectors, degraded.vector] = [vector.ids, vector.degraded];
 
   const limit = Math.min(20, Math.max(1, options.limit ?? 5));
   const keysJson = JSON.stringify(keys);
+  const vectorsJson = JSON.stringify(vectors);
   const fts = ftsHits(recallTerms(query));
   const found = sql`(sm.index_key IN (SELECT value FROM json_each(${keysJson}))
-    OR sm.external_memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) OR fts.id IS NOT NULL
+    OR sm.external_memory_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
+    OR sm.vector_id IN (SELECT value FROM json_each(${vectorsJson})) OR fts.id IS NOT NULL
     OR instr(sm.title || char(10) || sm.body || char(10) || sm.applies_to, ${query}) > 0)`;
+  const rank = (json: string, column: string) =>
+    sql`COALESCE((SELECT hit.key FROM json_each(${json}) AS hit WHERE hit.value = ${col(column)}), 10000)`;
   const order = sql`ORDER BY sm.kind = 'denial' DESC, sm.authority = 'user_confirmed' DESC,
-    COALESCE((SELECT hit.key FROM json_each(${keysJson}) AS hit WHERE hit.value = sm.index_key), 10000), COALESCE(fts.score, 0), sm.updated_at DESC, sm.id DESC`;
+    MIN(${rank(keysJson, 'sm.index_key')}, ${rank(vectorsJson, 'sm.vector_id')}), COALESCE(fts.score, 0), sm.updated_at DESC, sm.id DESC`;
   const base = sql`WITH fts AS (${fts}) SELECT sm.*, ${RECORD(user)} LEFT JOIN fts ON fts.id = sm.id WHERE ${audience(user)} ${filterSql(options)}`;
 
   const rows = options.asOf ? [] : await db.all<MemoryRecord>(sql`${base} AND ${current(now)} AND ${found} ${order} LIMIT ${limit}`);
@@ -504,6 +611,10 @@ export async function recallMemories(env: MemoryEnv, user: AuthUser, options: Re
   for (const row of [...rows, ...past]) fingerprints.set(row.id, row.source_fingerprint);
   const views = await withLinks(env.DB, user, rows);
   const pastViews = await withLinks(env.DB, user, past.map(asRevision));
+  await countUsage(env.DB, [
+    { type: options.projectId === undefined ? 'space' : 'project', id: options.projectId ?? 0, event: 'search' },
+    ...rows.map((row) => ({ type: 'memory' as const, id: row.id, event: 'retrieved' as const })),
+  ]);
   return result([
     ...views,
     ...pastViews.map((view, i) => ({ ...view, version: past[i].revision, current_version: past[i].version, historical: true })),
@@ -720,7 +831,7 @@ function checkWindow(c: Pick<Content, 'effective_from' | 'expires_at'>) {
   if (c.effective_from && c.expires_at && c.expires_at <= c.effective_from) throw new MemoryError('期限は発効日より後にしてください');
 }
 
-const revisionOf = (db: D1Database, m: SharedMemoryRow, userId: number) =>
+export const revisionOf = (db: D1Database, m: SharedMemoryRow, userId: number | null) =>
   db
     .prepare(
       `INSERT INTO shared_memory_revisions (memory_id, version, status, is_internal, title, body, applies_to, source_section,
@@ -741,12 +852,31 @@ const revisionOf = (db: D1Database, m: SharedMemoryRow, userId: number) =>
       userId
     );
 
-const ftsOf = (db: D1Database, m: Pick<SharedMemoryRow, 'id' | 'title' | 'body' | 'applies_to'>) => [
+export const ftsOf = (db: D1Database, m: Pick<SharedMemoryRow, 'id' | 'title' | 'body' | 'applies_to'>) => [
   db.prepare('DELETE FROM shared_memory_fts WHERE rowid = ?').bind(m.id),
   db
     .prepare('INSERT INTO shared_memory_fts (rowid, title_tokens, body_tokens) VALUES (?, ?, ?)')
     .bind(m.id, tokenizeJapaneseForFts(m.title), tokenizeJapaneseForFts(`${m.body}\n${m.applies_to}`)),
 ];
+
+type Checked = Pick<Content, 'title' | 'body' | 'applies_to' | 'source_section'>;
+
+/**
+ * Removes personal data, customer identifiers and secrets from what a memory shares. A personal memory keeps its words,
+ * as only its writer reads it, but is checked all the same so that nothing held back ever leaves D1.
+ */
+export async function guardPrivacy(db: D1Database, scoped: Pick<Scoped, 'scope_type'>, content: Checked) {
+  const { title, body, applies_to, source_section } = content;
+  const checked = redactFields({ title, body, applies_to, source_section }, await privacyTerms(db));
+  if (scoped.scope_type !== 'personal') Object.assign(content, checked.fields);
+  return { state: checked.state, found: checked.found, reasons: checked.reasons };
+}
+
+/** The same words give the same hash, so taking an unchanged original again changes nothing. */
+export async function contentHash(c: Pick<Content, 'title' | 'body' | 'applies_to'>): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${c.title}\n${c.body}\n${c.applies_to}`));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 export async function createMemory(env: MemoryEnv, user: AuthUser, body: RequestBody) {
   const db = env.DB;
@@ -792,9 +922,11 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
     expires_at: timeValue(body.expires_at, 'expires_at') ?? null,
   };
   checkWindow(content);
+  const privacy = await guardPrivacy(db, scoped, content);
   const now = nowSql();
   const derived = links.find((l) => l.target_type === 'memory' && l.relation === 'derived_from')?.target_id;
-  const approved = requested === 'approved';
+  // Text the check could not settle is shared only after a person looks at it again.
+  const approved = requested === 'approved' && (privacy.state !== 'held' || body.confirm_privacy === true);
   const row = await orm(db)
     .insert(sharedMemories)
     .values({
@@ -802,7 +934,10 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
       ...content,
       scope_key: scopeKeyOf(scoped),
       authority: user.connector ? 'candidate' : (oneOf(body.authority, AUTHORITIES, 'authority') ?? 'user_confirmed'),
-      status: requested,
+      origin: user.connector ? 'connector' : 'manual',
+      privacy_state: privacy.state,
+      content_hash: await contentHash(content),
+      status: approved ? 'approved' : 'proposed',
       source_fingerprint: fingerprint(content, derived),
       approved_by: approved ? user.id : null,
       approved_at: approved ? now : null,
@@ -823,11 +958,12 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
     ),
   ]);
   if (approved) await afterApproval(env, user, row);
+  const report = { state: privacy.state, found: privacy.found, reasons: privacy.reasons };
   if (user.connector) {
     const { id, scope_type, project_id, kind, authority, status, title, version, created_at } = row;
-    return { memory: { id, scope_type, project_id, kind, authority, status, title, body: row.body, version, created_at } };
+    return { memory: { id, scope_type, project_id, kind, authority, status, title, body: row.body, version, created_at }, privacy: report };
   }
-  return getMemory(db, user, row.id);
+  return { ...(await getMemory(db, user, row.id, false)), privacy: report };
 }
 
 /** Statements that end the cloud copies of the matching rows: D1 stops naming an object before it is deleted. */
@@ -839,8 +975,8 @@ function retire(db: D1Database, where: SQL, changes: SQL): D1PreparedStatement[]
     ),
     statement(
       db,
-      sql`UPDATE shared_memories AS sm SET ${changes}, index_key = NULL, external_memory_id = NULL,
-        sync_state = CASE WHEN sm.index_key IS NULL AND sm.external_memory_id IS NULL THEN sm.sync_state ELSE 'stale' END
+      sql`UPDATE shared_memories AS sm SET ${changes}, index_key = NULL, external_memory_id = NULL, vector_id = NULL,
+        sync_state = CASE WHEN sm.index_key IS NULL AND sm.external_memory_id IS NULL AND sm.vector_id IS NULL THEN sm.sync_state ELSE 'stale' END
         WHERE ${where} RETURNING id`
     ),
   ];
@@ -854,20 +990,20 @@ export async function flushKeys(env: MemoryEnv, results: D1Result[]) {
   await flushStorageDeletes(storage, keys).catch((err: unknown) => console.error('Memory object deletion deferred:', err));
 }
 
-async function runRetire(env: MemoryEnv, where: SQL, changes: SQL): Promise<number[]> {
+export async function runRetire(env: MemoryEnv, where: SQL, changes: SQL): Promise<number[]> {
   const results = await env.DB.batch(retire(env.DB, where, changes));
   await flushKeys(env, results);
   return (results[1].results as { id: number }[]).map((r) => r.id);
 }
 
 /** An approved memory replaces the ones it names with `supersedes`: they end when it takes effect, or now. */
-async function afterApproval(env: MemoryEnv, user: AuthUser, m: SharedMemoryRow) {
+export async function afterApproval(env: MemoryEnv, user: Pick<AuthUser, 'id'> | null, m: SharedMemoryRow) {
   const until = m.effective_from ?? nowSql();
   const old = await runRetire(
     env,
     sql`sm.id IN (SELECT target_id FROM shared_memory_links WHERE memory_id = ${m.id} AND target_type = 'memory' AND relation = 'supersedes')
       AND sm.scope_key = ${m.scope_key} AND sm.status = 'approved' AND sm.id <> ${m.id}`,
-    sql`status = 'superseded', superseded_by = ${m.id}, updated_by = ${user.id}, updated_at = ${nextAt(nowSql())},
+    sql`status = 'superseded', superseded_by = ${m.id}, updated_by = ${user?.id ?? null}, updated_at = ${nextAt(nowSql())},
       expires_at = CASE WHEN sm.expires_at IS NOT NULL AND sm.expires_at < ${until} THEN sm.expires_at ELSE ${until} END`
   );
   if (old.length) await closeRevisions(env.DB, old, 'superseded');
@@ -875,7 +1011,7 @@ async function afterApproval(env: MemoryEnv, user: AuthUser, m: SharedMemoryRow)
 }
 
 /** The revision of the current version follows the row's status and end. */
-function closeRevisions(db: D1Database, ids: number[], status: string) {
+export function closeRevisions(db: D1Database, ids: number[], status: string) {
   return db
     .prepare(
       `UPDATE shared_memory_revisions SET status = ?, expires_at = (SELECT sm.expires_at FROM shared_memories sm WHERE sm.id = memory_id)
@@ -897,7 +1033,7 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
   const row = await manageable(db, user, id);
   const expectedVersion = idValue(body.expected_version, 'expected_version');
   const expectedAt = typeof body.expected_updated_at === 'string' && body.expected_updated_at ? body.expected_updated_at : undefined;
-  const stale = async () => new MemoryConflict((await getMemory(db, user, id)).memory);
+  const stale = async () => new MemoryConflict((await getMemory(db, user, id, false)).memory);
   if ((expectedVersion !== undefined && expectedVersion !== row.version) || (expectedAt !== undefined && expectedAt !== row.updated_at))
     throw await stale();
   const unchanged = sql`sm.id = ${id} AND sm.version = ${row.version} AND sm.updated_at = ${row.updated_at}`;
@@ -906,6 +1042,7 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
 
   if (action === 'approve') {
     if (row.status !== 'proposed') throw new MemoryError('承認できるのは候補のメモリだけです', 409, 'CONFLICT');
+    if (row.privacy_state === 'held' && row.scope_type !== 'personal' && body.confirm_privacy !== true) throw privacyHold();
     const [approved] = await orm(db).all<SharedMemoryRow>(
       sql`UPDATE shared_memories AS sm SET status = 'approved', approved_by = ${user.id}, approved_at = ${now}, updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}
         WHERE ${unchanged} RETURNING *`
@@ -939,10 +1076,17 @@ export async function updateMemory(env: MemoryEnv, user: AuthUser, id: number, b
   } else {
     await editMemory(env, user, row, body, unchanged, stale);
   }
-  return getMemory(db, user, id);
+  return getMemory(db, user, id, false);
 }
 
-function nextAt(previous: string) {
+const privacyHold = () =>
+  new MemoryError(
+    '個人情報や秘密値の可能性がある記述が含まれています。内容を確かめてから、確認済みとして承認してください（confirm_privacy）',
+    409,
+    'PRIVACY_HOLD'
+  );
+
+export function nextAt(previous: string) {
   const now = nowSql();
   return now > previous ? now : new Date(Date.parse(previous.replace(' ', 'T') + 'Z') + 1000).toISOString().replace('T', ' ').slice(0, 19);
 }
@@ -973,6 +1117,9 @@ async function editMemory(
     expires_at: timeValue(body.expires_at, 'expires_at') ?? (body.expires_at === undefined ? row.expires_at : null),
   };
   checkWindow(content);
+  const privacy = await guardPrivacy(db, row, content);
+  if (privacy.state === 'held' && row.status === 'approved' && row.scope_type !== 'personal' && body.confirm_privacy !== true)
+    throw privacyHold();
   let internal = row.is_internal;
   if (body.is_internal !== undefined) {
     if (row.scope_type !== 'project') throw new MemoryError('社内限定を切り替えられるのはプロジェクトのメモリだけです');
@@ -991,6 +1138,7 @@ async function editMemory(
     source_wiki_version = ${content.source_wiki_version}, source_section = ${content.source_section}, effective_from = ${content.effective_from},
     expires_at = ${content.expires_at}, source_fingerprint = ${fingerprint(content, row.source_fingerprint.startsWith('memory:') ? Number(row.source_fingerprint.slice(7)) : undefined)},
     version = ${version}, is_internal = ${internal}, scope_key = ${scope_key}, scope_generation = sm.scope_generation + ${rescoped ? 1 : 0},
+    privacy_state = ${privacy.state}, content_hash = ${await contentHash(content)},
     updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}`;
   // An index key or recalled id names one version and audience, so after this change none of them is read again.
   const results = await db.batch(retire(db, unchanged, changes));
@@ -1026,7 +1174,7 @@ export async function deleteMemory(env: MemoryEnv, user: AuthUser, id: number) {
 export async function syncMemoryFor(env: MemoryEnv, user: AuthUser, id: number) {
   await manageable(env.DB, user, id);
   await syncMemory(env, id);
-  return getMemory(env.DB, user, id);
+  return getMemory(env.DB, user, id, false);
 }
 
 function markdown(m: SharedMemoryRow, projectKey: string | null) {
@@ -1044,19 +1192,53 @@ function markdown(m: SharedMemoryRow, projectKey: string | null) {
   return ['---', ...front, '---', '', `# ${m.title}`, '', m.body, ...(m.applies_to ? ['', `適用: ${m.applies_to}`] : []), ''].join('\n');
 }
 
+/** Asks the scheduled worker to bring the Vectorize and Agent Memory copies of a memory in line with D1. */
+export function queueCopySync(db: D1Database, id: number) {
+  return db
+    .prepare(
+      `INSERT INTO brain_queue (task, target_type, target_id) VALUES ('sync', 'memory', ?)
+       ON CONFLICT (task, target_type, target_id) DO UPDATE SET run_after = datetime('now'), generation = generation + 1, state = 'pending', attempts = 0`
+    )
+    .bind(id)
+    .run();
+}
+
+/** Text that may leave D1, or null: not approved, held by the privacy check, or taken automatically without consent. */
+export async function outboundText(db: D1Database, m: SharedMemoryRow, brain?: BrainSettings) {
+  if (m.status !== 'approved' || m.privacy_state === 'held') return null;
+  if ((m.origin === 'source' || m.origin === 'ai') && !(brain ?? (await brainSettings(db))).consentAt) return null;
+  const checked = redactFields({ title: m.title, body: m.body, applies_to: m.applies_to }, await privacyTerms(db));
+  return checked.state === 'held' ? null : checked.fields;
+}
+
 /**
  * Puts an approved memory's current version in cloud storage under a key of its id, version and audience generation,
- * then points D1 at it and deletes the key it replaces. Anything else, or sync switched off, removes the copy.
+ * then points D1 at it and deletes the key it replaces. Anything else, sync switched off, or text that may not leave
+ * D1 removes the copy. The Vectorize and Agent Memory copies follow through the scheduled worker.
  */
 export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
   const db = env.DB;
   const m = await orm(db).select().from(sharedMemories).where(eq(sharedMemories.id, id)).get();
   if (!m) return;
-  const settings = await memorySettings(db);
+  const [settings, brain] = await Promise.all([memorySettings(db), brainSettings(db)]);
+  const outbound = await outboundText(db, m, brain);
+  if (
+    m.vector_id ||
+    m.external_memory_id ||
+    (outbound && (externalReady(env, brain, 'vector') || externalReady(env, brain, 'agent_memory')))
+  )
+    await queueCopySync(db, m.id);
   const same = sql`sm.id = ${m.id} AND sm.version = ${m.version} AND sm.scope_generation = ${m.scope_generation} AND sm.status = 'approved'`;
-  if (m.status !== 'approved' || !env.STORAGE || settings.memory_r2_sync_enabled === 0) {
-    if (m.index_key || m.external_memory_id) await runRetire(env, sql`sm.id = ${m.id}`, sql`sync_error = ''`);
-    await db.prepare("UPDATE shared_memories SET sync_state = 'local_only', sync_error = '' WHERE id = ?").bind(m.id).run();
+  if (!outbound || !env.STORAGE || settings.memory_r2_sync_enabled === 0) {
+    if (m.index_key) {
+      const results = await db.batch([
+        db.prepare('INSERT OR IGNORE INTO pending_storage_deletes (r2_key) VALUES (?) RETURNING r2_key').bind(m.index_key),
+        db.prepare('UPDATE shared_memories SET index_key = NULL WHERE id = ? AND index_key = ?').bind(m.id, m.index_key),
+      ]);
+      await flushKeys(env, results);
+    }
+    const note = m.status === 'approved' && !outbound ? '個人情報の確認待ち、または外部処理の同意前のため、D1 の外には出していません' : '';
+    await db.prepare("UPDATE shared_memories SET sync_state = 'local_only', sync_error = ? WHERE id = ?").bind(note, m.id).run();
     return;
   }
   const key = `memories/${m.scope_key}/m${m.id}-v${m.version}-g${m.scope_generation}.md`;
@@ -1067,7 +1249,7 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
       : await db.prepare('SELECT project_key FROM projects WHERE id = ?').bind(m.project_id).first<{ project_key: string }>();
   const projectKey = project?.project_key ?? null;
   try {
-    await env.STORAGE.put(key, markdown(m, projectKey), {
+    await env.STORAGE.put(key, markdown({ ...m, ...outbound }, projectKey), {
       httpMetadata: { contentType: 'text/markdown; charset=utf-8' },
       customMetadata: {
         scope: m.scope_key,
@@ -1089,26 +1271,13 @@ export async function syncMemory(env: MemoryEnv, id: number): Promise<void> {
     // Changed while the object was written: the newer change writes its own key, this one is never read.
     if (!results[1].results.length) await db.prepare('INSERT OR IGNORE INTO pending_storage_deletes (r2_key) VALUES (?)').bind(key).run();
     await flushKeys(env, results);
-    await rememberMemory(env, m, same);
   } catch (err) {
-    console.error('Memory sync failed:', err);
+    console.error('Memory sync failed:', err instanceof Error ? err.name : 'error');
     await db
       .prepare("UPDATE shared_memories SET sync_state = 'failed', sync_error = ? WHERE id = ?")
-      .bind(err instanceof Error ? err.message.slice(0, 200) : 'sync failed', m.id)
+      .bind('R2 への書き出しに失敗しました。再同期してください', m.id)
       .run();
   }
-}
-
-/** Offers the approved text to Agent Memory under the memory's own audience, and keeps the id it returns. */
-async function rememberMemory(env: MemoryEnv, m: SharedMemoryRow, same: SQL) {
-  const profile = env.AGENT_MEMORY?.getProfile(m.scope_key);
-  if (!profile?.remember) return;
-  const saved = await profile.remember({
-    content: `${m.title}\n${m.body}`,
-    metadata: { memory_id: m.id, version: m.version, scope: m.scope_key },
-  });
-  const externalId = asText((saved as { id?: unknown } | null)?.id);
-  if (externalId) await statement(env.DB, sql`UPDATE shared_memories AS sm SET external_memory_id = ${externalId} WHERE ${same}`).run();
 }
 
 /**

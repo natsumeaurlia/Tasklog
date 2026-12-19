@@ -25,6 +25,7 @@ export const NOUNS: Readonly<Record<string, string>> = {
   team: 'チーム',
   space: 'スペース',
   memory: '共有メモリ',
+  brain: 'Tasklog Brain（出典つきの知識と Skills）',
 };
 
 /** Commands the CLI implements itself, next to the ones derived from the catalogue. */
@@ -35,6 +36,11 @@ export const BUILT_IN: readonly { cli: string; summary: string; usage: string }[
     usage: 'tasklog file upload [-p <project>] <ファイル>... [--folder <フォルダ>] [--issue <課題キー>]',
   },
   { cli: 'file download', summary: 'ファイルをダウンロードする', usage: 'tasklog file download <ファイルID> [-o <保存先>]' },
+  {
+    cli: 'brain context',
+    summary: '作業に関係する共有メモリと使える Skill を、AI に渡す参考資料として表示する',
+    usage: 'tasklog brain context [-p <project>] <探す内容> [--limit <件数>] [--json]',
+  },
 ];
 
 export const flagName = (name: string): string => name.replaceAll('_', '-');

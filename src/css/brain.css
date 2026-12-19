@@ -1,0 +1,332 @@
+.brain-page {
+  max-width: 1200px;
+  overflow-wrap: anywhere;
+}
+.brain-head h1 {
+  margin: 0 0 4px;
+  font-size: 18px;
+}
+.brain-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 12px 0;
+  border-bottom: 1px solid var(--border-light);
+}
+.brain-tabs [role='tab'] {
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 13px;
+  cursor: pointer;
+}
+.brain-tabs [aria-selected='true'] {
+  border-bottom-color: var(--brand-primary);
+  color: var(--brand-primary);
+  font-weight: 600;
+}
+.brain-tabs [role='tab']:focus-visible,
+.brain-canvas:focus-visible,
+.link-btn:focus-visible {
+  outline: 2px solid var(--brand-primary);
+  outline-offset: 2px;
+}
+.brain-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 20px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+.brain-time {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.brain-time input {
+  width: min(260px, 50vw);
+}
+.brain-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.brain-legend li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.brain-dot {
+  display: inline-block;
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 4px;
+  box-shadow: 0 0 6px currentColor;
+}
+.brain-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 12px;
+}
+.brain-canvas-wrap {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 50% 45%, #18224a 0%, #0b1029 55%, #050816 100%);
+}
+.brain-canvas {
+  display: block;
+  width: 100%;
+  height: min(70vh, 620px);
+  min-height: 360px;
+  cursor: grab;
+  touch-action: none;
+}
+.brain-help {
+  margin: 0;
+  padding: 6px 10px;
+  color: #b8c4e6;
+  font-size: 11px;
+  background: rgba(5, 8, 22, 0.7);
+}
+.brain-detail {
+  font-size: 13px;
+  max-height: min(78vh, 680px);
+  overflow: auto;
+}
+.brain-detail h3,
+.brain-sub {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.brain-detail ul,
+.brain-top,
+.brain-list ul {
+  margin: 0;
+  padding-left: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+.brain-top {
+  padding-left: 18px;
+  list-style: decimal;
+}
+.brain-detail li {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+}
+.brain-node-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+}
+.brain-counts {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin: 8px 0;
+}
+.brain-counts div {
+  padding: 6px;
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+  text-align: center;
+}
+.brain-counts dt {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.brain-counts dd {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--brand-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.link-btn:hover {
+  text-decoration: underline;
+}
+.brain-list {
+  margin-top: 12px;
+}
+.brain-list summary {
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 13px;
+}
+.brain-list-body {
+  padding: 0 14px 12px;
+  font-size: 13px;
+}
+.brain-list h3 {
+  margin: 10px 0 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.brain-empty {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  max-width: 640px;
+}
+.brain-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.brain-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+.brain-skill {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.brain-skill p {
+  margin: 0;
+}
+.brain-skill-md {
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle, #f6f7f9);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+.brain-versions,
+.brain-history {
+  display: grid;
+  gap: 8px;
+  padding-left: 0;
+  list-style: none;
+  font-size: 13px;
+}
+.brain-version {
+  padding: 8px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: 6px;
+}
+.brain-checks {
+  margin: 4px 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.brain-checks .ng {
+  color: #b42318;
+}
+.brain-report {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+  margin: 10px 0;
+}
+.brain-used {
+  justify-self: start;
+  margin: -4px 0 6px;
+}
+.brain-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+.brain-tile {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.brain-tile strong {
+  font-size: 22px;
+  color: var(--text);
+}
+.brain-chart svg {
+  width: 100%;
+  height: 160px;
+  margin: 8px 0;
+}
+.brain-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+.brain-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.brain-table th,
+.brain-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-light);
+  text-align: left;
+  vertical-align: middle;
+}
+.brain-table select {
+  min-width: 150px;
+  height: 30px;
+}
+.brain-settings {
+  display: grid;
+  gap: 12px;
+  max-width: 980px;
+}
+.brain-settings section {
+  overflow-x: auto;
+}
+.brain-switch {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.brain-consent {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--brand-primary);
+  background: var(--brand-tint);
+  border-radius: 4px;
+}
+@media (max-width: 900px) {
+  .brain-stage {
+    grid-template-columns: 1fr;
+  }
+  .brain-canvas {
+    height: 56vh;
+    min-height: 300px;
+  }
+  .brain-detail {
+    max-height: none;
+  }
+}

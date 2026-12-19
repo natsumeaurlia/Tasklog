@@ -8,13 +8,13 @@ const TABS = [
   ['revoked', '失効'],
 ];
 
-export async function renderMemories(container: HTMLElement, projectKey: string) {
+export async function renderMemories(container: HTMLElement, projectKey: string | null) {
   const guest = state.user?.role === 'guest' || state.projectMeta?.project?.my_role === 'guest';
   let status = 'approved';
   container.innerHTML = `<div class="memory-page">
     <div class="bl-section-head">
       <strong style="font-size:15px;">共有メモリ</strong>
-      <button type="button" class="btn-pill" id="memory-new-btn">+ メモリを登録</button>
+      ${projectKey ? '<button type="button" class="btn-pill" id="memory-new-btn">+ メモリを登録</button>' : ''}
     </div>
     <p class="text-sm text-muted">次の担当や AI が引ける短い記録です。承認済みの現行版だけが AI チャットと AI 連携の検索に使われます。</p>
     <form class="memory-search card card-body">
@@ -34,7 +34,9 @@ export async function renderMemories(container: HTMLElement, projectKey: string)
     container
       .querySelectorAll<HTMLElement>('[data-status]')
       .forEach((b) => b.setAttribute('aria-selected', String(b.dataset.status === status)));
-    const { memories } = await api('/api/memories?' + new URLSearchParams({ project: projectKey, status, include_expired: 'true' }));
+    const { memories } = await api(
+      '/api/memories?' + new URLSearchParams({ ...(projectKey ? { project: projectKey } : {}), status, include_expired: 'true' })
+    );
     list.innerHTML = memories.length
       ? memories.map((m: ApiData) => memoryCard(m, !guest)).join('')
       : '<div class="card"><div class="empty-state">該当するメモリはありません。課題の「次回に引き継ぐ」から登録できます。</div></div>';
@@ -50,7 +52,12 @@ export async function renderMemories(container: HTMLElement, projectKey: string)
     e.preventDefault();
     const q = form.q.value.trim();
     if (!q) return;
-    const params = { q, project: projectKey, limit: '10', ...(form.history.checked ? { include_history: 'true' } : {}) };
+    const params = {
+      q,
+      ...(projectKey ? { project: projectKey } : {}),
+      limit: '10',
+      ...(form.history.checked ? { include_history: 'true' } : {}),
+    };
     const found = await api('/api/memories/recall?' + new URLSearchParams(params));
     const notes = [
       found.insufficient_evidence && '出典のある記録が見つかりません。根拠不足として扱ってください。',
@@ -62,7 +69,8 @@ export async function renderMemories(container: HTMLElement, projectKey: string)
       ${found.memories.map((m: ApiData) => memoryCard(m)).join('')}
     </div>`;
   };
-  container.querySelector<HTMLButtonElement>('#memory-new-btn')!.onclick = () => openHandoff({ projectKey, guest }, () => void load());
+  const create = container.querySelector<HTMLButtonElement>('#memory-new-btn');
+  if (create && projectKey) create.onclick = () => openHandoff({ projectKey, guest }, () => void load());
   bindMemoryActions(list, load);
   await load();
 }

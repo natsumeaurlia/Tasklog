@@ -524,7 +524,7 @@ interface ShellOptions {
 function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, options: ShellOptions = {}) {
   const proj = projectMeta?.project || null;
   const projectTheme = proj?.theme || state.space?.theme || 'indigo';
-  const spaceSubnav = options.spaceSubnav || null; // 'gantt' | 'space-settings' | 'org' | 'search'
+  const spaceSubnav = options.spaceSubnav || null; // 'gantt' | 'space-settings' | 'org' | 'search' | 'brain'
   const flush = Boolean(options.flush);
 
   const sidebarItems = proj
@@ -545,7 +545,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
           ? [{ id: 'files', label: 'ファイル', icon: ICONS.files, href: `/projects/${proj.project_key}/files` }]
           : []),
         ...(!state.user?.link
-          ? [{ id: 'memories', label: '共有メモリ', icon: ICONS.pin, href: `/projects/${proj.project_key}/memories` }]
+          ? [{ id: 'memories', label: 'Tasklog Brain', icon: ICONS.pin, href: `/projects/${proj.project_key}/memories` }]
           : []),
         ...(!state.user?.link && state.user?.role !== 'guest' && proj.my_role !== 'guest'
           ? [{ id: 'releases', label: 'リリース', icon: ICONS.package, href: `/projects/${proj.project_key}/releases` }]
@@ -692,6 +692,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
                 <a href="/space-settings?tab=users" data-nav="/space-settings?tab=users" class="${spaceSubnav === 'members' ? 'active' : ''}">メンバー</a>
                 <a href="/search" data-nav="/search" class="${spaceSubnav === 'search' ? 'active' : ''}">課題の検索</a>
                 <a href="/gantt" data-nav="/gantt" class="${spaceSubnav === 'gantt' ? 'active' : ''}">ガントチャート</a>
+                ${state.user?.link ? '' : `<a href="/brain" data-nav="/brain" class="${spaceSubnav === 'brain' ? 'active' : ''}">Tasklog Brain</a>`}
                 ${
                   isSpaceAdmin()
                     ? `<a href="/org" data-nav="/org" class="${spaceSubnav === 'org' ? 'active' : ''}">組織管理${state.pendingUsers ? ` <span class="nav-count-badge">${state.pendingUsers}</span>` : ''}</a>`
@@ -798,6 +799,7 @@ function buildShell(projectMeta: ApiData | null, activeSidebar: string | null, o
             <span class="dropdown-box-header-nav-label">プロジェクト横断：</span>
             <a href="/search" data-nav="/search">課題の検索</a>
             <a href="/gantt" data-nav="/gantt">ガントチャート</a>
+            <a href="/brain" data-nav="/brain">Tasklog Brain</a>
           </nav>
         </div>
         ${dropdownBoxSearch('dd-proj-search', 'プロジェクトを検索')}
@@ -1425,7 +1427,7 @@ const PROJECT_LOADERS: Record<string, (content: HTMLElement, projKey: string, ex
   docs: async (c, k) => (await import('./views/documents.ts')).renderDocuments(c, k),
   wiki: async (c, k) => (await import('./views/wiki.ts')).renderWiki(c, k),
   files: async (c, k) => (await import('./views/files.ts')).renderFiles(c, k),
-  memories: async (c, k) => (await import('./views/memories.ts')).renderMemories(c, k),
+  memories: async (c, k) => (await import('./views/brain.ts')).renderBrain(c, k),
   releases: async (c, k) => (await import('./views/releases.ts')).renderReleases(c, k),
   git: async (c, k) => (await import('./views/git.ts')).renderGit(c, k),
 };
@@ -1640,6 +1642,20 @@ async function route() {
       const { renderOrgSettings } = await import('./views/org-settings.ts');
       if (seq !== navSeq) return;
       await renderOrgSettings(content, sp.get('section') || 'profile');
+      return;
+    }
+
+    if (path === '/brain') {
+      state.currentProject = null;
+      state.projectMeta = null;
+      const [projRes, { renderBrain }] = await Promise.all([
+        state.projects.length === 0 ? api('/api/projects') : Promise.resolve(null),
+        import('./views/brain.ts'),
+      ]);
+      if (seq !== navSeq) return;
+      if (projRes) state.projects = projRes.projects || [];
+      const content = buildShell(null, null, { spaceSubnav: 'brain' });
+      await renderBrain(content, null);
       return;
     }
 

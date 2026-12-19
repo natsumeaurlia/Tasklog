@@ -1717,6 +1717,7 @@ const SECTIONS = [
         expires_at: str('期限（同上）'),
         links: f('object[]', '関連 [{target_type: issue|wiki|document|memory, target_id, relation}]'),
         supersedes_id: int('承認時に置き換える同じ共有範囲のメモリのID'),
+        confirm_privacy: bool('個人情報の検査で保留になった内容を、人が確かめたうえで承認する'),
       },
       cli: 'memory create',
       tool: 'create_memory',
@@ -1737,6 +1738,7 @@ const SECTIONS = [
         is_internal: bool('社内限定にする（project のみ）'),
         effective_from: str('発効日時'),
         expires_at: str('期限'),
+        confirm_privacy: bool('個人情報の検査で保留になった内容を、人が確かめたうえで承認・編集する'),
         expected_version: int('楽観ロック用。取得時の version', { apiOnly: true }),
         expected_updated_at: str('楽観ロック用。取得時の updated_at', { apiOnly: true }),
       },
@@ -1748,6 +1750,139 @@ const SECTIONS = [
       params: MEMORY_P,
       cli: 'memory sync',
       tool: 'sync_memory',
+    }),
+    post('memory.usage', `${MEMORY}/usage`, '読んだ共有メモリを実際の作業に使ったことを報告する', {
+      description: '日ごとの件数だけを数え、誰が報告したかは保存しない。Tasklog Brain の参照回数に表れる。',
+      params: MEMORY_P,
+      cli: 'memory used',
+      tool: 'report_memory_usage',
+    }),
+    post('memory.promote', `${MEMORY}/promote`, '承認済みのプロジェクトのメモリを、スペース全体の候補として複製する', {
+      description: '候補は管理者が承認するまで共有されない。社内限定のメモリは広げられない。元のメモリが失効すると候補に戻る。',
+      params: MEMORY_P,
+      cli: 'memory promote',
+    }),
+  ]),
+
+  section('brain', 'Tasklog Brain', 'Wiki・課題・ドキュメントから出典つきの知識を自動で育て、Skills と利用状況を扱う。', [
+    get('brain.graph', '/api/brain/graph', '閲覧できる知識・出典・Skills のつながりを取得する', {
+      description: '権限の外の点・線は含めない。最大 400 点。',
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        days: int('この日数の間に更新されたものだけ（1〜3650）'),
+        until: str('この時点までに作られたものだけ（YYYY-MM-DD）'),
+        candidates: bool('承認待ちの候補も含める'),
+      },
+      cli: 'brain graph',
+    }),
+    get('brain.stats', '/api/brain/stats', '検索・参照・実利用・Skills の利用の集計を取得する', {
+      description: '閲覧できる知識と Skills の日ごとの件数だけを返す。検索語や個人の行動は保存していない。',
+      query: { project: str('プロジェクトキーまたはID', { short: 'p' }), days: int('集計する日数（1〜365、既定 30）') },
+      cli: 'brain stats',
+    }),
+    get('brain.skills.list', '/api/brain/skills', '使える Skill（承認済みの再利用手順）を一覧する', {
+      query: {
+        project: str('プロジェクトキーまたはID', { short: 'p' }),
+        q: str('タイトル・説明に含まれる文字列'),
+        include_drafts: bool('管理できる Skill の候補や停止中のものも含める'),
+      },
+      cli: 'brain skill list',
+      tool: 'list_skills',
+      list: ls('skills', 'id', 'name', 'title', 'status', 'current_version', 'fetched', 'succeeded', 'failed'),
+    }),
+    get('brain.skills.get', '/api/brain/skills/{skill}', 'Skill の現行版を SKILL.md の形で取得する', {
+      description: '根拠の記録がすべて承認済みで閲覧できる版だけ本文を返す。取得は利用回数に数える（purpose=view を除く）。',
+      params: { skill: id('Skill') },
+      query: { purpose: str('use（既定、利用回数に数える）または view', { enum: ['use', 'view'] }) },
+      cli: 'brain skill get',
+      tool: 'get_skill',
+    }),
+    post('brain.skills.create', '/api/brain/skills', 'Skill を登録する（最初の版は候補）', {
+      body: {
+        title: reqStr('タイトル'),
+        description: reqStr('いつ使うかの説明'),
+        body: reqStr('手順（「使う場面」「手順」「完了の確認」の節を含む Markdown。根拠は M123 の形で書く）'),
+        project: str('プロジェクトキーまたはID。省略時はスペース全体', { short: 'p' }),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID'),
+      },
+      cli: 'brain skill create',
+    }),
+    post('brain.skills.propose', '/api/brain/skills/{skill}/versions', 'Skill の新しい版を候補として出す', {
+      params: { skill: id('Skill') },
+      body: {
+        description: reqStr('いつ使うかの説明'),
+        body: reqStr('手順（Markdown）'),
+        change_note: str('前の版からの変更点'),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID'),
+      },
+      cli: 'brain skill propose',
+    }),
+    patch('brain.skills.update', '/api/brain/skills/{skill}', 'Skill の版を承認・却下する、以前の版に戻す、停止・再開する', {
+      description: '承認は検証に通った候補だけ。自分で書いた版は別の担当者（または管理者）が承認する。',
+      params: { skill: id('Skill') },
+      body: {
+        action: reqStr('操作', { enum: ['approve', 'reject', 'rollback', 'retire', 'activate'] }),
+        version: int('approve / reject / rollback の対象の版'),
+      },
+      cli: 'brain skill update',
+    }),
+    post('brain.skills.report', '/api/brain/skills/{skill}/report', 'Skill を使った結果を報告する', {
+      description: '成否と、個人情報を除いた短いメモだけを保存し、報告した人は保存しない。失敗のメモは次の版の改善に使う。',
+      params: { skill: id('Skill') },
+      body: {
+        outcome: reqStr('結果', { enum: ['success', 'failure', 'partial'] }),
+        note: str('うまくいかなかった点など（1,000文字以内）'),
+      },
+      cli: 'brain skill report',
+      tool: 'report_skill_usage',
+    }),
+    post('brain.reflect', '/api/brain/reflect', '承認済みの記録から Skill の候補を作る、または既存の Skill の改善版を作る', {
+      description: 'AI が使えない・同意がない・予算切れのときはテンプレートで作る。候補は検証と承認のあとでだけ使われる。',
+      body: {
+        project: str('プロジェクトキーまたはID（skill_id がないとき必須）', { short: 'p' }),
+        skill_id: int('改善する Skill のID'),
+        memory_ids: f('integer[]', '根拠にする承認済みの共有メモリのID。省略時は利用の多い記録から選ぶ'),
+      },
+      cli: 'brain reflect',
+    }),
+    get('brain.get', '/api/brain', 'Tasklog Brain の設定・接続・予算・処理状況を取得する', { access: 'admin', cli: 'brain status' }),
+    patch('brain.update', '/api/brain', 'Tasklog Brain の設定を変更する', {
+      description:
+        '外部サービス（Workers AI・Vectorize・Agent Memory）は consent: true の同意がないと有効にできない。同意を取り消すか止めたサービスへ送った複製は削除の列に入る。',
+      access: 'admin',
+      body: {
+        enabled: bool('Wiki・課題・ドキュメントの変更を取り込む'),
+        consent: bool('外部サービスへの送信と費用に同意する（false で取り消す）'),
+        ai_enabled: bool('Workers AI で要約・抽出する'),
+        vector_enabled: bool('Vectorize で意味検索する'),
+        agent_memory_enabled: bool('Agent Memory にも保存して検索する'),
+        daily_calls: int('1 日の外部呼び出しの上限'),
+        daily_tokens: int('1 日のトークンの上限'),
+        paused: bool('外部サービスの利用を止める（false で再開）'),
+        private_terms: str('外部へ出さない語（顧客名など。1 行に 1 つ）'),
+      },
+      cli: 'brain settings',
+    }),
+    patch('brain.projects', '/api/brain/projects', 'プロジェクトごとに取り込む対象と承認の要否を決める', {
+      description: '0: 取り込まない、1: 候補として取り込み人が承認する、2: 確定した出典として承認済みで取り込む。',
+      access: 'admin',
+      body: {
+        project: reqStr('プロジェクトキーまたはID', { short: 'p' }),
+        issues: int('完了した課題（0〜2）'),
+        wikis: int('Wiki（0〜2）'),
+        documents: int('ドキュメント（0〜2）'),
+      },
+      cli: 'brain project',
+    }),
+    post('brain.backfill', '/api/brain/backfill', '既存の Wiki・課題・ドキュメントを取り込みの列に入れる', {
+      access: 'admin',
+      body: { project: reqStr('プロジェクトキーまたはID', { short: 'p' }), types: list('issue / wiki / document') },
+      cli: 'brain backfill',
+    }),
+    post('brain.process', '/api/brain/process', '取り込みと削除の列を今すぐ少しだけ処理する', {
+      access: 'admin',
+      body: { retry_failed: bool('失敗した処理をやり直す') },
+      cli: 'brain process',
     }),
   ]),
 

@@ -357,6 +357,57 @@ export const AUDIT_ROUTES: Readonly<Partial<Record<string, AuditEntry>>> = {
   },
   'DELETE /api/memories/:id': { category: 'ai', action: '共有メモリを削除', target: (s) => numbered('共有メモリ', s.params.id) },
   'POST /api/memories/:id/sync': { category: 'ai', action: '共有メモリを再同期', target: (s) => numbered('共有メモリ', s.params.id) },
+  'POST /api/memories/:id/promote': {
+    category: 'ai',
+    action: '共有メモリをスペース全体の候補にする',
+    target: (s) => `${numbered('共有メモリ', s.params.id)} から ${numbered('共有メモリ', s.result?.memory?.id)}`,
+  },
+  'PATCH /api/brain': {
+    category: 'ai',
+    action: (s) =>
+      s.body.consent === true
+        ? 'Tasklog Brain の外部送信に同意'
+        : s.body.consent === false
+          ? 'Tasklog Brain の外部送信の同意を取り消し'
+          : 'Tasklog Brain の設定を変更',
+    target: () => 'Tasklog Brain',
+    readsBody: true,
+  },
+  'PATCH /api/brain/projects': {
+    category: 'ai',
+    action: 'Tasklog Brain の取り込み対象を変更',
+    target: (s) => `プロジェクト ${text(s.body.project)}`,
+    readsBody: true,
+  },
+  'POST /api/brain/backfill': {
+    category: 'ai',
+    action: 'Tasklog Brain に既存データを取り込み',
+    target: (s) => `プロジェクト ${text(s.body.project)}`,
+    readsBody: true,
+  },
+  'POST /api/brain/process': { category: 'ai', action: 'Tasklog Brain の処理を実行', target: () => 'Tasklog Brain' },
+  'POST /api/brain/reflect': { category: 'ai', action: 'Skill の候補を作成', target: (s) => numbered('Skill', s.result?.skill?.id) },
+  'POST /api/brain/skills': { category: 'ai', action: 'Skill を登録', target: (s) => numbered('Skill', s.result?.skill?.id) },
+  'PATCH /api/brain/skills/:id': {
+    category: 'ai',
+    action: (s) =>
+      (
+        ({
+          approve: 'Skill の版を承認',
+          reject: 'Skill の版を却下',
+          rollback: 'Skill を以前の版に戻す',
+          retire: 'Skill を停止',
+          activate: 'Skill を再開',
+        }) as Record<string, string>
+      )[text(s.body.action)] ?? 'Skill を変更',
+    target: (s) => `${numbered('Skill', s.params.id)}${text(s.body.version) ? ` v${text(s.body.version)}` : ''}`,
+    readsBody: true,
+  },
+  'POST /api/brain/skills/:id/versions': {
+    category: 'ai',
+    action: 'Skill の新しい版を提案',
+    target: (s) => numbered('Skill', s.params.id),
+  },
   'POST /api/ai/review': {
     category: 'ai',
     action: 'AI文章レビューを実行',
@@ -382,6 +433,8 @@ export const AUDIT_EXEMPT_ROUTES: Readonly<Record<string, string>> = {
   'POST /api/org/updates/notice': 'personal bookkeeping: claims a release notice once',
   'POST /api/ai/chat': RECORDS_ITS_OWN,
   'POST /api/ai/summarize-issue': RECORDS_ITS_OWN,
+  'POST /api/memories/:id/usage': 'aggregate analytics: counted per day without who reported it',
+  'POST /api/brain/skills/:id/report': 'aggregate analytics: an outcome counted without who reported it',
   'POST /api/stars': 'personal bookkeeping: starring',
   'POST /api/projects/:key/pin': "personal bookkeeping: pins a project in the user's own list",
   'POST /api/issues/:key/watch': 'personal bookkeeping: watch toggle',

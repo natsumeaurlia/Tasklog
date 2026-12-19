@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { seedDemoDataIfEmpty } from '../../db/seed.ts';
+import { EMBEDDING_MODEL, GENERATION_MODEL } from '../../server/brain/providers.ts';
 import { digest } from '../../server/connector/oauth.ts';
 import type { Env } from '../../server/types.ts';
 import { createMemoryBucket, createMemoryDb, seededApiKey } from './memory-db.ts';
@@ -13,6 +14,17 @@ export interface SearchChunk {
   scope?: string;
   text?: string;
 }
+
+/** A deterministic stand-in for a 768-dimension embedding: texts sharing characters point the same way. */
+export function fakeEmbedding(text: string): number[] {
+  const values = Array.from({ length: 768 }, () => 0);
+  for (const ch of text.replace(/^(?:task: search result \| query: |title: none \| text: )/, ''))
+    values[(ch.codePointAt(0) ?? 0) % 768] += 1;
+  const norm = Math.hypot(...values) || 1;
+  return values.map((v) => v / norm);
+}
+
+const cosine = (a: number[], b: number[]) => a.reduce((sum, v, i) => sum + v * b[i], 0);
 
 /**
  * A seeded space (admin, sato and tanaka in TASK and WEB, suzuki in TASK only) with every API route, an in-memory R2
@@ -33,10 +45,19 @@ export async function memorySpace() {
   });
   const searches: Record<string, any>[] = [];
   const recalls: { scope: string; query: string }[] = [];
+  const remembered: { scope: string; sessionId?: string; content: string }[] = [];
+  const forgotten: { scope: string; sessionId: string }[] = [];
+  const vectors = new Map<string, { id: string; values: number[]; namespace?: string; metadata?: unknown }>();
+  const vectorDeletes: string[] = [];
   const ai = {
     hits: (_request: Record<string, any>): SearchChunk[] => [],
-    candidates: (_scope: string): unknown => ({ candidates: [] }),
+    candidates: (_scope: string): unknown => ({ count: 0, answer: '', candidates: [] }),
+    /** The JSON Gemma answers with, in the chat completion shape Workers AI returns for it. */
+    generate: (_input: Record<string, any>): unknown => ({ items: [] }),
+    /** An error a model throws instead of answering, such as `new Error('3036: daily free allocation')`. */
+    fail: (_model: string): unknown => null,
     prompts: [] as string[],
+    calls: [] as { model: string; input: Record<string, any> }[],
   };
   const env = {
     DB,
@@ -44,9 +65,52 @@ export async function memorySpace() {
     APP_URL: origin,
     MCP_CONNECTOR_SECRET: randomBytes(32).toString('hex'),
     AI: {
-      async run(_model: string, input: { messages: { content: string }[] }) {
-        ai.prompts.push(input.messages.map((m) => m.content).join('\n'));
-        return { response: 'ok' };
+      async run(model: string, input: Record<string, any>) {
+        ai.calls.push({ model, input });
+        const failure = ai.fail(model);
+        if (failure) throw failure;
+        if (model === EMBEDDING_MODEL) {
+          const texts: string[] = Array.isArray(input.input) ? input.input : [input.input];
+          return {
+            id: 'emb-1',
+            object: 'list',
+            created: 0,
+            model,
+            data: texts.map((text, index) => ({ object: 'embedding', index, embedding: fakeEmbedding(text) })),
+            usage: { prompt_tokens: texts.length * 8, total_tokens: texts.length * 8 },
+          };
+        }
+        ai.prompts.push((input.messages as { content: string }[]).map((m) => m.content).join('\n'));
+        if (model !== GENERATION_MODEL) return { response: 'ok' };
+        return {
+          id: 'chatcmpl-1',
+          object: 'chat.completion',
+          created: 0,
+          model,
+          choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(ai.generate(input)) }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 120, completion_tokens: 60, total_tokens: 180 },
+        };
+      },
+    },
+    VECTORIZE: {
+      async upsert(items: { id: string; values: number[]; namespace?: string; metadata?: unknown }[]) {
+        for (const item of items) vectors.set(item.id, item);
+        return { mutationId: 'upsert' };
+      },
+      async query(values: number[], options: { topK: number; namespace?: string }) {
+        const matches = [...vectors.values()]
+          .filter((v) => v.namespace === options.namespace)
+          .map((v) => ({ id: v.id, score: cosine(values, v.values) }))
+          .sort((a, b) => b.score - a.score)
+          .slice(0, options.topK);
+        return { count: matches.length, matches };
+      },
+      async deleteByIds(ids: string[]) {
+        for (const id of ids) {
+          vectorDeletes.push(id);
+          vectors.delete(id);
+        }
+        return { mutationId: 'delete' };
       },
     },
     AI_SEARCH: {
@@ -60,11 +124,19 @@ export async function memorySpace() {
       },
     },
     AGENT_MEMORY: {
-      getProfile(scope: string) {
+      async getProfile(scope: string) {
         return {
           async recall(query: string) {
             recalls.push({ scope, query });
             return ai.candidates(scope);
+          },
+          async remember(input: { content: string; sessionId?: string }) {
+            remembered.push({ scope, ...input });
+            return { id: `am-${remembered.length}`, type: 'fact', content: input.content, sessionId: input.sessionId };
+          },
+          async deleteSession(sessionId: string) {
+            forgotten.push({ scope, sessionId });
+            return { deleted: 1 };
           },
         };
       },
@@ -89,12 +161,20 @@ export async function memorySpace() {
   const recall = async (handle: string, params: Record<string, string>) =>
     ok(handle, 'GET', `/api/memories/recall?${new URLSearchParams(params).toString()}`);
   const titles = (result: { memories: { title: string }[] }) => result.memories.map((m) => m.title);
+  /** Turns Tasklog Brain on with the given external services, consented by the administrator. */
+  const brainOn = (services: { ai?: boolean; vector?: boolean; agentMemory?: boolean } = {}) =>
+    sqlite
+      .prepare(
+        `UPDATE org_settings SET brain_enabled = 1, brain_ai_enabled = ?, brain_vector_enabled = ?, brain_agent_memory_enabled = ?,
+         brain_consent_at = datetime('now'), brain_consent_by = 1 WHERE id = 1`
+      )
+      .run(services.ai ? 1 : 0, services.vector ? 1 : 0, services.agentMemory ? 1 : 0);
   const row = (id: number) => sqlite.prepare('SELECT * FROM shared_memories WHERE id = ?').get(id) as Record<string, any>;
   const rows = (query: string, ...params: (string | number)[]) =>
     sqlite
       .prepare(query)
       .all(...params)
-      .map((r) => ({ ...r }));
+      .map((r) => ({ ...(r as Record<string, any>) }));
   const wiki = (project: number, name: string, content: string, internal = 0) =>
     Number(
       (
@@ -153,6 +233,11 @@ export async function memorySpace() {
     metadata,
     searches,
     recalls,
+    remembered,
+    forgotten,
+    vectors,
+    vectorDeletes,
+    brainOn,
     ai,
     userId,
     call,

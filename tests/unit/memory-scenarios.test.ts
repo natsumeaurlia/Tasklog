@@ -163,8 +163,9 @@ describe('shared memory scenarios', () => {
     const a = await s.remember('sato', approved('TASK', { title: '春の施策', body: '春の施策は申込120件で終了' }));
     const b = await s.remember('tanaka', approved('WEB', { title: '春の施策', body: '春の施策は準備中' }));
     const bot = await s.connector('tanaka', 'tasks:read memory:read', [2]);
+    s.brainOn({ agentMemory: true });
     s.ai.hits = () => [{ key: s.row(a.id).index_key, scope: TASK }];
-    s.ai.candidates = () => ({ candidates: [{ id: 'am-a' }] });
+    s.ai.candidates = () => ({ candidates: [{ id: 'x', sessionId: 'am-a' }] });
     s.sqlite.prepare("UPDATE shared_memories SET external_memory_id = 'am-a' WHERE id = ?").run(a.id);
 
     const recalled = (await bot.tool('recall_memories', { q: '春の施策の結果は？' })).data;
@@ -220,8 +221,9 @@ describe('shared memory scenarios', () => {
     const s = await memorySpace();
     const m = await s.remember('sato', approved('TASK', { title: '請求先', body: '請求書は経理部に送る' }));
     s.sqlite.prepare("UPDATE shared_memories SET external_memory_id = 'am-1' WHERE id = ?").run(m.id);
+    s.brainOn({ agentMemory: true });
     s.ai.hits = () => [{ key: s.row(m.id).index_key }];
-    s.ai.candidates = () => ({ candidates: [{ id: 'am-1' }] });
+    s.ai.candidates = () => ({ candidates: [{ id: 'x', sessionId: 'am-1' }] });
     assert.deepEqual(s.titles(await s.recall('suzuki', { q: '請求書の送り先は？' })), ['請求先']);
 
     s.sqlite.prepare('DELETE FROM project_members WHERE project_id = 1 AND user_id = ?').run(s.userId('suzuki'));
