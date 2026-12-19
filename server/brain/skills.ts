@@ -1,11 +1,12 @@
 import { sql, type SQL } from 'drizzle-orm';
 import * as v from 'valibot';
-import { asQuotedData, looksLikeInstruction, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
+import { asQuotedData, redactFields, redactText, type PrivacyTerms } from '../../spec/redact.ts';
 import { nowSql } from '../http.ts';
 import { audience, denyLink, idValue, liveGrant, MemoryError, projectIdOf, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import { isGuestRole, projectRole, visibleInternalWhere, visibleProjectsWhere } from '../projects.ts';
 import type { AuthUser, RequestBody } from '../types.ts';
+import { detectInstructionInjection } from './poisoning.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
 import { externalReady, privacyTerms, type BrainSettings } from './settings.ts';
 import { countUsage } from './usage.ts';
@@ -210,7 +211,7 @@ async function checkDraft(
     privacy.state === 'clean',
     privacy.state === 'clean' ? '個人情報・秘密値は見つかりません' : '個人情報・秘密値の可能性がある記述があります'
   );
-  add('instructions', !looksLikeInstruction(d.body), 'AI への指示を書き換えるような記述がないこと');
+  add('instructions', !detectInstructionInjection(d.body), 'AI への指示を書き換えるような記述がないこと');
   if (skill.current_version !== null) {
     const kept = await db
       .prepare(

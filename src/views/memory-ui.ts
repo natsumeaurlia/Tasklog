@@ -79,6 +79,7 @@ export function memoryCard(m: ApiData, manage?: boolean) {
       <strong>${esc(m.title)}</strong>
       <span class="memory-meta">${esc(m.historical ? `過去の版 v${m.version}（現在 v${m.current_version}）` : `${STATUS_LABELS[m.status] ?? m.status} ・ v${m.version}`)}${m.authority === 'candidate' ? ' ・ AI 由来' : ''}${ORIGINS[m.origin] ? ` ・ ${ORIGINS[m.origin]}` : ''}</span>
     </header>
+    ${m.injection_warning ? '<p class="memory-flag">AI への指示のように読める記述があります。自動では承認されません。内容を確かめてから承認してください。</p>' : ''}
     ${m.privacy_state === 'held' ? '<p class="memory-flag">個人情報や秘密値の可能性があります。内容を確かめてから承認してください。外部へは送られません。</p>' : ''}
     ${m.privacy_state === 'redacted' ? '<small class="memory-redacted-note">個人情報や秘密値を伏せて共有しています。</small>' : ''}
     <p class="memory-body">${esc(m.body)}</p>

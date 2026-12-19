@@ -3,6 +3,7 @@ import type { SQL } from 'drizzle-orm';
 import { SQLiteAsyncDialect } from 'drizzle-orm/sqlite-core';
 import { redactFields } from '../spec/redact.ts';
 import { mentionStatements } from './brain/entities.ts';
+import { injectionWarning } from './brain/poisoning.ts';
 import { brainSettings, privacyTerms, type BrainSettings } from './brain/settings.ts';
 import { countUsage } from './brain/usage.ts';
 import { LIVE_USER } from './connector/oauth.ts';
@@ -257,6 +258,7 @@ function memoryView(row: MemoryRecord, user: AuthUser, links: MemoryLinkView[] =
     source_document_id: source_document_title === null ? null : row.source_document_id,
     source_document_title,
     wiki_stale: wiki && row.source_wiki_version !== null && (row.source_wiki_current_version ?? 0) > row.source_wiki_version,
+    injection_warning: injectionWarning(row),
     links,
     ...(user.connector ? {} : { index_key, external_memory_id, vector_id, sync_state, sync_error, synced_at }),
   };
@@ -793,15 +795,16 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
   const privacy = await guardPrivacy(db, scoped, content);
   const now = nowSql();
   const derived = links.find((l) => l.target_type === 'memory' && l.relation === 'derived_from')?.target_id;
-  // Text the check could not settle is shared only after a person looks at it again.
-  const approved = requested === 'approved' && (privacy.state !== 'held' || body.confirm_privacy === true);
+  // Text the check could not settle, or that reads like an instruction to an AI, is shared only after a person looks at it again.
+  const injected = injectionWarning(content);
+  const approved = requested === 'approved' && (privacy.state !== 'held' || body.confirm_privacy === true) && !injected;
   const row = await orm(db)
     .insert(sharedMemories)
     .values({
       ...scoped,
       ...content,
       scope_key: scopeKeyOf(scoped),
-      authority: user.connector ? 'candidate' : (oneOf(body.authority, AUTHORITIES, 'authority') ?? 'user_confirmed'),
+      authority: user.connector || injected ? 'candidate' : (oneOf(body.authority, AUTHORITIES, 'authority') ?? 'user_confirmed'),
       origin: user.connector ? 'connector' : 'manual',
       privacy_state: privacy.state,
       content_hash: await contentHash(content),
@@ -831,7 +834,22 @@ export async function createMemory(env: MemoryEnv, user: AuthUser, body: Request
   const report = { state: privacy.state, found: privacy.found, reasons: privacy.reasons };
   if (user.connector) {
     const { id, scope_type, project_id, kind, authority, status, title, version, created_at } = row;
-    return { memory: { id, scope_type, project_id, kind, authority, status, title, body: row.body, version, created_at }, privacy: report };
+    return {
+      memory: {
+        id,
+        scope_type,
+        project_id,
+        kind,
+        authority,
+        status,
+        title,
+        body: row.body,
+        version,
+        created_at,
+        injection_warning: injected,
+      },
+      privacy: report,
+    };
   }
   return { ...(await getMemory(db, user, row.id, false)), privacy: report };
 }
@@ -1030,6 +1048,7 @@ async function editMemory(
   };
   checkWindow(content);
   const privacy = await guardPrivacy(db, row, content);
+  const injected = injectionWarning(content);
   if (privacy.state === 'held' && row.status === 'approved' && row.scope_type !== 'personal' && body.confirm_privacy !== true)
     throw privacyHold();
   let internal = row.is_internal;
@@ -1051,7 +1070,7 @@ async function editMemory(
     expires_at = ${content.expires_at}, source_fingerprint = ${fingerprint(content, row.source_fingerprint.startsWith('memory:') ? Number(row.source_fingerprint.slice(7)) : undefined)},
     version = ${version}, is_internal = ${internal}, scope_key = ${scope_key}, scope_generation = sm.scope_generation + ${rescoped ? 1 : 0},
     privacy_state = ${privacy.state}, content_hash = ${await contentHash(content)},
-    updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}`;
+    updated_by = ${user.id}, updated_at = ${nextAt(row.updated_at)}${injected ? sql`, status = 'proposed', authority = 'candidate', approved_by = NULL, approved_at = NULL` : sql``}`;
   // An index key or recalled id names one version and audience, so after this change none of them is read again.
   const results = await db.batch(retire(db, unchanged, changes));
   await flushKeys(env, results);
@@ -1069,7 +1088,7 @@ async function editMemory(
     ...(await mentionStatements(db, saved)),
   ]);
   if (saved.status === 'approved') await syncMemory(env, saved.id);
-  if (rescoped && internal === 1) await withdrawPromoted(env, [saved.id]);
+  if ((rescoped && internal === 1) || (injected && row.status === 'approved')) await withdrawPromoted(env, [saved.id]);
 }
 
 export async function deleteMemory(env: MemoryEnv, user: AuthUser, id: number) {

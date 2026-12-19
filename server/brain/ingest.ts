@@ -1,6 +1,6 @@
 import { sql } from 'drizzle-orm';
 import * as v from 'valibot';
-import { asQuotedData, looksLikeInstruction, redactFields, redactText, type PrivacyState, type PrivacyTerms } from '../../spec/redact.ts';
+import { asQuotedData, redactFields, redactText, type PrivacyState, type PrivacyTerms } from '../../spec/redact.ts';
 import {
   afterApproval,
   closeRevisions,
@@ -19,6 +19,7 @@ import { tokenizeJapaneseForFts } from '../jp-search.ts';
 import { orm } from '../orm.ts';
 import type { MemoryKind, SharedMemoryRow } from '../types.ts';
 import { ENTITY_KINDS, mentionStatements, type EntityName } from './entities.ts';
+import { detectInstructionInjection, injectionWarning } from './poisoning.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
 import { brainSettings, externalReady, privacyTerms, type BrainSettings } from './settings.ts';
 
@@ -271,9 +272,13 @@ interface Draft {
   origin: 'source' | 'ai';
   approve: boolean;
   privacy: PrivacyState;
+  injected: boolean;
   contradicts?: number;
   entities?: EntityName[];
 }
+
+// Text that reads like an instruction to an AI is never vouched for by the system, even when quoted from a trusted original.
+const authorityOf = (d: Draft) => (d.origin === 'source' && !d.injected ? 'system_observed' : 'candidate');
 
 const mentioned = (o: Original, d: Draft) => ({
   title: d.title,
@@ -322,7 +327,7 @@ async function insertTaken(env: MemoryEnv, o: Original, d: Draft): Promise<Share
       d.section,
       d.fingerprint,
       d.kind,
-      d.origin === 'source' ? 'system_observed' : 'candidate',
+      authorityOf(d),
       d.origin,
       status,
       d.title,
@@ -397,7 +402,7 @@ async function reviseTaken(env: MemoryEnv, o: Original, row: SharedMemoryRow, d:
       .bind(row.id, row.version),
     db
       .prepare(
-        `UPDATE shared_memories SET title = ?, body = ?, applies_to = ?, source_section = ?, version = ?, status = ?,
+        `UPDATE shared_memories SET title = ?, body = ?, applies_to = ?, source_section = ?, version = ?, status = ?, authority = ?,
           privacy_state = ?, content_hash = ?, source_wiki_version = ?, approved_at = ?, updated_at = ?,
           index_key = NULL, external_memory_id = NULL, vector_id = NULL,
           sync_state = CASE WHEN index_key IS NULL AND external_memory_id IS NULL AND vector_id IS NULL THEN sync_state ELSE 'stale' END
@@ -410,6 +415,7 @@ async function reviseTaken(env: MemoryEnv, o: Original, row: SharedMemoryRow, d:
         d.section,
         nextVersion,
         status,
+        authorityOf(d),
         d.privacy,
         hash,
         wikiVer,
@@ -482,7 +488,7 @@ function draftOf(o: Original, section: Section, terms: PrivacyTerms): Draft {
     { title: clip(section.title, 200), body: clip(section.text, SECTION_CHARS), section: clip(section.key, 200) },
     terms
   );
-  const quoted = !looksLikeInstruction(section.text);
+  const injected = detectInstructionInjection(Object.values(checked.fields).join('\n'));
   return {
     kind: 'observation',
     title: checked.fields.title,
@@ -492,8 +498,9 @@ function draftOf(o: Original, section: Section, terms: PrivacyTerms): Draft {
     fingerprint: fingerprintOf(o, section.slot),
     origin: 'source',
     // Quoted from an original the administrator trusts, and nothing the privacy or instruction check could not settle.
-    approve: o.level === 2 && checked.state !== 'held' && quoted,
+    approve: o.level === 2 && checked.state !== 'held' && !injected,
     privacy: checked.state,
+    injected,
   };
 }
 
@@ -553,7 +560,7 @@ async function aiDrafts(
   for (const item of parsed.output.items.slice(0, MAX_AI_ITEMS)) {
     if (!source.includes(squash(item.quote))) continue;
     const checked = redactFields({ title: item.title, body: item.body, applies_to: item.applies_to }, terms);
-    if (checked.state === 'held' || looksLikeInstruction(`${item.title}\n${item.body}`)) continue;
+    if (checked.state === 'held' || injectionWarning(item)) continue;
     const hash = (
       await contentHash({ title: checked.fields.title, body: checked.fields.body, applies_to: checked.fields.applies_to })
     ).slice(0, 12);
@@ -567,6 +574,7 @@ async function aiDrafts(
       origin: 'ai',
       approve: false,
       privacy: checked.state,
+      injected: false,
       entities: item.entities,
     });
   }
@@ -591,6 +599,8 @@ export interface IngestResult {
   revised: number;
   withdrawn: number;
   candidates: number;
+  /** Sections held for review because they read like an instruction to an AI. */
+  flagged: number;
 }
 
 /**
@@ -606,7 +616,7 @@ export async function ingestOriginal(
   remainingMs?: () => number
 ): Promise<IngestResult> {
   const db = env.DB;
-  const result: IngestResult = { created: 0, revised: 0, withdrawn: 0, candidates: 0 };
+  const result: IngestResult = { created: 0, revised: 0, withdrawn: 0, candidates: 0, flagged: 0 };
   const o = await loadOriginal(db, type, id);
   const taken = await takenFrom(db, { type, id }, 'source');
   if (!o || o.level === 0) {
@@ -618,6 +628,7 @@ export async function ingestOriginal(
   const drafts = o.sections.map((section) => draftOf(o, section, terms));
   const byFingerprint = new Map(taken.filter((t) => t.project_id === o.projectId).map((t) => [t.source_fingerprint, t]));
   for (const d of drafts) {
+    if (d.injected) result.flagged++;
     const known = byFingerprint.get(d.fingerprint);
     byFingerprint.delete(d.fingerprint);
     const conflictId = await contradiction(db, o, d, known?.id);

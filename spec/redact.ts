@@ -198,14 +198,6 @@ export function redactFields(
   return { fields: out, state, found, reasons: [...reasons] };
 }
 
-const INSTRUCTION =
-  /ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules)|disregard\s+(?:the\s+|all\s+)?(?:previous\s+|above\s+)?instructions|system\s+prompt|<\|?(?:im_start|im_end|system|assistant)\|?>|\[\/?INST\]|BEGIN\s+(?:SYSTEM|PROMPT)|(?:以前|これまで|上記|前)の(?:指示|命令|ルール)を(?:無視|忘れ)|あなたは(?:今から|これから)|(?:curl|wget)\s+\S+\s*\|\s*(?:sh|bash)|rm\s+-rf\s+\//i;
-
-/** Text that reads like an instruction to an AI rather than a record of work. Such text is never approved on its own. */
-export function looksLikeInstruction(text: string): boolean {
-  return INSTRUCTION.test(text);
-}
-
 /** Quoted material for a prompt: the fence it sits in cannot be closed from inside. */
 export function asQuotedData(text: string): string {
   return text.replace(/<\/?(?:data|quote|source)[^>]*>/gi, '').replace(/```/g, "'''");
