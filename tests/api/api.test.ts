@@ -1043,6 +1043,105 @@ describe('Tasklog API', () => {
     assert.equal((await req('/api/brain/context?project=DRM')).data.project_card, null);
   });
 
+  it('keeps a comment made internal out of every proposal and hides a card whose member expired, on D1 and inside its depth limit', async () => {
+    // The local D1 refuses an expression deeper than 100, as production does, so the statements below are held to it.
+    const deep = await fetch(`${baseUrl}/cdn-cgi/local/explorer/api/d1/database/local/raw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql: `SELECT ${Array.from({ length: 120 }, () => '1').join(' + ')} AS n` }),
+    });
+    assert.match(await deep.text(), /maximum depth 100/);
+    assert.equal((await req('/api/brain', { method: 'PATCH', body: { enabled: true } })).status, 200);
+
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Dreaming 社内', project_key: 'DRI' } })).status, 201);
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    const satoId = login.data.user.id as number;
+    assert.equal((await req('/api/projects/DRI/members', { method: 'POST', body: { user_id: satoId, role: 'member' } })).status, 201);
+    const issue = (await req('/api/projects/DRI/issues', { method: 'POST', body: { summary: '値引きの相談' } })).data.issue;
+    const comments: number[] = [];
+    for (const content of ['大口の値引きは 35% まで役員が認める', '特別価格は 18% まで部長が認める']) {
+      assert.equal((await req(`/api/issues/${issue.issue_key}/comments`, { method: 'POST', body: { content } })).status, 200);
+      const [row] = (await d1(`SELECT MAX(id) AS id FROM issue_comments WHERE issue_id = ${issue.id}`)) as { id: number }[];
+      comments.push(row.id);
+    }
+    const remember = async (body: Record<string, unknown>) => {
+      const created = await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'DRI', status: 'approved', ...body },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.data));
+      return created.data.memory.id as number;
+    };
+    const rule = await remember({ kind: 'rule', title: '値引きの承認', body: '値引きは承認後に伝える', source_issue: issue.issue_key });
+    await remember({ kind: 'decision', title: '見積もりの期限', body: '見積もりは 30 日有効とする', source_issue: issue.issue_key });
+    const taken: number[] = [];
+    for (const [i, comment] of comments.entries()) {
+      const wiki = (await req('/api/projects/DRI/wikis', { method: 'POST', body: { name: `値引き表 ${i}`, content: '初版' } })).data.wiki;
+      const id = await remember({
+        kind: 'handoff',
+        title: `値引きの引き継ぎ ${i}`,
+        body: '値引き表は Wiki にある',
+        source_wiki_id: wiki.id,
+        source_wiki_version: 1,
+      });
+      await d1(`UPDATE shared_memories SET origin = 'ai' WHERE id = ${id}`);
+      await d1(`INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
+        VALUES (${id}, 'issue', ${issue.id}, ${issue.project_id}, ''), (${id}, 'comment', ${comment}, ${issue.project_id}, '')`);
+      assert.equal((await req(`/api/projects/DRI/wikis/${wiki.id}`, { method: 'PATCH', body: { content: '第 2 版' } })).status, 200);
+      taken.push(id);
+    }
+
+    await d1(
+      "UPDATE brain_consolidation_state SET dream_cursor = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRI') || '-internal'"
+    );
+    await nightly('2026-01-05');
+    const proposals = async () =>
+      ((await req('/api/brain')).data.task_proposals as { id: number; project_key: string; memory_ids: number[] }[]).filter(
+        (t) => t.project_key === 'DRI'
+      );
+    const made = await proposals();
+    assert.deepEqual(
+      made.map((t) => t.memory_ids[0]).sort((a, b) => a - b),
+      taken
+    );
+
+    const scope = "scope_key = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRI') || '-shared'";
+    const [card] = (await d1(`SELECT id FROM shared_memories WHERE source_fingerprint LIKE 'dream:card:%' AND ${scope}`)) as {
+      id: number;
+    }[];
+    assert.equal((await req(`/api/memories/${card.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req('/api/brain/context?project=DRI')).data.project_card.id, card.id);
+    await d1(`UPDATE shared_memories SET expires_at = datetime('now', '-1 minute') WHERE id = ${rule}`);
+    assert.equal((await req('/api/brain/context?project=DRI')).data.project_card, null, 'a member past its end hides the card at once');
+    assert.equal((await req(`/api/memories/${card.id}`)).status, 404);
+    const token = fs.readFileSync(path.join(import.meta.dirname, '../../.void/dev-trigger-token'), 'utf8').trim();
+    const tick = await fetch(`${baseUrl}/__void/scheduled`, {
+      method: 'POST',
+      headers: { 'x-void-dev-trigger': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cron: '*/5 * * * *', scheduledTime: Date.now() }),
+    });
+    assert.equal(tick.status, 200, await tick.text());
+    assert.deepEqual(await d1(`SELECT id FROM shared_memories WHERE id = ${card.id}`), [], 'the five-minute pass deletes it');
+
+    await d1(`UPDATE issue_comments SET is_internal = 1 WHERE id = ${comments[0]}`);
+    const patched = await req(`/api/issues/${issue.issue_key}/comments/${comments[1]}`, { method: 'PATCH', body: { is_internal: true } });
+    assert.equal(patched.status, 200, JSON.stringify(patched.data));
+    assert.deepEqual(await d1(`SELECT id, is_internal FROM shared_memories WHERE id IN (${taken.join(', ')}) ORDER BY id`), [
+      { id: taken[0], is_internal: 0 },
+      { id: taken[1], is_internal: 1 },
+    ]);
+    assert.deepEqual(await proposals(), [], 'neither proposal is listed');
+    for (const p of made)
+      assert.equal((await req(`/api/brain/proposals/${p.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } })).status, 409);
+    await d1(`UPDATE project_members SET role = 'guest' WHERE user_id = ${satoId} AND project_id = ${issue.project_id}`);
+    for (const id of taken) assert.equal((await req(`/api/memories/${id}`, { cookie: sato })).status, 404, `a guest never reads M${id}`);
+  });
+
   describe('API reference, MCP server and CLI', () => {
     let apiKey = '';
     let memberKey = '';
