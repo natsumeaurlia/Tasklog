@@ -306,9 +306,12 @@ export async function runBrainQueue(env: MemoryEnv, { maxItems = 15, deadlineMs 
       .all<Job>()
   ).results;
 
-  // Neither waits for a switch: a stale digest's text leaves D1, and a proposal left half accepted is settled.
-  await dropStaleDigests(db);
-  await settleAccepting(db);
+  // Neither waits for a switch: a stale digest's text leaves D1, and a proposal left half accepted is settled. A failure
+  // of either leaves the jobs below, among them the deletions outside D1, to run.
+  const logged = (name: string) => (err: unknown) =>
+    console.error(`Tasklog Brain ${name} failed:`, err instanceof Error ? err.name : 'error');
+  await dropStaleDigests(db).catch(logged('stale digest cleanup'));
+  await settleAccepting(db).catch(logged('accepting proposal settlement'));
   const run: QueueRun = { processed: 0, failed: 0, deleted: 0, related: 0 };
   for (const job of candidates) {
     if (remainingMs() <= 500) break;

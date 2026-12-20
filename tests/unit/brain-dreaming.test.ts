@@ -67,6 +67,29 @@ function gemma(s: MemorySpace, card: unknown) {
 }
 const generated = (s: MemorySpace) => s.ai.calls.filter((c) => Array.isArray(c.input.messages)).length;
 
+const RULES = [
+  ['会議室の予約', '会議室は前日までに予約する'],
+  ['経費の精算', '経費は月末までに精算する'],
+  ['名刺の発注', '名刺は総務に頼む'],
+  ['休暇の申請', '休暇は一週間前に申請する'],
+  ['鍵の返却', '鍵は退館時に返す'],
+  ['備品の購入', '備品は申請してから買う'],
+  ['出張の報告', '出張後は三日以内に報告する'],
+  ['勤怠の確定', '勤怠は毎週金曜に確定する'],
+  ['郵便の仕分け', '郵便は朝に仕分ける'],
+  ['名札の着用', '名札は社内で常に着ける'],
+] as const;
+/** The brain and the model on, Gemma answering as `gemma` does, and `count` unrelated rules under one issue. */
+async function rules(count = 5) {
+  const s = await memorySpace();
+  await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });
+  s.brainOn({ ai: true });
+  gemma(s, { card: { title: '要点', body: '要点（M1）' } });
+  const issue = s.rows('SELECT id FROM issues WHERE project_id = 1 ORDER BY id LIMIT 1')[0].id as number;
+  for (const [title, body] of RULES.slice(0, count)) await s.remember('sato', approved({ kind: 'rule', title, body, source_issue: issue }));
+  return s;
+}
+
 async function drain(s: MemorySpace) {
   for (let round = 0; round < 6; round++) {
     s.sqlite.prepare("UPDATE brain_queue SET run_after = datetime('now', '-1 minute') WHERE state = 'pending'").run();
@@ -202,19 +225,7 @@ describe('Nightly dreaming', () => {
   });
 
   it('reads each pair once at its versions, four a night, until every pair is read', async () => {
-    const s = await memorySpace();
-    await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });
-    s.brainOn({ ai: true });
-    gemma(s, { card: { title: '要点', body: '要点（M1）' } });
-    const issue = s.rows('SELECT id FROM issues WHERE project_id = 1 ORDER BY id LIMIT 1')[0].id as number;
-    for (const [title, body] of [
-      ['会議室の予約', '会議室は前日までに予約する'],
-      ['経費の精算', '経費は月末までに精算する'],
-      ['名刺の発注', '名刺は総務に頼む'],
-      ['休暇の申請', '休暇は一週間前に申請する'],
-      ['鍵の返却', '鍵は退館時に返す'],
-    ])
-      await s.remember('sato', approved({ kind: 'rule', title, body, source_issue: issue }));
+    const s = await rules();
     const calls = [];
     for (const day of [20, 21, 22, 23]) calls.push((await runNightlyConsolidation(s.env, night(day))).dream?.calls);
     assert.deepEqual(calls, [5, 4, 2, 0], 'ten pairs: the card and four pairs, four, two, then nothing');
@@ -498,24 +509,84 @@ describe('Nightly dreaming', () => {
     const rule = (title: string, body: string) => s.remember('sato', approved({ kind: 'rule', title, body, source_issue: issue }));
     const older = await rule('会議室の予約', '会議室は前日までに予約する');
     const newer = await rule('会議室の予約方法', '会議室は前日までに予約して受付に伝える');
-    for (const [title, body] of [
-      ['経費の精算', '経費は月末までに精算する'],
-      ['名刺の発注', '名刺は総務に頼む'],
-      ['休暇の申請', '休暇は一週間前に申請する'],
-      ['鍵の返却', '鍵は退館時に返す'],
-    ])
-      await rule(title, body);
+    // Nine unrelated rules after them: 54 pairs without a relation come before theirs.
+    for (const [title, body] of RULES.slice(1)) await rule(title, body);
     assert.equal((await runNightlyConsolidation(s.env, night(20))).dream?.calls, 0);
     assert.deepEqual(
       s.rows('SELECT memory_id, target_id FROM brain_edges').map((e) => [e.memory_id, e.target_id]),
       [[newer.id, older.id]],
-      'the last pair is reached the same night'
+      'the last pair, behind more than forty without a relation, is reached the same night'
     );
     assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 0);
     s.brainOn({ ai: true });
     gemma(s, { card: { title: '要点', body: '要点（M1）' } });
     assert.equal((await runNightlyConsolidation(s.env, night(21))).dream?.calls, 4, 'the model reads four pairs it has not read');
     assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 4);
+  });
+
+  it('judges at most forty pairs of an audience by word overlap on a night without the model', async () => {
+    const s = await memorySpace();
+    await s.ok('admin', 'PATCH', '/api/brain', { enabled: true });
+    const issue = s.rows('SELECT id FROM issues WHERE project_id = 1 ORDER BY id LIMIT 1')[0].id as number;
+    for (const n of ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'])
+      await s.remember(
+        'sato',
+        approved({ kind: 'rule', title: `会議室の予約 ${n}`, body: '会議室は前日までに予約して受付に伝える', source_issue: issue })
+      );
+    await runNightlyConsolidation(s.env, night(20));
+    assert.equal(s.rows('SELECT 1 FROM brain_edges').length, 40, 'forty of the forty-five pairs, each related');
+  });
+
+  it('records a pair it may not send without spending a call on it, and reads the pairs after it that night', async () => {
+    const s = await rules();
+    // The newest, saved before the privacy check, has a number that check holds: every pair it is in comes first.
+    s.sqlite
+      .prepare("UPDATE shared_memories SET privacy_state = 'unchecked', body = '金庫 1234567 の鍵は退館時に返す' WHERE title = '鍵の返却'")
+      .run();
+    const calls = [];
+    for (const day of [20, 21, 22]) calls.push((await runNightlyConsolidation(s.env, night(day))).dream?.calls);
+    assert.deepEqual(calls, [4, 2, 0], 'its four pairs cost no call; the other six are read in two nights');
+    assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 10);
+    assert.ok(!s.ai.prompts.some((p) => p.includes('1234567')));
+  });
+
+  it('looks at forty pairs of an audience a night with the model, also when none may be sent', async () => {
+    const s = await rules(10);
+    s.sqlite.prepare("UPDATE shared_memories SET privacy_state = 'unchecked', body = body || ' 1234567'").run();
+    const nights = [];
+    for (const day of [20, 21]) {
+      const { dream } = await runNightlyConsolidation(s.env, night(day));
+      nights.push([dream?.calls, s.rows('SELECT 1 FROM brain_pair_reads').length]);
+    }
+    assert.deepEqual(nights, [
+      [0, 40],
+      [0, 45],
+    ]);
+  });
+
+  it('records a pair whose answer is of no use, so the next night reads the pairs after it', async () => {
+    const s = await rules();
+    const pair = (text: string) => text.includes('<a>') && text.includes('会議室の予約') && text.includes('鍵の返却');
+    s.ai.generate = (input) => {
+      const text = (input.messages as { content: string }[]).map((m) => m.content).join('\n');
+      if (text.includes('プロジェクトの要点')) return { card: { title: '要点', body: '要点（M1）' } };
+      return pair(text) ? { relation: 'supersedes' } : { relation: 'none', quote_a: '', quote_b: '' };
+    };
+    const calls = [];
+    for (const day of [20, 21, 22, 23]) calls.push((await runNightlyConsolidation(s.env, night(day))).dream?.calls);
+    assert.deepEqual(calls, [5, 4, 2, 0]);
+    assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 10);
+    assert.equal(s.ai.prompts.filter(pair).length, 1, 'the pair answered out of form is not asked again');
+  });
+
+  it('asks again the next night the pairs the provider could not take', async () => {
+    const s = await rules(3);
+    s.ai.fail = () => new Error('upstream failed');
+    await runNightlyConsolidation(s.env, night(20));
+    assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 0);
+    s.ai.fail = () => null;
+    await runNightlyConsolidation(s.env, night(21));
+    assert.equal(s.rows('SELECT 1 FROM brain_pair_reads').length, 3);
   });
 
   it('retires the earlier approved card of an audience when a newer one is approved', async () => {
@@ -596,5 +667,41 @@ describe('Nightly dreaming', () => {
       [lost.id]
     );
     assert.equal((await accept(s, lost.id)).status, 409);
+  });
+
+  it('runs the queue when a five-minute sweep fails', async () => {
+    const s = await memorySpace();
+    const { issue } = await project(s);
+    s.sqlite.prepare("INSERT INTO brain_queue (task, target_type, target_id) VALUES ('ingest', 'issue', ?)").run(issue);
+    s.sqlite.exec('ALTER TABLE brain_digest_members RENAME TO brain_digest_members_moved');
+    s.sqlite.exec('ALTER TABLE brain_task_proposals RENAME TO brain_task_proposals_moved');
+    const run = await runBrainQueue(s.env, { maxItems: 50, deadlineMs: 10_000 });
+    s.sqlite.exec('ALTER TABLE brain_digest_members_moved RENAME TO brain_digest_members');
+    s.sqlite.exec('ALTER TABLE brain_task_proposals_moved RENAME TO brain_task_proposals');
+    assert.equal(run.processed, 1);
+  });
+
+  it('links an issue to only one of two proposals of the same title left accepting', async () => {
+    const s = await memorySpace();
+    await project(s);
+    await revised(s, '入金の手順');
+    await runNightlyConsolidation(s.env, night(20));
+    const [first, second] = proposals(s);
+    s.sqlite
+      .prepare(
+        `UPDATE brain_task_proposals SET title = '同じ題名', state = 'accepting', decided_by = ?,
+          decided_at = datetime('now', '-11 minutes') WHERE id IN (?, ?)`
+      )
+      .run(s.userId('sato'), first.id, second.id);
+    const issue = (await s.ok('sato', 'POST', '/api/projects/TASK/issues', { summary: '同じ題名' }, 201)).issue;
+
+    await runBrainQueue(s.env, { maxItems: 1, deadlineMs: 10_000 });
+    assert.deepEqual(
+      [first, second].map((p) => s.rows('SELECT state, created_issue_id FROM brain_task_proposals WHERE id = ?', p.id)[0]),
+      [
+        { state: 'accepted', created_issue_id: issue.id },
+        { state: 'failed_accept', created_issue_id: null },
+      ]
+    );
   });
 });

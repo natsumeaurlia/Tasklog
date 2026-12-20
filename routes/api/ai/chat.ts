@@ -43,9 +43,19 @@ const KIND_LABELS: Record<string, string> = {
 
 /**
  * Text outside the memory fences, from issues, Wiki pages or the conversation, can neither open nor close one, also
- * when written in fullwidth letters or with zero-width characters between them.
+ * when written in fullwidth letters or with zero-width characters or combining marks between them. Each code point is
+ * read through NFKC only to find such a `<`; the text is passed as written, so `10m²` stays `10m²`.
  */
-const unfenced = (text: string) => plain(text).replace(/<(?=\s*\/?\s*memor)/gi, '&lt;');
+const unfenced = (text: string) => {
+  const chars = Array.from(text, (c) => [c, plain(c).replace(/\p{M}/gu, '')] as const);
+  let read = '';
+  const at = chars.map(([, p]) => {
+    read += p;
+    return read.length - p.length;
+  });
+  const forged = new Set([...read.matchAll(/<(?=\s*\/?\s*memor)/gi)].map((m) => m.index));
+  return chars.map(([c, p], i) => (p === '<' && forged.has(at[i]) ? '&lt;' : c)).join('');
+};
 
 /** One memory as untrusted reference data: no text inside can close the fence or open another. */
 function memoryBlock(m: MemoryView) {

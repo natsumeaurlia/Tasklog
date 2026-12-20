@@ -80,31 +80,43 @@ const JUDGE = [
 ].join('\n');
 const squash = (text: string) => text.replace(/\s+/g, '');
 
+export type Reading =
+  { outcome: 'ok'; relation: Relation | 'none'; quote_a: string; quote_b: string } | { outcome: 'unsendable' | 'unusable' | 'unavailable' };
+
 /**
- * Gemma's reading of how `a` relates to `b`; null when either may not leave D1 or the model cannot answer, so word
- * overlap decides instead.
+ * Gemma's reading of how `a` relates to `b`, or why there is none: `unsendable` when either may not leave D1 or the
+ * pair would be held, with no call made; `unusable` when the answer is not of the expected form; `unavailable` when
+ * the provider cannot take the call now. Without a reading, word overlap decides instead.
  */
-export async function judge(env: MemoryEnv, s: BrainSettings, a: Note, b: Note, terms: PrivacyTerms, remainingMs: () => number) {
+export async function judge(
+  env: MemoryEnv,
+  s: BrainSettings,
+  a: Note,
+  b: Note,
+  terms: PrivacyTerms,
+  remainingMs: () => number
+): Promise<Reading> {
   const rows = await env.DB.prepare('SELECT * FROM shared_memories WHERE id IN (?, ?)').bind(a.id, b.id).all<SharedMemoryRow>();
   const out = await Promise.all(
     [a, b].map((n) => rows.results.find((r) => r.id === n.id && r.version === n.version)).map(async (r) => r && outboundText(env.DB, r, s))
   );
-  if (!out[0] || !out[1]) return null;
+  if (!out[0] || !out[1]) return { outcome: 'unsendable' };
   const quoted = (o: Record<string, string>) => fenced(asQuotedData(`${o.title}\n${o.body}`));
   const text = redactText(`<a>\n${quoted(out[0])}\n</a>\n<b>\n${quoted(out[1])}\n</b>`, terms);
-  if (text.state === 'held') return null;
+  if (text.state === 'held') return { outcome: 'unsendable' };
   try {
     const parsed = v.safeParse(Judged, await generateJson(env, s, JUDGE, text.text, 300, remainingMs() - 1_000));
-    if (!parsed.success) return null;
+    if (!parsed.success) return { outcome: 'unusable' };
     const quote = (q: string, n: Note) => (q && squash(`${n.title}${n.body}`).includes(squash(q)) ? q.slice(0, 300) : '');
-    return { relation: parsed.output.relation, quote_a: quote(parsed.output.quote_a, a), quote_b: quote(parsed.output.quote_b, b) };
+    const { relation, quote_a, quote_b } = parsed.output;
+    return { outcome: 'ok', relation, quote_a: quote(quote_a, a), quote_b: quote(quote_b, b) };
   } catch (err) {
-    if (err instanceof ProviderUnavailable) return null;
+    if (err instanceof ProviderUnavailable) return { outcome: 'unavailable' };
     throw err;
   }
 }
 
-export const proposeEdge = (db: D1Database, from: Note, to: Note, relation: Relation, quotes: [string, string]) =>
+export const proposeEdgeStatement = (db: D1Database, from: Note, to: Note, relation: Relation, quotes: [string, string]) =>
   db
     .prepare(
       `INSERT INTO brain_edges (memory_id, target_id, memory_version, target_version, relation, quote_a, quote_b)
@@ -117,8 +129,7 @@ export const proposeEdge = (db: D1Database, from: Note, to: Note, relation: Rela
        WHERE brain_edges.state = 'proposed'
          AND (brain_edges.memory_version <> excluded.memory_version OR brain_edges.target_version <> excluded.target_version)`
     )
-    .bind(relation, quotes[0], quotes[1], to.id, to.version, from.id, from.version)
-    .run();
+    .bind(relation, quotes[0], quotes[1], to.id, to.version, from.id, from.version);
 
 /**
  * Proposes how each newly approved version relates to similar memories of the same audience, for a person to accept.
@@ -154,14 +165,15 @@ export async function proposeRelations(env: MemoryEnv, s: BrainSettings, remaini
         calls < LLM_CALLS_PER_TICK && remainingMs() > CALL_MS && externalReady(env, s, 'ai')
           ? await judge(env, s, m, o, terms, remainingMs)
           : null;
-      if (read) calls++;
-      const found = read
-        ? read.relation === 'none'
-          ? null
-          : { relation: read.relation, from: m, to: o, quotes: [read.quote_a, read.quote_b] as [string, string] }
-        : lexicalRelation(m, o);
+      if (read && read.outcome !== 'unsendable') calls++;
+      const found =
+        read?.outcome === 'ok'
+          ? read.relation === 'none'
+            ? null
+            : { relation: read.relation, from: m, to: o, quotes: [read.quote_a, read.quote_b] as [string, string] }
+          : lexicalRelation(m, o);
       if (!found) continue;
-      await proposeEdge(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']);
+      await proposeEdgeStatement(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']).run();
       proposed++;
     }
     await env.DB.prepare('UPDATE brain_memory_state SET relations_version = ?, lease_until = NULL WHERE memory_id = ?')
@@ -185,13 +197,16 @@ const OLD_NOTE = sql`sm.status = 'approved' AND sm.scope_type = 'project' AND sm
   AND NOT EXISTS (SELECT 1 FROM brain_digest_members dm JOIN shared_memories d ON d.id = dm.digest_id
     WHERE dm.memory_id = sm.id AND dm.memory_version = sm.version AND d.status IN ('proposed', 'approved')
       AND d.source_fingerprint LIKE 'digest:%')`;
-/** A digest or card some member of which is no longer the approved version it was written from, in its audience and in effect. */
-const STALE_DIGESTS = `DELETE FROM shared_memories WHERE (source_fingerprint LIKE 'digest:%' OR source_fingerprint LIKE 'dream:%')
-  AND EXISTS (SELECT 1 FROM brain_digest_members dm LEFT JOIN shared_memories m ON m.id = dm.memory_id
-    AND m.version = dm.memory_version AND m.status = 'approved' AND m.is_internal = shared_memories.is_internal
-    AND m.scope_key = shared_memories.scope_key AND (m.effective_from IS NULL OR m.effective_from <= datetime('now'))
-    AND (m.expires_at IS NULL OR m.expires_at > datetime('now'))
-    WHERE dm.digest_id = shared_memories.id AND m.id IS NULL)
+/**
+ * A digest or card some member of which is no longer the approved version it was written from, in its audience and in
+ * effect. Read from the members so the five-minute run never scans every memory.
+ */
+const STALE_DIGESTS = `DELETE FROM shared_memories WHERE id IN (SELECT dm.digest_id FROM brain_digest_members dm
+  JOIN shared_memories d ON d.id = dm.digest_id
+  LEFT JOIN shared_memories m ON m.id = dm.memory_id AND m.version = dm.memory_version AND m.status = 'approved'
+    AND m.is_internal = d.is_internal AND m.scope_key = d.scope_key
+    AND (m.effective_from IS NULL OR m.effective_from <= datetime('now')) AND (m.expires_at IS NULL OR m.expires_at > datetime('now'))
+  WHERE (d.source_fingerprint LIKE 'digest:%' OR d.source_fingerprint LIKE 'dream:%') AND m.id IS NULL)
   RETURNING source_fingerprint, status`;
 
 /**

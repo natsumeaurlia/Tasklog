@@ -7,7 +7,7 @@ import { checkIssueInput, createIssue, IssueValidationError, mergeCustomFields }
 import { contentHash, current, MemoryError, NOT_DIGEST, outboundText, statement, type MemoryEnv } from '../memory.ts';
 import { orm } from '../orm.ts';
 import type { AuthUser, Env, RequestBody, SharedMemoryRow } from '../types.ts';
-import { CALL_MS, insertSummary, judge, lexicalRelation, proposeEdge, summarized, type Note } from './consolidation.ts';
+import { CALL_MS, insertSummary, judge, lexicalRelation, proposeEdgeStatement, summarized, type Note } from './consolidation.ts';
 import { LABEL } from './context.ts';
 import { detectInstructionInjection, fenced } from './poisoning.ts';
 import { generateJson, ProviderUnavailable } from './providers.ts';
@@ -18,6 +18,11 @@ const SCOPES_PER_NIGHT = 4;
 const MATERIALS = 20;
 const MIN_MATERIALS = 3;
 const PAIRS_PER_NIGHT = 4;
+/**
+ * Per audience and night: the pairs looked at with the model, so pairs that cost no call still cost few queries, or the
+ * relations word overlap writes without it, so every pair is still reached.
+ */
+const AUDIENCE_PAIRS = 40;
 const AI_TASKS = 2;
 const STANDING = new Set<string>(['rule', 'decision', 'denial', 'exception']);
 
@@ -253,9 +258,10 @@ async function draftCard(
 /**
  * Pairs of rules, decisions, denials and exceptions that share an entity, an original or most of their words, that no
  * relation or contradiction link joins yet, and that the model has not read at these versions. With the model, up to
- * four a night are put to it and the rest wait; each pair it answers is recorded at both versions whatever it found, so
- * later nights move on. Without it, word overlap judges every pair, records nothing and the model reads them later.
- * What is found is proposed for a person to accept.
+ * four calls a night are made and the rest wait; a pair it answered, in form or not, and a pair it may not be sent are
+ * recorded at both versions, so later nights move on; forty pairs of an audience are looked at a night. Without it,
+ * word overlap judges every pair until forty relations are found, records nothing and the model reads them later. What
+ * is found is proposed for a person to accept, in one batch.
  */
 async function readPairs(
   env: MemoryEnv,
@@ -311,35 +317,37 @@ async function readPairs(
       if ([...keys.get(a.id)!].some((k) => keys.get(b.id)!.has(k)) || share(a, b) >= 0.3) due.push([a, b]);
     }
   const model = externalReady(env, s, 'ai');
-  const judged: [Material, Material][] = [];
+  const writes: D1PreparedStatement[] = [];
   const note = (m: Material): Note => m;
-  for (const [a, b] of due) {
-    if (model && (pairs.left <= 0 || remainingMs() <= CALL_MS)) break;
-    if (model) pairs.left--;
-    const verdict = model ? await judge(env, s, note(a), note(b), terms, remainingMs) : null;
-    if (verdict) {
+  for (const [a, b] of model ? due.slice(0, AUDIENCE_PAIRS) : due) {
+    // Without the model, only relations are written.
+    if (model ? pairs.left <= 0 || remainingMs() <= CALL_MS : writes.length >= AUDIENCE_PAIRS || remainingMs() <= 1_000) break;
+    const reading = model ? await judge(env, s, note(a), note(b), terms, remainingMs) : null;
+    if (reading && reading.outcome !== 'unsendable') {
+      pairs.left--;
       dream.calls++;
-      judged.push([a, b]);
     }
-    const found = verdict
-      ? verdict.relation === 'none'
-        ? null
-        : { relation: verdict.relation, from: note(a), to: note(b), quotes: [verdict.quote_a, verdict.quote_b] as [string, string] }
-      : lexicalRelation(note(a), note(b));
-    if (!found) continue;
-    await proposeEdge(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']);
-    dream.edges++;
-  }
-  if (judged.length)
-    await env.DB.batch(
-      judged.map(([a, b]) => {
-        const [lo, hi] = a.id < b.id ? [a, b] : [b, a];
-        return env.DB.prepare(
+    // Only a provider that could not take the call leaves the pair to ask again.
+    if (reading && reading.outcome !== 'unavailable') {
+      const [lo, hi] = a.id < b.id ? [a, b] : [b, a];
+      writes.push(
+        env.DB.prepare(
           `INSERT INTO brain_pair_reads (memory_id, target_id, memory_version, target_version) VALUES (?, ?, ?, ?)
            ON CONFLICT (memory_id, target_id) DO UPDATE SET memory_version = excluded.memory_version, target_version = excluded.target_version`
-        ).bind(lo.id, hi.id, lo.version, hi.version);
-      })
-    );
+        ).bind(lo.id, hi.id, lo.version, hi.version)
+      );
+    }
+    const found =
+      reading?.outcome === 'ok'
+        ? reading.relation === 'none'
+          ? null
+          : { relation: reading.relation, from: note(a), to: note(b), quotes: [reading.quote_a, reading.quote_b] as [string, string] }
+        : lexicalRelation(note(a), note(b));
+    if (!found) continue;
+    writes.push(proposeEdgeStatement(env.DB, found.from, found.to, found.relation, 'quotes' in found ? found.quotes : ['', '']));
+    dream.edges++;
+  }
+  if (writes.length) await env.DB.batch(writes);
 }
 
 /**
@@ -526,18 +534,34 @@ export async function decideTaskProposal(env: Env, ctx: BackgroundContext, user:
 
 /**
  * A claim left `accepting` for ten minutes, when the issue was written but the request failed before linking it: the
- * proposal is linked to the issue its decider made from it, or else marked `failed_accept` for an administrator.
+ * proposal is linked to the issue its decider made from it, or else marked `failed_accept` for an administrator. Up to
+ * twenty a run.
  */
 export async function settleAccepting(db: D1Database) {
-  const stuck = "state = 'accepting' AND decided_at <= datetime('now', '-10 minutes')";
+  const { results } = await db
+    .prepare(
+      "SELECT id FROM brain_task_proposals WHERE state = 'accepting' AND decided_at <= datetime('now', '-10 minutes') ORDER BY id LIMIT 20"
+    )
+    .all<{ id: number }>();
+  if (!results.length) return;
   const issue = `SELECT i.id FROM issues i WHERE i.project_id = p.project_id AND i.created_by = p.decided_by AND i.summary = p.title
     AND i.created_at >= p.decided_at AND i.id NOT IN (SELECT created_issue_id FROM brain_task_proposals WHERE created_issue_id IS NOT NULL)
     ORDER BY i.id LIMIT 1`;
+  // One statement a proposal, so an issue one links is no longer free for another of the same title.
   await db.batch([
-    db.prepare(
-      `UPDATE brain_task_proposals AS p SET state = 'accepted', created_issue_id = (${issue}) WHERE ${stuck} AND EXISTS (${issue})`
+    ...results.map(({ id }) =>
+      db
+        .prepare(
+          `UPDATE brain_task_proposals AS p SET state = 'accepted', created_issue_id = (${issue})
+           WHERE p.id = ? AND p.state = 'accepting' AND EXISTS (${issue})`
+        )
+        .bind(id)
     ),
-    db.prepare(`UPDATE brain_task_proposals SET state = 'failed_accept' WHERE ${stuck}`),
+    db
+      .prepare(
+        "UPDATE brain_task_proposals SET state = 'failed_accept' WHERE state = 'accepting' AND id IN (SELECT value FROM json_each(?))"
+      )
+      .bind(JSON.stringify(results.map((r) => r.id))),
   ]);
 }
 
