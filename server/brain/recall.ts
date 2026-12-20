@@ -35,12 +35,15 @@ import {
   contentUnits,
   contentWords,
   coverage,
+  enoughShare,
   floorBoundedTimeDecay,
   kindsNamed,
   lookupTokens,
   mmrSelect,
   onlyIdentifiers,
   phraseQuery,
+  STOP_WORDS,
+  vectorClarity,
   weightedRrfFuse,
   withoutKindWords,
   wordCoverage,
@@ -69,7 +72,7 @@ export const LEG_WEIGHTS: Record<Leg, number> = {
   semantic: 1,
   agent_memory: 0.7,
   ai_search: 0.7,
-  graph: 0.5,
+  graph: 0.25,
 };
 const FAMILY: Record<Leg, string> = {
   exact: 'lexical',
@@ -82,9 +85,13 @@ const FAMILY: Record<Leg, string> = {
   graph: 'graph',
 };
 const POOL = 30;
-const VECTOR_FLOOR = 0.3;
-const VECTOR_KEEP = 0.5;
-const VECTOR_STRONG = 0.6;
+/**
+ * Vector similarity lines: matches under `floor` are ignored, `keep` is the least a relevant one needs and `strong` alone
+ * makes a confident answer. With at least `sample` matches, how many of them to trust scales with the memories the
+ * caller may read: the nearest `share` of them (at least one) while they share a word with the question or the best
+ * stands `clear` of the rest, and the nearest `wide` share of them holding `overlap` of the question's words.
+ */
+export const VECTOR = { floor: 0.3, keep: 0.5, strong: 0.6, sample: 8, share: 0.05, clear: 6, wide: 0.1, overlap: 0.4 };
 const COMPANIONS_PER_SEED = 2;
 
 export interface RecallOptions {
@@ -109,7 +116,7 @@ export function recallTerms(query: string): string[] {
   const words = (text: string) => [...new Set(tokenizeJapaneseForFts(text).split(' '))].filter(Boolean);
   const stripped = words(query.replace(HIRAGANA, ' '));
   const tokens = stripped.length ? stripped : words(query).filter((t) => !PARTICLE.test(t));
-  const content = tokens.filter((t) => (/^[a-z0-9]/.test(t) ? t.length > 1 : t.length === 2));
+  const content = tokens.filter((t) => (/^[a-z0-9]/.test(t) ? t.length > 1 && !STOP_WORDS.has(t) : t.length === 2));
   const picked = content.length ? content : tokens.filter((t) => t.length === 1).map((t) => `${t}*`);
   return picked.slice(0, 12);
 }
@@ -221,13 +228,13 @@ async function agentMemoryIds(env: MemoryEnv, ticket: SearchTicket, scopes: stri
   return { refs: byRank(settled(results)), degraded: results.some((r) => r.status === 'rejected') };
 }
 
-/** Vector ids at least `VECTOR_FLOOR` similar to the question in each audience's namespace, most similar first. */
+/** Vector ids at least `VECTOR.floor` similar to the question in each audience's namespace, most similar first. */
 async function vectorIds(env: MemoryEnv, ticket: SearchTicket, scopes: string[], query: string): Promise<External> {
   try {
     const [values] = await embed(env, ticket.settings, [query], 'query', undefined, { ticket });
     const results = await Promise.allSettled(scopes.map((scope) => queryVectors(env, ticket.settings, values, scope, ticket)));
     const scores = new Map<string, number>();
-    for (const { id, score } of settled(results).flat()) if (score >= VECTOR_FLOOR && score > (scores.get(id) ?? 0)) scores.set(id, score);
+    for (const { id, score } of settled(results).flat()) if (score >= VECTOR.floor && score > (scores.get(id) ?? 0)) scores.set(id, score);
     const refs = [...scores].sort((a, b) => b[1] - a[1]).map(([id]) => id);
     return { refs, scores, degraded: results.some((r) => r.status === 'rejected') };
   } catch (err) {
@@ -307,7 +314,7 @@ const textOf = (row: Pick<MemoryRecord, 'title' | 'body' | 'applies_to' | 'sourc
 const strongly = (c: Candidate, units: string[], vector: number) =>
   c.legs.includes('lookup') ||
   (c.legs.includes('exact') && units.length > 0 && coverage(units, textOf(c.row)) === 1) ||
-  vector >= VECTOR_STRONG ||
+  vector >= VECTOR.strong ||
   new Set(c.legs.filter((l) => l !== 'graph' && l !== 'companion').map((l) => FAMILY[l as Leg])).size >= 2;
 
 /**
@@ -387,7 +394,7 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   const live = history ? sql`sm.status IN ('approved', 'superseded')` : current(now);
   const scoped = sql`${audience(user)} AND ${live} ${filterSql(options)}`;
   const scopeRows = query
-    ? await db.all<{ scope_key: string }>(sql`SELECT sm.scope_key FROM shared_memories sm WHERE ${scoped}
+    ? await db.all<{ scope_key: string; n: number }>(sql`SELECT sm.scope_key, COUNT(*) AS n FROM shared_memories sm WHERE ${scoped}
         GROUP BY sm.scope_key ORDER BY MAX(sm.updated_at) DESC LIMIT ${MAX_SCOPES}`)
     : [];
   if (!scopeRows.length) return result([]);
@@ -546,12 +553,24 @@ async function recall(env: MemoryEnv, user: AuthUser, options: RecallOptions) {
   );
   degraded.rerank = reranked.degraded;
 
-  // Relevant: names enough of the question, matched an identifier or an outside index, or is one hop from a relevant seed.
+  const corpus = scopeRows.reduce((n, r) => n + r.n, 0);
+  const vectorRank = new Map(idsOf('vector_id').map((id, i) => [id, i + 1]));
+  const matches = [...(vector?.scores?.values() ?? [])];
+  const clear = matches.length < VECTOR.sample || vectorClarity(matches) >= VECTOR.clear;
+  const standsOut = (c: Candidate, score = vectorScore.get(c.id) ?? 0, rank = vectorRank.get(c.id) ?? Infinity) => {
+    if (score < VECTOR.keep || matches.length < VECTOR.sample) return score >= VECTOR.keep;
+    const shared = units.length ? coverage(units, textOf(c.row)) : 0;
+    return (
+      (rank <= Math.max(1, VECTOR.share * corpus) && (shared > 0 || clear)) || (shared >= VECTOR.overlap && rank <= VECTOR.wide * corpus)
+    );
+  };
+  // Relevant: names enough of the question, matched an identifier or an outside index, stands out among the vector
+  // matches, or is one hop from a relevant seed.
   const relevant = (c: Candidate) =>
     c.legs.some((l) => l === 'lookup' || l === 'agent_memory' || l === 'ai_search') ||
-    (vectorScore.get(c.id) ?? 0) >= VECTOR_KEEP ||
+    standsOut(c) ||
     (units.length
-      ? coverage(units, textOf(c.row)) >= 0.5 && wordCoverage(words, textOf(c.row)) >= 0.5
+      ? coverage(units, textOf(c.row)) >= enoughShare(units.length) && wordCoverage(words, textOf(c.row)) >= enoughShare(words.length)
       : c.legs.some((l) => (window ? l === 'temporal' : l === 'exact' || l === 'loose')) && (!kinds.length || kinds.includes(c.row.kind)));
   const direct = new Set(reranked.ranked.filter(relevant).map((c) => c.id));
   const hop = (h: Neighbor) => h.seed === 0 || direct.has(h.seed);

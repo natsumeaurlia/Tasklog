@@ -39,12 +39,32 @@ export function blendRerankerScores<T extends { id: number; score: number }>(
 
 const estimate = (text: string) => Math.ceil(text.length * 0.75);
 
-/** The part of a text around the first unit of the question it contains. */
-function excerpt(text: string, units: readonly string[]): string {
+/**
+ * The part of a text whose window holds the most different units of the question, opening a little before the first of
+ * them, or the start of the text when it holds none.
+ */
+export function excerpt(text: string, units: readonly string[]): string {
   const normalized = normalizeJapanese(text);
   const source = normalized.length === text.length ? text : normalized;
-  const at = Math.max(0, Math.min(...units.map((u) => normalized.indexOf(u)).filter((i) => i >= 0), source.length) - 100);
-  return source.slice(at, at + RERANK.excerptChars);
+  const width = RERANK.excerptChars;
+  const hits: [at: number, unit: number][] = [];
+  units.forEach((u, k) => {
+    for (let i = normalized.indexOf(u); u && i >= 0; i = normalized.indexOf(u, i + u.length)) hits.push([i, k]);
+  });
+  hits.sort((a, b) => a[0] - b[0]);
+  const held = new Map<number, number>();
+  let [start, most] = [0, 0];
+  for (let lo = 0, hi = 0; hi < hits.length; hi++) {
+    held.set(hits[hi][1], (held.get(hits[hi][1]) ?? 0) + 1);
+    for (; hits[hi][0] - hits[lo][0] > width - 100; lo++) {
+      const left = held.get(hits[lo][1])! - 1;
+      if (left) held.set(hits[lo][1], left);
+      else held.delete(hits[lo][1]);
+    }
+    if (held.size > most) [start, most] = [hits[lo][0], held.size];
+  }
+  const at = Math.max(0, Math.min(start - 100, source.length - width));
+  return source.slice(at, at + width);
 }
 
 export interface RerankInput<T> {

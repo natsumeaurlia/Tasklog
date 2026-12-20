@@ -17,7 +17,7 @@ export interface Fused {
   legs: string[];
 }
 
-export function weightedRrfFuse(arms: readonly Arm[], k = 20): Fused[] {
+export function weightedRrfFuse(arms: readonly Arm[], k = 10): Fused[] {
   const fused = new Map<number, Fused>();
   for (const arm of arms) {
     const seen = new Set<number>();
@@ -90,12 +90,16 @@ export function floorBoundedTimeDecay(kind: MemoryKind, updatedAt: string, nowMs
 }
 
 const HIRAGANA = /[\u3041-\u309f]+/g;
-const STOP_WORDS = new Set(
-  'a an and are as at be been by can could did do does for from had has have how i if in into is it its me my no not of on or our should so than that the their them then there these they this to was we were what when where which who whom why will with would you your'.split(
+export const STOP_WORDS = new Set(
+  'a about an and any are as at be been by can could did do does each ever for from had has have how i if in into is it its just many me much my no not of on or our should so some than that the their them then there these they this to was we were what when where which who whom why will with would you your'.split(
     ' '
   )
 );
-const stem = (word: string) => (word.length > 4 ? word.replace(/(?:ies|es|ed|ing|s)$/, '') : word);
+/** An English word without its ending, unless that leaves a fragment shorter than three letters ("using" stays). */
+const stem = (word: string) => {
+  const root = word.length > 4 ? word.replace(/(?:ies|es|ed|ing|s)$/, '') : word;
+  return root.length >= 3 ? root : word;
+};
 
 /**
  * The words of a text, each as its kanji and katakana bigrams or its Latin stem, leaving out hiragana grammar, English
@@ -132,6 +136,9 @@ export const kindsNamed = (text: string): MemoryKind[] => KIND_NAMES.filter(([, 
 /** A question without the words that name a kind, which say what sort of record is wanted rather than what it is about. */
 export const withoutKindWords = (text: string) => text.replace(KIND_WORD, ' ');
 
+/** The share of a question's `n` words a text must hold: half of a short question, and √n of a longer one. */
+export const enoughShare = (n: number) => Math.min(0.5, 1 / Math.sqrt(n));
+
 /** The share of `units` a text contains after normalization. */
 export function coverage(units: readonly string[], text: string): number {
   if (!units.length) return 0;
@@ -156,6 +163,23 @@ export function phraseQuery(text: string): string | null {
     );
   }
   return phrases.size ? [...phrases].slice(0, 8).join(' OR ') : null;
+}
+
+const median = (sorted: readonly number[]) => {
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+};
+
+/**
+ * How far the best of one question's vector scores stands above their median, in units of their median distance from
+ * it. Embedding models differ in how alike unrelated texts look, and only the spread of the question's own matches
+ * tells a best match that stands out from one that merely leads a crowd.
+ */
+export function vectorClarity(scores: readonly number[]): number {
+  const sorted = [...scores].sort((a, b) => b - a);
+  const middle = median(sorted);
+  const typical = median(sorted.map((score) => Math.abs(score - middle)).sort((a, b) => a - b));
+  return typical > 0 ? (sorted[0] - middle) / typical : Infinity;
 }
 
 export interface MmrCandidate {

@@ -5,9 +5,18 @@ import { runNightlyConsolidation } from '../../server/brain/consolidation.ts';
 import { extractEntities } from '../../server/brain/entities.ts';
 import { RERANK_MODEL } from '../../server/brain/providers.ts';
 import { runBrainQueue } from '../../server/brain/queue.ts';
-import { classifyQueryIntent, floorBoundedTimeDecay, lookupShaped, mmrSelect, weightedRrfFuse } from '../../server/brain/ranking.ts';
-import { seedSlots } from '../../server/brain/recall.ts';
-import { blendRerankerScores, percentilesFromScores, shouldRerank } from '../../server/brain/rerank.ts';
+import {
+  classifyQueryIntent,
+  contentUnits,
+  enoughShare,
+  floorBoundedTimeDecay,
+  lookupShaped,
+  mmrSelect,
+  vectorClarity,
+  weightedRrfFuse,
+} from '../../server/brain/ranking.ts';
+import { recallTerms, seedSlots } from '../../server/brain/recall.ts';
+import { blendRerankerScores, excerpt, percentilesFromScores, shouldRerank } from '../../server/brain/rerank.ts';
 import { parseTimeIntent } from '../../server/brain/time-intent.ts';
 import { memorySpace, type MemorySpace } from '../helpers/memory.ts';
 
@@ -23,7 +32,7 @@ async function drain(s: MemorySpace) {
 }
 
 describe('TEMPR ranking parts', () => {
-  it('fuses legs by weighted reciprocal rank with k = 20, counting an id once per leg', () => {
+  it('fuses legs by weighted reciprocal rank with k = 10, counting an id once per leg', () => {
     const fused = weightedRrfFuse([
       { name: 'exact', weight: 1, ids: [1, 2, 2, 3] },
       { name: 'loose', weight: 0.5, ids: [3, 1] },
@@ -36,8 +45,8 @@ describe('TEMPR ranking parts', () => {
         [2, ['exact']],
       ]
     );
-    assert.equal(fused[0].score, 1 / 21 + 0.5 / 22);
-    assert.equal(fused[1].score, 1 / 23 + 0.5 / 21);
+    assert.equal(fused[0].score, 1 / 11 + 0.5 / 12);
+    assert.equal(fused[1].score, 1 / 13 + 0.5 / 11);
   });
 
   it('ages a memory toward the floor of its kind, never below it, and never ages rules or denials', () => {
@@ -130,6 +139,28 @@ describe('TEMPR ranking parts', () => {
         [4, 0.5],
       ]
     );
+  });
+
+  it('shows the reranker the passage holding the most different query words, or the start when none appears', () => {
+    const text = `alpha ${'x'.repeat(800)} beta gamma ${'y'.repeat(800)}`;
+    const shown = excerpt(text, ['alpha', 'beta', 'gamma']);
+    assert.equal(shown.length, 600);
+    assert.ok(shown.includes('beta gamma') && !shown.includes('alpha'));
+    assert.equal(excerpt(text, ['delta']), text.slice(0, 600));
+    assert.equal(excerpt('short alpha', ['alpha']), 'short alpha');
+  });
+
+  it('reads a question by its content words, keeping a word whole when its ending would leave a fragment', () => {
+    assert.deepEqual(recallTerms('What are we using Redis for?'), ['using', 'redis']);
+    assert.deepEqual(contentUnits('Are they doing it?'), ['doing']);
+    assert.deepEqual([4, 9, 16].map(enoughShare), [0.5, 1 / 3, 0.25]);
+  });
+
+  it('measures how far the best vector score stands out, whatever the scale of the scores', () => {
+    const scores = [0.9, 0.8, 0.81, 0.82, 0.79];
+    assert.ok(Math.abs(vectorClarity(scores) - 9) < 1e-9);
+    assert.ok(Math.abs(vectorClarity(scores.map((v) => 3 * v + 1)) - 9) < 1e-9);
+    assert.equal(vectorClarity([0.5, 0.5, 0.5]), Infinity);
   });
 
   it('diversifies by MMR and always keeps a pinned denial', () => {
@@ -339,6 +370,29 @@ describe('TEMPR recall', () => {
     const paused = await s.recall('sato', { q: '保管の手順' });
     assert.deepEqual([paused.degraded.rerank, s.ai.calls.length], [true, calls]);
     assert.equal(s.rows('SELECT search_calls FROM brain_budget')[0].search_calls, 4, 'one reservation per search that called out');
+  });
+
+  it('trusts only the nearest of many vector matches, and a wordless one only when it stands clear of the rest', async () => {
+    const s = await memorySpace();
+    s.brainOn({ vector: true });
+    const topics = ['harbor', 'orchard', 'violin', 'glacier', 'lantern', 'meadow', 'compass', 'ferry', 'quartz', 'saddle'];
+    const vectorIds = [];
+    for (const [i, topic] of topics.entries()) {
+      const m = await s.remember('sato', approved('TASK', { title: topic, body: i ? `${topic} notes` : 'release notes for the deploy' }));
+      s.sqlite.prepare('UPDATE shared_memories SET vector_id = ? WHERE id = ?').run(`v-${i}`, m.id);
+      vectorIds.push(m.id);
+    }
+    const vectorize = (s.env as unknown as { VECTORIZE: { query: unknown } }).VECTORIZE;
+    const asked = async (q: string, top: number) => {
+      vectorize.query = async () => ({
+        count: topics.length,
+        matches: topics.map((_, i) => ({ id: `v-${i}`, score: i ? 0.85 - i / 100 : top })),
+      });
+      return ids(await s.recall('sato', { q }));
+    };
+    assert.deepEqual(await asked('When do we rotate the deploy keys?', 0.86), [vectorIds[0]], 'shares a word and leads');
+    assert.deepEqual(await asked('When do we rotate the signing keys?', 0.86), [], 'leads without a shared word or a clear margin');
+    assert.deepEqual(await asked('When do we rotate the signing keys?', 0.99), [vectorIds[0]], 'leads by a clear margin');
   });
 
   it('answers nothing with confidence none, and records per leg only counts', async () => {
