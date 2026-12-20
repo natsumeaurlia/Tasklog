@@ -152,6 +152,7 @@ describe('TEMPR ranking parts', () => {
 
   it('reads a question by its content words, keeping a word whole when its ending would leave a fragment', () => {
     assert.deepEqual(recallTerms('What are we using Redis for?'), ['using', 'redis']);
+    assert.deepEqual(recallTerms('What is R?'), ['what', 'is'], 'a question of function words only keeps them');
     assert.deepEqual(contentUnits('Are they doing it?'), ['doing']);
     assert.deepEqual([4, 9, 16].map(enoughShare), [0.5, 1 / 3, 0.25]);
   });

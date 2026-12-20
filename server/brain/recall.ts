@@ -109,15 +109,16 @@ const PARTICLE = /[のはがをにでとへもやかねよな]/;
 const HIRAGANA = /[\u3041-\u309f]+/g;
 
 /**
- * The words of a question for D1 full-text search: content bigrams, or a prefix of single characters. Hiragana is
- * mostly grammar, so it counts only when the question has nothing else.
+ * The words of a question for D1 full-text search: content words and bigrams (every word when none carries meaning), or
+ * a prefix of single characters. Hiragana is mostly grammar, so it counts only when the question has nothing else.
  */
 export function recallTerms(query: string): string[] {
   const words = (text: string) => [...new Set(tokenizeJapaneseForFts(text).split(' '))].filter(Boolean);
   const stripped = words(query.replace(HIRAGANA, ' '));
   const tokens = stripped.length ? stripped : words(query).filter((t) => !PARTICLE.test(t));
-  const content = tokens.filter((t) => (/^[a-z0-9]/.test(t) ? t.length > 1 && !STOP_WORDS.has(t) : t.length === 2));
-  const picked = content.length ? content : tokens.filter((t) => t.length === 1).map((t) => `${t}*`);
+  const content = tokens.filter((t) => (/^[a-z0-9]/.test(t) ? t.length > 1 : t.length === 2));
+  const meaningful = content.filter((t) => !STOP_WORDS.has(t));
+  const picked = meaningful.length ? meaningful : content.length ? content : tokens.filter((t) => t.length === 1).map((t) => `${t}*`);
   return picked.slice(0, 12);
 }
 
