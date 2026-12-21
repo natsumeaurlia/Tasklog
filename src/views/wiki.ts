@@ -25,6 +25,7 @@ import {
   type DraftSession,
 } from '../drafts.ts';
 import { bindMarkdownToolbar, renderMarkdown, renderMarkdownToolbarHtml } from '../markdown.ts';
+import { mountMemories, openHandoff } from './memory-ui.ts';
 
 interface WikiDraftData {
   name: string;
@@ -211,6 +212,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
 
           <div class="flex justify-end items-center gap-2 mb-3" style="position:relative;">
             <button type="button" class="btn-pill" id="wiki-edit-btn" data-needs="member">${ICONS.edit} 編集</button>
+            ${isShareLink() ? '' : `<button type="button" class="btn-pill" id="wiki-handoff-btn">${ICONS.pin} メモリに残す</button>`}
             <label class="btn-pill" data-needs="member" style="cursor:pointer;">
               ${ICONS.paperclip} ファイルを添付
               <input type="file" id="wiki-attach-input" style="display:none;" />
@@ -241,6 +243,7 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
               </div>
             </div>
           </div>
+          ${isShareLink() ? '' : '<div id="wiki-memories-host" class="mt-3"></div>'}
         </div>
       `;
     } else {
@@ -358,6 +361,14 @@ export async function renderWiki(container: HTMLElement, projectKey: string) {
           'Wikiページ情報をコピーしました'
         );
       };
+    }
+    const memoriesHost = container.querySelector<HTMLElement>('#wiki-memories-host');
+    if (memoriesHost && currentWiki) {
+      const wiki = { id: currentWiki.id, name: currentWiki.name, version: currentWiki.version || 1, internal: !!currentWiki.is_internal };
+      const empty = 'このページを出典にした共有メモリはまだありません。判断の要点は「メモリに残す」から登録できます。';
+      const memories = mountMemories(memoriesHost, 'この判断の根拠・関連メモリ', { source_wiki_id: String(wiki.id) }, empty);
+      container.querySelector<HTMLButtonElement>('#wiki-handoff-btn')!.onclick = () =>
+        openHandoff({ projectKey, guest: isGuest, wiki }, () => void memories.then((reload) => reload()));
     }
     const editBtn = container.querySelector<HTMLElement>('#wiki-edit-btn');
     if (editBtn)

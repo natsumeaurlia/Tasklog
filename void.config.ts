@@ -49,8 +49,15 @@ export default defineConfig({
     // ],
     // r2_buckets: [{ binding: 'STORAGE', bucket_name: 'tasklog-storage' }],
     //
-    // Optional: native Cloudflare AI Search (RAG).
+    // Optional: native Cloudflare AI Search (RAG). Index the R2 bucket with the custom metadata `scope` filterable, so
+    // shared memories under `memories/` are searched per audience. Cloudflare Agent Memory, bound as AGENT_MEMORY, is
+    // optional as well. See docs/deployment.md.
     // ai_search: [{ binding: 'AI_SEARCH', instance_name: 'tasklog-search' }],
+    //
+    // Optional: Tasklog Brain semantic search on a 768-dimension cosine index, and Agent Memory. They are used only after
+    // an administrator consents in Tasklog Brain settings. See docs/deployment.md.
+    // vectorize: [{ binding: 'VECTORIZE', index_name: 'tasklog-brain' }],
+    // agent_memory: [{ binding: 'AGENT_MEMORY', namespace: 'tasklog-brain' }],
   },
   // Outgoing mail on your own Cloudflare account: a sender on a zone or mail subdomain you own. `void deploy`
   // then sets up Cloudflare Email and binds it. Without it the app deploys and reports mail as not configured.

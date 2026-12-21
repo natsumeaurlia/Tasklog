@@ -194,6 +194,7 @@ export const ICONS = Object.freeze({
   settings: icon('settings', 16),
   bell: icon('bell', 16),
   bellOff: icon('bellOff', 14),
+  pin: icon('pin', 16),
   eye: icon('eye', 16),
   help: icon('help', 16),
   dots: icon('dots', 16),
