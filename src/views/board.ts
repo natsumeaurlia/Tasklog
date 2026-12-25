@@ -1,267 +1,335 @@
+import '../css/board.css';
 import {
   api,
-  state,
+  copyText,
   esc,
-  safeColor,
-  toast,
-  refreshView,
-  navigate,
   ICONS,
-  formatDateWithTime,
-  isOverdue,
-  flameIconHtml,
-  optionsHtml,
   isShareLink,
-  categoryNamesHtml,
+  navigate,
+  refreshView,
+  safeColor,
+  state,
+  toast,
   type ApiData,
   type ApiError,
 } from '../api.ts';
 import { attachImeGuard, isImeComposing } from '../ime.ts';
-import { renderAvatarStackHtml, renderBallMiniHtml, renderReviewerMiniHtml } from './assignee-ui.ts';
-import { checklistBadgeHtml, hasChecklistItems } from './checklist-rows.ts';
+import { bindKeyPreview, boardCardHtml, editBoardCard, type CardChanges } from './board-card.ts';
+import { bindBoardDrag } from './board-drag.ts';
+import { bindBoardFilters, boardPreferences } from './board-filters.ts';
 
 const PAGE_SIZE = 500;
 
+interface Card {
+  issue: ApiData;
+  element: HTMLElement;
+}
+
 export async function renderBoard(container: HTMLElement, projectKey: string) {
   const meta = state.projectMeta;
-  const filter: Record<string, string> = { issueTypeId: '', categoryId: '', milestoneId: '', assigneeId: '' };
-  let filterVisible = true;
-  let draggedIssueKey: string | null = null;
+  const statuses: ApiData[] = meta.statuses.filter((s: ApiData) => !s.hidden_on_board);
+  if (!statuses.length) {
+    container.innerHTML =
+      '<h2 class="bl-section-h2">ボード</h2><div class="card empty-state">ボードに表示する状態がありません（プロジェクト設定 → 状態から変更できます）</div>';
+    return;
+  }
+  const hidden = new Set(meta.statuses.filter((s: ApiData) => s.hidden_on_board).map((s: ApiData) => Number(s.id)));
+  const colors = new Map<number, string>(meta.categories.map((c: ApiData) => [Number(c.id), c.color]));
+  const path = `/api/projects/${encodeURIComponent(projectKey)}/issues`;
+  const prefs = boardPreferences(projectKey);
+  const collapsed = new Set(prefs.read('collapsed'));
+  const cards = new Map<string, Card>();
+  const pending = new Set<string>();
+  let revision = 0;
 
-  async function load() {
-    const q = new URLSearchParams({ limit: String(PAGE_SIZE) });
-    Object.entries(filter).forEach(([k, v]) => {
-      if (v) q.set(k, v);
-    });
-    // Every matching issue gets a card, so the list is read page by page until its total.
-    const data: { issues: ApiData[] } = { issues: [] };
-    for (let total = Infinity; data.issues.length < total;) {
-      q.set('offset', String(data.issues.length));
-      const page = await api(`/api/projects/${encodeURIComponent(projectKey)}/issues?${q.toString()}`);
-      data.issues.push(...page.issues);
-      total = page.issues.length === 0 ? data.issues.length : page.total;
+  container.innerHTML = `
+    <section class="board-view" aria-label="課題ボード">
+      <div class="board-controls"></div>
+      <div class="board-columns" aria-busy="true"></div>
+      <div class="board-preview" popover="manual"></div>
+    </section>`;
+  const lanes = container.querySelector<HTMLElement>('.board-columns')!;
+  const preview = container.querySelector<HTMLElement>('.board-preview')!;
+  const filters = bindBoardFilters(container.querySelector('.board-controls')!, prefs, () => display(true));
+
+  function createColumn(status: ApiData) {
+    const id = Number(status.id);
+    const column = document.createElement('section');
+    column.className = 'board-col';
+    column.dataset.statusId = String(id);
+    column.setAttribute('aria-label', status.name);
+    column.style.setProperty('--status', safeColor(status.color, '#3E63DD'));
+    column.innerHTML = `
+      <div class="board-col-header">
+        <button type="button" class="board-toggle" data-collapse aria-controls="board-body-${id}">
+          <span class="status-dot"></span>
+          <span class="board-col-name">${esc(status.name)}</span>
+          <span class="board-count-pill">0</span>
+          ${ICONS.chevronLeft}
+        </button>
+        <button type="button" class="icon-btn board-add" data-needs="member" data-quick-add-st="${id}" title="課題を追加" aria-label="${esc(status.name)}に課題を追加">${ICONS.plus}</button>
+      </div>
+      <div id="board-body-${id}" class="board-body">
+        <div class="board-quick"></div>
+        <div class="board-col-body" data-drop-status="${id}">
+          <div class="board-list"></div>
+          <div class="board-empty">読み込み中…</div>
+        </div>
+      </div>`;
+    const toggle = column.querySelector<HTMLButtonElement>('[data-collapse]')!;
+    const body = column.querySelector<HTMLElement>('.board-body')!;
+    const zone = column.querySelector<HTMLElement>('[data-drop-status]')!;
+    const add = column.querySelector<HTMLButtonElement>('[data-quick-add-st]')!;
+    function updateCollapsed() {
+      const closed = collapsed.has(String(id));
+      body.hidden = closed;
+      column.classList.toggle('is-collapsed', closed);
+      toggle.setAttribute('aria-expanded', String(!closed));
+      toggle.title = `${status.name}を${closed ? '展開' : '折りたたむ'}`;
+      toggle.setAttribute('aria-label', toggle.title);
     }
+    updateCollapsed();
+    toggle.onclick = () => {
+      if (body.hidden) collapsed.delete(String(id));
+      else collapsed.add(String(id));
+      prefs.write('collapsed', [...collapsed]);
+      updateCollapsed();
+    };
+    add.onclick = () => {
+      if (isShareLink()) return;
+      if (body.hidden) toggle.click();
+      if (meta.customFields?.some((field: ApiData) => field.required)) {
+        navigate(`/projects/${encodeURIComponent(projectKey)}/add?statusId=${id}`);
+        return;
+      }
+      quickAdd(column.querySelector('.board-quick')!, add, id);
+    };
+    lanes.append(column);
+    return {
+      id,
+      status,
+      zone,
+      items: [] as Card[],
+      list: zone.querySelector<HTMLElement>('.board-list')!,
+      count: column.querySelector<HTMLElement>('.board-count-pill')!,
+      empty: zone.querySelector<HTMLElement>('.board-empty')!,
+    };
+  }
+  const columns = statuses.map(createColumn);
+  const byStatus = new Map(columns.map((column) => [column.id, column]));
+  const columnFor = (issue: ApiData) => byStatus.get(Number(issue.status_id)) ?? columns[0];
 
-    const columns: ApiData[] = meta.statuses.filter((s: ApiData) => !s.hidden_on_board);
-    const hiddenStatusIds = new Set(meta.statuses.filter((s: ApiData) => s.hidden_on_board).map((s: ApiData) => String(s.id)));
-    const byStatus: Partial<Record<string, ApiData[]>> = {};
-    for (const s of columns) byStatus[s.id] = [];
-    // An issue whose status has no column goes to the first one.
-    for (const i of data.issues) {
-      if (hiddenStatusIds.has(String(i.status_id))) continue;
-      (byStatus[i.status_id] || byStatus[columns[0]?.id])?.push(i);
+  function display(resetScroll = false) {
+    if (typeof preview.hidePopover === 'function') preview.hidePopover();
+    let total = 0;
+    for (const col of columns) {
+      const visible = col.items.filter(({ issue }) => filters.matches(issue));
+      if (!filters.manual()) visible.sort((a, b) => filters.compare(a.issue, b.issue));
+      total += visible.length;
+      const top = resetScroll ? 0 : col.zone.scrollTop;
+      col.count.textContent = String(visible.length);
+      col.list.replaceChildren(...visible.map(({ element }) => element));
+      col.empty.hidden = visible.length > 0;
+      col.empty.textContent = col.items.length
+        ? '条件に一致する課題がありません'
+        : isShareLink()
+          ? '課題はありません'
+          : 'ここに課題をドラッグ＆ドロップ';
+      col.zone.scrollTop = top;
     }
-
-    container.innerHTML = `
-      <div class="bl-section-head">
-        <div class="flex items-center gap-3">
-          <h2 class="bl-section-h2">ボード</h2>
-          <button type="button" class="btn-pill" id="board-toggle-filter">${ICONS.filterPlus} ${filterVisible ? 'フィルタを隠す' : 'フィルタを表示'}</button>
-        </div>
-      </div>
-
-      <div class="board-filter-grid mb-3" style="${filterVisible ? '' : 'display:none;'}">
-        <div class="filter-field">
-          <label for="b-type">種別</label>
-          <select class="form-control" id="b-type"><option value=""></option>${optionsHtml(meta.issueTypes, filter.issueTypeId)}</select>
-        </div>
-        <div class="filter-field">
-          <label for="b-cat">カテゴリー</label>
-          <select class="form-control" id="b-cat"><option value=""></option>${optionsHtml(meta.categories, filter.categoryId)}</select>
-        </div>
-        <div class="filter-field">
-          <label for="b-ms">マイルストーン</label>
-          <select class="form-control" id="b-ms"><option value=""></option>${optionsHtml(meta.milestones, filter.milestoneId)}</select>
-        </div>
-        <div class="filter-field">
-          <label for="b-assignee">担当者</label>
-          <div class="assignee-filter-wrap">
-            <select class="form-control" id="b-assignee"><option value=""></option>${optionsHtml(meta.filterPeople?.assignee ?? meta.members, filter.assigneeId)}</select>
-            <button type="button" class="btn-circle ${String(filter.assigneeId) === String(state.user?.id) ? 'active' : ''}" id="b-assignee-me" data-needs="member" title="自分が担当">${ICONS.me}</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="board-columns">
-        ${
-          columns.length
-            ? columns
-                .map((s: ApiData) => {
-                  const cards = byStatus[s.id] || [];
-                  return `
-              <div class="board-col" data-status-id="${s.id}">
-                <div class="board-col-header">
-                  <div class="flex items-center gap-2">
-                    <span class="status-dot" style="background:${safeColor(s.color, '#3E63DD')}"></span>
-                    <span>${esc(s.name)}</span>
-                    <span class="board-count-pill">${cards.length}</span>
-                  </div>
-                  <div class="flex items-center gap-1">
-                    <button type="button" class="icon-btn" style="width:26px;height:26px;" data-needs="member" data-quick-add-st="${s.id}" title="この列に課題をクイック追加">${ICONS.plus}</button>
-                  </div>
-                </div>
-                <div class="board-col-body" data-drop-status="${s.id}">
-                  <div id="quick-add-host-${s.id}"></div>
-                  ${
-                    cards.length
-                      ? cards
-                          .map((i) => {
-                            const overdue = isOverdue(i.due_date, s.is_closed);
-                            const hasChildren = Number(i.child_count || 0) > 0;
-                            const doneCh = Number(i.child_closed_count || 0);
-                            const childBadge = hasChildren
-                              ? `<span class="subtask-badge" style="margin:0;">${ICONS.subtask} ${doneCh}/${i.child_count}</span>`
-                              : '';
-                            const badges = hasChecklistItems(i)
-                              ? `<div class="flex items-center gap-1">${childBadge}${checklistBadgeHtml(i, 'margin:0;')}</div>`
-                              : childBadge;
-                            return `
-                        <div class="board-card" draggable="${!isShareLink()}" data-issue-key="${esc(i.issue_key)}">
-                          <div class="flex justify-between items-center" style="margin-bottom:6px;">
-                            <div class="flex items-center gap-2">
-                              <span class="pill pill-type-board" style="--pill:${safeColor(i.issue_type_color, '#1C7ED6')}">${esc(i.issue_type_name || 'タスク')}</span>
-                              <span style="font-size:12px;font-weight:400;color:var(--link);">${esc(i.issue_key)}</span>
-                            </div>
-                          </div>
-                          <div style="font-size:13px;color:#222;margin-bottom:8px;line-height:1.45;">${esc(i.summary)}</div>
-                          ${(i.categories?.length ?? 0) > 1 ? `<div class="text-xs text-muted" style="margin-bottom:8px;">${categoryNamesHtml(i)}</div>` : i.category_name ? `<div style="margin-bottom:6px;"><span class="pill pill-cat-board" style="--pill:${safeColor(i.category_color, '#687076')}">${esc(i.category_name)}</span></div>` : ''}
-                          <div class="flex justify-between items-center">
-                            <div class="flex items-center gap-2">
-                              ${renderAvatarStackHtml(i, { maxVisible: 3, showName: false })}
-                              ${i.due_date ? `<span class="text-xs ${overdue ? 'due-overdue' : 'text-muted'}">${esc(formatDateWithTime(i.due_date, i.due_time))}${overdue ? flameIconHtml() : ''}</span>` : ''}
-                            </div>
-                            ${badges}
-                          </div>
-                          ${
-                            i.ball_holder_id || (i.reviewers && i.reviewers.length > 0)
-                              ? `<div class="board-card-people-meta">${renderBallMiniHtml(i)}${renderReviewerMiniHtml(i)}</div>`
-                              : ''
-                          }
-                        </div>
-                      `;
-                          })
-                          .join('')
-                      : '<div class="text-xs text-muted" style="text-align:center;padding:24px 8px;">ここに課題をドラッグ＆ドロップ</div>'
-                  }
-                </div>
-              </div>
-            `;
-                })
-                .join('')
-            : '<div class="card" style="width:100%;"><div class="empty-state">ボードに表示する状態がありません（プロジェクト設定 → 状態から変更できます）</div></div>'
-        }
-      </div>
-    `;
-
-    container.querySelector<HTMLElement>('#board-toggle-filter')!.onclick = () => {
-      filterVisible = !filterVisible;
-      void load();
-    };
-    container.querySelector<HTMLElement>('#b-type')!.onchange = (e: Event) => {
-      filter.issueTypeId = (e.target as HTMLSelectElement).value;
-      void load();
-    };
-    container.querySelector<HTMLElement>('#b-cat')!.onchange = (e: Event) => {
-      filter.categoryId = (e.target as HTMLSelectElement).value;
-      void load();
-    };
-    container.querySelector<HTMLElement>('#b-ms')!.onchange = (e: Event) => {
-      filter.milestoneId = (e.target as HTMLSelectElement).value;
-      void load();
-    };
-    container.querySelector<HTMLElement>('#b-assignee')!.onchange = (e: Event) => {
-      filter.assigneeId = (e.target as HTMLSelectElement).value;
-      void load();
-    };
-    container.querySelector<HTMLElement>('#b-assignee-me')!.onclick = () => {
-      const myId = String(state.user?.id || '');
-      filter.assigneeId = String(filter.assigneeId) === myId ? '' : myId;
-      void load();
-    };
-
-    // Quick inline add card inside status column
-    container.querySelectorAll<HTMLElement>('[data-quick-add-st]').forEach((btn) => {
-      btn.onclick = () => {
-        const stId = Number(btn.dataset.quickAddSt);
-        const host = container.querySelector<HTMLElement>(`#quick-add-host-${stId}`)!;
-        host.innerHTML = `
-          <form class="board-card" style="border-color:var(--brand-primary);" id="qa-form-${stId}">
-            <input class="form-control mb-2" name="summary" required placeholder="課題の件名を入力..." autofocus style="height:30px;font-size:12px;" />
-            <div class="flex justify-between">
-              <button type="button" class="btn btn-xs" id="qa-cancel-${stId}">キャンセル</button>
-              <button type="submit" class="btn btn-primary btn-xs">追加</button>
-            </div>
-          </form>
-        `;
-        const qaForm = host.querySelector<HTMLFormElement>(`#qa-form-${stId}`)!;
-        const qaInput = qaForm.querySelector<HTMLInputElement>('input[name="summary"]')!;
-        attachImeGuard(qaForm);
-        qaInput.onkeydown = (e: KeyboardEvent) => {
-          if (isImeComposing(e)) return;
-          if (e.key === 'Escape') {
-            e.preventDefault();
-            host.innerHTML = '';
-          }
-        };
-        host.querySelector<HTMLElement>(`#qa-cancel-${stId}`)!.onclick = () => {
-          host.innerHTML = '';
-        };
-        qaForm.onsubmit = async (e: SubmitEvent) => {
-          e.preventDefault();
-          const summary = (e.target as HTMLFormElement).summary.value.trim();
-          if (!summary) return;
-          await api(`/api/projects/${encodeURIComponent(projectKey)}/issues`, {
-            method: 'POST',
-            body: { summary, status_id: stId },
-          });
-          qaForm.remove();
-          toast('課題を追加しました');
-          await refreshView(load);
-        };
-      };
-    });
-
-    // Drag & drop
-    container.querySelectorAll<HTMLElement>('.board-card[data-issue-key]').forEach((card) => {
-      card.onclick = () => navigate(`/view/${card.dataset.issueKey}`);
-      card.ondragstart = (e: DragEvent) => {
-        draggedIssueKey = card.dataset.issueKey!;
-        card.classList.add('dragging');
-        e.dataTransfer!.effectAllowed = 'move';
-      };
-      card.ondragend = () => {
-        card.classList.remove('dragging');
-        draggedIssueKey = null;
-      };
-    });
-
-    container.querySelectorAll<HTMLElement>('[data-drop-status]').forEach((zone) => {
-      zone.ondragover = (e: DragEvent) => {
-        e.preventDefault();
-        zone.classList.add('drag-over');
-      };
-      zone.ondragleave = () => zone.classList.remove('drag-over');
-      zone.ondrop = async (e: DragEvent) => {
-        e.preventDefault();
-        zone.classList.remove('drag-over');
-        const key = draggedIssueKey;
-        draggedIssueKey = null;
-        const nextStatusId = Number(zone.dataset.dropStatus);
-        if (!key || !nextStatusId) return;
-        try {
-          await api(`/api/issues/${encodeURIComponent(key)}`, {
-            method: 'PATCH',
-            body: { status_id: nextStatusId },
-          });
-        } catch (err) {
-          toast((err as ApiError).message, 'error');
-          return;
-        }
-        toast(`${key} の状態を更新しました`);
-        await refreshView(load);
-      };
-    });
+    filters.count(total, cards.size);
   }
 
+  function createCard(issue: ApiData, status: ApiData) {
+    const template = document.createElement('template');
+    template.innerHTML = boardCardHtml(issue, status, colors);
+    const element = template.content.firstElementChild as HTMLElement;
+    const key: string = issue.issue_key;
+    bindKeyPreview(element.querySelector('.board-key')!, issue, preview);
+    element.onclick = (e) => {
+      const target = (e.target as Element).closest('a, button');
+      if (!target) {
+        navigate(`/view/${encodeURIComponent(key)}`);
+      } else if (target.hasAttribute('data-copy-key')) {
+        void copyText(
+          e.shiftKey ? key : `${key} ${issue.summary}`,
+          e.shiftKey ? '課題キーをコピーしました' : '課題キーと件名をコピーしました'
+        );
+      } else if (target.hasAttribute('data-edit') && !isShareLink() && !pending.has(key)) {
+        editBoardCard(issue, statuses, target.getAttribute('data-edit')!, (changes) => save(issue, changes));
+      }
+    };
+    if (pending.has(key)) element.setAttribute('aria-busy', 'true');
+    return { issue, element };
+  }
+
+  async function load() {
+    const current = ++revision;
+    const issues: ApiData[] = [];
+    lanes.setAttribute('aria-busy', 'true');
+    try {
+      for (let total = Infinity; issues.length < total; ) {
+        const page = await api(`${path}?limit=${PAGE_SIZE}&offset=${issues.length}`);
+        if (revision !== current || !container.contains(lanes)) return;
+        issues.push(...page.issues);
+        if (!page.issues.length) break;
+        total = page.total;
+      }
+      cards.clear();
+      for (const col of columns) col.items = [];
+      for (const issue of issues) {
+        if (hidden.has(Number(issue.status_id)) || cards.has(issue.issue_key)) continue;
+        const col = columnFor(issue);
+        const card = createCard(issue, col.status);
+        cards.set(issue.issue_key, card);
+        col.items.push(card);
+      }
+      for (const col of columns) {
+        const rank = new Map(prefs.read('order:' + col.id).map((key, index) => [key, index]));
+        // Leave new issues at the top, in the server's descending key order.
+        if (rank.size) col.items.sort((a, b) => (rank.get(a.issue.issue_key) ?? -1) - (rank.get(b.issue.issue_key) ?? -1));
+      }
+      display();
+    } finally {
+      if (current === revision) lanes.setAttribute('aria-busy', 'false');
+    }
+  }
+
+  function quickAdd(host: HTMLElement, button: HTMLButtonElement, status: number) {
+    const existing = host.querySelector('input');
+    if (existing) {
+      existing.focus();
+      return;
+    }
+    host.innerHTML = `<form>
+      <input class="form-control" name="summary" required aria-label="課題の件名" placeholder="課題の件名を入力">
+      <div role="alert"></div>
+      <div class="board-quick-actions">
+        <button type="button" class="btn btn-xs">キャンセル</button>
+        <button type="submit" class="btn btn-primary btn-xs">追加</button>
+      </div>
+    </form>`;
+    const form = host.querySelector('form')!;
+    const input = form.querySelector('input')!;
+    const error = form.querySelector<HTMLElement>('[role=alert]')!;
+    const submit = form.querySelector<HTMLButtonElement>('[type=submit]')!;
+    const cancel = form.querySelector<HTMLButtonElement>('[type=button]')!;
+    attachImeGuard(form);
+    input.focus();
+    const close = () => {
+      form.remove();
+      button.focus();
+    };
+    input.onkeydown = (e) => {
+      if (e.key === 'Escape' && !isImeComposing(e) && !submit.disabled) close();
+    };
+    cancel.onclick = close;
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (submit.disabled || isShareLink()) return;
+      const summary = input.value.trim();
+      if (!summary) {
+        error.textContent = '件名を入力してください';
+        return;
+      }
+      input.readOnly = submit.disabled = cancel.disabled = true;
+      const type = filters.type.value;
+      let created: ApiData;
+      try {
+        const body = { summary, status_id: status, ...(type ? { issue_type_id: Number(type) } : {}) };
+        created = (await api(path, { method: 'POST', body })).issue;
+      } catch (err) {
+        error.textContent = (err as ApiError).message;
+        input.readOnly = submit.disabled = cancel.disabled = false;
+        input.focus();
+        return;
+      }
+      close();
+      if (!created?.issue_key || lanes.getAttribute('aria-busy') === 'true') {
+        toast('課題を追加しました');
+        await refreshView(load);
+        return;
+      }
+      const col = columnFor(created);
+      const issueType = meta.issueTypes.find((item: ApiData) => Number(item.id) === Number(created.issue_type_id));
+      const card = createCard({ issue_type_name: issueType?.name, issue_type_color: issueType?.color, ...created }, col.status);
+      cards.set(created.issue_key, card);
+      col.items.unshift(card);
+      display();
+      if (filters.matches(card.issue)) {
+        if (card.element.offsetHeight) card.element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        toast(`${created.issue_key} を追加しました`);
+      } else {
+        toast(`${created.issue_key} を追加しました。現在の絞り込み条件では表示されません`);
+      }
+    };
+  }
+
+  // Apply the new position to the full column so filtered-out cards retain their relative order.
+  function place(card: Card, statusId: number, before?: string | null) {
+    const from = columnFor(card.issue);
+    const to = byStatus.get(statusId)!;
+    const index = from.items.indexOf(card);
+    if (index < 0) return;
+    from.items.splice(index, 1);
+    const position = before === undefined ? 0 : to.items.findIndex((item) => item.issue.issue_key === before);
+    to.items.splice(position < 0 ? to.items.length : position, 0, card);
+    for (const col of new Set([from, to]))
+      prefs.write(
+        'order:' + col.id,
+        col.items.map((item) => item.issue.issue_key)
+      );
+  }
+
+  async function save(issue: ApiData, changes: CardChanges, before?: string | null) {
+    const key: string = issue.issue_key;
+    if (isShareLink() || pending.has(key)) return;
+    pending.add(key);
+    cards.get(key)?.element.setAttribute('aria-busy', 'true');
+    try {
+      const result = await api(`/api/issues/${encodeURIComponent(key)}`, {
+        method: 'PATCH',
+        body: { ...changes, expected_updated_at: issue.updated_at },
+      });
+      const card = cards.get(key);
+      // PATCH returns the hydrated issue. Keep the joined labels and counters from the list.
+      if (card && result.issue) {
+        const next = { ...card.issue, ...result.issue };
+        if (result.commentId) next.comment_count = Number(card.issue.comment_count || 0) + 1;
+        const from = columnFor(card.issue);
+        const to = columnFor(next);
+        if (from !== to) place(card, to.id, before);
+        Object.assign(card, createCard(next, to.status));
+        display();
+      }
+      toast(`${key} を更新しました`);
+      // A child's move can also affect a parent counter. Supersede any older, in-flight list request.
+      if (!result.issue || (changes.status_id && issue.parent_issue_id) || lanes.getAttribute('aria-busy') === 'true')
+        await refreshView(load);
+    } catch (err) {
+      if ((err as ApiError).status === 409) await refreshView(load);
+      throw err;
+    } finally {
+      pending.delete(key);
+      cards.get(key)?.element.removeAttribute('aria-busy');
+    }
+  }
+
+  if (!isShareLink()) {
+    bindBoardDrag(lanes, filters.manual, (key, status, before) => {
+      const card = cards.get(key);
+      if (!card || pending.has(key) || !byStatus.has(status)) return;
+      if (columnFor(card.issue).id === status) {
+        if (filters.manual()) {
+          place(card, status, before);
+          display();
+        }
+        return;
+      }
+      void save(card.issue, { status_id: status }, filters.manual() ? before : undefined).catch((err: ApiError) =>
+        toast(err.message, 'error')
+      );
+    });
+  }
   await load();
 }
