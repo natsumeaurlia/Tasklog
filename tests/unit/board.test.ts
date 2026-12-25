@@ -17,7 +17,7 @@ interface Board {
   reload: () => Promise<void>;
 }
 
-async function withBoard(check: (board: Board) => Promise<void>, failWrites = false) {
+async function withBoard(check: (board: Board) => Promise<void>, failWrites = false, duplicatePost = false) {
   const { window } = new JSDOM('<main></main>', { url: 'https://tasklog.example/projects/TASK/board' });
   const { document, Element, HTMLElement, FormData } = window;
   const { state } = await import(apiPath);
@@ -57,6 +57,11 @@ async function withBoard(check: (board: Board) => Promise<void>, failWrites = fa
     const change = typeof body === 'string' ? JSON.parse(body) : null;
     writes.push({ path, method: String(method), body: change });
     if (failWrites) return Response.json({ error: '保存に失敗しました' }, { status: 503 });
+    if (method === 'POST' && duplicatePost) {
+      const issue = issues[0];
+      Object.assign(issue, { summary: '再取得した件名', status_id: change.status_id });
+      return Response.json({ issue: { ...issue, summary: 'POST応答の件名' } });
+    }
     const issue = issues.find((i) => path.endsWith('/' + i.issue_key))!;
     Object.assign(issue, { status_id: change.status_id, updated_at: '2026-05-13 09:21:00' });
     return Response.json({ issue });
@@ -190,4 +195,26 @@ it('retains the summary and column on a failed quick add', async () => {
     assert.equal($('.board-quick [type=submit]').disabled, false);
     assert.equal($('.board-quick [role=alert]').textContent, '保存に失敗しました');
   }, true);
+});
+
+it('reloads an existing issue instead of duplicating it after quick add', async () => {
+  for (const status of [10, 20]) {
+    await withBoard(
+      async ({ $, window, pages }) => {
+        $(`[data-quick-add-st="${status}"]`).click();
+        $('.board-quick input').value = '新しい課題';
+        $('.board-quick form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+        await tick();
+        const matches = window.document.querySelectorAll('[data-issue-key="TASK-3"]');
+        assert.equal(matches.length, 1);
+        assert.ok($(`[data-status-id="${status}"] [data-issue-key="TASK-3"]`).textContent.includes('再取得した件名'));
+        assert.equal($('[data-status-id="10"] .board-count-pill').textContent, status === 10 ? '2' : '1');
+        assert.equal($('[data-status-id="20"] .board-count-pill').textContent, status === 10 ? '1' : '2');
+        assert.equal($('.board-total').textContent, '3件');
+        assert.deepEqual(pages, [0, 2, 0, 2]);
+      },
+      false,
+      true
+    );
+  }
 });

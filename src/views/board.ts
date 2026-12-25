@@ -245,7 +245,7 @@ export async function renderBoard(container: HTMLElement, projectKey: string) {
         return;
       }
       close();
-      if (!created?.issue_key || lanes.getAttribute('aria-busy') === 'true') {
+      if (!created?.issue_key || cards.has(created.issue_key) || lanes.getAttribute('aria-busy') === 'true') {
         toast('課題を追加しました');
         await refreshView(load);
         return;
