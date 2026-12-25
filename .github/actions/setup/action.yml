@@ -8,10 +8,7 @@ runs:
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: 24
-    # Installs the version that `packageManager` in package.json names. The jobs run side by side,
-    # so with the cache on they would all try to save the same entry and all but one would warn.
+    # Installs the version that `packageManager` in package.json names and caches Bun's downloads.
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      with:
-        no-cache: true
     - run: bun install --frozen-lockfile
       shell: bash

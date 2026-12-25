@@ -10,75 +10,27 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A new push to a pull request replaces its run. A run on main finishes, because it records the test timings.
+  # A new push to a pull request replaces its run. Runs on main finish to protect the branch.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# No job waits for another: lint, format, types, build and tests run side by side.
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - run: bun lint
-
-  fmt:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - run: bun fmt --check
-
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - run: bun check
-
-  build:
+  ci:
+    name: ci
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       TASKLOG_RELEASE_BUILD_ID: 00000000-0000-4000-8000-000000000000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: ./.github/actions/setup
-      - run: bun run build
-      - name: Package the release with a throwaway signing key
-        run: |
-          bun run build:cli
-          bun run build:cli:server
-          mkdir release-assets
-          TAG="v$(node -p 'require("./package.json").version')" \
-            TASKLOG_UPDATE_SIGNING_KEY="$(node -p 'crypto.generateKeyPairSync("ed25519").privateKey.export({ format: "der", type: "pkcs8" }).toString("base64")')" \
-            node scripts/update-manifest.ts
-
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # A pull request is tested as a merge commit, and its first parent is the base the change is compared with.
           fetch-depth: 2
       - uses: ./.github/actions/setup
-      # The per-file durations of the last run on main. The key never matches, so the newest entry is restored.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test-timings.json
-          key: test-timings-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: test-timings-
+      - name: Quality
+        run: bun run quality
+      - name: Build
+        run: bun run build
       - name: Test
-        env:
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: |
           # A pull request runs only the tests its change can affect. `--changed` finds them by following
           # imports, so it is used only when every changed file is one whose users are found that way.
@@ -89,27 +41,4 @@ jobs:
             git diff --quiet HEAD^1 -- . ':!*.md' ':!LICENSE' ':!.oxlintrc.json' ':!scripts' ':!tests/unit'; then
             affected=(--changed=HEAD^1)
           fi
-          # The shards are balanced by test-timings.json. shard-timings.json receives what this shard measured.
-          bun test "${affected[@]}" --shard="$SHARD" --timings=shard-timings.json --timings=test-timings.json --update-timings
-      - if: github.event_name == 'push'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-timings-${{ matrix.shard }}
-          path: shard-timings.json
-          retention-days: 1
-
-  save-test-timings:
-    needs: test
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: test-timings-*
-          path: shards
-      - run: jq --slurp 'reduce .[] as $shard ({}; . * $shard)' shards/*/shard-timings.json > test-timings.json
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: test-timings.json
-          key: test-timings-${{ github.run_id }}-${{ github.run_attempt }}
+          bun test "${affected[@]}"

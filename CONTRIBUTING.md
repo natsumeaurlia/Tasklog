@@ -70,9 +70,8 @@ bun run build     # 本番ビルド確認
 
 ## CI
 
-`.github/workflows/ci.yml` が、プルリクエストと main への push で `bun lint`・`bun fmt --check`・`bun check`・ビルド・`bun test` を並列に実行します。
+`.github/workflows/ci.yml` が、プルリクエストと main への push でフォーマット・Lint・型検査・ビルド・`bun test` を 1 つのジョブにまとめて実行します。checkout と依存関係のインストールを 1 回だけ行い、ランナーの利用を抑えます。
 
-- テストは 2 シャードに分かれ、main で記録したファイルごとの実行時間が均等になるように振り分けます。
 - プルリクエストでは、変更が import の追跡だけで影響を判定できるファイル（`tests/unit/`、`scripts/`、ドキュメント、`.oxlintrc.json`）に収まるときに限り、`bun test --changed` で影響するテストだけを実行します。それ以外の変更では全テストを実行します。
 - `tests/api` と `tests/build` は、テストプロセスごとに開発サーバーと本番ビルドを 1 回だけ用意して共有します（`tests/helpers/server.ts`）。
 - セキュリティ自動監査として、CodeQL（`.github/workflows/codeql.yml`）、Dependency Review（`.github/workflows/dependency-review.yml`）、OpenSSF Scorecard（`.github/workflows/scorecard.yml`）、および Dependabot（`.github/dependabot.yml`）を実行します。

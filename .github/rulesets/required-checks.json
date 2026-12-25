@@ -12,12 +12,7 @@
       "parameters": {
         "strict_required_status_checks_policy": true,
         "required_status_checks": [
-          { "context": "lint", "integration_id": 15368 },
-          { "context": "fmt", "integration_id": 15368 },
-          { "context": "check", "integration_id": 15368 },
-          { "context": "build", "integration_id": 15368 },
-          { "context": "test (1)", "integration_id": 15368 },
-          { "context": "test (2)", "integration_id": 15368 },
+          { "context": "ci", "integration_id": 15368 },
           { "context": "Analyze (javascript-typescript)", "integration_id": 15368 }
         ]
       }
