@@ -734,7 +734,7 @@ const SECTIONS = [
         dueFilter: str('期限の絞り込み。省略時は all', { arg: 'due_filter', enum: ['all', '4days', 'today', 'overdue'] }),
         tz: int('タイムゾーンオフセット（分、getTimezoneOffset の値）。省略時は日本時間（-540）'),
         q: str('自分の課題のキー・件名を部分一致で検索する。件数は検索前の値'),
-        offset: int('自分の課題の取得開始位置（0から、1ページ50件）。続きがある場合は myIssuesHasMore が true'),
+        limit: int('自分の課題を先頭から取得する件数（既定50）。myIssuesHasMore が true のときは件数を増やして再取得'),
         activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }),
       },
       cli: 'dashboard',

@@ -61,7 +61,8 @@ export const GET = defineHandler(async (c) => {
           `UID:${r.issue_key}@tasklog`,
           `DTSTAMP:${stamp}`,
           `DTSTART;VALUE=DATE:${r.due_date.replaceAll('-', '')}`,
-          `DTEND;VALUE=DATE:${addDaysYmd(r.due_date, 1).replaceAll('-', '')}`,
+          // DATE with no DTEND lasts one day. The day after 9999-12-31 is outside the four-digit year range.
+          ...(r.due_date === '9999-12-31' ? [] : [`DTEND;VALUE=DATE:${addDaysYmd(r.due_date, 1).replaceAll('-', '')}`]),
           `SUMMARY:[${r.issue_key}] ${calendarText(r.summary)}${r.due_time ? `（期限 ${r.due_time}）` : ''}`,
           `DESCRIPTION:Project: ${calendarText(r.project_name)}`,
           'END:VEVENT'

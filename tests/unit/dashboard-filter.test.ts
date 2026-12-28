@@ -50,6 +50,29 @@ afterEach(async () => {
 });
 
 describe('the dashboard filters', () => {
+  it('ignores the old more button as soon as the filter changes', async () => {
+    const { main, waiting, land } = await openDashboard({ ...DATA, myIssuesHasMore: true });
+    const more = main.querySelector('[data-more-issues]')!;
+    main.querySelector('[data-my="created"]')!.click();
+    more.click();
+    assert.equal(waiting.length, 1);
+    await land();
+  });
+
+  it('replaces the displayed rows with the current larger range, including a recently updated issue', async () => {
+    const { main } = await openDashboard({ ...DATA, myIssuesHasMore: true });
+    let request = '';
+    globalThis.fetch = ((path: string) => {
+      request = path;
+      return Promise.resolve(Response.json({ myIssues: [{ issue_key: 'ONE-51', summary: 'moved' }, ...DATA.myIssues] }));
+    }) as unknown as typeof fetch;
+    main.querySelector('[data-more-issues]')!.click();
+    await tick();
+    const keys = [...main.querySelectorAll('#dash-myissues-body tbody tr')].map((row) => row.querySelector('a')!.textContent);
+    assert.deepEqual(keys, ['ONE-51', 'ALPHA-1', 'BETA-1']);
+    assert.equal(new URL(request, 'http://localhost').searchParams.get('limit'), '52');
+  });
+
   it('searches beyond the first page in place and ignores an answer after the filter closes', async () => {
     const { main, press, field, type, assertTypingIn } = await openDashboard({ ...DATA, myIssuesHasMore: true });
     const requests: URLSearchParams[] = [];

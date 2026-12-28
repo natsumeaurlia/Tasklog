@@ -10,6 +10,7 @@ import { error, json, safeJsonParse } from '#server/http.ts';
 import { visibleInternalSql, visibleJoinedProject, visibleProjects } from '#server/projects.ts';
 import { dueTimeOrderSql } from '#server/time-of-day.ts';
 import type { IssueRow, ProjectRow } from '#server/types.ts';
+import { DASHBOARD_PAGE_SIZE, dashboardIssueMatcher } from '../../../spec/dashboard.ts';
 
 type DashboardProject = ProjectRow & { pinned: number | null };
 type MyIssueItem = Pick<
@@ -26,8 +27,6 @@ type MyIssueItem = Pick<
   issue_type_color: string | null;
   categories_json?: string | null;
 };
-
-const pageSize = 50;
 
 type PillDueRow = {
   c: number;
@@ -50,8 +49,8 @@ export const GET = defineHandler(async (c) => {
   const activityFilter = url.searchParams.get('activityFilter') || 'all';
 
   const q = url.searchParams.get('q')?.trim();
-  const offset = Number(url.searchParams.get('offset') ?? 0);
-  if (!Number.isSafeInteger(offset) || offset < 0) return error('開始位置が正しくありません');
+  const limit = Number(url.searchParams.get('limit') ?? DASHBOARD_PAGE_SIZE);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit >= Number.MAX_SAFE_INTEGER) return error('取得件数が正しくありません');
   // Date#getTimezoneOffset is negative east of UTC. Clients without an offset use Japan time.
   const tz = Number(url.searchParams.get('tz') ?? -540);
   if (!Number.isInteger(tz) || Math.abs(tz) > 14 * 60) return error('タイムゾーンの指定が正しくありません');
@@ -161,9 +160,34 @@ export const GET = defineHandler(async (c) => {
     issueParams.push(todayStr);
   }
 
+  const issueFrom = (ids: string) => `${myFilter === 'assigned' && !ids ? FROM_PROJECTS : myFrom + ' JOIN projects p ON p.id=i.project_id'}
+       LEFT JOIN statuses st ON st.id = i.status_id`;
+  const myCandidates = myFilter === 'assigned' ? candidates : undefined;
   if (q) {
-    issueWhere.push("instr(lower(i.issue_key || ' ' || i.summary), lower(?)) > 0");
-    issueParams.push(q);
+    // SQLite lower() only folds ASCII. Scan just the visible keys and summaries in bounded batches.
+    // An immutable ID cursor keeps an edit to due_date or updated_at from moving a row between batches.
+    const matches = dashboardIssueMatcher(q);
+    const matched: number[] = [];
+    const batchSize = 500;
+    let before: number | undefined;
+    for (;;) {
+      const scan = selectIssueRows({
+        select: (ids) => `SELECT i.id, i.issue_key, i.summary ${issueFrom(ids)}
+          WHERE ${issueWhere.join(' AND ')} ${before === undefined ? '' : 'AND i.id < ?'} ${ids}`,
+        pageOrder: 'i.id DESC',
+        params: before === undefined ? issueParams : [...issueParams, before],
+        candidates: myCandidates,
+        limit: batchSize,
+      });
+      const { results } = await env.DB.prepare(scan.sql)
+        .bind(...scan.params)
+        .all<Pick<IssueRow, 'id' | 'issue_key' | 'summary'>>();
+      for (const row of results) if (matches(row.issue_key, row.summary)) matched.push(row.id);
+      if (results.length < batchSize) break;
+      before = results[results.length - 1].id;
+    }
+    issueWhere.push('i.id IN (SELECT value FROM json_each(?))');
+    issueParams.push(JSON.stringify(matched));
   }
   const mine = selectIssueRows({
     select: (ids) => `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time, i.updated_at,
@@ -172,15 +196,13 @@ export const GET = defineHandler(async (c) => {
               p.project_key, p.name as project_name,
               st.id as status_id, st.name as status_name, st.color as status_color, st.is_closed,
               it.name as issue_type_name, it.color as issue_type_color
-       ${myFilter === 'assigned' && !ids ? FROM_PROJECTS : myFrom + ' JOIN projects p ON p.id=i.project_id'}
-       LEFT JOIN statuses st ON st.id = i.status_id
+       ${issueFrom(ids)}
        LEFT JOIN issue_types it ON it.id = i.issue_type_id
        WHERE ${issueWhere.join(' AND ')} ${ids}`,
     pageOrder: `CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC, i.id DESC`,
     params: issueParams,
-    candidates: myFilter === 'assigned' ? candidates : undefined,
-    limit: pageSize + 1,
-    offset,
+    candidates: myCandidates,
+    limit: limit + 1,
   });
   const myIssuesStmt = env.DB.prepare(mine.sql).bind(...mine.params);
 
@@ -253,7 +275,7 @@ export const GET = defineHandler(async (c) => {
   const page = myIssuesRes.results as (MyIssueItem & { updated_at: string })[];
   const myIssues = await hydrateIssuesWithPeople(
     env.DB,
-    page.slice(0, pageSize).map(({ updated_at: _sort, ...issue }) => issue)
+    page.slice(0, limit).map(({ updated_at: _sort, ...issue }) => issue)
   );
   const reviewCount = reviewingCnt.c || 0;
   const ballCount = ballHolderCnt.c || 0;
@@ -261,7 +283,7 @@ export const GET = defineHandler(async (c) => {
   return json({
     projects: projectsRes.results as DashboardProject[],
     myIssues,
-    myIssuesHasMore: page.length > pageSize,
+    myIssuesHasMore: page.length > limit,
     reviewCount,
     ballCount,
     counts: {

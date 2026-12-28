@@ -23,6 +23,7 @@ import {
   type ApiError,
 } from '../api.ts';
 import { renderAvatarStackHtml, renderBallMiniHtml, renderReviewerMiniHtml } from './assignee-ui.ts';
+import { DASHBOARD_PAGE_SIZE, dashboardIssueMatcher } from '../../spec/dashboard.ts';
 
 /**
  * Starts a visit to an activity feed: returns when the user last opened it in this browser, as `YYYY-MM-DD HH:MM:SS`
@@ -292,10 +293,10 @@ export async function renderDashboard(container: HTMLElement) {
     });
   }
 
-  function dashboardUrl(q = '', offset = 0) {
+  function dashboardUrl(q = '', limit = DASHBOARD_PAGE_SIZE) {
     const params = new URLSearchParams({ myFilter, dueFilter, activityFilter, tz: String(new Date().getTimezoneOffset()) });
     if (q) params.set('q', q);
-    if (offset) params.set('offset', String(offset));
+    if (limit !== DASHBOARD_PAGE_SIZE) params.set('limit', String(limit));
     return '/api/dashboard?' + params;
   }
 
@@ -305,26 +306,26 @@ export async function renderDashboard(container: HTMLElement) {
     const q = mySearchQ.trim();
     // A complete first page can be filtered immediately, without a round trip.
     if (!q || !data.myIssuesHasMore) {
-      const rows = q
-        ? data.myIssues.filter((i: ApiData) => (i.issue_key + ' ' + i.summary).toLowerCase().includes(q.toLowerCase()))
-        : data.myIssues;
+      const matches = dashboardIssueMatcher(q);
+      const rows = q ? data.myIssues.filter((i: ApiData) => matches(i.issue_key, i.summary)) : data.myIssues;
       renderMyIssues(rows, data.myIssuesHasMore);
       return;
     }
     const region = container.querySelector<HTMLElement>('#dash-myissues-body .table-scroll-region')!;
     region.innerHTML = '<div class="empty-state" role="status">検索中...</div>';
-    searchTimer = window.setTimeout(() => void loadMyIssues(region, version, []), 200);
+    searchTimer = window.setTimeout(() => void loadMyIssues(region, version, DASHBOARD_PAGE_SIZE), 200);
   }
 
-  async function loadMyIssues(region: HTMLElement, version: number, previous: ApiData[]) {
+  async function loadMyIssues(region: HTMLElement, version: number, limit: number) {
     const current = () => region.isConnected && version === searchVersion;
     if (!current()) return;
     const more = region.querySelector<HTMLButtonElement>('[data-more-issues]');
     if (more) more.disabled = true;
     try {
-      const result = await api(dashboardUrl(mySearchQ.trim(), previous.length));
+      // A deadline or updated_at can move a row across the old page boundary.
+      const result = await api(dashboardUrl(mySearchQ.trim(), limit));
       if (!current()) return;
-      renderMyIssues([...previous, ...result.myIssues], result.myIssuesHasMore);
+      renderMyIssues(result.myIssues, result.myIssuesHasMore);
     } catch (err) {
       if (!current()) return;
       if (more) {
@@ -385,7 +386,8 @@ export async function renderDashboard(container: HTMLElement) {
     region.innerHTML =
       issueRows + (hasMore ? '<div class="empty-state"><button type="button" class="btn" data-more-issues>もっと見る</button></div>' : '');
     const more = region.querySelector<HTMLButtonElement>('[data-more-issues]');
-    if (more) more.onclick = () => loadMyIssues(region, searchVersion, rows);
+    const version = searchVersion;
+    if (more) more.onclick = () => loadMyIssues(region, version, rows.length + DASHBOARD_PAGE_SIZE);
   }
 
   async function load() {

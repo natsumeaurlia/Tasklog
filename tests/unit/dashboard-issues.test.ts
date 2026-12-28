@@ -54,7 +54,7 @@ it('searches keys and summaries before paging within the viewer, role and due fi
     WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<51)
     INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by,due_date)
       SELECT n,1,52-n,'ONE-'||(52-n),'件名 '||n,2,1,'2026-04-09' FROM seq;
-    UPDATE issues SET summary='件名 100%_Done', assignee_id=1 WHERE id=1;
+    UPDATE issues SET summary='件名 100%_Done École', assignee_id=1 WHERE id=1;
     INSERT INTO issue_assignees(issue_id,user_id,role) VALUES (1,2,'assignee');
     INSERT INTO issues(project_id,key_id,issue_key,summary,assignee_id,created_by) VALUES (2,1,'TWO-1','100%_Done',2,1);
   `);
@@ -65,15 +65,63 @@ it('searches keys and summaries before paging within the viewer, role and due fi
   const keys = async (query: string) => (await read('?' + query, 2)).myIssues.map((row: { issue_key: string }) => row.issue_key);
   assert.deepEqual(await keys('q=one-51&dueFilter=today'), ['ONE-51']);
   assert.deepEqual(await keys('q=%25_done'), ['ONE-51']);
+  assert.deepEqual(await keys('q=éCOLE'), ['ONE-51']);
   assert.deepEqual(await keys('q=100&myFilter=created'), []);
   assert.deepEqual(await keys('q=100&dueFilter=overdue'), []);
   assert.equal(first.myIssuesHasMore, true);
-  const last = await read('?q=件名&offset=50', 2);
+  const expanded = await read('?q=件名&limit=100', 2);
+  assert.equal(expanded.myIssues.length, 51);
+  assert.equal(expanded.myIssues.at(-1).id, 1);
+  assert.equal(expanded.myIssuesHasMore, false);
+});
+
+it('refreshes the whole visible range when an unseen issue has moved to the front', async () => {
+  const { sqlite, read } = workspace();
+  sqlite.exec(`
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<51)
+    INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by,updated_at)
+      SELECT n,1,n,'ONE-'||n,'作業 '||n,1,1,'2026-01-01' FROM seq;
+  `);
+  const first = await read('');
+  assert.equal(first.myIssues.at(-1).id, 2);
+  sqlite.exec("UPDATE issues SET updated_at='2026-01-02' WHERE id=1");
+  const expanded = await read('?limit=100');
+  const ids = expanded.myIssues.map((row: { id: number }) => row.id);
+  assert.equal(ids[0], 1);
+  assert.equal(ids.length, 51);
+  assert.equal(new Set(ids).size, 51);
+  assert.equal(expanded.myIssuesHasMore, false);
+});
+
+it('searches later batches with Unicode case matching and returns results in deadline order', async () => {
+  const { sqlite, read } = workspace();
+  sqlite.exec(`
+    WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<501)
+    INSERT INTO issues(id,project_id,key_id,issue_key,summary,assignee_id,created_by,due_date)
+      SELECT n,1,n,'ONE-'||n,'作業',1,1,'2026-12-10' FROM seq;
+    UPDATE issues SET summary='École' WHERE id IN (1,501);
+    UPDATE issues SET due_date='2026-12-09' WHERE id=1;
+  `);
+  const result = await read('?q=éCOLE');
   assert.deepEqual(
-    last.myIssues.map((row: { id: number }) => row.id),
-    [1]
+    result.myIssues.map((i: { id: number }) => i.id),
+    [1, 501]
   );
-  assert.equal(last.myIssuesHasMore, false);
+  assert.equal(result.myIssuesHasMore, false);
+  const first = await read('?q=作業');
+  assert.equal(first.myIssues.length, 50);
+  assert.equal(first.myIssuesHasMore, true);
+});
+
+it('keeps a one-day event at the maximum calendar date without emitting a five-digit end year', async () => {
+  const { sqlite, read } = workspace();
+  sqlite.exec(`
+    INSERT INTO issues(project_id,key_id,issue_key,summary,assignee_id,created_by,due_date)
+      VALUES (1,1,'ONE-1','last day',1,1,'9999-12-31');
+  `);
+  const cal = String(await read('/calendar.ics'));
+  assert.match(cal, /DTSTART;VALUE=DATE:99991231\r\n/);
+  assert.doesNotMatch(cal, /DTEND/);
 });
 
 it('exports every visible assigned deadline once, using the following day as the exclusive end', async () => {
