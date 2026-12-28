@@ -1,5 +1,11 @@
 import type { ActivityRow } from './types.ts';
 
+export function addDaysYmd(ymd: string, days: number): string {
+  const day = new Date(ymd);
+  day.setUTCDate(day.getUTCDate() + days);
+  return day.toISOString().slice(0, 10);
+}
+
 /** An activity joined with what the feed shows next to it. */
 export type ActivityFeedRow = ActivityRow & {
   project_key: string | null;

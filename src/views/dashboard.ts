@@ -219,6 +219,9 @@ export async function renderDashboard(container: HTMLElement) {
   let projSearchQ = '';
   let mySearchOpen = false;
   let mySearchQ = '';
+  let loadVersion = 0;
+  let searchVersion = 0;
+  let searchTimer: number | undefined;
   const newSince = startFeedVisit('dashboard');
   let work: HTMLElement | undefined;
   let data: ApiData;
@@ -289,12 +292,53 @@ export async function renderDashboard(container: HTMLElement) {
     });
   }
 
-  function renderMyIssues() {
-    const filteredMyIssues = mySearchQ
-      ? data.myIssues.filter((i: ApiData) => (i.issue_key + ' ' + i.summary).toLowerCase().includes(mySearchQ.toLowerCase()))
-      : data.myIssues;
+  function dashboardUrl(q = '', offset = 0) {
+    const params = new URLSearchParams({ myFilter, dueFilter, activityFilter, tz: String(new Date().getTimezoneOffset()) });
+    if (q) params.set('q', q);
+    if (offset) params.set('offset', String(offset));
+    return '/api/dashboard?' + params;
+  }
 
-    const issueRows = filteredMyIssues.length
+  function filterMyIssues() {
+    window.clearTimeout(searchTimer);
+    const version = ++searchVersion;
+    const q = mySearchQ.trim();
+    // A complete first page can be filtered immediately, without a round trip.
+    if (!q || !data.myIssuesHasMore) {
+      const rows = q
+        ? data.myIssues.filter((i: ApiData) => (i.issue_key + ' ' + i.summary).toLowerCase().includes(q.toLowerCase()))
+        : data.myIssues;
+      renderMyIssues(rows, data.myIssuesHasMore);
+      return;
+    }
+    const region = container.querySelector<HTMLElement>('#dash-myissues-body .table-scroll-region')!;
+    region.innerHTML = '<div class="empty-state" role="status">検索中...</div>';
+    searchTimer = window.setTimeout(() => void loadMyIssues(region, version, []), 200);
+  }
+
+  async function loadMyIssues(region: HTMLElement, version: number, previous: ApiData[]) {
+    const current = () => region.isConnected && version === searchVersion;
+    if (!current()) return;
+    const more = region.querySelector<HTMLButtonElement>('[data-more-issues]');
+    if (more) more.disabled = true;
+    try {
+      const result = await api(dashboardUrl(mySearchQ.trim(), previous.length));
+      if (!current()) return;
+      renderMyIssues([...previous, ...result.myIssues], result.myIssuesHasMore);
+    } catch (err) {
+      if (!current()) return;
+      if (more) {
+        more.disabled = false;
+        toast((err as Error).message, 'error');
+      } else {
+        region.innerHTML = `<div class="empty-state">${esc((err as Error).message)} <button type="button" class="btn">再試行</button></div>`;
+        region.querySelector('button')!.onclick = filterMyIssues;
+      }
+    }
+  }
+
+  function renderMyIssues(rows: ApiData[], hasMore: boolean) {
+    const issueRows = rows.length
       ? `<table class="data-table">
           <thead>
             <tr>
@@ -306,7 +350,7 @@ export async function renderDashboard(container: HTMLElement) {
             </tr>
           </thead>
           <tbody>
-            ${filteredMyIssues
+            ${rows
               .map((i: ApiData) => {
                 const overdue = isOverdue(i.due_date, i.is_closed);
                 return `
@@ -337,11 +381,19 @@ export async function renderDashboard(container: HTMLElement) {
         </table>`
       : '<div class="empty-state">該当する課題はありません</div>';
 
-    container.querySelector<HTMLElement>('#dash-myissues-body .table-scroll-region')!.innerHTML = issueRows;
+    const region = container.querySelector<HTMLElement>('#dash-myissues-body .table-scroll-region')!;
+    region.innerHTML =
+      issueRows + (hasMore ? '<div class="empty-state"><button type="button" class="btn" data-more-issues>もっと見る</button></div>' : '');
+    const more = region.querySelector<HTMLButtonElement>('[data-more-issues]');
+    if (more) more.onclick = () => loadMyIssues(region, searchVersion, rows);
   }
 
   async function load() {
-    data = await api(`/api/dashboard?myFilter=${myFilter}&dueFilter=${dueFilter}&activityFilter=${activityFilter}`);
+    const version = ++loadVersion;
+    ++searchVersion;
+    const response = await api(dashboardUrl());
+    if (version !== loadVersion) return;
+    data = response;
     state.projects = data.projects;
     const counts = data.counts || {
       assigned: 0,
@@ -445,7 +497,7 @@ export async function renderDashboard(container: HTMLElement) {
       mountPersonalWork(work);
     }
     renderProjects();
-    renderMyIssues();
+    filterMyIssues();
     // A filter rebuilt while being typed in gets its focus and selection back, or the next keys would run page shortcuts ("p").
     if (typing) {
       const input = container.querySelector<HTMLInputElement>(`#${typing.id}`)!;
@@ -493,12 +545,12 @@ export async function renderDashboard(container: HTMLElement) {
       mySearchOpen = mToggle.classList.toggle('active');
       mSearchIn.hidden = !mySearchOpen;
       mySearchQ = mSearchIn.value = '';
-      renderMyIssues();
+      filterMyIssues();
       mSearchIn[mySearchOpen ? 'focus' : 'blur']();
     };
     mSearchIn.oninput = () => {
       mySearchQ = mSearchIn.value;
-      renderMyIssues();
+      filterMyIssues();
     };
 
     bindActivityFilterMenu(container.querySelector<HTMLElement>('#dash-act-filter-btn')!, activityFilter, (next) => {

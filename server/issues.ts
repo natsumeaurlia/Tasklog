@@ -524,6 +524,14 @@ export async function applyIssueUpdate(
     set[time] && !(date in set) ? sql`${issues[date]} IS ${issue[date]}` : undefined,
     date in set && !(time in set) && !isIssueDate(set[date]) ? eq(issues[time], '') : undefined,
   ]);
+  // Two valid edits to different endpoints can together reverse an interval.
+  // Check the resulting range in the same write, allowing compatible concurrent edits.
+  if (DATE_TIME_PAIRS.some(({ date, time }) => date in set || time in set)) {
+    const start = set.start_time ?? issues.start_time;
+    const due = set.due_time ?? issues.due_time;
+    pairsAsRead.push(sql`(${start} = '' OR ${due} = '' OR
+      (${set.start_date ?? issues.start_date}, ${start}) <= (${set.due_date ?? issues.due_date}, ${due}))`);
+  }
   for (const { field, label, table } of FK_FIELD_SPECS) {
     if (body[field] !== undefined) {
       const n = body[field] ? Number(body[field]) : null;

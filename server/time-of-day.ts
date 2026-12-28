@@ -1,9 +1,10 @@
 import * as v from 'valibot';
+import { INVALID_TIME_RANGE, reversedTimes, type IssueSchedule } from '../spec/issue-dates.ts';
 import { asText } from './http.ts';
 
 export type TimeField = 'start_time' | 'due_time';
 type Resolved =
-  | { error: { code: 'INVALID_TIME' | 'TIME_WITHOUT_DATE'; message: string }; value?: undefined }
+  | { error: { code: 'INVALID_TIME' | 'TIME_WITHOUT_DATE' | 'INVALID_TIME_RANGE'; message: string }; value?: undefined }
   | { error: null; value: Partial<Record<TimeField, string>> };
 
 export const DATE_TIME_PAIRS = [
@@ -24,11 +25,9 @@ export const isTimeOfDay = (value: unknown): value is string => v.is(TimeOfDay, 
 export const isIssueDate = (raw: unknown): raw is string => v.is(IssueDate, raw);
 
 /** The times to store once `body` is applied to `current`: a time needs its date, and goes when the date is emptied. */
-export function resolveTimes(
-  current: Partial<Record<'start_date' | 'due_date' | TimeField, string | null>>,
-  body: Record<string, unknown>
-): Resolved {
+export function resolveTimes(current: IssueSchedule, body: Record<string, unknown>): Resolved {
   const value: Partial<Record<TimeField, string>> = {};
+  const next: IssueSchedule = { ...current };
   for (const { date, time, label } of DATE_TIME_PAIRS) {
     if (body[date] === undefined && body[time] === undefined) continue;
     const asked = body[time] === null ? '' : body[time];
@@ -40,7 +39,11 @@ export function resolveTimes(
     if (nextTime && !isIssueDate(nextDate)) {
       return { error: { code: 'TIME_WITHOUT_DATE', message: `${label}時刻を付けるには${label}日を入力してください` } };
     }
-    value[time] = nextTime;
+    next[date] = nextDate;
+    next[time] = value[time] = nextTime;
+  }
+  if (Object.keys(value).length && reversedTimes(next)) {
+    return { error: { code: 'INVALID_TIME_RANGE', message: INVALID_TIME_RANGE } };
   }
   return { error: null, value };
 }

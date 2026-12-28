@@ -71,6 +71,19 @@ async function workspace() {
 }
 
 describe('issue times', () => {
+  it('rejects an inverted same-day schedule, including when a date-only edit keeps existing times', async () => {
+    const { create, patch, times } = await workspace();
+    const overnight = { start_date: '2026-04-09', start_time: '18:00', due_date: '2026-04-10', due_time: '09:00' };
+    const key = (await create(overnight)).data.issue.issue_key;
+    assert.equal((await patch(key, { due_date: overnight.start_date })).status, 400);
+    assert.equal((await patch(key, { start_date: overnight.due_date })).status, 400);
+    assert.deepEqual(times(key), ['2026-04-09', '18:00', '2026-04-10', '09:00']);
+    assert.equal((await create({ ...overnight, due_date: overnight.start_date })).status, 400);
+    assert.equal((await patch(key, { due_date: overnight.start_date, due_time: '18:00' })).status, 200);
+    assert.equal((await patch(key, { start_time: '18:01' })).status, 400);
+    assert.equal((await patch(key, { due_time: '' })).status, 200);
+  });
+
   it('takes HH:MM on a real date, clears the time with its date, and leaves batch times out', async () => {
     const { req, create, patch, times, sqlite } = await workspace();
     for (const due_time of ['25:00', '9:30', '18:00:00', '18時'])
@@ -139,6 +152,12 @@ describe('issue times', () => {
     assert.deepEqual((await race(timed, { due_date: '2026-12-13' }, { due_date: '2026-12-14' }, 200)).slice(2), ['2026-12-13', '09:00']);
     assert.deepEqual((await race(timed, { due_time: '' }, { due_date: '' }, 200)).slice(2), ['', '']);
     const bothPairs = { start_date: '2026-12-10', start_time: '08:00', due_date: '2026-12-12', due_time: '17:00' };
+    assert.deepEqual(await race(bothPairs, { due_date: '2026-12-10' }, { start_time: '18:00' }, 409), [
+      '2026-12-10',
+      '18:00',
+      '2026-12-12',
+      '17:00',
+    ]);
     assert.deepEqual(await race(bothPairs, { start_time: '09:00' }, { due_time: '18:00' }, 200), [
       '2026-12-10',
       '09:00',

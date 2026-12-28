@@ -44,7 +44,8 @@ export const PATCH = defineHandler(async (c) => {
   if (user.link || user.connector) return apiNotFound(c);
   const body = await parseBody(c.req.raw);
   const change = workChange(body);
-  if (!change || !versionNumber(body.issue_id) || !body.issue_id)
+  const restore = body.restore_to_todo ?? false;
+  if (!change || !versionNumber(body.issue_id) || !body.issue_id || typeof restore !== 'boolean' || (restore && change.completed))
     return error('課題と自分の仕事の状態を確認してください', 400, 'INVALID_WORK');
   const visible = visibleProjects(user, 'i.project_id');
   const saved = await saveWork(
@@ -52,8 +53,9 @@ export const PATCH = defineHandler(async (c) => {
     change,
     `SELECT ? AS owner_id,i.id AS issue_id FROM issues i
     LEFT JOIN personal_work w ON w.issue_id=i.id AND w.user_id=?
-    WHERE i.id=? AND ${visible.sql} AND COALESCE(w.version,0)=?`,
-    [user.id, user.id, body.issue_id, ...visible.params, change.version]
+    WHERE i.id=? AND ${visible.sql} AND COALESCE(w.version,0)=? ${restore ? 'AND w.completed=1' : ''}`,
+    [user.id, user.id, body.issue_id, ...visible.params, change.version],
+    restore
   ).run();
   if (!saved.meta.changes) return error('仕事の状態が変更されたか、課題を表示できません。再読み込みしてください。', 409, 'CONFLICT');
   return json({ ok: true, work_version: change.version + 1 });

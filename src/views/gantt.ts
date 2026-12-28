@@ -15,6 +15,7 @@ import {
   optionsHtml,
 } from '../api.ts';
 import type { ApiData } from '../api.ts';
+import { INVALID_TIME_RANGE, reversedTimes } from '../../spec/issue-dates.ts';
 
 function parseYmd(s: unknown): Date | null {
   if (!s) return null;
@@ -735,19 +736,23 @@ export async function renderGantt(container: HTMLElement, projectKey: string | n
           const issuePath = `/api/issues/${encodeURIComponent(bar.dataset.barKey!)}`;
           // An item's bar moves only the item's dates; its times are left untouched.
           const itemId = bar.dataset.itemId;
+          const scheduled = itemId
+            ? data.checklistItems?.find((item: ApiData) => String(item.id) === itemId)
+            : data.issues?.find((issue: ApiData) => issue.issue_key === bar.dataset.barKey);
+          if (reversedTimes({ ...scheduled, ...body })) {
+            restoreBar();
+            toast(INVALID_TIME_RANGE, 'error');
+            return;
+          }
           const id = barId(bar);
-          const read = drawn;
           saving.add(id);
           try {
             await api(itemId ? `${issuePath}/checklist-items/${encodeURIComponent(itemId)}` : issuePath, {
               method: 'PATCH',
               body,
             });
-            const saved = itemId
-              ? drawn.checklistItems?.find((item: ApiData) => String(item.id) === itemId)
-              : drawn.issues?.find((issue: ApiData) => issue.issue_key === bar.dataset.barKey);
             // A read that answered meanwhile may hold what another session set after this save, so it is left as read.
-            if (saved && drawn === read) Object.assign(saved, body);
+            if (scheduled && drawn === data) Object.assign(scheduled, body);
             toast(
               `${bar.dataset.barKey}${itemId ? ' のチェックリストの項目' : ''} の日程を更新しました (${body.start_date || '未設定'} 〜 ${body.due_date || '未設定'})`
             );

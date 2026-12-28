@@ -45,6 +45,22 @@ async function workspace() {
 }
 
 describe('issue checklists', () => {
+  it('keeps the dates and times of an overnight item when resizing it would reverse its times', async () => {
+    const { req, newIssue } = await workspace();
+    const base = `/api/issues/${(await newIssue('日程')).issue_key}`;
+    const list = await req(`${base}/checklists`, 'POST', { title: '準備' });
+    const items = `${base}/checklists/${list.data.checklist.id}/items`;
+    const overnight = { content: '夜間', start_date: '2026-04-09', start_time: '18:00', due_date: '2026-04-10', due_time: '09:00' };
+    const added = await req(items, 'POST', overnight);
+    const item = `${base}/checklist-items/${added.data.item.id}`;
+    assert.equal((await req(item, 'PATCH', { start_date: overnight.due_date })).status, 400);
+    assert.equal((await req(item, 'PATCH', { due_date: overnight.start_date })).status, 400);
+    assert.equal((await req(items, 'POST', { ...overnight, due_date: overnight.start_date })).status, 400);
+    const saved = (await req(base)).data.checklists[0].items[0];
+    assert.deepEqual([saved.start_date, saved.start_time, saved.due_date, saved.due_time], ['2026-04-09', '18:00', '2026-04-10', '09:00']);
+    assert.equal((await req(item, 'PATCH', { start_date: overnight.due_date, start_time: '08:00' })).status, 200);
+  });
+
   it('creates, updates, orders, isolates and cascades checklists and items', async () => {
     const { sqlite, req, userId, newIssue } = await workspace();
     const issue = await newIssue('チェックリストつき');
@@ -195,6 +211,25 @@ describe('issue checklists', () => {
     release();
     const last = await timeOnly;
     assert.deepEqual([last.status, last.data.code, last.data.current.start_date, last.data.current.start_time], [409, 'CONFLICT', '', '']);
+
+    // The start time can change while a resize is in flight. Both edits are valid alone.
+    await req(itemUrl, 'PATCH', { start_date: '2026-12-10', start_time: '08:00', due_date: '2026-12-11', due_time: '10:00' });
+    const resize = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    DB.batch = async (stmts) => {
+      if (stmts.some((s) => updateStmts.has(s))) {
+        resize.resolve();
+        await resumed.promise;
+      }
+      return origBatch(stmts);
+    };
+    const shrinking = req(itemUrl, 'PATCH', { due_date: '2026-12-10' });
+    await resize.promise;
+    sqlite.prepare('UPDATE issue_checklist_items SET start_time=? WHERE id=?').run('18:00', added.data.item.id);
+    resumed.resolve();
+    const refused = await shrinking;
+    assert.equal(refused.status, 409);
+    assert.equal(refused.data.current.due_date, '2026-12-11');
 
     // If a former member is unassigned concurrently before the write lands, saving their id again fails with 400.
     holdOnce = true;

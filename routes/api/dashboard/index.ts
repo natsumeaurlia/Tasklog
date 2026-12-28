@@ -4,9 +4,9 @@ import { hydrateIssuesWithPeople } from '#server/assignees.ts';
 import { requireAuth } from '#server/auth.ts';
 import { CATEGORIES_JSON_COLUMN } from '#server/categories.ts';
 import { apiContext } from '#server/context.ts';
-import { buildActivityTypeClause } from '#server/dashboard.ts';
+import { addDaysYmd, buildActivityTypeClause } from '#server/dashboard.ts';
 import type { ActivityFeedRow } from '#server/dashboard.ts';
-import { json, safeJsonParse } from '#server/http.ts';
+import { error, json, safeJsonParse } from '#server/http.ts';
 import { visibleInternalSql, visibleJoinedProject, visibleProjects } from '#server/projects.ts';
 import { dueTimeOrderSql } from '#server/time-of-day.ts';
 import type { IssueRow, ProjectRow } from '#server/types.ts';
@@ -27,11 +27,7 @@ type MyIssueItem = Pick<
   categories_json?: string | null;
 };
 
-function addDaysYmd(baseYmd: string, days: number): string {
-  const [y, m, d] = baseYmd.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
-}
+const pageSize = 50;
 
 type PillDueRow = {
   c: number;
@@ -53,7 +49,13 @@ export const GET = defineHandler(async (c) => {
   const dueFilter = url.searchParams.get('dueFilter') || 'all'; // all | 4days | today | overdue
   const activityFilter = url.searchParams.get('activityFilter') || 'all';
 
-  const todayStr = new Date().toISOString().slice(0, 10);
+  const q = url.searchParams.get('q')?.trim();
+  const offset = Number(url.searchParams.get('offset') ?? 0);
+  if (!Number.isSafeInteger(offset) || offset < 0) return error('開始位置が正しくありません');
+  // Date#getTimezoneOffset is negative east of UTC. Clients without an offset use Japan time.
+  const tz = Number(url.searchParams.get('tz') ?? -540);
+  if (!Number.isInteger(tz) || Math.abs(tz) > 14 * 60) return error('タイムゾーンの指定が正しくありません');
+  const todayStr = new Date(Date.now() - tz * 60_000).toISOString().slice(0, 10);
   const plus4Str = addDaysYmd(todayStr, 4);
   const visibleIssue = visibleProjects(user, 'i.project_id');
   // Admins can usually fill the feed from recent activities. Members may have
@@ -159,6 +161,10 @@ export const GET = defineHandler(async (c) => {
     issueParams.push(todayStr);
   }
 
+  if (q) {
+    issueWhere.push("instr(lower(i.issue_key || ' ' || i.summary), lower(?)) > 0");
+    issueParams.push(q);
+  }
   const mine = selectIssueRows({
     select: (ids) => `SELECT i.id, i.issue_key, i.summary, i.priority_id, i.due_date, i.start_date, i.start_time, i.updated_at,
               i.due_time, i.assignee_id, i.category_id,
@@ -173,7 +179,8 @@ export const GET = defineHandler(async (c) => {
     pageOrder: `CASE WHEN i.due_date = '' THEN 1 ELSE 0 END, i.due_date ASC, ${dueTimeOrderSql('ASC')}, i.updated_at DESC, i.id DESC`,
     params: issueParams,
     candidates: myFilter === 'assigned' ? candidates : undefined,
-    limit: 50,
+    limit: pageSize + 1,
+    offset,
   });
   const myIssuesStmt = env.DB.prepare(mine.sql).bind(...mine.params);
 
@@ -246,7 +253,7 @@ export const GET = defineHandler(async (c) => {
   const page = myIssuesRes.results as (MyIssueItem & { updated_at: string })[];
   const myIssues = await hydrateIssuesWithPeople(
     env.DB,
-    page.map(({ updated_at: _sort, ...issue }) => issue)
+    page.slice(0, pageSize).map(({ updated_at: _sort, ...issue }) => issue)
   );
   const reviewCount = reviewingCnt.c || 0;
   const ballCount = ballHolderCnt.c || 0;
@@ -254,6 +261,7 @@ export const GET = defineHandler(async (c) => {
   return json({
     projects: projectsRes.results as DashboardProject[],
     myIssues,
+    myIssuesHasMore: page.length > pageSize,
     reviewCount,
     ballCount,
     counts: {
