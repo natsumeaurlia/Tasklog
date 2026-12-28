@@ -4,8 +4,10 @@ import type { ApiRequest } from '../../spec/client.ts';
 import { isRecord } from '../../spec/values.ts';
 import type { Method } from '../../spec/types.ts';
 import { flagOn, flagValue, parseArgs } from './args.ts';
+import { localPrivacyTerms } from './brain.ts';
 import { requireConnection } from './config.ts';
 import type { Io } from './io.ts';
+import { privacyTransport } from '../../spec/redact.ts';
 
 const HELP = [
   '任意の API を呼び出して、応答をそのまま出力します。API の一覧は <Tasklog の URL>/api/docs にあります。',
@@ -93,7 +95,7 @@ export async function api(argv: readonly string[], io: Io): Promise<number> {
     request.body = { ...base, ...fields };
   }
 
-  const response = await io.connect(requireConnection(io.env))(request);
+  const response = await privacyTransport(io.connect(requireConnection(io.env)), localPrivacyTerms(io.env))(request);
   const text = typeof response.data === 'string' ? response.data.trimEnd() : JSON.stringify(response.data, null, 2);
   if (response.status >= 400) {
     io.err(text || `HTTP ${response.status}`);

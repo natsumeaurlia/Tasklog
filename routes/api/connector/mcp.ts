@@ -29,6 +29,14 @@ const routes = {
   'api/projects/[key]/files/upload.ts': () => import('../projects/[key]/files/upload.ts'),
   'api/attachments/[id]/index.ts': () => import('../attachments/[id]/index.ts'),
   'api/attachments/[id]/download.ts': () => import('../attachments/[id]/download.ts'),
+  'api/memories/index.ts': () => import('../memories/index.ts'),
+  'api/memories/recall.ts': () => import('../memories/recall.ts'),
+  'api/memories/[id]/index.ts': () => import('../memories/[id]/index.ts'),
+  'api/memories/[id]/usage.ts': () => import('../memories/[id]/usage.ts'),
+  'api/brain/context.ts': () => import('../brain/context.ts'),
+  'api/brain/skills/index.ts': () => import('../brain/skills/index.ts'),
+  'api/brain/skills/[id]/index.ts': () => import('../brain/skills/[id]/index.ts'),
+  'api/brain/skills/[id]/report.ts': () => import('../brain/skills/[id]/report.ts'),
 };
 
 export const POST = defineHandler(async (c) => {

@@ -744,6 +744,404 @@ describe('Tasklog API', () => {
     }
   });
 
+  it('takes Wiki and document changes into Tasklog Brain on D1 and shows them only to project members', async () => {
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Brain 検証', project_key: 'BRN' } })).status, 201);
+    assert.equal((await req('/api/brain', { method: 'PATCH', body: { enabled: true } })).status, 200);
+    assert.equal((await req('/api/brain/projects', { method: 'PATCH', body: { project: 'BRN', wikis: 2, documents: 2 } })).status, 200);
+    const wiki = await req('/api/projects/BRN/wikis', {
+      method: 'POST',
+      body: { name: '締めの手順', content: '## 月末\n月末の締めは第3営業日に行い、遅れる場合は前日までに経理へ連絡する。' },
+    });
+    const doc = await req('/api/projects/BRN/documents', {
+      method: 'POST',
+      body: { title: 'リリース手順', content: '## 当日\nリリースは平日の午前に行い、金曜の午後は避ける。' },
+    });
+    const [wikiNode, docNode] = [`w${wiki.data.wiki.id}`, `d${doc.data.document.id}`];
+    // Edits wait two minutes for the next one; taking existing originals makes them due now.
+    const take = async () => {
+      assert.equal(
+        (await req('/api/brain/backfill', { method: 'POST', body: { project: 'BRN', types: ['wiki', 'document'] } })).status,
+        200
+      );
+      assert.equal((await req('/api/brain/process', { method: 'POST', body: {} })).data.failed, 0);
+    };
+    const recall = async (q: string, cookie?: string) => {
+      const r = await req(`/api/memories/recall?project=BRN&q=${encodeURIComponent(q)}`, { cookie });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      return r.data.memories as { body: string; version: number }[];
+    };
+    const nodes = async (path: string, cookie?: string) => {
+      const r = await req(path, { cookie });
+      assert.equal(r.status, 200, JSON.stringify(r.data));
+      return (r.data.nodes as { id: string; project_key: string | null }[]).filter((n) => n.project_key === 'BRN').map((n) => n.id);
+    };
+    await take();
+
+    const found = await recall('月末の締めはいつ？');
+    assert.ok(found[0].body.includes('第3営業日'), JSON.stringify(found));
+    assert.ok((await nodes('/api/brain/graph')).includes(wikiNode));
+    assert.ok((await nodes('/api/brain/graph?project=BRN&candidates=1')).includes(docNode));
+    assert.equal((await req('/api/brain/stats?project=BRN')).status, 200);
+    const reflected = await req('/api/brain/reflect', { method: 'POST', body: { project: 'BRN' } });
+    assert.equal(reflected.status, 201, JSON.stringify(reflected.data));
+    const skill = reflected.data.skill.id;
+    assert.equal((await req(`/api/brain/skills/${skill}`, { method: 'PATCH', body: { action: 'approve', version: 1 } })).status, 200);
+    const context = await req('/api/brain/context?project=BRN&max_tokens=800');
+    assert.ok(context.status === 200 && context.data.text.includes('第3営業日'), JSON.stringify(context.data));
+    for (const body of ['毎週金曜に売上を集計する', '毎週金曜に売上を集計し、翌週の月曜に共有する'])
+      await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'BRN', status: 'approved', kind: 'rule', title: '集計日', body },
+      });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    const overview = (await req('/api/brain')).data;
+    assert.ok(Array.isArray(overview.leg_stats), JSON.stringify(overview));
+    const [edge] = overview.pending_edges as { id: number; relation: string }[];
+    assert.equal(edge.relation, 'updates', JSON.stringify(overview.pending_edges));
+    assert.equal((await req(`/api/brain/edges/${edge.id}`, { method: 'PATCH', body: { action: 'accept' } })).status, 200);
+
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    assert.deepEqual(await nodes('/api/brain/graph', sato), []);
+    assert.deepEqual((await req('/api/brain/skills?project=BRN', { cookie: sato })).data.skills, []);
+    assert.deepEqual(await recall('月末の締めはいつ？', sato), []);
+    await req('/api/projects/BRN/members', { method: 'POST', body: { user_id: login.data.user.id, role: 'member' } });
+    assert.ok((await nodes('/api/brain/graph', sato)).includes(wikiNode));
+    const skills = await req('/api/brain/skills?project=BRN', { cookie: sato });
+    assert.deepEqual(
+      skills.data.skills.map((k: { id: number }) => k.id),
+      [skill]
+    );
+
+    await req(`/api/projects/BRN/wikis/${wiki.data.wiki.id}`, {
+      method: 'PATCH',
+      body: { content: '## 月末\n月末の締めは第5営業日に行う。' },
+    });
+    await take();
+    const revised = await recall('月末の締めはいつ？', sato);
+    assert.ok(revised[0].body.includes('第5営業日') && revised[0].version === 2, JSON.stringify(revised));
+
+    assert.equal((await req(`/api/projects/BRN/wikis/${wiki.data.wiki.id}`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(await recall('月末の締めはいつ？', sato), []);
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    assert.ok(!(await nodes('/api/brain/graph', sato)).includes(wikiNode));
+    assert.deepEqual((await req('/api/brain/skills?project=BRN', { cookie: sato })).data.skills, []);
+
+    // Suspending a member through SCIM clears the outside copies of their personal memories in the same D1 write.
+    const mine = (
+      await req('/api/memories', { method: 'POST', cookie: sato, body: { status: 'approved', title: '自分用', body: '自分の手順' } })
+    ).data.memory;
+    assert.ok(mine.index_key, JSON.stringify(mine));
+    const { token } = (await req('/api/org/scim-token', { method: 'POST' })).data;
+    const off = await req(`/api/scim/v2/Users/${login.data.user.id}`, {
+      method: 'PATCH',
+      cookie: null,
+      headers: { Authorization: `Bearer ${token}` },
+      body: { Operations: [{ op: 'replace', value: { active: false } }] },
+    });
+    assert.equal(off.status, 200, JSON.stringify(off.data));
+    assert.equal((await req('/api/memories/recall?q=手順', { cookie: sato })).status, 401);
+    assert.equal((await req(`/api/org/users/${login.data.user.id}`, { method: 'PATCH', body: { status: 'active' } })).status, 200);
+    await req('/api/org', { method: 'PATCH', body: { scim_enabled: false } });
+    const again = sessionCookie(
+      await req('/api/auth/login', { method: 'POST', cookie: null, body: { email: 'sato@tasklog.example', password: PASSWORD } })
+    );
+    const kept = (await req(`/api/memories/${mine.id}`, { cookie: again })).data.memory;
+    assert.deepEqual([kept.index_key, kept.sync_state], [null, 'failed']);
+    const synced = (await req(`/api/memories/${mine.id}/sync`, { method: 'POST', cookie: again })).data.memory;
+    assert.ok(synced.index_key && synced.sync_state === 'synced', JSON.stringify(synced));
+    const { health } = (await req('/api/brain')).data;
+    assert.ok(health.write_queue_lag_seconds >= 0 && 'conflict_rate' in health && 'usefulness_rate' in health, JSON.stringify(health));
+  });
+
+  /** SQL on the dev server's local D1, for what only time can do: memories approved over 30 days ago. */
+  const d1 = async (sql: string) => {
+    const res = await fetch(`${baseUrl}/cdn-cgi/local/explorer/api/d1/database/local/raw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql }),
+    });
+    const data = await res.json<{ result: { results: { columns: string[]; rows: unknown[][] } }[] }>();
+    assert.equal(res.status, 200, JSON.stringify(data));
+    const [{ results }] = data.result;
+    return results.rows.map((row) => Object.fromEntries(results.columns.map((c, i) => [c, row[i]])));
+  };
+  const nightly = async (day: string) => {
+    const token = fs.readFileSync(path.join(import.meta.dirname, '../../.void/dev-trigger-token'), 'utf8').trim();
+    const res = await fetch(`${baseUrl}/__void/scheduled`, {
+      method: 'POST',
+      headers: { 'x-void-dev-trigger': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cron: '0 * * * *', scheduledTime: Date.parse(`${day}T18:00:00Z`) }),
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+  it('drafts nightly digests on D1, hides one the moment a member changes or goes, and keeps an accepted contradiction', async () => {
+    const digests = async () =>
+      (await d1("SELECT id, status, index_key, sync_state FROM shared_memories WHERE source_fingerprint LIKE 'digest:%' ORDER BY id")) as {
+        id: number;
+        status: string;
+      }[];
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'まとめ検証', project_key: 'DGT' } })).status, 201);
+    const issue = (await req('/api/projects/DGT/issues', { method: 'POST', body: { summary: '月次の作業' } })).data.issue;
+    const members: number[] = [];
+    for (let i = 1; i <= 5; i++) {
+      const created = await req('/api/memories', {
+        method: 'POST',
+        body: {
+          scope_type: 'project',
+          project: 'DGT',
+          status: 'approved',
+          kind: 'observation',
+          title: `観測 ${i}`,
+          body: `${i} 回目の観測`,
+          source_issue: issue.issue_key,
+        },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.data));
+      members.push(created.data.memory.id);
+    }
+    await d1(
+      `UPDATE shared_memories SET approved_at = datetime('now', '-40 days'), created_at = datetime('now', '-40 days') WHERE id IN (${members.join(',')})`
+    );
+
+    await nightly('2026-01-01');
+    const [first] = await digests();
+    assert.equal(first.status, 'proposed', JSON.stringify(first));
+    assert.equal((await d1(`SELECT COUNT(*) AS n FROM brain_digest_members WHERE digest_id = ${first.id}`))[0].n, 5);
+    assert.equal((await req(`/api/memories/${first.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req(`/api/memories/${first.id}`)).status, 200);
+    assert.equal((await req(`/api/memories/${members[0]}`, { method: 'PATCH', body: { body: '1 回目の観測（訂正）' } })).status, 200);
+    assert.equal((await req(`/api/memories/${first.id}`)).status, 404);
+    assert.deepEqual(await digests(), [{ id: first.id, status: 'proposed', index_key: null, sync_state: 'local_only' }]);
+
+    await nightly('2026-01-02');
+    const [second] = await digests();
+    assert.ok(second.id !== first.id, 'the stale digest is gone and the current versions get a new one');
+    assert.deepEqual(await d1('SELECT COUNT(*) AS n FROM brain_digest_dismissed'), [{ n: 0 }], 'deleting a stale digest dismisses nothing');
+    assert.equal((await req(`/api/memories/${second.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req(`/api/memories/${members[1]}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await req(`/api/memories/${second.id}`)).status, 404);
+    assert.equal((await digests())[0].status, 'proposed');
+    assert.equal((await req('/api/memories/recall?project=DGT&q=観測')).status, 200);
+
+    for (const [kind, title, body] of [
+      ['decision', '自動送信', '確認なしで自動送信してよい'],
+      ['denial', '自動送信の否定', '自動送信はしない。担当者が見てから送る'],
+    ])
+      await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'DGT', status: 'approved', kind, title, body },
+      });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    const edge = (
+      (await req('/api/brain')).data.pending_edges as { id: number; relation: string; memory_id: number; target_id: number }[]
+    ).find((e) => e.relation === 'contradicts');
+    assert.ok(edge);
+    assert.equal((await req(`/api/brain/edges/${edge.id}`, { method: 'PATCH', body: { action: 'accept' } })).status, 200);
+    await req(`/api/memories/${edge.target_id}`, { method: 'PATCH', body: { body: '確認なしで自動送信してよい。' } });
+    await req('/api/brain/process', { method: 'POST', body: {} });
+    assert.deepEqual(await d1(`SELECT state FROM brain_edges WHERE id = ${edge.id}`), [{ state: 'accepted' }]);
+    const disputed = (await req(`/api/memories/recall?project=DGT&q=${encodeURIComponent('確認なしでいい？')}`)).data.memories as {
+      id: number;
+      denied_by: number[];
+    }[];
+    assert.deepEqual(
+      disputed.map((m) => m.id),
+      [edge.memory_id, edge.target_id]
+    );
+    assert.deepEqual(disputed[1].denied_by, [edge.memory_id]);
+
+    await d1("INSERT INTO brain_external_deletes (target, scope_key, ref, attempts) VALUES ('vector', 'k', 'tired', 10)");
+    const { health } = (await req('/api/brain')).data;
+    assert.equal(health.exhausted_external_deletes, 1, JSON.stringify(health));
+  });
+
+  it('dreams on D1: a card, a contradiction and a task a member turns into one issue, and hides the card when a member changes', async () => {
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Dreaming 検証', project_key: 'DRM' } })).status, 201);
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    assert.equal(
+      (await req('/api/projects/DRM/members', { method: 'POST', body: { user_id: login.data.user.id, role: 'member' } })).status,
+      201
+    );
+    const issue = (await req('/api/projects/DRM/issues', { method: 'POST', body: { summary: '請求の締め' } })).data.issue;
+    const wiki = (await req('/api/projects/DRM/wikis', { method: 'POST', body: { name: '請求の手順', content: '締め日は 25 日' } })).data
+      .wiki;
+    const remember = async (body: Record<string, unknown>) => {
+      const created = await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'DRM', status: 'approved', ...body },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.data));
+      return created.data.memory.id as number;
+    };
+    await remember({ kind: 'rule', title: '見積もりの承認', body: '見積もりは部長の承認後に送る', source_issue: issue.issue_key });
+    const decision = await remember({
+      kind: 'decision',
+      title: '月次の締め処理',
+      body: '請求書の締め日は毎月20日とする',
+      source_issue: issue.issue_key,
+    });
+    const denial = await remember({
+      kind: 'denial',
+      title: '経理からの訂正',
+      body: '請求書の締め日は毎月20日ではなく25日です',
+      source_issue: issue.issue_key,
+    });
+    const handoff = await remember({
+      kind: 'handoff',
+      title: '請求の引き継ぎ',
+      body: '手順は Wiki にある',
+      source_wiki_id: wiki.id,
+      source_wiki_version: 1,
+    });
+    assert.equal(
+      (await req(`/api/projects/DRM/wikis/${wiki.id}`, { method: 'PATCH', body: { content: '締め日は 25 日。祝日は前倒し' } })).status,
+      200
+    );
+
+    // This project's shared audience comes first in the night, whatever other tests left.
+    await d1(
+      "UPDATE brain_consolidation_state SET dream_cursor = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRM') || '-internal'"
+    );
+    await nightly('2026-01-03');
+    const scope = "scope_key = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRM') || '-shared'";
+    const [card] = (await d1(`SELECT id, status FROM shared_memories WHERE source_fingerprint LIKE 'dream:card:%' AND ${scope}`)) as {
+      id: number;
+      status: string;
+    }[];
+    assert.equal(card.status, 'proposed');
+    assert.deepEqual(await d1(`SELECT memory_id, target_id FROM brain_edges WHERE relation = 'contradicts' AND memory_id = ${denial}`), [
+      { memory_id: denial, target_id: decision },
+    ]);
+    const [task] = ((await req('/api/brain')).data.task_proposals as { id: number; project_key: string; memory_ids: number[] }[]).filter(
+      (t) => t.project_key === 'DRM'
+    );
+    assert.deepEqual(task.memory_ids, [handoff]);
+    const accepted = await req(`/api/brain/proposals/${task.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } });
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.data));
+    assert.equal((await req(`/api/brain/proposals/${task.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } })).status, 409);
+    const listed = (await req('/api/projects/DRM/issues')).data.issues as { id: number }[];
+    assert.ok(listed.some((i) => i.id === accepted.data.issue.id));
+
+    assert.equal((await req(`/api/memories/${card.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    const context = (await req('/api/brain/context?project=DRM&max_tokens=4000')).data;
+    assert.equal(context.project_card.id, card.id);
+    assert.equal((await req(`/api/memories/${decision}`, { method: 'PATCH', body: { body: '請求書の締め日は毎月末とする' } })).status, 200);
+    assert.equal((await req(`/api/memories/${card.id}`)).status, 404);
+    assert.deepEqual(await d1(`SELECT status, index_key FROM shared_memories WHERE id = ${card.id}`), [
+      { status: 'proposed', index_key: null },
+    ]);
+    assert.equal((await req('/api/brain/context?project=DRM')).data.project_card, null);
+  });
+
+  it('keeps a comment made internal out of every proposal and hides a card whose member expired, on D1 and inside its depth limit', async () => {
+    // The local D1 refuses an expression deeper than 100, as production does, so the statements below are held to it.
+    const deep = await fetch(`${baseUrl}/cdn-cgi/local/explorer/api/d1/database/local/raw`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sql: `SELECT ${Array.from({ length: 120 }, () => '1').join(' + ')} AS n` }),
+    });
+    assert.match(await deep.text(), /maximum depth 100/);
+    assert.equal((await req('/api/brain', { method: 'PATCH', body: { enabled: true } })).status, 200);
+
+    assert.equal((await req('/api/projects', { method: 'POST', body: { name: 'Dreaming 社内', project_key: 'DRI' } })).status, 201);
+    const login = await req('/api/auth/login', {
+      method: 'POST',
+      cookie: null,
+      body: { email: 'sato@tasklog.example', password: PASSWORD },
+    });
+    const sato = sessionCookie(login);
+    const satoId = login.data.user.id as number;
+    assert.equal((await req('/api/projects/DRI/members', { method: 'POST', body: { user_id: satoId, role: 'member' } })).status, 201);
+    const issue = (await req('/api/projects/DRI/issues', { method: 'POST', body: { summary: '値引きの相談' } })).data.issue;
+    const comments: number[] = [];
+    for (const content of ['大口の値引きは 35% まで役員が認める', '特別価格は 18% まで部長が認める']) {
+      assert.equal((await req(`/api/issues/${issue.issue_key}/comments`, { method: 'POST', body: { content } })).status, 200);
+      const [row] = (await d1(`SELECT MAX(id) AS id FROM issue_comments WHERE issue_id = ${issue.id}`)) as { id: number }[];
+      comments.push(row.id);
+    }
+    const remember = async (body: Record<string, unknown>) => {
+      const created = await req('/api/memories', {
+        method: 'POST',
+        body: { scope_type: 'project', project: 'DRI', status: 'approved', ...body },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.data));
+      return created.data.memory.id as number;
+    };
+    const rule = await remember({ kind: 'rule', title: '値引きの承認', body: '値引きは承認後に伝える', source_issue: issue.issue_key });
+    await remember({ kind: 'decision', title: '見積もりの期限', body: '見積もりは 30 日有効とする', source_issue: issue.issue_key });
+    const taken: number[] = [];
+    for (const [i, comment] of comments.entries()) {
+      const wiki = (await req('/api/projects/DRI/wikis', { method: 'POST', body: { name: `値引き表 ${i}`, content: '初版' } })).data.wiki;
+      const id = await remember({
+        kind: 'handoff',
+        title: `値引きの引き継ぎ ${i}`,
+        body: '値引き表は Wiki にある',
+        source_wiki_id: wiki.id,
+        source_wiki_version: 1,
+      });
+      await d1(`UPDATE shared_memories SET origin = 'ai' WHERE id = ${id}`);
+      await d1(`INSERT INTO brain_sources (memory_id, source_type, source_id, project_id, source_version)
+        VALUES (${id}, 'issue', ${issue.id}, ${issue.project_id}, ''), (${id}, 'comment', ${comment}, ${issue.project_id}, '')`);
+      assert.equal((await req(`/api/projects/DRI/wikis/${wiki.id}`, { method: 'PATCH', body: { content: '第 2 版' } })).status, 200);
+      taken.push(id);
+    }
+
+    await d1(
+      "UPDATE brain_consolidation_state SET dream_cursor = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRI') || '-internal'"
+    );
+    await nightly('2026-01-05');
+    const proposals = async () =>
+      ((await req('/api/brain')).data.task_proposals as { id: number; project_key: string; memory_ids: number[] }[]).filter(
+        (t) => t.project_key === 'DRI'
+      );
+    const made = await proposals();
+    assert.deepEqual(
+      made.map((t) => t.memory_ids[0]).sort((a, b) => a - b),
+      taken
+    );
+
+    const scope = "scope_key = 'project-p' || (SELECT id FROM projects WHERE project_key = 'DRI') || '-shared'";
+    const [card] = (await d1(`SELECT id FROM shared_memories WHERE source_fingerprint LIKE 'dream:card:%' AND ${scope}`)) as {
+      id: number;
+    }[];
+    assert.equal((await req(`/api/memories/${card.id}`, { method: 'PATCH', body: { action: 'approve' } })).status, 200);
+    assert.equal((await req('/api/brain/context?project=DRI')).data.project_card.id, card.id);
+    await d1(`UPDATE shared_memories SET expires_at = datetime('now', '-1 minute') WHERE id = ${rule}`);
+    assert.equal((await req('/api/brain/context?project=DRI')).data.project_card, null, 'a member past its end hides the card at once');
+    assert.equal((await req(`/api/memories/${card.id}`)).status, 404);
+    const token = fs.readFileSync(path.join(import.meta.dirname, '../../.void/dev-trigger-token'), 'utf8').trim();
+    const tick = await fetch(`${baseUrl}/__void/scheduled`, {
+      method: 'POST',
+      headers: { 'x-void-dev-trigger': token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cron: '*/5 * * * *', scheduledTime: Date.now() }),
+    });
+    assert.equal(tick.status, 200, await tick.text());
+    assert.deepEqual(await d1(`SELECT id FROM shared_memories WHERE id = ${card.id}`), [], 'the five-minute pass deletes it');
+
+    await d1(`UPDATE issue_comments SET is_internal = 1 WHERE id = ${comments[0]}`);
+    const patched = await req(`/api/issues/${issue.issue_key}/comments/${comments[1]}`, { method: 'PATCH', body: { is_internal: true } });
+    assert.equal(patched.status, 200, JSON.stringify(patched.data));
+    assert.deepEqual(await d1(`SELECT id, is_internal FROM shared_memories WHERE id IN (${taken.join(', ')}) ORDER BY id`), [
+      { id: taken[0], is_internal: 0 },
+      { id: taken[1], is_internal: 1 },
+    ]);
+    assert.deepEqual(await proposals(), [], 'neither proposal is listed');
+    for (const p of made)
+      assert.equal((await req(`/api/brain/proposals/${p.id}`, { method: 'POST', cookie: sato, body: { action: 'accept' } })).status, 409);
+    await d1(`UPDATE project_members SET role = 'guest' WHERE user_id = ${satoId} AND project_id = ${issue.project_id}`);
+    for (const id of taken) assert.equal((await req(`/api/memories/${id}`, { cookie: sato })).status, 404, `a guest never reads M${id}`);
+  });
+
   describe('API reference, MCP server and CLI', () => {
     let apiKey = '';
     let memberKey = '';

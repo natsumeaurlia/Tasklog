@@ -6,6 +6,8 @@ declare global {
     WORKERS_AI_MODEL?: string;
     TASKLOG_VERSION_METADATA?: WorkerVersionMetadata;
     AI_SEARCH?: AiSearchBinding;
+    AGENT_MEMORY?: AgentMemoryBinding;
+    VECTORIZE?: VectorizeBinding;
     /** The Cloudflare Email binding `void deploy` adds once `email.from` is set. Read only to name the transport. */
     SEND_EMAIL?: SendEmail;
   }
@@ -23,6 +25,24 @@ export type Env = CloudBindings;
 export interface AiSearchBinding {
   // The AI Search response shape differs between API versions, so callers probe it at runtime.
   search(input: Record<string, unknown>): Promise<unknown>;
+}
+
+/** Cloudflare Agent Memory (Workers API, 2026-06): one profile per memory scope. Only the session ids of a recall are used. */
+export interface AgentMemoryProfile {
+  recall(query: string, options?: Record<string, unknown>): Promise<unknown>;
+  remember(memory: { content: string; sessionId?: string | null }): Promise<unknown>;
+  deleteSession(sessionId: string): Promise<void>;
+}
+
+export interface AgentMemoryBinding {
+  getProfile(profileName: string): Promise<AgentMemoryProfile> | AgentMemoryProfile;
+}
+
+/** A Cloudflare Vectorize index of 768 dimensions. One namespace per memory scope. */
+export interface VectorizeBinding {
+  upsert(vectors: { id: string; values: number[]; namespace?: string; metadata?: Record<string, string | number> }[]): Promise<unknown>;
+  query(vector: number[], options: { topK: number; namespace?: string; returnMetadata?: 'none' | 'indexed' | 'all' }): Promise<unknown>;
+  deleteByIds(ids: string[]): Promise<unknown>;
 }
 
 /** JSON request bodies are untyped external input; handlers validate each field they read. */
@@ -457,7 +477,108 @@ export interface OrgSettingsRow {
   sso_client_secret: string | null;
   sso_token_url: string | null;
   sso_userinfo_url: string | null;
+  memory_ai_search_enabled: number;
+  memory_r2_sync_enabled: number;
+  memory_match_threshold: number;
+  brain_enabled: number;
+  brain_ai_enabled: number;
+  brain_vector_enabled: number;
+  brain_agent_memory_enabled: number;
+  brain_consent_by: number | null;
+  brain_consent_at: string | null;
+  brain_consent_generation: number;
+  brain_daily_calls: number;
+  brain_daily_tokens: number;
+  brain_paused: number;
+  brain_paused_until: string | null;
+  brain_pause_reason: string;
+  brain_private_terms: string;
   updated_at: string;
+}
+
+export type MemoryScopeType = 'personal' | 'org' | 'project' | 'bot';
+export type MemoryKind = 'handoff' | 'decision' | 'rule' | 'exception' | 'observation' | 'denial';
+export type MemoryAuthority = 'user_confirmed' | 'candidate' | 'system_observed';
+export type MemoryStatus = 'proposed' | 'approved' | 'superseded' | 'revoked';
+export type MemorySyncState = 'local_only' | 'pending' | 'synced' | 'stale' | 'failed';
+/** manual: written by a person; source: quoted from an original; ai: drafted by AI from originals; connector: proposed by an AI connection. */
+export type MemoryOrigin = 'manual' | 'source' | 'ai' | 'connector';
+export type MemoryPrivacy = 'unchecked' | 'clean' | 'redacted' | 'held';
+export type MemoryLinkTarget = 'issue' | 'wiki' | 'document' | 'memory';
+export type MemoryLinkRelation = 'derived_from' | 'implements' | 'observes' | 'evidenced_by' | 'supersedes' | 'contradicts';
+
+/** A shared memory. Times are UTC 'YYYY-MM-DD HH:MM:SS'; `index_key` is set only while the approved text is in cloud storage. */
+export interface SharedMemoryRow {
+  id: number;
+  scope_type: MemoryScopeType;
+  scope_key: string;
+  scope_generation: number;
+  project_id: number | null;
+  owner_user_id: number | null;
+  connector_grant_id: number | null;
+  is_internal: number;
+  kind: MemoryKind;
+  authority: MemoryAuthority;
+  status: MemoryStatus;
+  title: string;
+  body: string;
+  applies_to: string;
+  source_issue_id: number | null;
+  source_wiki_id: number | null;
+  source_wiki_version: number | null;
+  source_document_id: number | null;
+  source_section: string;
+  source_fingerprint: string;
+  version: number;
+  effective_from: string | null;
+  expires_at: string | null;
+  superseded_by: number | null;
+  approved_by: number | null;
+  approved_at: string | null;
+  revoked_by: number | null;
+  revoked_at: string | null;
+  index_key: string | null;
+  external_memory_id: string | null;
+  sync_state: MemorySyncState;
+  sync_error: string;
+  synced_at: string | null;
+  created_by: number | null;
+  updated_by: number | null;
+  created_at: string;
+  updated_at: string;
+  origin: MemoryOrigin;
+  content_hash: string;
+  privacy_state: MemoryPrivacy;
+  vector_id: string | null;
+  promoted_from: number | null;
+  injection_approved_hash: string;
+}
+
+export interface SharedMemoryRevisionRow {
+  id: number;
+  memory_id: number;
+  version: number;
+  status: MemoryStatus;
+  /** Whether the memory was internal when this version was saved; a reader who cannot see internal memories never gets it. */
+  is_internal: number;
+  title: string;
+  body: string;
+  applies_to: string;
+  source_section: string;
+  source_wiki_version: number | null;
+  effective_from: string | null;
+  expires_at: string | null;
+  updated_by: number | null;
+  created_at: string;
+}
+
+export interface SharedMemoryLinkRow {
+  id: number;
+  memory_id: number;
+  target_type: MemoryLinkTarget;
+  target_id: number;
+  relation: MemoryLinkRelation;
+  created_at: string;
 }
 
 export interface AuditLogRow {

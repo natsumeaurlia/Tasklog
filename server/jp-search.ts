@@ -22,7 +22,7 @@ export interface BuildFtsQueryOptions {
   prefixPhrase?: boolean;
 }
 
-interface TextRun {
+export interface TextRun {
   kind: 'cjk' | 'word';
   text: string;
 }
@@ -92,7 +92,7 @@ export function normalizeJapanese(text: string): string {
 }
 
 /** Segments already-normalized text into CJK/kana runs and alphanumeric/word runs, dropping punctuation. */
-function segmentNormalizedRuns(normalized: string): TextRun[] {
+export function segmentNormalizedRuns(normalized: string): TextRun[] {
   const runs: TextRun[] = [];
   let kind: 'cjk' | 'word' | null = null;
   let start = 0;
@@ -127,7 +127,7 @@ function segmentNormalizedRuns(normalized: string): TextRun[] {
   return runs;
 }
 
-function cjkBigrams(text: string): string[] {
+export function cjkBigrams(text: string): string[] {
   if (text.length <= 1) return text ? [text] : [];
   const out: string[] = [];
   for (let i = 0; i < text.length - 1; i++) {

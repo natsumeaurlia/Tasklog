@@ -8,6 +8,15 @@ import { check, foreignKey, index, integer, primaryKey, real, sqliteTable, text,
 import type {
   AiProvider,
   CustomFieldRow,
+  MemoryAuthority,
+  MemoryKind,
+  MemoryLinkRelation,
+  MemoryLinkTarget,
+  MemoryScopeType,
+  MemoryStatus,
+  MemoryOrigin,
+  MemoryPrivacy,
+  MemorySyncState,
   NotificationMode,
   RecentlyViewedRow,
   SessionRow,
@@ -160,6 +169,28 @@ export const orgSettings = sqliteTable('org_settings', {
   resend_from: text().notNull().default(''),
   sso_issuer: text().default(''),
   workers_ai_model: text().notNull().default(''),
+  memory_ai_search_enabled: integer().notNull().default(0),
+  memory_r2_sync_enabled: integer().notNull().default(1),
+  memory_match_threshold: real().notNull().default(0.4),
+  brain_enabled: integer().notNull().default(0),
+  brain_ai_enabled: integer().notNull().default(0),
+  brain_vector_enabled: integer().notNull().default(0),
+  brain_agent_memory_enabled: integer().notNull().default(0),
+  brain_consent_by: integer(),
+  brain_consent_at: text(),
+  brain_daily_calls: integer().notNull().default(200),
+  brain_daily_tokens: integer().notNull().default(200000),
+  brain_paused: integer().notNull().default(0),
+  brain_paused_until: text(),
+  brain_pause_reason: text().notNull().default(''),
+  brain_private_terms: text().notNull().default(''),
+  brain_consent_generation: integer().notNull().default(0),
+  brain_search_daily_calls: integer().notNull().default(1000),
+  brain_search_daily_tokens: integer().notNull().default(2000000),
+  brain_rerank_mode: text().notNull().default('off'),
+  brain_rerank_paused_until: text(),
+  brain_rerank_failures: integer().notNull().default(0),
+  brain_consolidation_enabled: integer().notNull().default(1),
 });
 
 export const passwordResetTokens = sqliteTable('password_reset_tokens', {
@@ -1062,5 +1093,204 @@ export const diagramCleanup = sqliteTable('diagram_cleanup', {
   prefix: text().primaryKey(),
   queued_at: text().notNull().default(now),
 });
+
+export const sharedMemories = sqliteTable('shared_memories', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  scope_type: text().$type<MemoryScopeType>().notNull(),
+  scope_key: text().notNull(),
+  scope_generation: integer().notNull().default(1),
+  project_id: integer(),
+  owner_user_id: integer(),
+  connector_grant_id: integer(),
+  is_internal: integer().notNull().default(0),
+  kind: text().$type<MemoryKind>().notNull().default('handoff'),
+  authority: text().$type<MemoryAuthority>().notNull().default('user_confirmed'),
+  status: text().$type<MemoryStatus>().notNull().default('proposed'),
+  title: text().notNull(),
+  body: text().notNull(),
+  applies_to: text().notNull().default(''),
+  source_issue_id: integer(),
+  source_wiki_id: integer(),
+  source_wiki_version: integer(),
+  source_document_id: integer(),
+  source_section: text().notNull().default(''),
+  source_fingerprint: text().notNull().default(''),
+  version: integer().notNull().default(1),
+  effective_from: text(),
+  expires_at: text(),
+  superseded_by: integer(),
+  approved_by: integer(),
+  approved_at: text(),
+  revoked_by: integer(),
+  revoked_at: text(),
+  index_key: text(),
+  external_memory_id: text(),
+  sync_state: text().$type<MemorySyncState>().notNull().default('local_only'),
+  sync_error: text().notNull().default(''),
+  synced_at: text(),
+  created_by: integer(),
+  updated_by: integer(),
+  created_at: text().notNull().default(now),
+  updated_at: text().notNull().default(now),
+  origin: text().$type<MemoryOrigin>().notNull().default('manual'),
+  content_hash: text().notNull().default(''),
+  privacy_state: text().$type<MemoryPrivacy>().notNull().default('unchecked'),
+  vector_id: text(),
+  promoted_from: integer(),
+  injection_approved_hash: text().notNull().default(''),
+});
+
+export const sharedMemoryRevisions = sqliteTable('shared_memory_revisions', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  memory_id: integer().notNull(),
+  version: integer().notNull(),
+  status: text().$type<MemoryStatus>().notNull(),
+  is_internal: integer().notNull().default(0),
+  title: text().notNull(),
+  body: text().notNull(),
+  applies_to: text().notNull().default(''),
+  source_section: text().notNull().default(''),
+  source_wiki_version: integer(),
+  effective_from: text(),
+  expires_at: text(),
+  updated_by: integer(),
+  created_at: text().notNull().default(now),
+});
+
+export const sharedMemoryLinks = sqliteTable('shared_memory_links', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  memory_id: integer().notNull(),
+  target_type: text().$type<MemoryLinkTarget>().notNull(),
+  target_id: integer().notNull(),
+  relation: text().$type<MemoryLinkRelation>().notNull(),
+  created_at: text().notNull().default(now),
+});
+
+export const brainEdges = sqliteTable('brain_edges', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  memory_id: integer().notNull(),
+  target_id: integer().notNull(),
+  memory_version: integer().notNull(),
+  target_version: integer().notNull(),
+  relation: text().notNull(),
+  state: text().notNull().default('proposed'),
+  quote_a: text().notNull().default(''),
+  quote_b: text().notNull().default(''),
+  decided_by: integer(),
+  created_at: text().notNull().default(now),
+});
+
+export const brainEntities = sqliteTable('brain_entities', {
+  id: integer().primaryKey({ autoIncrement: true }),
+  project_id: integer(),
+  kind: text().notNull(),
+  name: text().notNull(),
+  norm: text().notNull(),
+  status: text().notNull().default('active'),
+  merged_into: integer(),
+  created_at: text().notNull().default(now),
+});
+
+export const brainEntityAliases = sqliteTable('brain_entity_aliases', { norm: text().notNull(), entity_id: integer().notNull() }, (t) => [
+  primaryKey({ columns: [t.norm, t.entity_id] }),
+]);
+
+export const brainEntityMentions = sqliteTable(
+  'brain_entity_mentions',
+  {
+    entity_id: integer().notNull(),
+    memory_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    weight: real().notNull().default(1),
+  },
+  (t) => [primaryKey({ columns: [t.entity_id, t.memory_id] })]
+);
+
+export const brainBudget = sqliteTable('brain_budget', {
+  day: text().primaryKey(),
+  calls: integer().notNull().default(0),
+  tokens: integer().notNull().default(0),
+  search_calls: integer().notNull().default(0),
+  search_tokens: integer().notNull().default(0),
+  estimated_micro_usd: integer().notNull().default(0),
+  search_total: integer().notNull().default(0),
+  search_fallback: integer().notNull().default(0),
+  search_empty: integer().notNull().default(0),
+  search_error: integer().notNull().default(0),
+});
+
+export const brainLegStats = sqliteTable(
+  'brain_leg_stats',
+  { day: text().notNull(), leg: text().notNull(), found: integer().notNull().default(0), kept: integer().notNull().default(0) },
+  (t) => [primaryKey({ columns: [t.day, t.leg] })]
+);
+
+export const brainMemoryState = sqliteTable('brain_memory_state', {
+  memory_id: integer().primaryKey(),
+  relations_version: integer().notNull().default(0),
+  lease_until: text(),
+});
+
+export const brainPairReads = sqliteTable(
+  'brain_pair_reads',
+  {
+    memory_id: integer().notNull(),
+    target_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    target_version: integer().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.memory_id, t.target_id] })]
+);
+
+export const brainDigestMembers = sqliteTable(
+  'brain_digest_members',
+  { digest_id: integer().notNull(), memory_id: integer().notNull(), memory_version: integer().notNull() },
+  (t) => [primaryKey({ columns: [t.digest_id, t.memory_id] })]
+);
+
+export const brainDigestDismissed = sqliteTable('brain_digest_dismissed', {
+  fingerprint: text().primaryKey(),
+  created_at: text().notNull().default(now),
+});
+
+export const brainConsolidationState = sqliteTable('brain_consolidation_state', {
+  id: integer().primaryKey(),
+  last_nightly_day: text(),
+  topic_cursor: text().notNull().default(''),
+  updated_at: text().notNull().default(now),
+  last_dream_day: text(),
+  dream_cursor: text().notNull().default(''),
+});
+
+export const brainTaskProposals = sqliteTable(
+  'brain_task_proposals',
+  {
+    id: integer().primaryKey({ autoIncrement: true }),
+    project_id: integer().notNull(),
+    scope_key: text().notNull(),
+    is_internal: integer().notNull().default(0),
+    title: text().notNull(),
+    description: text().notNull(),
+    rationale: text().notNull().default(''),
+    fingerprint: text().notNull().unique(),
+    state: text().notNull().default('proposed'),
+    created_issue_id: integer(),
+    decided_by: integer(),
+    decided_at: text(),
+    created_at: text().notNull().default(now),
+  },
+  (t) => [index('idx_brain_task_proposals_project_state').on(t.project_id, t.state, t.created_at)]
+);
+
+export const brainTaskProposalSources = sqliteTable(
+  'brain_task_proposal_sources',
+  {
+    proposal_id: integer().notNull(),
+    memory_id: integer().notNull(),
+    memory_version: integer().notNull(),
+    cited: integer().notNull().default(1),
+  },
+  (t) => [primaryKey({ columns: [t.proposal_id, t.memory_id] }), index('idx_brain_task_proposal_sources_memory').on(t.memory_id)]
+);
 
 export { diagramPublicCrops, projectShareLinks } from './diagrams/public-crop-schema.ts';

@@ -35,7 +35,7 @@ async function changeUser(c: CloudContext, read: (body: Record<string, unknown>)
   if (!changes) return scimError(400, 'The request body is not a valid SCIM request.', 'invalidSyntax');
   const refresh = changes.active === false && user.status === 'active' ? await snapshotRooms(apiContext(c), { user: user.id }) : undefined;
   try {
-    const updated = await updateUser(env.DB, user, changes, request);
+    const updated = await updateUser(env, user, changes, request);
     return updated instanceof Response ? updated : scimJson(userResource(updated, url.origin));
   } finally {
     refresh?.();

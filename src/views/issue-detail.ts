@@ -53,6 +53,7 @@ import {
 import { bindCommentReactions, type ResponseSaves } from './comment-reactions.ts';
 import { customFieldDetailRowsHtml } from './custom-fields.ts';
 import { mountIssueChecklists } from './issue-checklists.ts';
+import { mountMemories, openHandoff } from './memory-ui.ts';
 
 function shareApprovalBadgeHtml(share: ApiData | null): string {
   if (!share) return '';
@@ -476,6 +477,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
           </h1>
           <div class="flex items-center gap-2" style="position:relative;">
             <button type="button" class="btn-pill ai-pill" id="ai-summarize-issue-btn" data-needs="member">${ICONS.sparkle} AI要約</button>
+            ${isShareLink() ? '' : `<button type="button" class="btn-pill" id="handoff-issue-btn">${ICONS.pin} 次回に引き継ぐ</button>`}
             ${
               !isGuest
                 ? `<button type="button" class="btn-pill share-trigger-btn ${shareInfo?.active ? 'active' : ''}" id="share-issue-btn" data-needs="member">
@@ -622,6 +624,7 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
 
         ${relationsHtml}
         ${ghRows}
+        ${isShareLink() ? '' : '<div id="issue-memories-host"></div>'}
 
         <!-- Comments Section -->
         <div class="comments-section-head">
@@ -1367,6 +1370,14 @@ export async function renderIssueDetail(container: HTMLElement, issueKey: string
     const shareBtn = container.querySelector<HTMLButtonElement>('#share-issue-btn');
     if (shareBtn) {
       shareBtn.onclick = openShareModal;
+    }
+
+    const memoriesHost = container.querySelector<HTMLElement>('#issue-memories-host');
+    if (memoriesHost) {
+      const memories = mountMemories(memoriesHost, '共有メモリ', { source_issue_id: String(i.id) });
+      const source = { projectKey: i.project_key, guest: isGuest, issue: { key: i.issue_key, summary: i.summary } };
+      container.querySelector<HTMLButtonElement>('#handoff-issue-btn')!.onclick = () =>
+        openHandoff(source, () => void memories.then((reload) => reload()));
     }
 
     container.querySelector<HTMLElement>('#watch-issue-btn')!.onclick = async () => {

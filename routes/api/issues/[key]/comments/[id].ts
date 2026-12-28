@@ -1,4 +1,4 @@
-import { and, eq, type SQL } from 'drizzle-orm';
+import { and, eq, sql, type SQL } from 'drizzle-orm';
 import type { CloudContext } from 'void';
 import { defineHandler } from 'void';
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
@@ -6,6 +6,7 @@ import { refreshDiagramMentions } from '#server/diagrams/mentions.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
 import { reindexIssue } from '#server/jp-search.ts';
+import { finishProtectMemories, protectCommentMemoryStatements } from '#server/memory.ts';
 import { orm, rawBatchItem } from '#server/orm.ts';
 import { connectorWriteWhere, hidesInternal, parseBoolFlag } from '#server/projects.ts';
 import { issueComments } from '#server/schema.ts';
@@ -64,9 +65,9 @@ export const PATCH = defineHandler(async (c) => {
     .where(target);
   let result: D1Result;
   if (restrict) {
-    // Feeds can outlive the comment (ON DELETE SET NULL). Mark their snapshots
+    // Feeds can outlive the comment (ON DELETE SET NULL). Mark their snapshots and the memories taken from it
     // in the same transaction, and retire public search material before rebuilding.
-    [result] = await env.DB.batch([
+    const results = await env.DB.batch([
       rawBatchItem(env.DB, change).statement,
       env.DB.prepare(
         `UPDATE activities SET content_json=CASE
@@ -79,7 +80,14 @@ export const PATCH = defineHandler(async (c) => {
           (SELECT id FROM search_index_meta WHERE entity_type='issue' AND entity_id=?)`
       ).bind(comment.issue_id),
       env.DB.prepare("DELETE FROM search_index_meta WHERE entity_type='issue' AND entity_id=?").bind(comment.issue_id),
+      ...protectCommentMemoryStatements(
+        env.DB,
+        comment.id,
+        sql`EXISTS (SELECT 1 FROM issue_comments WHERE id = ${comment.id} AND is_internal = 1)`
+      ),
     ]);
+    result = results[0];
+    await finishProtectMemories(env, results.slice(4));
   } else {
     result = await change.run();
   }

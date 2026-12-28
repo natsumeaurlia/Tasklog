@@ -17,6 +17,9 @@ const SCOPES = [
   'diagrams:write',
   'items:delete',
   'events:subscribe',
+  'memory:read',
+  'memory:propose',
+  'skills:read',
   'offline_access',
 ];
 const CODE_MS = 5 * 60_000;
@@ -186,6 +189,10 @@ export async function grantAccess(env: ConnectorEnv, request: Request, user: Aut
   }
   if ((canWrite || canWriteContent) && body.delete === true) allowed.add('items:delete');
   if (body.events === true) allowed.add('events:subscribe');
+  // Shared memories are opt-in per connection: a grant made before they existed never reads or proposes one.
+  if (body.memoryRead === true) allowed.add('memory:read');
+  if (body.memoryPropose === true) allowed.add('memory:propose');
+  if (body.skillsRead === true) allowed.add('skills:read');
   const scope = client.scope.filter((s) => allowed.has(s)).join(' ');
   const code = randomHex(32);
   await env.DB.prepare(

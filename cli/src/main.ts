@@ -2,6 +2,7 @@ import { ApiError, UsageError } from '../../spec/client.ts';
 import { VERSION } from '../../spec/version.ts';
 import { api } from './api.ts';
 import { auth } from './auth.ts';
+import { brainContext } from './brain.ts';
 import { findCommand, runCommand } from './commands.ts';
 import { deploy } from './deploy.ts';
 import { download, upload } from './files.ts';
@@ -32,6 +33,7 @@ async function run(argv: readonly string[], io: Io): Promise<number> {
   if (first === 'import') return importCommand(argv.slice(1), io);
   if (first === 'file' && second === 'upload') return upload(argv.slice(2), io);
   if (first === 'file' && second === 'download') return download(argv.slice(2), io);
+  if (first === 'brain' && second === 'context') return brainContext(argv.slice(2), io);
 
   const command = findCommand(argv);
   if (command) return runCommand(command.op, command.rest, io);

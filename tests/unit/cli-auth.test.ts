@@ -124,8 +124,8 @@ describe('CLI sign-in through the browser', () => {
     assert.equal((await h.decide(second.user_code, sato, { action: 'approve', user_id: 'sato', expires_in_days: null })).status, 200);
     const satoId = String(h.idOf('sato'));
     const req = new Request('https://tasklog.test/api/scim/v2/Users');
-    await updateUser(h.DB, (await findUser(h.DB, satoId))!, { active: false }, req);
-    await updateUser(h.DB, (await findUser(h.DB, satoId))!, { active: true }, req);
+    await updateUser({ DB: h.DB }, (await findUser(h.DB, satoId))!, { active: false }, req);
+    await updateUser({ DB: h.DB }, (await findUser(h.DB, satoId))!, { active: true }, req);
     assert.deepEqual((await h.poll(second.device_code)).data, { status: 'denied' });
 
     // In-flight approval using a session invalidated by SCIM suspension fails even if reactivated before write.
@@ -134,8 +134,8 @@ describe('CLI sign-in through the browser', () => {
       .prepare("SELECT id, user_id, email, name, role, avatar_color, avatar_url, created_at FROM users WHERE user_id = 'sato'")
       .get() as unknown as AuthUser;
     const approveReq = new Request(`https://tasklog.test/api/cli-auth/requests/${inflight.user_code}`, { method: 'POST', headers: sato });
-    await updateUser(h.DB, (await findUser(h.DB, satoId))!, { active: false }, req);
-    await updateUser(h.DB, (await findUser(h.DB, satoId))!, { active: true }, req);
+    await updateUser({ DB: h.DB }, (await findUser(h.DB, satoId))!, { active: false }, req);
+    await updateUser({ DB: h.DB }, (await findUser(h.DB, satoId))!, { active: true }, req);
     assert.equal(
       (await decideCliAuthRequest(h.DB, satoUser, approveReq, inflight.user_code, { action: 'approve', user_id: 'sato' })).status,
       409

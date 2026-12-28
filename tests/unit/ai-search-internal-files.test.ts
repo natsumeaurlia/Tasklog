@@ -11,6 +11,7 @@ describe('AI chat with AI Search', () => {
     const { DB, sqlite } = createMemoryDb();
     await seedDemoDataIfEmpty({ DB });
     let prompt = '';
+    const searches: unknown[] = [];
     const env = {
       DB,
       AI: {
@@ -20,12 +21,17 @@ describe('AI chat with AI Search', () => {
         },
       },
       AI_SEARCH: {
-        async search() {
+        async search(request: unknown) {
+          searches.push(request);
           return {
             chunks: [
-              { filename: 'TASK/1-aaaa-internal.txt', text: 'INTERNAL_WIKI_FILE' },
+              { item: { key: 'TASK/1-aaaa-internal.txt', metadata: { project_key: 'task' } }, text: 'INTERNAL_WIKI_FILE' },
               { filename: 'TASK/2-bbbb-public.txt', text: 'PUBLIC_WIKI_FILE' },
-              { filename: 'TASK/3-cccc-issue.txt', text: 'ISSUE_FILE' },
+              { item: { key: 'TASK/3-cccc-issue.txt' }, text: 'ISSUE_FILE' },
+              {
+                item: { key: 'memories/project-p1-internal/m1-v1-g1.md', metadata: { scope: 'project-p1-internal' } },
+                text: 'MEMORY_FILE',
+              },
             ],
           };
         },
@@ -54,7 +60,7 @@ describe('AI chat with AI Search', () => {
         body: { projectKey, message: '手順の資料は？' },
       });
       assert.equal(res.status, 200);
-      return ['INTERNAL_WIKI_FILE', 'PUBLIC_WIKI_FILE', 'ISSUE_FILE'].filter((text) => prompt.includes(text));
+      return ['INTERNAL_WIKI_FILE', 'PUBLIC_WIKI_FILE', 'ISSUE_FILE', 'MEMORY_FILE'].filter((text) => prompt.includes(text));
     };
 
     assert.deepEqual(await ask('tanaka', 'TASK'), ['PUBLIC_WIKI_FILE', 'ISSUE_FILE']);
@@ -63,5 +69,19 @@ describe('AI chat with AI Search', () => {
     assert.deepEqual(await ask('sato', 'TASK'), ['INTERNAL_WIKI_FILE', 'PUBLIC_WIKI_FILE', 'ISSUE_FILE']);
     assert.deepEqual(await ask('sato'), ['INTERNAL_WIKI_FILE', 'PUBLIC_WIKI_FILE', 'ISSUE_FILE']);
     assert.deepEqual(await ask('admin', 'TASK'), ['INTERNAL_WIKI_FILE', 'PUBLIC_WIKI_FILE', 'ISSUE_FILE']);
+    assert.deepEqual(searches[0], {
+      messages: [{ role: 'user', content: '手順の資料は？' }],
+      ai_search_options: {
+        retrieval: { retrieval_type: 'hybrid', max_num_results: 10, match_threshold: 0.4, return_on_failure: false },
+        reranking: { enabled: false },
+      },
+    });
+
+    sqlite.prepare('UPDATE org_settings SET memory_match_threshold = 0.6').run();
+    await ask('admin', 'TASK');
+    assert.equal(
+      (searches.at(-1) as { ai_search_options: { retrieval: { match_threshold: number } } }).ai_search_options.retrieval.match_threshold,
+      0.6
+    );
   });
 });

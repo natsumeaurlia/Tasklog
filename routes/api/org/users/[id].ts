@@ -10,6 +10,7 @@ import { snapshotRooms } from '#server/diagrams/recheck.ts';
 import { deleteOwnerWithHandoff } from '#server/diagrams/spaces.ts';
 import { describeMailResult } from '#server/email.ts';
 import { json, error, parseBody, nowSql } from '#server/http.ts';
+import { resumeCopies } from '#server/memory.ts';
 import { orm } from '#server/orm.ts';
 import { users } from '#server/schema.ts';
 import type { AuthUser, UserRow } from '#server/types.ts';
@@ -61,6 +62,7 @@ export const PATCH = defineHandler(async (c) => {
         .run();
       if (resumed.meta.changes) {
         await recordAuditLog(env.DB, { user, action: 'ユーザーの停止を解除', category: 'user', target: `user#${targetId}`, request });
+        await resumeCopies(env, targetId);
       }
     }
   }

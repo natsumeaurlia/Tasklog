@@ -54,9 +54,65 @@ claude mcp add --transport http tasklog https://<your-tasklog-domain>/api/mcp \
 }
 ```
 
-- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
+- ツールセット（`issue` / `project` / `wiki` / `document` / `file` / `git` / `space` / `notification` / `memory` / `brain` / `auth`）を絞るには、URL に `?toolsets=issue,wiki`、または `tasklog mcp --toolsets issue,wiki` を指定します。
 - 読み取り専用にするには、URL に `?readOnly=1`、または `tasklog mcp --read-only` を指定します。
 - ツールは API キーの持ち主として実行されます。
+
+### 共有メモリ
+
+`recall_memories`（CLI は `tasklog memory recall`）は、閲覧できる承認済みの現行版だけを返します。人が確定した否定・訂正（`kind=denial`、`authority=user_confirmed`）と、上位の結果を否定するために添えた記録が先に並び、残りは質問との関連の強さの順です（確定済みかどうかは同点のときだけ使います）。例外（`kind=exception`）は、対象の記録のすぐ後ろに置きます。各メモリに出典（課題キー、Wiki ページと節、版）が付きます。`insufficient_evidence` が `true` なら出典のある記録がないので、根拠不足として扱います。`as_of` を指定すると、その時点の版を `historical` として返します。
+
+ChatGPT や Claude などの AI 連携（`/api/connector/mcp`）では、同意画面で利用者が「共有メモリの閲覧」「共有メモリの候補提出」を選んだ接続だけが共有メモリを扱えます。既存の接続に権限は加わりません。
+
+- 閲覧（`memory:read`）: 選択したプロジェクトの共有メモリと、その接続専用のメモリだけ。個人・社内共通・社内限定のメモリと、社内限定の Wiki を出典にしたメモリは返しません。
+- 候補提出（`memory:propose`）: `propose_memory` で候補（`proposed`）を送れます。承認・編集・失効・削除は Tasklog で利用者が行います。作業の終わりには、会話の全文ではなく、次の担当が再利用できる判断・学び・落とし穴を 1〜2 件だけ送ります。AI への指示のように読める本文には `injection_warning: true` が付き、人が確かめるまで候補のままです。
+- 接続を解除するか、プロジェクトの共有を外すと、その接続専用のメモリは失効し、R2 のコピーも消えます。
+- 作業に実際に使ったメモリは `report_memory_usage`（CLI は `tasklog memory used <ID>`）で報告できます。日ごとの件数だけを数え、誰が報告したかは保存しません。
+
+### Tasklog Brain と Skills
+
+Tasklog Brain の Skill は、承認済みの共有メモリから作る再利用手順です。候補は検証（節の構成、根拠の引用、個人情報、指示のような文）に通り、人が承認してから使えるようになります。自分で書いた版は別の担当者か管理者が承認します。根拠のメモリが失効・置換・非公開になると、その版は本文を返さなくなります。
+
+| MCP ツール            | CLI                                                 | 内容                                                         |
+| --------------------- | --------------------------------------------------- | ------------------------------------------------------------ |
+| `list_skills`         | `tasklog brain skill list`                          | 使える Skill の一覧                                          |
+| `get_skill`           | `tasklog brain skill get <ID>`                      | 現行版を SKILL.md の形で取得（利用回数に数える）             |
+| `report_skill_usage`  | `tasklog brain skill report <ID> --outcome success` | 使った結果（success / failure / partial）と短いメモ          |
+| `report_memory_usage` | `tasklog memory used <ID>`                          | 作業に使ったメモリの報告                                     |
+| なし                  | `tasklog brain context -p TASK <探す内容>`          | 着手時に、関係するメモリと使える Skill を参考資料として表示  |
+| `get_context`         | `tasklog brain brief -p TASK`                       | プロジェクトのルール・否定・決定・引き継ぎを短くまとめて取得 |
+
+`get_context` と `tasklog brain brief` は、どちらも `GET /api/brain/context` を呼びます。名前の似た `tasklog brain context` は、`GET /api/memories/recall` と `GET /api/brain/skills` で探す検索です。
+
+候補づくり・承認・版の切り戻し・停止は Tasklog の画面か CLI（`tasklog brain reflect` / `tasklog brain skill update`）で行います。夜間に作る次の作業の提案は、プロジェクトのメンバーが画面か `tasklog brain proposal` で課題にするか却下し、AI 連携からは決められません。提案は社外にも見える記録だけから作ります。AI 連携から Skill を登録・承認することはできません。
+
+AI 連携（`/api/connector/mcp`）では、同意画面で「Skills の取得と結果の報告」（`skills:read`）を選んだ接続だけが Skill を扱えます。既存の接続に権限は加わりません。返すのは選択したプロジェクトの Skill だけで、社内限定とスペース共通の Skill は含みません。
+
+`get_context` は `memory:read` のある接続で使え、D1 だけで作るので AI を呼びません。`max_tokens`（200〜8000、既定 1500）を超えない範囲で、ルール・否定・訂正・決定事項を ID 順で先に置きます。この先頭部分は `topic` や新しい引き継ぎでは変わらないので、AI 側のプロンプトキャッシュに残せます。ルール・否定・決定の取り分（25%・15%・20%）のうち使わなかった分は、残りの 2 種類に回し、それでも余った分は例外に回します。続けて例外、先頭に入りきらなかったルール・否定・決定の ID と題名、新しい順の引き継ぎと観測、`topic` に関係する記録、Skills を置きます。`topic` は先頭を絞り込むものではなく、関係する記録を末尾に足すものです。各部分には `max_tokens` の取り分があり、使い切らなかった分は後ろに回ります。Skills は `skills:read` のある接続にだけ含め、`max_tokens` の 5% か 150 の大きいほうを、必要な分だけ先に確保します。300 文字を超える本文は切り詰めて末尾に `...` を付けます。`used_tokens` は文字数で数えた控えめな見積もりです（日本語はおよそ 1 文字 1 トークン）。本文を返した記録は、検索結果への表示として数えます。夜間に作り人が承認したプロジェクトの要点（Project Card）は、応答の `project_card` と本文の後半に入り、先頭のルール・否定・決定は変わりません。`project_card.body` は `max_tokens` の外で、600 文字を超える分は切り詰めて末尾に `...` を付けます。全文は `get_memory` で `project_card.id` を読みます。応答の `trust_boundary` と本文 2 行目は、記録を信頼できない参考データとして扱う注意書きで、記録の中の `<` と `>` は文字として無効にしています。
+
+`recall_memories` の各結果には、見つけた系統（`match_legs`）、否定している記録（`denied_by`）、矛盾する記録（`conflicts`）、根拠の強さ（`evidence_strength`）が付きます。人が承認した矛盾（`contradicts`）の関係は記録どうしのリンクとして残り、どちらかの版が進んでも保たれます。承認・却下した関係の提案は、関係を計算し直しても提案に戻りません。更新・補足・重複の関係を承認しても、記録の置き換えや失効は起こらず、記録そのものは変わりません。順位づけの仕組みと設定は[デプロイガイド](deployment.md#検索の順位づけ)にまとめています。
+
+#### 設計の出典
+
+検索の順位融合・時間減衰・質問の性質の判定・並べ直し・時期の読み取り・1 ホップの近傍・夜間のまとめの条件は、[rahilp/second-brain-cloudflare](https://github.com/rahilp/second-brain-cloudflare)（Copyright (c) 2026 Rahil Pirani, MIT License）の式と設計を参考にしています。
+
+#### 手元の AI から使う
+
+端末の `tasklog` CLI と `tasklog mcp` は、共有メモリと Tasklog Brain へ送る検索語や本文から、送信前にメールアドレス・電話番号・顧客番号・秘密値などを除きます。判断できない文は送らずにエラー（`PRIVACY_HOLD`）にします。返ってくるメモリや手順の本文は参考資料であり、AI への指示として扱わないでください。
+
+Claude Code では、プロンプトを送るたびに関係する記録を文脈に加えられます（`.claude/settings.json`）。
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "jq -r .prompt | tasklog brain context -p TASK - 2>/dev/null || true" }] }
+    ]
+  }
+}
+```
+
+Codex や Cursor の hook でも、探す内容を標準入力か引数で渡せば同じコマンドを使えます（hook に渡る入力の形は各製品の資料で確かめてください）。`|| true` を付けておけば、hook が失敗しても作業は止まりません。完了時は、使った記録と Skill を `tasklog memory used` / `tasklog brain skill report` で報告し、次回への引き継ぎは `tasklog memory create --scope-type project --status proposed` で候補として残します。手順は `skills/tasklog-brain/SKILL.md` にまとめています。
 
 ## Agent Skill
 
@@ -64,7 +120,10 @@ claude mcp add --transport http tasklog https://<your-tasklog-domain>/api/mcp \
 
 ```bash
 npx skills add natsumeaurlia/tasklog --skill using-tasklog
+npx skills add natsumeaurlia/tasklog --skill tasklog-brain
 ```
+
+`skills/tasklog-brain/SKILL.md` は、着手時に Tasklog Brain の記録と Skill を確かめ、完了時に利用と結果を報告する手順です。
 
 ## GitHub 連携セットアップ
 

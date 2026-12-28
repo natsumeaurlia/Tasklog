@@ -54,6 +54,15 @@ const intRange =
       : { error: `${key} は ${min} から ${max} の整数で指定してください` };
   };
 
+const decimalRange =
+  (min: number, max: number): Parser =>
+  (v, key) => {
+    const n = typeof v === 'string' && v.trim() ? Number(v) : v;
+    return typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max
+      ? { value: n }
+      : { error: `${key} は ${min} から ${max} の数値で指定してください` };
+  };
+
 const oneOf =
   (...allowed: string[]): Parser =>
   (v, key) =>
@@ -121,6 +130,9 @@ const FIELDS: Record<string, { parse: Parser; column?: keyof OrgSettingsRow }> =
   ai_model: { parse: text },
   workers_ai_model: { parse: oneOf('', ...workersAiModels.map((m) => m.id)) },
   ai_api_key: { parse: secret },
+  memory_ai_search_enabled: { parse: flag },
+  memory_r2_sync_enabled: { parse: flag },
+  memory_match_threshold: { parse: decimalRange(0.1, 0.95) },
 };
 
 /** What OpenID Connect sign-in needs before SSO can be switched on. */
@@ -177,6 +189,9 @@ export const GET = defineHandler(async (c) => {
     org: orgView(row),
     client_ip: getClientIp(request),
     ai_available: aiAvailable(env, row),
+    memory_ai_search_bound: !!env.AI_SEARCH,
+    memory_agent_memory_bound: !!env.AGENT_MEMORY,
+    memory_r2_bound: !!(env as { STORAGE?: unknown }).STORAGE,
     default_workers_ai_model: env.WORKERS_AI_MODEL || defaultWorkersAiModel,
   });
 });
