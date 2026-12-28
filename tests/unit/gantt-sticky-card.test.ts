@@ -428,6 +428,45 @@ describe('Gantt view markup and row click behavior', () => {
     });
   });
 
+  it('restores the bar without saving when either edge would put the due time before the start', async () => {
+    const overnight = { start_date: '2026-04-09', start_time: '18:00', due_date: '2026-04-10', due_time: '09:00' };
+    const writes: unknown[] = [];
+    const fetchChart = async (_path: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PATCH') writes.push(init.body);
+      return jsonResponse({
+        issues: [{ id: 1, issue_key: 'DEMO-1', summary: '夜間', ...overnight }],
+        checklistItems: [{ id: 2, issue_id: 1, content: '準備', ...overnight }],
+      });
+    };
+    await withTestBrowserShims(
+      fetchChart,
+      async (listeners) => {
+        const { renderGantt } = await import(ganttModulePath);
+        const main = new JSDOM('<main></main>').window.document.querySelector('main')!;
+        await renderGantt(main, 'DEMO');
+        for (const bar of main.querySelectorAll('.gantt-bar')) {
+          for (const [edge, dx] of [
+            ['left', 28],
+            ['right', -28],
+          ] as const) {
+            const before = [bar.style.left, bar.style.width];
+            main.querySelector('.gantt-right')!.onmousedown!({
+              target: bar.querySelector(`[data-resize="${edge}"]`),
+              preventDefault() {},
+              clientX: 100,
+            });
+            for (const fn of listeners.get('mousemove') ?? []) fn({ clientX: 100 + dx });
+            for (const fn of listeners.get('mouseup') ?? []) await fn({ clientX: 100 + dx });
+            assert.deepEqual(writes, []);
+            assert.deepEqual([bar.style.left, bar.style.width], before);
+          }
+        }
+        assert.equal(main.querySelectorAll('.gantt-bar').length, 2);
+      },
+      true
+    );
+  });
+
   it('renders item bars, preserves scroll/sidepanel on fold, guards stale loads, and keeps endpoints on drag', async () => {
     const parseBar = (html: string, itemId: number) => {
       const tag = html.match(new RegExp(`<div class="gantt-bar gantt-item-bar[^"]*"[^>]*data-item-id="${itemId}"[^>]*>`))?.[0] ?? '';

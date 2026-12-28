@@ -560,7 +560,7 @@ describe('D1 query optimization & index plans', () => {
 
     // Dashboard counts and myFilter=watching match reference SQL for member (user 2)
     for (const mf of ['assigned', 'created', 'watching']) {
-      const dash = await app.request(`/api/dashboard?myFilter=${mf}`, { headers: { 'X-API-Key': memberKey } });
+      const dash = await app.request(`/api/dashboard?myFilter=${mf}&tz=0`, { headers: { 'X-API-Key': memberKey } });
       assert.equal(dash.status, 200);
       const visSql = 'i.project_id IN (SELECT project_id FROM project_members WHERE user_id = 2)';
       const mfSql =

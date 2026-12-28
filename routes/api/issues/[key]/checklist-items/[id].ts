@@ -11,12 +11,11 @@ import {
 import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
 import { conflict, error, json, nowSql, parseBody } from '#server/http.ts';
 import { requireIssue } from '#server/issues.ts';
-import { DATE_TIME_PAIRS } from '#server/time-of-day.ts';
 import type { IssueChecklistItemRow } from '#server/types.ts';
 
 /** `requireIssue` checked the issue in the path only: an item id of another issue must read as missing. */
 const OF_ISSUE = 'id = ? AND checklist_id IN (SELECT id FROM issue_checklists WHERE issue_id = ?)';
-type StoredItem = Pick<IssueChecklistItemRow, 'assignee_id' | 'start_date' | 'due_date'>;
+type StoredItem = Pick<IssueChecklistItemRow, 'assignee_id' | 'start_date' | 'due_date' | 'start_time' | 'due_time'>;
 
 // The issue itself is left as it is: no change log, no notification, same updated_at.
 export const PATCH = defineHandler(async (c) => {
@@ -29,24 +28,31 @@ export const PATCH = defineHandler(async (c) => {
   const fields = parseChecklistItemFields(await parseBody(request), false);
   if (fields.error !== null) return error(fields.error, 400, fields.code);
   const set = fields.value;
-  const touchesDates = (['start_date', 'due_date', 'start_time', 'due_time'] as const).some((k) => set[k] !== undefined);
+  const schedule = ['start_date', 'due_date', 'start_time', 'due_time'] as const;
+  const touchesDates = schedule.some((k) => set[k] !== undefined);
+  const checked: [(typeof schedule)[number], string][] = [];
   if (touchesDates || set.assignee_id) {
     const [currentRes, assigneeRes] = await env.DB.batch([
-      env.DB.prepare(`SELECT assignee_id, start_date, due_date FROM issue_checklist_items WHERE ${OF_ISSUE}`).bind(Number(id), issue.id),
+      env.DB.prepare(`SELECT assignee_id, start_date, due_date, start_time, due_time FROM issue_checklist_items WHERE ${OF_ISSUE}`).bind(
+        Number(id),
+        issue.id
+      ),
       ...(set.assignee_id ? [isAssignableUserStatement(env.DB, issue.project_id, set.assignee_id)] : []),
     ]);
     const current = currentRes.results[0] as StoredItem | undefined;
     if (!current) return apiNotFound(c);
     const times = settleItemTimes(set, current);
     if (times.error !== null) return error(times.error, 400, times.code);
+    // Keep each part of the interval used for validation but left out of this write.
+    if (touchesDates) {
+      for (const key of schedule) if (set[key] === undefined) checked.push([key, current[key]]);
+    }
     if (set.assignee_id && set.assignee_id !== current.assignee_id && assigneeRes.results.length === 0) {
       return error('担当者にはこのプロジェクトのメンバーを指定してください', 400);
     }
   }
   const { sql, values } = assignments({ ...set, updated_at: nowSql() });
-  // A time was checked against its date as read. The write goes through only while that date is still there.
-  const datesNeeded = DATE_TIME_PAIRS.flatMap(({ date, time }) => (set[time] && set[date] === undefined ? [date] : []));
-  const dateGuard = datesNeeded.map((date) => ` AND ${date} != ''`).join('');
+  const dateGuard = checked.map(([key]) => ` AND ${key} = ?`).join('');
   // Re-check at write time so a member removed or unassigned after the pre-read cannot be written back.
   const assigneeGuard = set.assignee_id ? ` AND (assignee_id = ? OR ${ASSIGNABLE_USER_SQL})` : '';
   const { changes, checklists } = await batchWithChecklists(
@@ -56,13 +62,14 @@ export const PATCH = defineHandler(async (c) => {
       ...values,
       Number(id),
       issue.id,
+      ...checked.map(([, value]) => value),
       ...(set.assignee_id ? [set.assignee_id, set.assignee_id, issue.project_id] : [])
     )
   );
   const item = findChecklistItem(checklists, Number(id));
   if (changes === 0) {
     if (!item) return apiNotFound(c);
-    if (datesNeeded.some((date) => !item[date])) return conflict(item);
+    if (checked.some(([key, value]) => item[key] !== value)) return conflict(item);
     return error('担当者にはこのプロジェクトのメンバーを指定してください', 400);
   }
   return json({ item, checklists });

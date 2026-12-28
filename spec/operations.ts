@@ -58,7 +58,7 @@ const issueFields: Fields = {
   start_date: str('開始日（YYYY-MM-DD）'),
   due_date: str('期限日（YYYY-MM-DD）'),
   start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
-  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日が必要。開始日時以降を指定。空文字で外す）'),
   estimated_hours: num('予定時間'),
   actual_hours: num('実績時間'),
   custom_fields: obj('カスタム属性の値（属性ID をキーにしたオブジェクト）'),
@@ -93,7 +93,7 @@ const checklistItemFields: Fields = {
   start_date: str('開始日（YYYY-MM-DD。空文字で未設定）'),
   due_date: str('期限日（YYYY-MM-DD。空文字で未設定）'),
   start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
-  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日が必要。開始日時以降を指定。空文字で外す）'),
 };
 const CLI_AUTH_REQUESTS = '/api/cli-auth/requests';
 const CLI_AUTH_REQUEST = `${CLI_AUTH_REQUESTS}/{code}`;
@@ -732,6 +732,9 @@ const SECTIONS = [
           enum: ['assigned', 'reviewing', 'ball_holder', 'created', 'watching'],
         }),
         dueFilter: str('期限の絞り込み。省略時は all', { arg: 'due_filter', enum: ['all', '4days', 'today', 'overdue'] }),
+        tz: int('タイムゾーンオフセット（分、getTimezoneOffset の値）。省略時は日本時間（-540）'),
+        q: str('自分の課題のキー・件名を部分一致で検索する。件数は検索前の値'),
+        limit: int('自分の課題を先頭から取得する件数（既定50）。myIssuesHasMore が true のときは件数を増やして再取得'),
         activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }),
       },
       cli: 'dashboard',
@@ -805,6 +808,7 @@ const SECTIONS = [
         issue_id: id('課題'),
         pinned: bool('自分用のピン留め', { required: true }),
         completed: bool('自分の対応済み', { required: true }),
+        restore_to_todo: bool('対応済みからやることに戻す。completed は false を指定。自分の番でない場合は自分用にピン留めする'),
         if_work_version: reqInt('仕事のバージョン'),
       },
     }),

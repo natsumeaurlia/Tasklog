@@ -1,5 +1,6 @@
 import * as v from 'valibot';
 import { DATE_TIME_PAIRS, isIssueDate, isTimeOfDay } from './time-of-day.ts';
+import { INVALID_TIME_RANGE, reversedTimes, type IssueSchedule } from '../spec/issue-dates.ts';
 import type { IssueChecklistItemRow, IssueChecklistRow, RequestBody } from './types.ts';
 
 export type ChecklistItem = Pick<
@@ -41,15 +42,18 @@ const CHECKLIST_SELECT = `cl.id AS checklist_id, cl.title, cl.position AS checkl
 
 export function settleItemTimes(
   set: Partial<Record<'start_date' | 'due_date' | 'start_time' | 'due_time', string>>,
-  current: Partial<Record<'start_date' | 'due_date', string>> = {}
-): { error: null } | { error: string; code: 'TIME_WITHOUT_DATE' } {
+  current: IssueSchedule = {}
+): { error: null } | { error: string; code: 'TIME_WITHOUT_DATE' | 'INVALID_TIME_RANGE' } {
+  let touched = false;
   for (const { date, time, label } of DATE_TIME_PAIRS) {
     if (set[date] === undefined && set[time] === undefined) continue;
+    touched = true;
     if (!(set[date] ?? current[date])) {
       if (set[time]) return { error: `${label}時刻を付けるには${label}日を入力してください`, code: 'TIME_WITHOUT_DATE' };
       set[time] = '';
     }
   }
+  if (touched && reversedTimes({ ...current, ...set })) return { error: INVALID_TIME_RANGE, code: 'INVALID_TIME_RANGE' };
   return { error: null };
 }
 

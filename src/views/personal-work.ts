@@ -143,6 +143,7 @@ export function mountPersonalWork(root: HTMLElement) {
           if_work_version: task.work_version,
           pinned: pin ? !task.pinned : !!task.pinned,
           completed: pin ? false : !task.completed,
+          restore_to_todo: !pin && !!task.completed,
         },
       });
       if (!pin && task.completed) active = 'todo';
@@ -152,7 +153,7 @@ export function mountPersonalWork(root: HTMLElement) {
             ? 'ピン留めを外しました'
             : '自分の仕事にピン留めしました'
           : task.completed
-            ? '対応済みを取り消しました'
+            ? 'やることに戻しました'
             : '自分の対応を完了しました'
       );
       document.querySelector('.global-inbox')?.dispatchEvent(new window.CustomEvent('workchanged', { detail: task.id }));
