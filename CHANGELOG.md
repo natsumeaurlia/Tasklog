@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.1](https://github.com/natsumeaurlia/Tasklog/compare/v3.4.0...v3.4.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* ダッシュボードの期限判定・課題検索・やることの復元、ガントの日程とカレンダー出力を修正 ([#258](https://github.com/natsumeaurlia/Tasklog/issues/258)) ([485385f](https://github.com/natsumeaurlia/Tasklog/commit/485385fd2a9717b30f9676b34122241f4d225bf8))
+
 ## [3.4.0](https://github.com/natsumeaurlia/Tasklog/compare/v3.3.3...v3.4.0) (2026-12-16)
 
 
